@@ -79,6 +79,9 @@ export default function Layout() {
           <NavLink to="/usage" className={navClass}>
             My usage
           </NavLink>
+          <NavLink to="/history" className={navClass}>
+            History
+          </NavLink>
           {(fed.role === 'hub' || fed.role === 'spoke') && (
             <NavLink to="/fairness" className={navClass}>
               My fairness
@@ -112,6 +115,9 @@ export default function Layout() {
               </NavLink>
               <NavLink to="/admin/usage" className={navClass}>
                 All usage
+              </NavLink>
+              <NavLink to="/admin/history" className={navClass}>
+                All history
               </NavLink>
               <NavLink to="/admin/federation" className={navClass}>
                 Federation

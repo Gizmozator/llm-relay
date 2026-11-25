@@ -659,16 +659,21 @@ interface RequestOptions {
   noSessionClear?: boolean;
 }
 
-async function request<T>(method: string, path: string, opts: RequestOptions = {}): Promise<T> {
-  let url = path;
-  if (opts.query) {
-    const qs = new URLSearchParams();
-    for (const [k, v] of Object.entries(opts.query)) {
-      if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
-    }
-    const s = qs.toString();
-    if (s) url += '?' + s;
+/** Build `path?k=v&…` from a query object, dropping empty values. The one
+ *  encoding rule, shared by request() and the raw export fetch so the two
+ *  can never drift apart. */
+function withQuery(path: string, query?: Query): string {
+  if (!query) return path;
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(query)) {
+    if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
   }
+  const s = qs.toString();
+  return s ? path + '?' + s : path;
+}
+
+async function request<T>(method: string, path: string, opts: RequestOptions = {}): Promise<T> {
+  const url = withQuery(path, opts.query);
 
   const headers: Record<string, string> = {};
   const token = getToken();
@@ -723,6 +728,14 @@ export type UsageQuery = {
   tz_offset?: number;
 };
 
+/** Query for the per-request History feed and its CSV export (#27).
+ *  `session` is an exact session_id match; paging is 1-based. */
+export type UsageRequestQuery = UsageQuery & {
+  session?: string;
+  page?: number;
+  page_size?: number;
+};
+
 export const api = {
   // auth
   login: (username: string, password: string) =>
@@ -756,6 +769,11 @@ export const api = {
     }),
   usageDetail: (admin: boolean, q: UsageQuery & { page: number; page_size: number }) =>
     request<UsageDetail>('GET', admin ? '/api/admin/usage/detail' : '/api/usage/detail', {
+      query: q,
+    }),
+  // per-request history (#27): paged feed + CSV export
+  usageRequests: (admin: boolean, q: UsageRequestQuery) =>
+    request<UsageDetail>('GET', admin ? '/api/admin/usage/requests' : '/api/usage/requests', {
       query: q,
     }),
 
@@ -894,3 +912,71 @@ export const api = {
   fedAdminStats: (q: { days?: number; month?: string }) =>
     request<FedAdminStats>('GET', '/api/admin/federation/stats', { query: q }),
 };
+
+/**
+ * Download the History CSV export (#27) with the given filters: the server
+ * streams the file as an attachment (capped at 50 000 rows newest-first)
+ * and reports truncation in the response headers — mirrored in the return
+ * value so the page can say so honestly; the file itself carries a trailing
+ * "# truncated: …" note line too. If the stream dies after the 200 headers
+ * went out, the file ends with a "# incomplete: …" note line instead — the
+ * status cannot say so, so we read the tail and report `incomplete`.
+ */
+export async function downloadUsageRequestsCsv(
+  admin: boolean,
+  q: UsageRequestQuery,
+): Promise<{ truncated: boolean; total: number; incomplete: boolean }> {
+  const path = admin ? '/api/admin/usage/requests/export' : '/api/usage/requests/export';
+  const url = withQuery(path, q);
+  const headers: Record<string, string> = {};
+  const token = getToken();
+  if (token) headers['Authorization'] = 'Bearer ' + token;
+  let res: Response;
+  try {
+    res = await fetch(url, { headers });
+  } catch {
+    throw new ApiError('Network error — the server is not reachable.', 0);
+  }
+  if (res.status === 401) {
+    clearSession();
+    onUnauthorized();
+    throw new ApiError('Session expired — please log in again.', 401);
+  }
+  if (!res.ok) {
+    // A failed export answers with the standard JSON error envelope —
+    // surface its message like every other call does; keep the generic
+    // fallback for non-JSON bodies.
+    let msg = `Export failed (HTTP ${res.status}).`;
+    try {
+      const data = (await res.json()) as { error?: { message?: string } } | null;
+      msg = data?.error?.message ?? msg;
+    } catch {
+      // non-JSON or body-less: the generic message stands
+    }
+    throw new ApiError(msg, res.status);
+  }
+  const name = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') ?? '')?.[1] ?? 'usage-requests.csv';
+  const blob = await res.blob();
+  // Mid-stream server failures cannot change the status (200 was already
+  // sent), so the file's last line is the only signal: check its tail
+  // before handing the file over, so the page can warn instead of
+  // celebrating an incomplete export.
+  const tail = await blob.slice(-200).text();
+  const lastLine = (tail.split('\n').filter((l) => l !== '').pop() ?? '');
+  const incomplete = lastLine.startsWith('# incomplete:');
+  const href = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = href;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  // Revoke only after the browser has taken the download: revoking in the
+  // same tick can cancel the save in some browsers.
+  setTimeout(() => URL.revokeObjectURL(href), 30_000);
+  return {
+    truncated: res.headers.get('X-Export-Truncated') === 'true',
+    total: Number(res.headers.get('X-Total-Count') ?? '0'),
+    incomplete,
+  };
+}

@@ -6,6 +6,7 @@ import Layout, { RequireAdmin, RequireAuth } from './Layout';
 import LoginPage from './pages/Login';
 import DashboardPage from './pages/Dashboard';
 import UsagePage from './pages/Usage';
+import HistoryPage from './pages/History';
 import FairnessPage from './pages/Fairness';
 import KeysPage from './pages/Keys';
 import AgentGuidePage from './pages/AgentGuide';
@@ -35,6 +36,7 @@ export default function App() {
             >
               <Route index element={<DashboardPage />} />
               <Route path="usage" element={<UsagePage admin={false} />} />
+              <Route path="history" element={<HistoryPage admin={false} />} />
               <Route path="fairness" element={<FairnessPage />} />
               <Route path="keys" element={<KeysPage />} />
               <Route path="agents" element={<AgentGuidePage />} />
@@ -77,6 +79,14 @@ export default function App() {
                 element={
                   <RequireAdmin>
                     <UsagePage admin={true} />
+                  </RequireAdmin>
+                }
+              />
+              <Route
+                path="admin/history"
+                element={
+                  <RequireAdmin>
+                    <HistoryPage admin={true} />
                   </RequireAdmin>
                 }
               />
