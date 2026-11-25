@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
-import { api, errMsg, isSyntheticBackendUrl, FED_ROLES } from '../api';
+import { api, errMsg, isSyntheticBackendUrl, FED_ROLES, FED_NAME_MAX_LEN } from '../api';
 import type {
   Backend,
   CatalogModel,
@@ -59,6 +59,7 @@ export default function AdminFederationPage() {
   const [hubUrl, setHubUrl] = useState<string | null>(null);
   const [hubToken, setHubToken] = useState<string | null>(null);
   const [hubPin, setHubPin] = useState<string | null>(null);
+  const [fedName, setFedName] = useState<string | null>(null);
   const [reveal, setReveal] = useState(false);
   const [busy, setBusy] = useState(false);
   const [win, setWin] = useState<StatsWindow>({ kind: 'days', days: 30 });
@@ -77,13 +78,18 @@ export default function AdminFederationPage() {
   const curUrl = hubUrl ?? cur?.hub_url ?? '';
   const curToken = hubToken ?? cur?.hub_token ?? '';
   const curPin = hubPin ?? cur?.hub_pin ?? '';
+  const curName = fedName ?? cur?.fed_name ?? '';
   // "Dirty" is always measured against what the SERVER has (the settings
   // payload), never the context echo, so Save offers exactly the pending edit.
   const dirty =
     curRole !== cur?.role ||
     curUrl !== cur?.hub_url ||
     curToken !== cur?.hub_token ||
-    curPin !== cur?.hub_pin;
+    curPin !== cur?.hub_pin ||
+    // Trim on the fed_name leg: save() submits curName.trim(), so an
+    // untrimmed delta would light up Save for a write the store trims
+    // back to what it already holds.
+    curName.trim() !== cur?.fed_name;
 
   // The spoke's connection status rides the settings payload; poll it like
   // the Backends page polls health — the dialer reconnects on its own, the
@@ -128,17 +134,25 @@ export default function AdminFederationPage() {
     e.preventDefault();
     setBusy(true);
     try {
-      const res = await api.putFedSettings(curRole, curUrl.trim(), curToken.trim(), curPin.trim());
+      const res = await api.putFedSettings({
+        role: curRole,
+        hub_url: curUrl.trim(),
+        hub_token: curToken.trim(),
+        hub_pin: curPin.trim(),
+        fed_name: curName.trim(),
+      });
       // Publish the role the server says it persisted: the sidebar menu and this
       // page's own sections are keyed on the shared role, so they follow the
       // save at once — no reload, and no stale entry left pointing at a section
-      // that no longer applies.
-      fedRole.saved(res.role);
+      // that no longer applies. The federation name rides along for the same
+      // reason (the topbar chip updates live, ticket #22).
+      fedRole.saved(res.role, res.fed_name);
       toast.push('success', 'Federation settings saved.');
       setRole(null);
       setHubUrl(null);
       setHubToken(null);
       setHubPin(null);
+      setFedName(null);
       settings.reload();
     } catch (err: unknown) {
       toast.push('error', errMsg(err));
@@ -257,6 +271,27 @@ export default function AdminFederationPage() {
               below. <b>spoke</b> — this box dials a hub and shares its opted-in
               models there.
             </p>
+
+            {curRole === 'hub' && (
+              <>
+                <Field label="Federation name (optional — shown to every user in the top bar)">
+                  <input
+                    className="input"
+                    maxLength={FED_NAME_MAX_LEN}
+                    placeholder="My Federation"
+                    value={curName}
+                    onChange={(e) => setFedName(e.target.value)}
+                  />
+                </Field>
+                <p className="dim">
+                  A human-readable name for this federation (max{' '}
+                  {FED_NAME_MAX_LEN} characters).
+                  While set, every logged-in user sees it beside the role chip in
+                  the top bar. Clearing it hides the chip; leaving hub mode clears
+                  it automatically.
+                </p>
+              </>
+            )}
 
             {curRole === 'spoke' && (
               <>
