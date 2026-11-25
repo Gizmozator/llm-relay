@@ -192,7 +192,10 @@ flowchart LR
 federation), `hub`, `spoke`. A spoke enters the hub URL + token there and sees
 its live channel status; every user mints their own `fed-…` server token on
 **My keys** and follows the **Connect server** guide (shown while the instance
-is a hub). **Share** is a per-model switch on the admin **Models** page and is
+is a hub). A hub admin can also give the federation a human-readable name there
+(**Federation name**, optional, ≤64 characters): while it is set, every
+logged-in user sees a 🌐 name chip beside the role chip in the top bar, so
+everyone knows which federation they are on; leaving hub mode clears it. **Share** is a per-model switch on the admin **Models** page and is
 about *who can use the model in the federation* — a different question from
 **Visibility** (who can see it on *this* relay): `local` (stored `off`) shares
 nothing, `all` shares it with the hub and every peer, `allowlist` shares it with

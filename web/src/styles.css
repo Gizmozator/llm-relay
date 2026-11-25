@@ -825,6 +825,23 @@ tr.sub-row > td {
   border-color: #16a34a;
   background: #f0fdf4;
 }
+/* Federation name chip (ticket #22): sits beside the role chip while the
+   instance is a named hub — indigo so it reads as the federation's own
+   label, not another status colour. */
+.fed-chip-name {
+  /* indigo-600: ~5.6:1 on #eef2ff — AA for the small topbar text
+     (indigo-500 sat at ~4.0:1 and failed). */
+  color: #4f46e5;
+  border-color: #4f46e5;
+  background: #eef2ff;
+  /* The name is admin free text up to 64 chars and the desktop topbar row
+     does not wrap — cap and ellipsis so a long name cannot squeeze out the
+     version/role chips and the account buttons. Full text rides the title. */
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 .version-banner {
   margin: 12px 16px 0;

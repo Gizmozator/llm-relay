@@ -325,6 +325,11 @@ export type FedRole = (typeof FED_ROLES)[number];
 
 /** GET/PUT /api/admin/federation. hub_token is echoed back by the server
  *  (it is the hub's token the admin pasted, not a secret this server minted). */
+// FED_NAME_MAX_LEN bounds the federation display name (ticket #22).
+// Mirrors fedNameMaxLen in internal/store/federation.go — the server counts
+// runes, this caps the input; keep the two in step when either changes.
+export const FED_NAME_MAX_LEN = 64;
+
 export interface FedSettings {
   role: FedRole;
   hub_url: string;
@@ -333,6 +338,9 @@ export interface FedSettings {
    *  2026-11-24-remote-tls-v1); empty = verify against the system CA store
    *  (the TLS-terminating-proxy hub). Public data, echoed back for review. */
   hub_pin: string;
+  /** Hub role only (ticket #22): the federation's display name, shown in
+   *  the top bar to every logged-in user. Cleared when the role is not hub. */
+  fed_name: string;
   /** Spoke role only: the live channel state from the dialer's point of
    *  view, with the hub's hello_ack identity (empty while disconnected). */
   spoke?: { connected: boolean; hub_name: string; hub_version: string };
@@ -823,8 +831,11 @@ export const api = {
     request<{ tls: TlsView; cert_pem: string }>('POST', '/api/admin/tls', { body: { hosts } }),
   tlsDelete: () => request<TlsView>('DELETE', '/api/admin/tls'),
 
-  // federation — role + stats (session auth, any user)
-  fedRole: () => request<{ role: FedRole }>('GET', '/api/federation/role'),
+  // federation — role + stats (session auth, any user). fed_name (ticket
+  // #22) is the hub's display name, "" when unset or role != hub. Optional
+  // so the honest rolling-deploy case (an older backend without the field)
+  // is type-checked at the consumers instead of silently undefined.
+  fedRole: () => request<{ role: FedRole; fed_name?: string }>('GET', '/api/federation/role'),
   fedMyStats: (q: { days?: number; month?: string }) =>
     request<FedMyStats>('GET', '/api/federation/stats', { query: q }),
 
@@ -836,8 +847,11 @@ export const api = {
 
   // federation — admin: settings pair, peer registry, ledger
   fedSettings: () => request<FedSettings>('GET', '/api/admin/federation'),
-  putFedSettings: (role: FedRole, hub_url: string, hub_token: string, hub_pin: string) =>
-    request<FedSettings>('PUT', '/api/admin/federation', { body: { role, hub_url, hub_token, hub_pin } }),
+  // Object body (not positional strings): hub_pin and fed_name are both
+  // optional free text — a positional swap would type-check cleanly and
+  // silently write a name into the cert-pin field.
+  putFedSettings: (body: { role: FedRole; hub_url: string; hub_token: string; hub_pin: string; fed_name: string }) =>
+    request<FedSettings>('PUT', '/api/admin/federation', { body }),
   adminPeers: () => request<{ peers: FedPeer[] }>('GET', '/api/admin/peers'),
   adminRotatePeer: (id: number) => request<{ token: string }>('POST', `/api/admin/peers/${id}/rotate`),
   adminPatchPeer: (id: number, enabled: boolean) =>

@@ -487,7 +487,9 @@ func TestFedRoleEndpoint(t *testing.T) {
 		resp.Body.Close()
 	}
 
-	// Standalone: exactly one field, the role.
+	// Standalone: the role plus an empty federation name (ticket #22 —
+	// the name field is always present, non-empty only for a hub that
+	// set one).
 	var out map[string]string
 	resp := e.do(t, "GET", "/api/federation/role", "", alice)
 	body := bodyString(t, resp)
@@ -497,8 +499,8 @@ func TestFedRoleEndpoint(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &out); err != nil {
 		t.Fatal(err)
 	}
-	if out["role"] != "standalone" || len(out) != 1 {
-		t.Fatalf("standalone payload = %s, want {\"role\":\"standalone\"} only", body)
+	if out["role"] != "standalone" || out["fed_name"] != "" || len(out) != 2 {
+		t.Fatalf("standalone payload = %s, want role + empty fed_name only", body)
 	}
 
 	// Spoke role: still role-only — the stored hub_url/token must not ride
@@ -514,7 +516,7 @@ func TestFedRoleEndpoint(t *testing.T) {
 	}
 	out = map[string]string{}
 	json.Unmarshal([]byte(body), &out)
-	if out["role"] != "spoke" || len(out) != 1 {
+	if out["role"] != "spoke" || out["fed_name"] != "" || len(out) != 2 {
 		t.Errorf("spoke payload = %s", body)
 	}
 
@@ -541,6 +543,99 @@ func TestFedRoleEndpoint(t *testing.T) {
 		t.Error("admin role read failed")
 	} else {
 		resp.Body.Close()
+	}
+}
+
+// Ticket #22: the federation name rides the admin settings pair, the
+// role endpoint (every user's topbar chip reads it) and the audit trail.
+func TestFedNameSetting(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	admin := login(t, e)
+	alice := userToken(t, e, "alice")
+
+	put := func(body string) (int, string) {
+		resp := e.do(t, "PUT", "/api/admin/federation", body, admin)
+		return resp.StatusCode, bodyString(t, resp)
+	}
+	var fed struct {
+		Role    string `json:"role"`
+		FedName string `json:"fed_name"`
+	}
+
+	// PUT → response echo → GET round-trip; the store trims.
+	code, body := put(`{"role":"hub","fed_name":"  My Federation  "}`)
+	if code != http.StatusOK {
+		t.Fatalf("put hub+name = %d %s", code, body)
+	}
+	if err := json.Unmarshal([]byte(body), &fed); err != nil || fed.Role != "hub" ||
+		fed.FedName != "My Federation" {
+		t.Fatalf("put echo = %s (err %v), want hub + trimmed name", body, err)
+	}
+	resp := e.do(t, "GET", "/api/admin/federation", "", admin)
+	body = bodyString(t, resp)
+	if err := json.Unmarshal([]byte(body), &fed); err != nil || fed.FedName != "My Federation" {
+		t.Errorf("admin GET = %s (err %v), want the stored name", body, err)
+	}
+
+	// The role endpoint (session auth, any user) carries the name while
+	// the role is hub — the topbar chip's only data source.
+	resp = e.do(t, "GET", "/api/federation/role", "", alice)
+	body = bodyString(t, resp)
+	if err := json.Unmarshal([]byte(body), &fed); err != nil || fed.Role != "hub" ||
+		fed.FedName != "My Federation" {
+		t.Errorf("role endpoint = %s (err %v), want hub + name", body, err)
+	}
+
+	// Over the 64-char bound is a 400 (the store's validation surfaced).
+	if code, body = put(`{"role":"hub","fed_name":"` + strings.Repeat("x", 65) + `"}`); code != http.StatusBadRequest {
+		t.Errorf("65-char name = %d %s, want 400", code, body)
+	}
+
+	// Leaving hub mode clears the name everywhere — even when the PUT
+	// still carries one (the store drops it, ticket #22): neither the
+	// admin GET nor the role endpoint may keep advertising a federation
+	// this box is no longer the hub of.
+	if code, body = put(`{"role":"spoke","hub_url":"https://hub.example.fi",` +
+		`"hub_token":"fed-x","fed_name":"My Federation"}`); code != http.StatusOK {
+		t.Fatalf("put spoke+name = %d %s", code, body)
+	}
+	resp = e.do(t, "GET", "/api/admin/federation", "", admin)
+	body = bodyString(t, resp)
+	if err := json.Unmarshal([]byte(body), &fed); err != nil || fed.Role != "spoke" ||
+		fed.FedName != "" {
+		t.Errorf("admin GET after leaving hub = %s (err %v), want spoke + empty name", body, err)
+	}
+	resp = e.do(t, "GET", "/api/federation/role", "", alice)
+	body = bodyString(t, resp)
+	if err := json.Unmarshal([]byte(body), &fed); err != nil || fed.Role != "spoke" ||
+		fed.FedName != "" {
+		t.Errorf("role endpoint after leaving hub = %s (err %v), want spoke + empty name", body, err)
+	}
+
+	// The name change is audited: public UI text, not secret like the hub
+	// token (which must never appear in the trail).
+	resp = e.do(t, "GET", "/api/admin/audit?category=federation", "", admin)
+	body = bodyString(t, resp)
+	var trail struct {
+		Entries []struct {
+			Action string `json:"action"`
+			Detail string `json:"detail"`
+		} `json:"entries"`
+	}
+	if err := json.Unmarshal([]byte(body), &trail); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, en := range trail.Entries {
+		if en.Action == "federation.update" && strings.Contains(en.Detail, `fed_name="My Federation"`) {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no audit entry recorded the name change: %s", body)
+	}
+	if strings.Contains(body, "hub_token") {
+		t.Errorf("audit trail carries a token field: %s", body)
 	}
 }
 

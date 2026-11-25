@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"llm-relay/internal/auth"
 	"llm-relay/internal/tlscert"
@@ -33,22 +34,35 @@ const (
 	// a hash), stored plaintext like hub_url so the Federation page can
 	// echo it back for review.
 	SettingFedHubPin = "hub_pin"
+	// SettingFedName is the hub's human-readable federation name
+	// (ticket #22): public data (every logged-in user sees it in the top
+	// bar), stored plaintext and only meaningful while role = hub.
+	SettingFedName = "fed_name"
 
 	FedRoleStandalone = "standalone"
 	FedRoleHub        = "hub"
 	FedRoleSpoke      = "spoke"
 )
 
+// fedNameMaxLen bounds the federation name (ticket #22). Generous for a
+// display label, small enough that it never wraps the topbar chip.
+const fedNameMaxLen = 64
+
 // ErrFedConfig marks a validation failure on the federation settings
 // (wrapped with the reason); the API maps it to 400.
 var ErrFedConfig = errors.New("invalid federation config")
 
-// FederationSettings is the instance role plus the spoke's dial-in config.
+// FederationSettings is the instance role plus the spoke's dial-in config
+// and the hub's federation name (ticket #22).
 type FederationSettings struct {
 	Role     string `json:"role"`
 	HubURL   string `json:"hub_url"`
 	HubToken string `json:"hub_token"`
 	HubPin   string `json:"hub_pin"`
+	// FedName is the hub's display name for the federation; set only
+	// while role = hub, cleared by any other role (same rule as the
+	// spoke dial-in config above).
+	FedName string `json:"fed_name"`
 }
 
 func GetFederationSettings(db *sql.DB) (FederationSettings, error) {
@@ -75,19 +89,38 @@ func GetFederationSettings(db *sql.DB) (FederationSettings, error) {
 	} else if !errors.Is(err, ErrNotFound) {
 		return out, err
 	}
+	if v, err := GetSetting(db, SettingFedName); err == nil {
+		out.FedName = v
+	} else if !errors.Is(err, ErrNotFound) {
+		return out, err
+	}
 	return out, nil
 }
 
 // PutFederationSettings validates and persists the whole settings block.
 // Leaving spoke mode clears the dial-in config (a stale hub_url/token must
-// not survive a role change). Live-safe semantics of the change (dropping
-// the channel, reconnecting) are task 2's job — this just persists truth.
+// not survive a role change), and leaving hub mode clears the federation
+// name (ticket #22 — the name belongs to the hub role). Live-safe semantics
+// of the change (dropping the channel, reconnecting) are task 2's job — this
+// just persists truth.
 func PutFederationSettings(db *sql.DB, in FederationSettings) error {
 	in.Role = strings.TrimSpace(in.Role)
 	switch in.Role {
 	case FedRoleStandalone, FedRoleHub, FedRoleSpoke:
 	default:
 		return fmt.Errorf("%w: role must be standalone, hub or spoke", ErrFedConfig)
+	}
+	// The federation name (ticket #22): optional, trimmed, ≤64 chars
+	// (runes, so a non-ASCII label gets the same honest bound). It is a
+	// hub-side label: any other role DROPS it (a client round-tripping a
+	// GET payload while switching role away from hub must not be
+	// rejected over a value the server is about to discard), and the
+	// length bound is validated hub-only for the same reason.
+	in.FedName = strings.TrimSpace(in.FedName)
+	if in.Role != FedRoleHub {
+		in.FedName = ""
+	} else if utf8.RuneCountInString(in.FedName) > fedNameMaxLen {
+		return fmt.Errorf("%w: federation name must be at most %d characters", ErrFedConfig, fedNameMaxLen)
 	}
 	if in.Role == FedRoleSpoke {
 		in.HubURL = strings.TrimRight(strings.TrimSpace(in.HubURL), "/")
@@ -132,6 +165,7 @@ func PutFederationSettings(db *sql.DB, in FederationSettings) error {
 	for k, v := range map[string]string{
 		SettingFedRole: in.Role, SettingFedHubURL: in.HubURL,
 		SettingFedHubToken: in.HubToken, SettingFedHubPin: in.HubPin,
+		SettingFedName: in.FedName,
 	} {
 		if _, err := tx.Exec(`INSERT INTO settings(key,value) VALUES(?,?)
 			ON CONFLICT(key) DO UPDATE SET value=excluded.value`, k, v); err != nil {

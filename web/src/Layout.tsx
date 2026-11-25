@@ -142,6 +142,15 @@ export default function Layout() {
                 {fed.role}
               </span>
             )}
+            {/* Federation name (ticket #22): while this instance is a hub and
+                the admin named the federation, every logged-in user sees
+                which federation they are on. Same shared state as the role
+                chip, so a save updates it without a reload. */}
+            {fed.role === 'hub' && fed.fedName && (
+              <span className="fed-chip fed-chip-name" title={`Federation name: ${fed.fedName}`}>
+                🌐 {fed.fedName}
+              </span>
+            )}
             <span className="username">{user.display_name || user.username}</span>
             <span className="role-badge">{user.role}</span>
             <button className="btn small" onClick={() => setShowAccount(true)}>

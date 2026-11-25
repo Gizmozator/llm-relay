@@ -8,9 +8,13 @@ import { useAuth } from './auth';
 interface FedRoleContextValue {
   /** Persisted instance role; null until the first load lands (or if it failed). */
   role: FedRole | null;
+  /** The hub's federation name (ticket #22) for the topbar chip; "" when
+   *  unset or the role is not hub. Rides the same load as `role`. */
+  fedName: string;
   error: string | null;
-  /** Record the role the server just persisted, from a settings save. */
-  saved: (role: FedRole) => void;
+  /** Record the role (and federation name) the server just persisted, from
+   *  a settings save. */
+  saved: (role: FedRole, fedName?: string) => void;
 }
 
 const FedRoleContext = createContext<FedRoleContextValue | null>(null);
@@ -27,6 +31,7 @@ export function FedRoleProvider({ children }: { children: ReactNode }) {
   const { ready, user } = useAuth();
   const location = useLocation();
   const [role, setRole] = useState<FedRole | null>(null);
+  const [fedName, setFedName] = useState('');
   const [error, setError] = useState<string | null>(null);
 
   // The endpoint is session-auth, so the load waits for a session (a fetch on
@@ -41,6 +46,7 @@ export function FedRoleProvider({ children }: { children: ReactNode }) {
       .then((r) => {
         if (!cancelled) {
           setRole(r.role);
+          setFedName(r.fed_name ?? '');
           setError(null);
         }
       })
@@ -54,13 +60,16 @@ export function FedRoleProvider({ children }: { children: ReactNode }) {
     };
   }, [ready, user, location.pathname]);
 
-  const saved = useCallback((next: FedRole) => {
+  const saved = useCallback((next: FedRole, name?: string) => {
     setRole(next);
+    // Same defensive default as the load path: fed_name is runtime JSON and
+    // an older backend can omit it.
+    setFedName(name ?? '');
     setError(null);
   }, []);
 
   return (
-    <FedRoleContext.Provider value={{ role, error, saved }}>
+    <FedRoleContext.Provider value={{ role, fedName, error, saved }}>
       {children}
     </FedRoleContext.Provider>
   );

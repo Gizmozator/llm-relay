@@ -18,7 +18,7 @@ func TestFederationSettingsDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.Role != "standalone" || f.HubURL != "" || f.HubToken != "" {
+	if f.Role != "standalone" || f.HubURL != "" || f.HubToken != "" || f.FedName != "" {
 		t.Errorf("fresh DB = %+v, want standalone/empty", f)
 	}
 }
@@ -112,6 +112,72 @@ func TestFederationSettingsPut(t *testing.T) {
 	f, _ = store.GetFederationSettings(d)
 	if f.Role != "hub" || f.HubURL != "" || f.HubToken != "" {
 		t.Errorf("after role change = %+v, want hub with cleared spoke config", f)
+	}
+}
+
+// Ticket #22: the federation name is an optional hub-side label — trimmed,
+// bounded at 64 characters, and cleared whenever the role stops being hub
+// (the same stale-config rule the spoke dial-in fields follow).
+func TestFederationName(t *testing.T) {
+	d := migratedDB(t)
+
+	// Optional and trimmed: surrounding space never survives a round-trip.
+	if err := store.PutFederationSettings(d, store.FederationSettings{
+		Role: "hub", FedName: "  My Federation  ",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := store.GetFederationSettings(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.FedName != "My Federation" {
+		t.Errorf("name = %q, want the trimmed value", f.FedName)
+	}
+
+	// Exactly 64 characters is fine, 65 is not — and the bound counts
+	// runes, so a multi-byte label gets the same honest limit as ASCII.
+	if err := store.PutFederationSettings(d, store.FederationSettings{
+		Role: "hub", FedName: strings.Repeat("é", 64),
+	}); err != nil {
+		t.Errorf("64-rune name = %v, want accepted", err)
+	}
+	if err := store.PutFederationSettings(d, store.FederationSettings{
+		Role: "hub", FedName: strings.Repeat("x", 65),
+	}); !errors.Is(err, store.ErrFedConfig) {
+		t.Errorf("65-char name = %v, want ErrFedConfig", err)
+	}
+	// The rejected write left the previous name intact (one tx, like the
+	// rest of the block).
+	if f2, _ := store.GetFederationSettings(d); f2.FedName != strings.Repeat("é", 64) {
+		t.Errorf("rejected put mutated the name: %q", f2.FedName)
+	}
+
+	// The bound is hub-only: a non-hub role DROPS the name instead of
+	// rejecting it — a client round-tripping a GET payload while switching
+	// role away from hub must not get a 400 over a value being discarded.
+	if err := store.PutFederationSettings(d, store.FederationSettings{
+		Role: "standalone", FedName: strings.Repeat("x", 65),
+	}); err != nil {
+		t.Errorf("over-long name on standalone = %v, want silent drop", err)
+	}
+	if f2, _ := store.GetFederationSettings(d); f2.FedName != "" {
+		t.Errorf("non-hub put stored a name: %q", f2.FedName)
+	}
+
+	// Leaving hub mode clears the name — for standalone AND spoke, the
+	// same rule that drops hub_url/hub_token when leaving spoke mode.
+	for _, role := range []string{"standalone", "spoke"} {
+		in := store.FederationSettings{Role: role, FedName: "My Federation"}
+		if role == "spoke" {
+			in.HubURL, in.HubToken = "https://hub.example.fi", "fed-x"
+		}
+		if err := store.PutFederationSettings(d, in); err != nil {
+			t.Fatalf("put role=%s = %v", role, err)
+		}
+		if f, _ := store.GetFederationSettings(d); f.FedName != "" {
+			t.Errorf("role %s kept a stale name: %q", role, f.FedName)
+		}
 	}
 }
 

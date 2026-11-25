@@ -7,6 +7,7 @@ package api
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -378,7 +379,7 @@ func (s *Server) AdminGetFederation(w http.ResponseWriter, r *http.Request, c *a
 		return
 	}
 	resp := map[string]any{"role": f.Role, "hub_url": f.HubURL, "hub_token": f.HubToken,
-		"hub_pin": f.HubPin,
+		"hub_pin": f.HubPin, "fed_name": f.FedName,
 		// Version awareness (plan 2026-11-25-version-awareness): this
 		// build's stamp plus every live-channel mismatch (both directions,
 		// spokes + remote backends) so the Federation page can annotate
@@ -397,14 +398,35 @@ func (s *Server) AdminGetFederation(w http.ResponseWriter, r *http.Request, c *a
 }
 
 // FedRole serves GET /api/federation/role (session auth, any user): the
-// reconciled role only — the UI surface that is hub-specific (the setup
-// guide) gates on it without needing the admin settings payload.
+// reconciled role plus the hub's federation name (ticket #22) — the hub-only
+// UI surface (the setup guide, the topbar name chip) gates on it without
+// needing the admin settings payload. fed_name is the stored name while the
+// role is hub and "" otherwise (it is cleared off-hub by the store, and the
+// read is skipped when the role cannot carry one). This is a hot per-user
+// path (the sidebar refetches it on every navigation), so it reads ONLY the
+// one setting key it needs — not the whole settings block, which would burn
+// five queries and materialize the hub_token this handler must never see.
 func (s *Server) FedRole(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	role := store.FedRoleStandalone
 	if s.Fed != nil {
 		role = s.Fed.Role()
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"role": role})
+	resp := map[string]any{"role": role, "fed_name": ""}
+	if role == store.FedRoleHub {
+		name, err := store.GetSetting(s.DB, store.SettingFedName)
+		switch {
+		case err == nil:
+			resp["fed_name"] = name
+		case errors.Is(err, store.ErrNotFound):
+			// No name set yet — the common case, not a failure.
+		default:
+			// The name is a decoration; the role is the payload this
+			// endpoint exists for. Degrade to "no name" rather than
+			// failing the gate, but say so in the log.
+			log.Printf("federation: name read failed: %v", err)
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // AdminPutFederation serves PUT /api/admin/federation {role, hub_url,
@@ -443,9 +465,11 @@ func (s *Server) AdminPutFederation(w http.ResponseWriter, r *http.Request, c *a
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	// The token never enters the audit trail — role and hub address only.
+	// The token never enters the audit trail — role, hub address and the
+	// federation name (ticket #22: the name is public UI text, and the
+	// trail should say what the admin changed).
 	s.audit(c, "federation.update", "instance",
-		fmt.Sprintf("role=%s hub_url=%s", f.Role, f.HubURL))
+		fmt.Sprintf("role=%s hub_url=%s fed_name=%q", f.Role, f.HubURL, f.FedName))
 	writeJSON(w, http.StatusOK, f)
 }
 
