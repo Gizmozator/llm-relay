@@ -1,0 +1,239 @@
+import { useState } from 'react';
+import type { FormEvent } from 'react';
+import { api, errMsg } from '../api';
+import type { Invite } from '../api';
+import { fmtDateTime } from '../format';
+import { useLoad } from '../useLoad';
+import { useToast } from '../components/Toast';
+import { Banner, ConfirmButton, CopyField, Empty, Field, Loading, Modal } from '../components/ui';
+
+/** Status → badge class (same visual language as the Users page: ok =
+ *  live, err = dead-by-hand, warn = dead-by-clock; used is a plain chip —
+ *  a spent code is history, not a problem). */
+const STATUS_CLASS: Record<Invite['status'], string> = {
+  unused: 'badge ok',
+  used: 'badge',
+  revoked: 'badge err',
+  expired: 'badge warn',
+};
+
+export default function InvitesPage() {
+  const toast = useToast();
+  const invites = useLoad(() => api.invites().then((r) => r.invites), []);
+  const [creating, setCreating] = useState(false);
+  // The minted code lives only in this state: the server never returns it
+  // again, so closing the dialog is the point of no return.
+  const [shown, setShown] = useState<{ code: string; label: string } | null>(null);
+  // In-flight bookkeeping feeds only ConfirmButton's disabled prop (the
+  // two-step arm/confirm lives inside ConfirmButton — no hand-rolled label).
+  const [revoking, setRevoking] = useState<Record<number, boolean>>({});
+
+  const revoke = async (inv: Invite) => {
+    setRevoking((r) => ({ ...r, [inv.id]: true }));
+    try {
+      await api.revokeInvite(inv.id);
+      toast.push('success', 'Invite revoked.');
+      invites.reload();
+    } catch (e: unknown) {
+      toast.push('error', errMsg(e));
+    } finally {
+      setRevoking((r) => {
+        const { [inv.id]: _drop, ...rest } = r;
+        return rest;
+      });
+    }
+  };
+
+  return (
+    <div className="page">
+      <div className="page-head">
+        <h2>Invites</h2>
+        <button className="btn primary" onClick={() => setCreating(true)}>
+          New invite code
+        </button>
+      </div>
+      <p className="dim">
+        Signup is invite-only: mint a code, hand it over, and your friend creates their own
+        account on the sign-in page. Every code works exactly once.
+      </p>
+
+      <section className="panel">
+        {invites.loading && !invites.data ? (
+          <Loading />
+        ) : !invites.data || invites.data.length === 0 ? (
+          invites.error ? (
+            <Banner>{invites.error}</Banner>
+          ) : (
+            <Empty label="No invite codes yet." />
+          )
+        ) : (
+          <>
+            {invites.error && (
+              <Banner>Refresh failed — showing the last loaded values. {invites.error}</Banner>
+            )}
+            <div className="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Label</th>
+                    <th>Created</th>
+                    <th>Expires</th>
+                    <th>Status</th>
+                    <th>Used by</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {invites.data.map((inv) => (
+                    <tr key={inv.id}>
+                      <td className="num">{inv.id}</td>
+                      <td>{inv.label || <span className="dim">—</span>}</td>
+                      <td className="nowrap">{fmtDateTime(inv.created_at)}</td>
+                      <td className="nowrap">
+                        {inv.expires_at ? fmtDateTime(inv.expires_at) : <span className="dim">never</span>}
+                      </td>
+                      <td>
+                        <span className={STATUS_CLASS[inv.status]}>{inv.status}</span>
+                      </td>
+                      <td>{inv.used_by_name || <span className="dim">—</span>}</td>
+                      <td className="actions">
+                        {inv.status === 'unused' && (
+                          <ConfirmButton
+                            label="Revoke"
+                            disabled={Boolean(revoking[inv.id])}
+                            onConfirm={() => revoke(inv)}
+                          />
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+      </section>
+
+      {creating && (
+        <CreateInviteModal
+          onClose={() => setCreating(false)}
+          onCreated={(inv, code) => {
+            setCreating(false);
+            setShown({ code, label: inv.label });
+            invites.reload();
+          }}
+        />
+      )}
+      {shown && <ShownCodeModal code={shown.code} label={shown.label} onClose={() => setShown(null)} />}
+    </div>
+  );
+}
+
+function CreateInviteModal({
+  onClose,
+  onCreated,
+}: {
+  onClose: () => void;
+  onCreated: (inv: Invite, code: string) => void;
+}) {
+  const toast = useToast();
+  const [label, setLabel] = useState('');
+  const [expiry, setExpiry] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    // datetime-local gives local wall-clock time; the API wants RFC3339.
+    let iso: string | undefined;
+    if (expiry) {
+      const d = new Date(expiry);
+      if (Number.isNaN(d.getTime())) {
+        setError('Expiry is not a valid date.');
+        setBusy(false);
+        return;
+      }
+      iso = d.toISOString();
+    }
+    try {
+      const r = await api.createInvite(label.trim() || undefined, iso);
+      toast.push('success', 'Invite code created.');
+      onCreated(r.invite, r.code);
+    } catch (err: unknown) {
+      setError(errMsg(err));
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title="New invite code" onClose={onClose} dismissable={!busy}>
+      <form onSubmit={submit} className="form-stack">
+        {error && <Banner>{error}</Banner>}
+        <Field label="Label (optional)">
+          <input
+            className="input"
+            value={label}
+            maxLength={64}
+            placeholder="who is it for"
+            autoFocus
+            onChange={(e) => setLabel(e.target.value)}
+          />
+        </Field>
+        <Field label="Expires (optional)">
+          <input
+            className="input"
+            type="datetime-local"
+            value={expiry}
+            onChange={(e) => setExpiry(e.target.value)}
+          />
+        </Field>
+        <p className="dim">
+          One-time code, shown once. Leave the expiry empty for a code that never expires.
+        </p>
+        <div className="modal-actions">
+          {/* disabled while minting: cancelling mid-request would abandon a
+              code the server already created (it would pop up later over a
+              closed dialog) and swallow the failure on an unmounted form. */}
+          <button type="button" className="btn" disabled={busy} onClick={onClose}>
+            Cancel
+          </button>
+          <button type="submit" className="btn primary" disabled={busy}>
+            {busy ? 'Minting…' : 'Create code'}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function ShownCodeModal({
+  code,
+  label,
+  onClose,
+}: {
+  code: string;
+  label: string;
+  onClose: () => void;
+}) {
+  return (
+    <Modal title={label ? `Invite — ${label}` : 'Invite code'} onClose={onClose}>
+      <div className="form-stack">
+        <Banner kind="info">
+          Copy this code now — it is shown exactly once and cannot be recovered. If it is lost,
+          revoke the row and mint a new one.
+        </Banner>
+        {/* hint renders only when value is empty — the code is always here,
+            so pass "" (same as the shown-once token on AdminFederation). */}
+        <CopyField label="Invite code" value={code} hint="" />
+        <div className="modal-actions">
+          <button className="btn primary" onClick={onClose}>
+            Done
+          </button>
+        </div>
+      </div>
+    </Modal>
+  );
+}

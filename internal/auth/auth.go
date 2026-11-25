@@ -66,6 +66,20 @@ func GenerateRemoteToken() (plain, hash string, err error) {
 	return plain, HashKey(plain), nil
 }
 
+// GenerateInviteCode returns a fresh one-time signup invite code
+// ("inv-" + 40 hex chars) and its SHA-256 hex digest. Only the hash is
+// ever stored; the raw code is shown once at creation (ticket #25). The
+// prefix keeps the surfaces self-describing like the tokens above:
+// inv- codes only ever appear on the signup form.
+func GenerateInviteCode() (plain, hash string, err error) {
+	buf := make([]byte, 20)
+	if _, err = rand.Read(buf); err != nil {
+		return "", "", fmt.Errorf("code rand: %w", err)
+	}
+	plain = "inv-" + hex.EncodeToString(buf)
+	return plain, HashKey(plain), nil
+}
+
 // HashKey returns the SHA-256 hex digest of an API key.
 func HashKey(key string) string {
 	sum := sha256.Sum256([]byte(key))

@@ -1007,6 +1007,22 @@ tr.sub-row > td {
   margin-top: 4px;
 }
 
+/* Sign in / Sign up switch on the login card: a real button (focus ring,
+   click semantics) dressed as an inline link. */
+.btn.link {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--accent);
+  text-decoration: underline;
+  font-size: inherit;
+}
+
+.login-switch {
+  text-align: center;
+  margin: 0;
+}
+
 /* ---------- misc page bits ---------- */
 
 .chart-wrap {

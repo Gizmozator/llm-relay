@@ -45,6 +45,16 @@ func (s *Server) auditSystem(action, target, detail string) {
 	}
 }
 
+// auditAs appends one entry with an explicit actor name — for the paths
+// where the actor holds no JWT (signup: the account being created acts
+// for itself, ticket #25). Same contract as audit: a failed insert is
+// logged loudly and never fails the mutation it records.
+func (s *Server) auditAs(actor, action, target, detail string) {
+	if err := store.InsertAudit(s.DB, actor, action, target, detail); err != nil {
+		log.Printf("AUDIT: insert %s %q failed: %v", action, target, err)
+	}
+}
+
 // AdminGetAudit serves GET /api/admin/audit (admin only): the newest-first
 // page of the trail. Filters: category (action prefix, e.g. "backend"),
 // actor (exact username), q (substring of actor/action/target/detail),

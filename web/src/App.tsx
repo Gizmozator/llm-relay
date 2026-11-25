@@ -16,6 +16,7 @@ import AdminModelsPage from './pages/AdminModels';
 import AdminAuditPage from './pages/AdminAudit';
 import AdminFederationPage from './pages/AdminFederation';
 import UsersPage from './pages/Users';
+import InvitesPage from './pages/Invites';
 import SettingsPage from './pages/Settings';
 
 export default function App() {
@@ -60,6 +61,14 @@ export default function App() {
                 element={
                   <RequireAdmin>
                     <UsersPage />
+                  </RequireAdmin>
+                }
+              />
+              <Route
+                path="admin/invites"
+                element={
+                  <RequireAdmin>
+                    <InvitesPage />
                   </RequireAdmin>
                 }
               />
