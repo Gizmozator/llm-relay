@@ -254,12 +254,38 @@ export interface GroupMember {
   backend_draining: boolean;
 }
 
+/** One column's min–max span across a group's healthy members (server-
+ *  computed, ticket #31): the pool row renders "min–max", one number when
+ *  every member agrees. */
+export interface MemberRange {
+  min: number;
+  max: number;
+}
+
+/** A group's per-column price/speed ranges, computed server-side over the
+ *  members routing can use right now (healthy only). `count` is how many
+ *  members were folded in: 0 = nothing counted (dash the columns), while
+ *  count > 0 with zero prices is a genuinely FREE pool (render 0.00). */
+export interface GroupRanges {
+  count: number;
+  price_in: MemberRange;
+  price_out: MemberRange;
+  price_cache_read: MemberRange;
+  price_cache_write: MemberRange;
+  bench_tok_per_s: MemberRange;
+  bench_pp_tok_per_s: MemberRange;
+}
+
 export interface ModelGroup {
   id: number;
   name: string;
   enabled: boolean;
+  /** Provider-pool flag (ticket #31): members stay public — listed on
+   *  /v1/models beside the pool name, each billed at its own price. */
+  expose_members: boolean;
   member_count: number;
   members: GroupMember[];
+  ranges: GroupRanges;
 }
 
 /** One member in a group PATCH: the full member list replaces the stored
@@ -277,14 +303,18 @@ export interface GroupMemberInput {
 export type GroupPatch = Partial<{
   name: string;
   enabled: boolean;
+  expose_members: boolean;
   members: GroupMemberInput[];
 }>;
 
 /** Model as exposed to all users on GET /api/models (no internal wiring). */
 export interface PublicModel {
-  /** Always set by the server; group rows carry no per-member fields (all zero). */
+  /** Always set by the server; group rows carry no flat price fields (all
+   *  zero) — they carry `ranges` instead (ticket #31). */
   kind: CatalogKind;
   name: string;
+  /** Group rows only: per-column min–max over the pool's healthy members. */
+  ranges?: GroupRanges;
   price_in: number;
   price_out: number;
   price_cache_read: number;

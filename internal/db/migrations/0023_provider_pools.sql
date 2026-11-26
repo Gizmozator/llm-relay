@@ -1,0 +1,16 @@
+-- 0023: provider pools (ticket #31) — a per-group expose_members flag.
+--
+-- A pool is a model group whose members are the SAME model on different
+-- providers (local rows and materialized federated rows mixed freely on a
+-- hub). By default a group hides its members (joining flips them internal,
+-- the group name is the public face). expose_members=1 flips that contract
+-- for provider pools: members stay PUBLIC — listed on /v1/models next to
+-- the pool name — so a user can either request the pool (HA routing picks
+-- the member) or name one provider's entry directly and pay exactly its
+-- price. The flag governs the visibility flip in the store (UpdateGroup /
+-- DeleteGroup): with it set, joining keeps a member public and leaving
+-- keeps it public (the pool exposed the row; the exposure outlives the
+-- membership).
+--
+-- Existing groups get 0: the hidden-member contract is unchanged for them.
+ALTER TABLE model_groups ADD COLUMN expose_members INTEGER NOT NULL DEFAULT 0;

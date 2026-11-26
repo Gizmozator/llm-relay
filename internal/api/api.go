@@ -330,9 +330,13 @@ func (s *Server) Info(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 // PublicModels serves GET /api/models: the catalog every user may call —
 // the same entries the proxy advertises on /v1/models (enabled groups plus
 // enabled public models, store.ListPublicCatalog) — with the prices models
-// are billed at. Internal wiring (backend, upstream id) stays hidden, and
-// internal group members never appear: the group row stands for the pool,
-// so its per-member fields are zero (the frontend renders them as "—").
+// are billed at. Internal wiring (backend, upstream id) stays hidden.
+// Internal group members never appear; an expose_members pool lists its
+// members beside the pool as ordinary model rows, each with its own flat
+// price (ticket #31). A group row carries no single price of its own
+// (billing follows the member that serves), so instead of zeros it carries
+// `ranges`: per-column min–max over its billable members — the Models page
+// renders "0.10–0.30" where a plain row shows one number.
 func (s *Server) PublicModels(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	entries, err := store.ListPublicCatalog(s.DB)
 	if err != nil {
@@ -340,22 +344,69 @@ func (s *Server) PublicModels(w http.ResponseWriter, r *http.Request, c *auth.Cl
 		return
 	}
 	type pubModel struct {
-		Kind             string  `json:"kind"` // "model" | "group"
-		Name             string  `json:"name"`
-		PriceIn          int64   `json:"price_in"`
-		PriceOut         int64   `json:"price_out"`
-		PriceCacheRead   int64   `json:"price_cache_read"`
-		PriceCacheWrite  int64   `json:"price_cache_write"`
-		ContextLength    int64   `json:"context_length"`
-		ConcurrencyLimit int64   `json:"concurrency_limit"`
-		BenchTokPerS     float64 `json:"bench_tok_per_s"`
-		BenchPPTokPerS   float64 `json:"bench_pp_tok_per_s"`
-		BenchAt          string  `json:"bench_at"`
+		Kind             string             `json:"kind"` // "model" | "group"
+		Name             string             `json:"name"`
+		Ranges           *store.GroupRanges `json:"ranges,omitempty"`
+		PriceIn          int64              `json:"price_in"`
+		PriceOut         int64              `json:"price_out"`
+		PriceCacheRead   int64              `json:"price_cache_read"`
+		PriceCacheWrite  int64              `json:"price_cache_write"`
+		ContextLength    int64              `json:"context_length"`
+		ConcurrencyLimit int64              `json:"concurrency_limit"`
+		BenchTokPerS     float64            `json:"bench_tok_per_s"`
+		BenchPPTokPerS   float64            `json:"bench_pp_tok_per_s"`
+		BenchAt          string             `json:"bench_at"`
+	}
+	// Pool ranges are batched (ticket #31 review): ONE members query for
+	// every group row and ONE cached health read, so the listing costs a
+	// constant number of queries regardless of group count and never
+	// issues a probe from this path — ranges use last-known health (they
+	// are display data, not a routing gate; see HealthCache.StatusCached).
+	var groupIDs []int64
+	for _, en := range entries {
+		if en.Kind == store.TargetGroup {
+			groupIDs = append(groupIDs, en.GroupID)
+		}
+	}
+	membersByGroup := map[int64][]store.GroupMember{}
+	if len(groupIDs) > 0 {
+		mems, err := store.GroupMembersByIDs(s.DB, groupIDs)
+		if err != nil {
+			// Not a not-found: a group deleted between the catalog query
+			// and this fetch simply has no member rows (it renders
+			// count-0 ranges). Any other failure is logged, not silently
+			// rendered as "no ranges" (same idiom as Info's TLS lookup).
+			log.Printf("api: /api/models group members lookup failed: %v", err)
+		} else {
+			membersByGroup = mems
+		}
+	}
+	online := map[int64]bool{}
+	{
+		seen := map[int64]bool{}
+		var backends []store.Backend
+		for _, mems := range membersByGroup {
+			for _, mem := range mems {
+				if mem.Backend == nil || seen[mem.Backend.ID] {
+					continue
+				}
+				seen[mem.Backend.ID] = true
+				backends = append(backends, *mem.Backend)
+			}
+		}
+		for id, e := range s.healthStatus().StatusCached(backends) {
+			online[id] = e.Online
+		}
 	}
 	out := make([]pubModel, 0, len(entries))
 	for _, en := range entries {
 		if en.Kind == store.TargetGroup {
-			out = append(out, pubModel{Kind: "group", Name: en.Name})
+			p := pubModel{Kind: "group", Name: en.Name}
+			r := store.ComputeGroupRanges(membersByGroup[en.GroupID], func(mem store.GroupMember) bool {
+				return memberBillable(mem, online)
+			})
+			p.Ranges = &r
+			out = append(out, p)
 			continue
 		}
 		m := en.Model

@@ -114,7 +114,7 @@ func TestCopyStreamCRLFAndFinalLineNoNewline(t *testing.T) {
 	rec := httptest.NewRecorder()
 	acc := newSSEAccum(EpChat)
 	r := httptest.NewRequest(http.MethodPost, "/", nil)
-	if got := (&Handler{}).copyStream(rec, strings.NewReader(body), acc, r); got != http.StatusOK {
+	if got := (&Handler{}).copyStream(rec, strings.NewReader(body), acc, r, ""); got != http.StatusOK {
 		t.Fatalf("status = %d, want 200", got)
 	}
 	out := rec.Body.String()
@@ -147,7 +147,7 @@ func TestCopyStreamKeepaliveDuringSilence(t *testing.T) {
 	rec := httptest.NewRecorder()
 	acc := newSSEAccum(EpChat)
 	r := httptest.NewRequest(http.MethodPost, "/", nil)
-	if got := (&Handler{}).copyStream(rec, rp, acc, r); got != http.StatusOK {
+	if got := (&Handler{}).copyStream(rec, rp, acc, r, ""); got != http.StatusOK {
 		t.Fatalf("status = %d, want 200", got)
 	}
 	out := rec.Body.String()
@@ -181,7 +181,7 @@ func TestCopyStreamHangupLogsDiagnostic(t *testing.T) {
 		cancel()
 	}()
 	acc := newSSEAccum(EpChat)
-	if got := (&Handler{}).copyStream(httptest.NewRecorder(), rp, acc, r); got != statusClientClosed {
+	if got := (&Handler{}).copyStream(httptest.NewRecorder(), rp, acc, r, ""); got != statusClientClosed {
 		t.Fatalf("status = %d, want %d", got, statusClientClosed)
 	}
 	out := buf.String()
@@ -224,7 +224,7 @@ func TestCopyStreamScannerBufferNotAliased(t *testing.T) {
 	rec := httptest.NewRecorder()
 	acc := newSSEAccum(EpChat)
 	r := httptest.NewRequest(http.MethodPost, "/", nil)
-	if got := (&Handler{}).copyStream(rec, rp, acc, r); got != http.StatusOK {
+	if got := (&Handler{}).copyStream(rec, rp, acc, r, ""); got != http.StatusOK {
 		t.Fatalf("status = %d, want 200", got)
 	}
 	out := rec.Body.String()

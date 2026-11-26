@@ -1,0 +1,150 @@
+// Response attribution for provider pools (ticket #31).
+//
+// The relay forwards upstream bodies untouched: the "model" field of a
+// reply is whatever the engine echoed — its own upstream id, or for a
+// federated member the SERVING relay's local name. Neither tells the
+// client which pool member answered, which is exactly what it needs to
+// audit the price it is billed at (billing follows the responding member).
+//
+// For groups with expose_members (provider pools — every member is a
+// public, priced name) the proxy rewrites the response's model field to
+// the relay name of the member that actually served. Hidden-member groups
+// keep the historical pass-through byte-for-byte: their members are not
+// public names, and rewriting them would churn every existing group's
+// responses for no consumer.
+//
+// The rewrite is DECORATION OF THE FORWARDED BYTES ONLY: metering and
+// usage extraction always read the original upstream bytes (see proxy.go),
+// and the rewrite alters as little of the content as JSON re-encoding
+// allows — no HTML escaping (marshalNoEscape keeps <, > and & verbatim),
+// and payloads that cannot carry a model field are not even parsed
+// (modelKeyMarker).
+package proxy
+
+import (
+	"bytes"
+	"encoding/json"
+	"sync/atomic"
+)
+
+// attributionParses counts payloads the attribution rewrite actually
+// parsed (everything else short-circuits on modelKeyMarker). Exported only
+// to the package's own tests, which assert the fast path stays unparsed.
+var attributionParses atomic.Int64
+
+// modelKeyMarker is the pre-filter: every dialect shape that carries a
+// model field — top-level "model", "message.model", "response.model" —
+// spells the key somewhere in the payload, so a payload without it can be
+// forwarded byte-identical without a parse (usage-only chunks, [DONE],
+// embeddings).
+var modelKeyMarker = []byte(`"model"`)
+
+// marshalNoEscape re-encodes without the default HTML escaping: json.Marshal
+// turns <, > and & into \u003c, \u003e and \u0026 — inside re-emitted
+// RawMessage values that would corrupt completion content that merely
+// contains those characters. An Encoder with SetEscapeHTML(false) keeps the
+// content bytes verbatim.
+func marshalNoEscape(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+}
+
+// rewriteRespModel replaces the model field(s) of a buffered JSON response
+// body. Bodies without a string model field (embeddings, error shapes,
+// non-JSON) are returned unchanged: the rewrite is best-effort decoration
+// and must never be a reason to fail a served response.
+func rewriteRespModel(body []byte, name string) []byte {
+	if !bytes.Contains(body, modelKeyMarker) {
+		return body
+	}
+	attributionParses.Add(1)
+	var m map[string]json.RawMessage
+	if json.Unmarshal(body, &m) != nil || m == nil {
+		return body
+	}
+	if !setModelFields(m, name) {
+		return body
+	}
+	out, err := marshalNoEscape(m)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
+// rewriteSSEModel rewrites the model field inside one SSE `data:` line
+// (the line keeps its trailing newline, as copyStream writes it). Payloads
+// that are not a JSON object ([DONE], malformed) pass through untouched.
+// The rebuilt line uses the canonical "data: " spacing — SSE treats the
+// single leading space as part of the framing, so consumers see no
+// difference.
+func rewriteSSEModel(line []byte, name string) []byte {
+	trimmed := bytes.TrimSpace(line)
+	payload := bytes.TrimSpace(trimmed[len("data:"):])
+	if !bytes.Contains(payload, modelKeyMarker) {
+		return line
+	}
+	attributionParses.Add(1)
+	var m map[string]json.RawMessage
+	if json.Unmarshal(payload, &m) != nil || m == nil {
+		return line
+	}
+	if !setModelFields(m, name) {
+		return line
+	}
+	out, err := marshalNoEscape(m)
+	if err != nil {
+		return line
+	}
+	return append(append([]byte("data: "), out...), '\n')
+}
+
+// setModelFields stamps name onto the model fields the three dialects use:
+// top-level "model" (chat / completions bodies, chat stream chunks),
+// "message.model" (Anthropic message body and message_start event) and
+// "response.model" (OpenAI Responses API body and stream events). Only
+// existing STRING fields are replaced — a body that does not carry one
+// gains nothing (no fabrication), and a "message"/"response" that is null,
+// a string or any other non-object falls through unchanged. Reports
+// whether anything changed.
+func setModelFields(m map[string]json.RawMessage, name string) bool {
+	quoted, err := marshalNoEscape(name)
+	if err != nil {
+		return false
+	}
+	changed := false
+	if raw, ok := m["model"]; ok && isJSONString(raw) {
+		m["model"] = json.RawMessage(quoted)
+		changed = true
+	}
+	for _, key := range []string{"message", "response"} {
+		raw, ok := m[key]
+		if !ok {
+			continue
+		}
+		var sub map[string]json.RawMessage
+		if json.Unmarshal(raw, &sub) != nil || sub == nil {
+			continue
+		}
+		if mr, ok := sub["model"]; !ok || !isJSONString(mr) {
+			continue
+		}
+		sub["model"] = json.RawMessage(quoted)
+		if out, err := marshalNoEscape(sub); err == nil {
+			m[key] = out
+			changed = true
+		}
+	}
+	return changed
+}
+
+// isJSONString reports whether a raw JSON value is a string literal.
+func isJSONString(raw json.RawMessage) bool {
+	t := bytes.TrimSpace(raw)
+	return len(t) > 0 && t[0] == '"'
+}
