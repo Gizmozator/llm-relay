@@ -215,7 +215,7 @@ func (h *Hub) ServeConn(w http.ResponseWriter, r *http.Request, peer *store.Peer
 		h.opts.Log.Printf("fed: accept peer %d: %v", peer.ID, err)
 		return
 	}
-	ver, err := h.handshake(ws, peer)
+	ver, err := h.handshake(ws, peer, f.FedName)
 	if err != nil {
 		h.opts.Log.Printf("fed: handshake peer %d: %v", peer.ID, err)
 		return
@@ -290,12 +290,14 @@ func (h *Hub) ServeConn(w http.ResponseWriter, r *http.Request, peer *store.Peer
 
 // handshake reads+validates hello and replies hello_ack, using raw socket
 // reads: the Conn pumps only start afterwards, so exactly one frame is
-// consumed here. It returns the spoke's reported version.
+// consumed here. It returns the spoke's reported version. fedName is the
+// hub's federation name from the settings the role gate already read
+// (ticket #23; empty when unset — the field is then omitted).
 //
 // The hello read runs on its own goroutine rather than a context timeout:
 // cancelling a pending websocket.Read tears the socket down without a
 // close frame, and the contract is a proper 1008 close on timeout.
-func (h *Hub) handshake(ws *websocket.Conn, peer *store.Peer) (string, error) {
+func (h *Hub) handshake(ws *websocket.Conn, peer *store.Peer, fedName string) (string, error) {
 	type readRes struct {
 		data []byte
 		err  error
@@ -334,7 +336,7 @@ func (h *Hub) handshake(ws *websocket.Conn, peer *store.Peer) (string, error) {
 		return "", errors.New("proto mismatch")
 	}
 	ack, err := Encode(&HelloAck{T: THelloAck, Proto: Protocol,
-		Name: h.name, Version: h.version})
+		Name: h.name, Version: h.version, FedName: fedName})
 	if err != nil {
 		_ = ws.Close(websocket.StatusInternalError, "encode ack")
 		return "", err

@@ -243,6 +243,39 @@ func TestHubHelloAckDefaultsToDev(t *testing.T) {
 	}
 }
 
+// Ticket #23: the hub's federation name rides hello_ack so spokes can
+// label their fairness view. Unset name → the field is absent (the exact
+// wire shape an old hub sends); once set, the next handshake carries it.
+// The name is read per connect (the role gate already reads settings
+// there), so a name change needs no Reload.
+func TestHubHelloAckCarriesFedName(t *testing.T) {
+	e := newHubEnv(t, nil)
+	e.setRole(t, store.FedRoleHub)
+	c, err := wsDial(t, wsURL(e.srv), e.token, e.srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack := clientHello(t, c, fed.Protocol)
+	if ack.FedName != "" {
+		t.Errorf("hello_ack fed_name = %q, want empty when unset", ack.FedName)
+	}
+	c.CloseNow()
+
+	if err := store.PutFederationSettings(e.db, store.FederationSettings{
+		Role: store.FedRoleHub, FedName: "Home Federation"}); err != nil {
+		t.Fatal(err)
+	}
+	c2, err := wsDial(t, wsURL(e.srv), e.token, e.srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.CloseNow()
+	ack2 := clientHello(t, c2, fed.Protocol)
+	if ack2.FedName != "Home Federation" {
+		t.Errorf("hello_ack fed_name = %q, want the stored name", ack2.FedName)
+	}
+}
+
 func TestProtoMismatch(t *testing.T) {
 	e := newHubEnv(t, nil)
 	e.setRole(t, store.FedRoleHub)

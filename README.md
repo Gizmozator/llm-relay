@@ -254,7 +254,10 @@ same per-user fairness table. Your users' spending on hub-hosted models counts
 as *consumed* (the virtual **Federation** account carries the remote serving
 side), incoming hub traffic on backends you own counts as *served* for their
 owner, and the Federation row mirrors this box's account on the hub — seen from
-the other side. Summed over the table, served equals consumed: the ledger
+the other side. When the hub has set a federation name, the spoke learns it at
+the handshake and that row reads **Federation - <hub name>**; the plain
+**Federation** label returns when the hub clears its name (or predates it).
+Summed over the table, served equals consumed: the ledger
 balances exactly when every serving backend has a fairness owner.
 
 **Everyone sees their own fairness**: every user gets a **My fairness** page —

@@ -142,6 +142,14 @@ func (d *dialer) dialOnce() error {
 		_ = ws.Close(websocket.StatusPolicyViolation, "handshake failed")
 		return err
 	}
+	// Ticket #23: persist the hub's federation name from its hello_ack so
+	// the fairness label survives disconnects and restarts. An ack
+	// without a name (old hub, or the hub cleared its name) overwrites
+	// the stored one with "" — the last handshake is the truth. A failed
+	// write only costs the label; the channel is healthy, so log and go.
+	if err := store.SetHubFedName(d.db, ack.FedName); err != nil {
+		d.opts.Log.Printf("fed: store hub federation name: %v", err)
+	}
 	conn := NewConn(ws, d.opts)
 	d.mgr.attachChannel(conn, nil)
 	d.mgr.setSpokeConn(conn, ack.Name, ack.Version)

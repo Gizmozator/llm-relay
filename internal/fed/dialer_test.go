@@ -7,12 +7,14 @@ package fed_test
 
 import (
 	"context"
+	"database/sql"
 	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +31,20 @@ type stubHub struct {
 	auth         chan string
 	kick         chan chan struct{} // push a kick channel to drop that conn
 	remoteClosed chan chan struct{} // popped after the spoke closed its side
+	// fedName is the hello_ack fed_name the stub answers with (ticket
+	// #23). Atomic so a test can change it between dials under -race.
+	fedName atomic.Pointer[string]
+}
+
+// trySend delivers without blocking. A full buffer means nobody is
+// listening (a failed test stopped consuming), and a blocking send there
+// would wedge the handler — and with it httptest.Server.Close — forever.
+// Dropping is honest: the watcher already lost the event.
+func trySend[T any](ch chan<- T, v T) {
+	select {
+	case ch <- v:
+	default:
+	}
 }
 
 func newStubHub(t *testing.T) (*stubHub, *httptest.Server) {
@@ -44,7 +60,7 @@ func newStubHub(t *testing.T) (*stubHub, *httptest.Server) {
 			http.NotFound(w, r)
 			return
 		}
-		s.auth <- r.Header.Get("Authorization")
+		trySend(s.auth, r.Header.Get("Authorization"))
 		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
 		if err != nil {
 			return
@@ -60,18 +76,22 @@ func newStubHub(t *testing.T) (*stubHub, *httptest.Server) {
 			return
 		}
 		if h, ok := f.(*fed.Hello); ok {
-			s.hellos <- h
+			trySend(s.hellos, h)
 		}
-		ack, _ := fed.Encode(&fed.HelloAck{T: fed.THelloAck, Proto: fed.Protocol,
-			Name: "stub-hub", Version: "0.0.1"})
+		ackMsg := &fed.HelloAck{T: fed.THelloAck, Proto: fed.Protocol,
+			Name: "stub-hub", Version: "0.0.1"}
+		if p := s.fedName.Load(); p != nil {
+			ackMsg.FedName = *p
+		}
+		ack, _ := fed.Encode(ackMsg)
 		if err := c.Write(ctx, websocket.MessageText, ack); err != nil {
 			return
 		}
 		// Hold the connection until the test kicks it or the spoke closes.
 		kick := make(chan struct{})
-		s.kick <- kick
+		trySend(s.kick, kick)
 		closed := make(chan struct{})
-		s.remoteClosed <- closed
+		trySend(s.remoteClosed, closed)
 		for {
 			select {
 			case <-kick:
@@ -181,6 +201,59 @@ func TestSpokeDialerLifecycle(t *testing.T) {
 		t.Errorf("dial after leaving spoke role: %+v", extra)
 	case <-time.After(500 * time.Millisecond):
 	}
+}
+
+// waitHubFedName polls the stored hub federation name until it equals
+// want (the dialer writes it asynchronously after the handshake).
+func waitHubFedName(t *testing.T, db *sql.DB, want string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := store.GetHubFedName(db)
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("stored hub fed name = %q, want %q", got, want)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// Ticket #23: the spoke persists the hub's federation name from hello_ack
+// (the fairness label reads it, so it must survive disconnects and
+// restarts), and an ack without a name clears the stored one — the last
+// handshake is the truth.
+func TestSpokeStoresHubFedName(t *testing.T) {
+	stub, url := newStubHub(t)
+	name := "Home Federation"
+	stub.fedName.Store(&name)
+	d := migratedDB(t)
+	mgr := fed.NewManager(d, &fed.Options{
+		Log:         log.New(io.Discard, "", 0),
+		BackoffMin:  50 * time.Millisecond,
+		BackoffMax:  200 * time.Millisecond,
+		StableAfter: time.Hour,
+	})
+	defer mgr.Close()
+	if err := store.PutFederationSettings(d, store.FederationSettings{
+		Role: store.FedRoleSpoke, HubURL: url.URL, HubToken: "fed-tok", HubPin: pinOf(url),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mgr.Reload()
+	recv(t, stub.hellos, "first hello")
+	waitHubFedName(t, d, "Home Federation")
+
+	// The hub clears its name → the next ack carries none → the stored
+	// name goes with it (plain "Federation" fallback again).
+	empty := ""
+	stub.fedName.Store(&empty)
+	kick := recv(t, stub.kick, "kick channel")
+	recv(t, stub.remoteClosed, "close watcher")
+	close(kick)
+	recv(t, stub.hellos, "reconnect hello")
+	waitHubFedName(t, d, "")
 }
 
 // Item 4: Reload reads the settings under the manager lock, so

@@ -308,6 +308,60 @@ func TestFedStatsEndpoints(t *testing.T) {
 	}
 }
 
+// Ticket #23: the spoke fairness view labels the hub-side virtual account
+// "Federation - <name>" once the hub has reported its federation name
+// (hello_ack fed_name, persisted by the dialer); plain "Federation" when
+// the name was never seen or the hub cleared it. The store identity
+// (user_id -1) never changes — only the label.
+func TestFedStatsSpokeHubNameLabel(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	tok := login(t, e)
+	if resp := e.do(t, "PUT", "/api/admin/federation",
+		`{"role":"spoke","hub_url":"https://hub.example.fi","hub_token":"fed-abc"}`, tok); resp.StatusCode != 200 {
+		t.Fatalf("spoke PUT: %s", bodyString(t, resp))
+	} else {
+		resp.Body.Close()
+	}
+	// One incoming served row so the Federation row exists at all.
+	insertFedRow(t, e, &store.UsageEvent{UserID: 0, FedDirection: "served",
+		FedUser: "hub-alice", Prompt: 12, CostTotal: 9})
+
+	fedLabel := func() string {
+		t.Helper()
+		var out struct {
+			Users []fedUserJSON `json:"users"`
+		}
+		if code := getJSON(t, e, "/api/admin/federation/stats", tok, &out); code != 200 {
+			t.Fatalf("admin stats spoke = %d", code)
+		}
+		for _, u := range out.Users {
+			if u.UserID == -1 {
+				return u.User
+			}
+		}
+		t.Fatalf("no Federation row in %+v", out.Users)
+		return ""
+	}
+	// Never seen a name: plain fallback.
+	if got := fedLabel(); got != "Federation" {
+		t.Errorf("never-seen label = %q, want Federation", got)
+	}
+	// Hub reported its name: labeled.
+	if err := store.SetHubFedName(e.db, "Home Federation"); err != nil {
+		t.Fatal(err)
+	}
+	if got := fedLabel(); got != "Federation - Home Federation" {
+		t.Errorf("named label = %q, want Federation - Home Federation", got)
+	}
+	// Hub cleared its name (empty ack on the next handshake): fallback.
+	if err := store.SetHubFedName(e.db, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := fedLabel(); got != "Federation" {
+		t.Errorf("cleared label = %q, want Federation", got)
+	}
+}
+
 // Plan 2026-11-25-fairness-ledger through the endpoints: alice spending on
 // a backend owned by admin is double-entered (admin served / alice
 // consumed) on the hub ledger, alice drops out of local_only, and both

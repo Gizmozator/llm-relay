@@ -181,6 +181,87 @@ func TestFederationName(t *testing.T) {
 	}
 }
 
+// TestHubFedNameSpokeState covers the spoke's last-known hub federation
+// name (ticket #23): dialer-owned state — SetHubFedName persists it
+// (empty clears, over-bound truncates), re-saving spoke settings must not
+// touch it, and leaving spoke mode drops it with the dial-in block.
+func TestHubFedNameSpokeState(t *testing.T) {
+	d := migratedDB(t)
+	if got := store.GetHubFedName(d); got != "" {
+		t.Errorf("fresh DB = %q, want empty", got)
+	}
+	if err := store.SetHubFedName(d, "Home Federation"); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.GetHubFedName(d); got != "Home Federation" {
+		t.Errorf("stored = %q, want the set value", got)
+	}
+	// An over-bound name is truncated to the same 64-rune bound the hub
+	// enforces on its own writes — a hostile hub must not stuff the
+	// settings table through the handshake.
+	if err := store.SetHubFedName(d, strings.Repeat("x", 65)); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.GetHubFedName(d); got != strings.Repeat("x", 64) {
+		t.Errorf("over-bound name stored verbatim: %q", got)
+	}
+	// Re-saving spoke settings must not wipe the name: while the role
+	// STAYS spoke the dialer owns this key, not the settings form.
+	if err := store.PutFederationSettings(d, store.FederationSettings{
+		Role: "spoke", HubURL: "https://hub.example.fi", HubToken: "fed-x",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.GetHubFedName(d); got != strings.Repeat("x", 64) {
+		t.Errorf("spoke re-save wiped the last-known hub name: %q", got)
+	}
+	// Re-pointing at a DIFFERENT hub invalidates the last-known name:
+	// the previous hub's label must not decorate the new hub's row
+	// before its first handshake reports the truth.
+	if err := store.SetHubFedName(d, "Other Federation"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutFederationSettings(d, store.FederationSettings{
+		Role: "spoke", HubURL: "https://hub2.example.fi", HubToken: "fed-y",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.GetHubFedName(d); got != "" {
+		t.Errorf("re-point kept the old hub's name: %q", got)
+	}
+	// Same URL with a fresh token (a re-pair, not a re-point) keeps it.
+	if err := store.SetHubFedName(d, "Second Hub"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutFederationSettings(d, store.FederationSettings{
+		Role: "spoke", HubURL: "https://hub2.example.fi", HubToken: "fed-z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.GetHubFedName(d); got != "Second Hub" {
+		t.Errorf("token re-pair wiped the name: %q", got)
+	}
+	// Leaving spoke mode drops it with hub_url/hub_token/hub_pin.
+	for _, role := range []string{"standalone", "hub"} {
+		if err := store.PutFederationSettings(d, store.FederationSettings{Role: role}); err != nil {
+			t.Fatal(err)
+		}
+		if got := store.GetHubFedName(d); got != "" {
+			t.Errorf("role %s left a stale hub name: %q", role, got)
+		}
+		if err := store.SetHubFedName(d, "Home Federation"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Empty clears (the hub reported no name on the last handshake).
+	if err := store.SetHubFedName(d, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.GetHubFedName(d); got != "" {
+		t.Errorf("empty set did not clear: %q", got)
+	}
+}
+
 func TestPeerLifecycle(t *testing.T) {
 	d := migratedDB(t)
 	hash, _ := auth.HashPassword("x")

@@ -564,6 +564,17 @@ func (s *Server) AdminFedStats(w http.ResponseWriter, r *http.Request, c *auth.C
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
 		}
+		// Ticket #23: label the hub-side virtual account with the hub's
+		// federation name when it has reported one (hello_ack fed_name,
+		// persisted by the dialer); plain "Federation" otherwise. The
+		// store keeps its constant — this is a display relabel only.
+		if name := store.GetHubFedName(s.DB); name != "" {
+			for i := range users {
+				if users[i].UserID == store.FedVirtualUserID {
+					users[i].User = store.FedVirtualUser + " - " + name
+				}
+			}
+		}
 		served, err := store.FedServedBySource(s.DB, since, until, "")
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")

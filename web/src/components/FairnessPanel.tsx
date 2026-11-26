@@ -152,8 +152,9 @@ export function FairnessPanel({
           </div>
           {variant === 'spoke' && (
             <p className="dim footnote">
-              <b>Federation</b> is a virtual account — the remote side as seen from this box. Its
-              figures equal this box’s owner account on the hub, seen from the other side.
+              <b>Federation</b> is a virtual account — the remote side as seen from this box;
+              once the hub reports its federation name the row is labelled with it. Its figures
+              equal this box’s owner account on the hub, seen from the other side.
             </p>
           )}
           {localOnly.length > 0 && (
