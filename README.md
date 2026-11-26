@@ -262,10 +262,16 @@ not billing. The ledger tables carry the token usage itself — requests, new
 input tokens, output tokens and cost per user and per server. The ledger counts
 **cross-account** traffic whichever transport it took: using another account's
 hosted model directly on the hub is credited just like traffic arriving through
-a connected server (own-model and unowned-backend usage stays out). An account
-with nothing attributable in the window has no row there by design, so the page
-names those accounts ("nothing to attribute — their usage is on the Usage
-page") instead of leaving a blank that reads as missing data. The window is a
+a connected server (own-model and unowned-backend usage stays out of the
+balance). Beside it a display-only **Local** column shows what each account
+consumed on its own hardware in the same window — "I served 50M to others but
+ran 200M myself" at a glance — for context only: the column never changes
+served, consumed or Net (on a spoke its cross-user rows are traffic the ledger
+already books), so fairness stays cross-account and the red limit still gates
+on the ledger alone. An account with nothing attributable in the window has no
+row there by design, so the page names those accounts ("nothing to attribute —
+their usage is on the Usage page") instead of leaving a blank that reads as
+missing data. The window is a
 rolling last-N-days range, a UTC calendar month, a UTC ISO week or the whole
 retained ledger (this/last month and week, plus all-time, presets on the
 page).
@@ -298,7 +304,8 @@ balances exactly when every serving backend has a fairness owner.
 **Everyone sees their own fairness**: every user gets a **My fairness** page —
 their own ledger row (what their hosted models and owned backends served to
 other accounts vs what they spent on hardware owned by others, local and
-federated alike). The other users' rows and the Federation account are
+federated alike) plus their own display-only **Local** figure — what they ran
+on hardware they own. The other users' rows and the Federation account are
 admin-only views.
 
 **The red limit — consuming requires contributing**: fairness bookkeeping

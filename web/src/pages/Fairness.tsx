@@ -53,9 +53,11 @@ export default function FairnessPage() {
           <FairnessPanel
             users={d.totals}
             localOnly={d.local_only}
+            local={d.local}
             winLabel={winLabel}
             currency={currency}
             variant="personal"
+            role={d.role}
           />
           {d.role === 'spoke' && (
             <section className="panel">

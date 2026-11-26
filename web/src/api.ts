@@ -509,14 +509,26 @@ export interface FedLocalOnlyEntry {
   counts: FedCounts;
 }
 
+/** Fairness Local column entry (ticket #29): what one account consumed on
+ *  locally-owned hardware in the window — hub: self-use on backends they
+ *  own (disjoint from the ledger); spoke: usage on this box's own
+ *  (non-synthetic) engines, whose cross-user rows are traffic the ledger
+ *  already books as served/consumed. DISPLAY-ONLY either way: the column
+ *  never changes served, consumed or Net. */
+export interface FedLocalUsageEntry {
+  user_id: number;
+  user: string;
+  counts: FedCounts;
+}
+
 export type FedAdminStats =
-  | { role: 'hub'; since: string; until: string; users: FedUserTotals[]; peers: FedPeerTotals[]; local_only: FedLocalOnlyEntry[] }
-  | { role: 'spoke'; since: string; until: string; users: FedUserTotals[]; local_only: FedLocalOnlyEntry[]; served_by_source: FedSourceEntry[]; consumed: FedConsumedEntry[] }
+  | { role: 'hub'; since: string; until: string; users: FedUserTotals[]; peers: FedPeerTotals[]; local_only: FedLocalOnlyEntry[]; local: FedLocalUsageEntry[] }
+  | { role: 'spoke'; since: string; until: string; users: FedUserTotals[]; local_only: FedLocalOnlyEntry[]; served_by_source: FedSourceEntry[]; consumed: FedConsumedEntry[]; local: FedLocalUsageEntry[] }
   | { role: 'standalone' };
 
 export type FedMyStats =
-  | { role: 'hub'; since: string; until: string; totals: FedUserTotals[]; local_only: FedLocalOnlyEntry[]; currency: string }
-  | { role: 'spoke'; since: string; until: string; totals: FedUserTotals[]; local_only: FedLocalOnlyEntry[]; consumed: FedConsumedEntry[]; currency: string }
+  | { role: 'hub'; since: string; until: string; totals: FedUserTotals[]; local_only: FedLocalOnlyEntry[]; local: FedLocalUsageEntry[]; currency: string }
+  | { role: 'spoke'; since: string; until: string; totals: FedUserTotals[]; local_only: FedLocalOnlyEntry[]; consumed: FedConsumedEntry[]; local: FedLocalUsageEntry[]; currency: string }
   | { role: 'standalone' };
 
 /** Per-model federation sharing switch; mirrors the store CHECK: 'off'

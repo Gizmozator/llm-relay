@@ -797,9 +797,11 @@ function Ledger({
         <FairnessPanel
           users={stats.data.users}
           localOnly={stats.data.local_only}
+          local={stats.data.local}
           winLabel={winLabel}
           currency={currency}
           variant="hub"
+          role="hub"
         />
 
         <section className="panel">
@@ -861,9 +863,11 @@ function Ledger({
         <FairnessPanel
           users={stats.data.users}
           localOnly={stats.data.local_only}
+          local={stats.data.local}
           winLabel={winLabel}
           currency={currency}
           variant="spoke"
+          role="spoke"
         />
 
         <section className="panel">
