@@ -550,6 +550,7 @@ export default function AdminModelsPage() {
                   <tr>
                     <th>Group</th>
                     <th>Enabled</th>
+                    <th>Expose members</th>
                     <th>Members</th>
                     <th className="actions">Actions</th>
                   </tr>
@@ -574,6 +575,15 @@ export default function AdminModelsPage() {
                             // spare the round-trip. Disabling is always allowed.
                             disabled={!g.enabled && g.members.length === 0}
                             onChange={(v) => patchGroup(g, { enabled: v })}
+                          />
+                        </span>
+                      </td>
+                      <td>
+                        <span title="Provider pool (ticket #31): on, the members stay public — listed on /v1/models beside the pool name, each billed at its own price, and replies name the member that served. Off (default), membership hides them and only the group name is public.">
+                          <Toggle
+                            checked={g.expose_members}
+                            ariaLabel={`Expose members of group ${g.name}`}
+                            onChange={(v) => patchGroup(g, { expose_members: v })}
                           />
                         </span>
                       </td>

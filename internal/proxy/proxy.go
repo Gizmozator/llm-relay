@@ -495,6 +495,18 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	}
 	defer resp.Body.Close()
 
+	// Attribution echo (ticket #31): a request that went through an
+	// expose_members pool answers with the relay name of the member that
+	// ACTUALLY served (the walk may have moved off the hashed pick), so the
+	// client can audit the reply against that member's price. Scoped to
+	// expose_members groups on purpose: hidden-member pools keep the
+	// historical pass-through (their members are not public names — echoing
+	// them would churn every existing group's responses for no consumer).
+	attrModel := ""
+	if tgt.Kind == store.TargetGroup && tgt.Group != nil && tgt.Group.ExposeMembers {
+		attrModel = model.Name
+	}
+
 	stream := strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream")
 	ct := resp.Header.Get("Content-Type")
 
@@ -514,7 +526,7 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 			}
 			w.WriteHeader(status)
 			acc := newSSEAccum(endpoint)
-			status = h.copyStream(w, resp.Body, acc, r)
+			status = h.copyStream(w, resp.Body, acc, r, attrModel)
 			switch status {
 			case http.StatusOK:
 			case statusClientClosed:
@@ -543,11 +555,20 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 				errMsg = "upstream response too large"
 				writeError(w, status, "upstream response too large")
 			default:
+				// Metering reads the ORIGINAL upstream bytes; the
+				// attribution rewrite decorates only what goes to the
+				// client (ticket #31 review): a rewritten body must
+				// never shift ExtractUsage or the text-stat estimate
+				// (re-encoding changes byte counts and escaping).
+				clientBody := respBody
+				if attrModel != "" {
+					clientBody = rewriteRespModel(respBody, attrModel)
+				}
 				if ct != "" {
 					w.Header().Set("Content-Type", ct)
 				}
 				w.WriteHeader(status)
-				_, _ = w.Write(respBody)
+				_, _ = w.Write(clientBody)
 				if tok, found = ExtractUsage(endpoint, respBody); !found {
 					chars, words := completionTextStats(endpoint, respBody)
 					tok = EstimateTokens(int64(len(body)), chars, words)
@@ -594,12 +615,17 @@ type streamLine struct {
 // comment is written so edge proxies keep the connection. Returns 499 on
 // client hang-up, 500 if the upstream stream broke, 200 on clean EOF.
 //
+// attrModel (ticket #31) is the attribution echo name: when non-empty, every
+// `data:` payload's model field is rewritten to it before the line goes to
+// the client (expose_members pools answer as the member that served). Empty
+// keeps the stream byte-identical to the upstream — the historical path.
+//
 // Every non-200 exit logs a diagnostic line. The relay cannot tell WHO hung
 // up — an app, a Cloudflare tunnel and an nginx proxy all look identical from
 // here — so the log records what the relay did see: time to the upstream's
 // first line, how much was forwarded, keepalives sent, and the context error.
 // Cross-reference that with the proxy access logs to find the hop that quit.
-func (h *Handler) copyStream(w http.ResponseWriter, body io.Reader, acc *sseAccum, r *http.Request) (status int) {
+func (h *Handler) copyStream(w http.ResponseWriter, body io.Reader, acc *sseAccum, r *http.Request, attrModel string) (status int) {
 	fl, _ := w.(http.Flusher)
 	lines := make(chan streamLine, 1)
 	done := make(chan struct{})
@@ -667,6 +693,16 @@ func (h *Handler) copyStream(w http.ResponseWriter, body io.Reader, acc *sseAccu
 				gotFirst = true
 				firstLine = time.Since(start)
 			}
+			if trimmed := bytes.TrimSpace(sl.line); bytes.HasPrefix(trimmed, []byte("data:")) {
+				// The accumulator feeds on the ORIGINAL payload (ticket
+				// #31 review): usage extraction and text stats must see
+				// the upstream bytes; the attribution rewrite only
+				// decorates the line that goes to the client.
+				acc.feed(bytes.TrimSpace(trimmed[5:]))
+				if attrModel != "" {
+					sl.line = rewriteSSEModel(sl.line, attrModel)
+				}
+			}
 			if _, werr := w.Write(sl.line); werr != nil {
 				return statusClientClosed
 			}
@@ -674,9 +710,6 @@ func (h *Handler) copyStream(w http.ResponseWriter, body io.Reader, acc *sseAccu
 			fwdBytes += len(sl.line)
 			if fl != nil {
 				fl.Flush()
-			}
-			if trimmed := bytes.TrimSpace(sl.line); bytes.HasPrefix(trimmed, []byte("data:")) {
-				acc.feed(bytes.TrimSpace(trimmed[5:]))
 			}
 			tk.Reset(keepaliveInterval)
 		case <-tk.C:

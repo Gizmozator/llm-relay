@@ -1,4 +1,5 @@
 import { api } from '../api';
+import type { MemberRange } from '../api';
 import { fmtDateTime, fmtInt, fmtMoney } from '../format';
 import { useLoad } from '../useLoad';
 import { Banner, Empty, Loading } from '../components/ui';
@@ -53,15 +54,27 @@ export default function ModelsPage() {
               <tbody>
                 {models.data.map((m) => {
                   // A group row pools several machines under one name; it
-                  // carries no single price/speed of its own (billing and
-                  // speed follow the member that serves the session), so
-                  // its numeric cells stay empty instead of showing zeros.
+                  // carries no single price/speed of its own — billing and
+                  // speed follow the member that serves the session. The
+                  // server sends `ranges` (min–max over the members routing
+                  // can use right now), so the row shows the span instead
+                  // of a dash (ticket #31). One number when all agree.
                   const isGroup = m.kind === 'group';
-                  // One place for the "group rows carry no numbers" rule:
-                  // unset values and group rows both render an em dash, so
-                  // a future column cannot forget the guard.
+                  // Dash only when NOTHING was counted (count 0): a free
+                  // pool (count > 0, all prices 0) renders 0.00, not a
+                  // dash (ticket #31 review).
+                  const range = (r: MemberRange | undefined, fmt: (n: number) => string) =>
+                    !r || m.ranges?.count === 0
+                      ? '—'
+                      : r.min === r.max
+                        ? fmt(r.min)
+                        : `${fmt(r.min)}–${fmt(r.max)}`;
+                  // One place for the "no value" rule: unset values on model
+                  // rows render an em dash, so a future column cannot forget
+                  // the guard.
                   const num = (v: number, fmt: (n: number) => string) =>
                     !isGroup && v ? fmt(v) : '—';
+                  const r = m.ranges;
                   return (
                     <tr key={m.name}>
                       <td className="mono">
@@ -69,7 +82,7 @@ export default function ModelsPage() {
                         {isGroup && (
                           <span
                             className="badge group"
-                            title="Model group: one name backed by several machines; each conversation stays pinned to one of them"
+                            title="Model group: one name backed by several machines; each conversation stays pinned to one of them. Prices and speeds are the range across its members."
                           >
                             group
                           </span>
@@ -77,16 +90,23 @@ export default function ModelsPage() {
                       </td>
                       {PRICE_FIELDS.map((p) => (
                         <td className="num money" key={p.key}>
-                          {/* 0 is a real price (free) — only group rows dash here. */}
-                          {isGroup ? '—' : fmtMoney(m[p.key], currency)}
+                          {/* 0 is a real price (free) — model rows use the
+                              flat field, group rows the range. */}
+                          {isGroup
+                            ? range(r?.[p.key], (v) => fmtMoney(v, currency))
+                            : fmtMoney(m[p.key], currency)}
                         </td>
                       ))}
                       <td className="num">{num(m.context_length, (v) => `${fmtInt(v)} tokens`)}</td>
                       <td className="num" title={m.bench_at ? fmtDateTime(m.bench_at) : undefined}>
-                        {num(m.bench_tok_per_s, (v) => `${v.toFixed(1)} tok/s`)}
+                        {isGroup
+                          ? range(r?.bench_tok_per_s, (v) => `${v.toFixed(1)} tok/s`)
+                          : num(m.bench_tok_per_s, (v) => `${v.toFixed(1)} tok/s`)}
                       </td>
                       <td className="num" title={m.bench_at ? fmtDateTime(m.bench_at) : undefined}>
-                        {num(m.bench_pp_tok_per_s, (v) => `${v.toFixed(0)} tok/s`)}
+                        {isGroup
+                          ? range(r?.bench_pp_tok_per_s, (v) => `${v.toFixed(0)} tok/s`)
+                          : num(m.bench_pp_tok_per_s, (v) => `${v.toFixed(0)} tok/s`)}
                       </td>
                       <td className="num">{num(m.concurrency_limit, fmtInt)}</td>
                     </tr>

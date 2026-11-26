@@ -101,6 +101,17 @@ one. Users see a group badge on the **Models** page, one pooled row per group on
 the live dashboard, and usage billed under the requested group name. Sharing a
 model with *other relays* is a separate switch — **Share**, see **Federation**.
 
+A group can instead be flagged **Expose members** (a **provider pool**): its
+members stay public, listed beside the pool name on `/v1/models` and the
+**Models** page. Users then choose: request the pool name and the relay picks
+the member (high availability — the pool's price and speed columns show the
+**range** across its healthy members, e.g. `0.10–0.30`), or name one member
+directly and pay exactly that provider's price. Every reply to a pool request
+answers with the name of the member that actually served, so the billed price
+can be audited. On a hub the members may be local models, borrowed federated
+models, or both — a pool over two spokes is the point; a spoke may only pool
+its own machines.
+
 The agent endpoints (`GET /v1/utilization`, MCP `check_utilization`) mirror
 this split: non-admin keys get the advertised catalog — group rows (negative
 `id`) plus public standalones; admin keys get the physical per-machine rows

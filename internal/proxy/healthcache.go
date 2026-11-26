@@ -106,6 +106,54 @@ func (hc *HealthCache) Status(ctx context.Context, backends []store.Backend) map
 	return out
 }
 
+// StatusCached answers from cached state only — it NEVER probes (ticket #31
+// review). Listing paths (GET /api/models) call it so a TTL-expired entry
+// cannot turn a page load into sequential multi-second dials: the price
+// range is display data, not a routing gate (routing always uses the
+// probing Status). Stale entries report their last-known state; a backend
+// never probed since boot is optimistically online (the live dashboard
+// keeps the cache warm, and guessing "offline" would dash a healthy pool's
+// prices on every relay restart). Cheap local facts (disabled, synthetic,
+// remote) are evaluated live, exactly as Status does.
+func (hc *HealthCache) StatusCached(backends []store.Backend) map[int64]HealthEntry {
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+	out := make(map[int64]HealthEntry, len(backends))
+	for _, b := range backends {
+		switch {
+		case !b.Enabled:
+			out[b.ID] = HealthEntry{Online: false, Err: "backend disabled", At: time.Now()}
+		case isSyntheticURL(b.BaseURL):
+			online := true
+			if hc.Synthetic != nil {
+				online = hc.Synthetic(b)
+			}
+			e := HealthEntry{Online: online, At: time.Now()}
+			if !online {
+				e.Err = "federation channel offline"
+			}
+			out[b.ID] = e
+		case isRemoteURL(b.BaseURL):
+			online := true
+			if hc.Remote != nil {
+				online = hc.Remote(b)
+			}
+			e := HealthEntry{Online: online, At: time.Now()}
+			if !online {
+				e.Err = "remote backend not connected"
+			}
+			out[b.ID] = e
+		default:
+			e := hc.entries[b.ID]
+			if e.At.IsZero() {
+				e = HealthEntry{Online: true}
+			}
+			out[b.ID] = e
+		}
+	}
+	return out
+}
+
 // probe runs one backend reachability check outside hc.mu, deduplicated:
 // the first caller for a backend performs the probe and writes the cache;
 // callers arriving while it runs wait and share its result. Without the

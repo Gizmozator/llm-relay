@@ -4,9 +4,9 @@ Group = public name (e.g. `qwen3-coder`) backed by N model rows on N backends; o
 
 ## Schema
 
-- `model_groups {id, name UNIQUE, enabled}` — default `enabled=0`: a bare insert must not advertise what cannot serve.
+- `model_groups {id, name UNIQUE, enabled, expose_members}` — default `enabled=0`: a bare insert must not advertise what cannot serve. `expose_members=1` marks a **provider pool** (ticket #31): members stay public beside the pool name (see Admin).
 - `model_group_members {group_id, model_id UNIQUE, weight REAL=1, position INT=0, prev_visibility}` — one group per model (no nesting); `weight` seeds HRW (≤0→1), `position` = display order + tie-break.
-- `models.visibility`: joining a group flips member `public→internal` (hidden from `/v1/models`, still directly requestable); leaving restores via `prev_visibility`.
+- `models.visibility`: joining a group flips member `public→internal` (hidden from `/v1/models`, still directly requestable); leaving restores via `prev_visibility`. Under `expose_members` the rule inverts: joining forces `public`, leaving keeps `public` (the pool exposed the row; the exposure outlives the membership), and a flag flip re-applies the rule to the current members (off → `internal`).
 - `models.alias` (ticket #24): globally unique second name; may not land on any other row's name/alias or a non-empty group's name (409).
 
 Name ownership: group name may not collide with a public model name (either direction, `assertNoPublicModelName`/`assertNoGroupName`); group-vs-group via UNIQUE. An **empty** group reserves nothing (deleting its last member frees the name).
@@ -17,7 +17,7 @@ Requested name → enabled group with ≥1 eligible member (member model enabled
 
 ## Admin
 
-`GET/POST /api/admin/groups`, `GET/PATCH/DELETE /api/admin/groups/{id}` (members = full replacement list `{model_id,weight,position}`). Enabling a group with zero eligible members → 409 `ErrNoEligibleMember`. Audited `group.create/update/delete`. Members may include synthetic federation backends (subject to fed filters).
+`GET/POST /api/admin/groups`, `GET/PATCH/DELETE /api/admin/groups/{id}` (members = full replacement list `{model_id,weight,position}`; PATCH also merges `expose_members`). Enabling a group with zero eligible members → 409 `ErrNoEligibleMember`. Audited `group.create/update/delete`. Members may include synthetic federation backends (subject to fed filters) — but only on a HUB: on a spoke, membership writes naming materialized rows are rejected with 409 `ErrSpokeFedMember` (ticket #31; a spoke's groups pool its own machines). Group views carry `ranges`: per-column price/speed min–max over the healthy members (`store.ComputeGroupRanges`, same exclusions as routing; all members when none are healthy; `count` = members folded in, so a free pool renders 0.00 and only a count-0 group dashes). The public listing (`/api/models`) batches members into ONE query and reads last-known health without probing (`HealthCache.StatusCached`); the admin view probes live.
 
 ## Selection at request time (`proxy/groups.go`)
 
@@ -33,3 +33,4 @@ Session key = **requested** name (group name) → affinity survives membership e
 - Draining a backend removes its members from new picks but lets warm sessions finish (drain mode, fairness.md).
 - Weight 0 is legal (=1). Reordering `position` changes only tie-breaks/display, not HRW distribution.
 - Federated groups arrive as `<slug>/<group>` (`model_groups.federated=1`) → [federation.md](federation.md).
+- **Provider pools** (`expose_members=1`, ticket #31): members stay public — `/v1/models` and the Models page list the pool AND each member (users may request the pool for HA routing or a member name to pin the provider and its price). The Models page renders the pool's price/speed columns as the healthy-member range (`min–max`, one number when all agree). Responses to pool requests echo the serving member's name in the `model` field (stream and non-stream; hidden groups untouched) so the client can audit the billed price.

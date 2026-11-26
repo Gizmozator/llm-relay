@@ -1136,14 +1136,55 @@ type groupMemberView struct {
 }
 
 // groupView is a store.Group flattened with its members, the shape every
-// group endpoint returns.
+// group endpoint returns. Ranges carries the pool's per-column price/speed
+// min–max over its healthy members (ticket #31) so the client never has to
+// fetch each member to render the pool.
 type groupView struct {
 	store.Group
 	Members []groupMemberView `json:"members"`
+	Ranges  store.GroupRanges `json:"ranges"`
 }
 
-func groupViewOf(g *store.Group, members []store.GroupMember) groupView {
-	v := groupView{Group: *g, Members: make([]groupMemberView, 0, len(members))}
+// groupRangesFor computes a group's price/speed ranges over its HEALTHY
+// members — the same exclusions routing applies (member model and backend
+// enabled, backend not draining, backend online per the shared health
+// cache), so the range shown next to a pool matches what a request can
+// actually be billed at right now. ComputeGroupRanges falls back to all
+// members when none are healthy (see its doc).
+// memberBillable is the shared "this member can serve right now" predicate
+// for range folding (ticket #31): member model and backend enabled, backend
+// not draining, backend online per the caller-supplied health snapshot.
+// The admin view feeds it a live (probing) Status; the public listing a
+// cached one (StatusCached) — same rule, different freshness contract.
+func memberBillable(mem store.GroupMember, online map[int64]bool) bool {
+	return mem.Model != nil && mem.Backend != nil && mem.Model.Enabled &&
+		mem.Backend.Enabled && !mem.Backend.Draining && online[mem.Backend.ID]
+}
+
+func (s *Server) groupRangesFor(ctx context.Context, members []store.GroupMember) store.GroupRanges {
+	var backends []store.Backend
+	seen := map[int64]bool{}
+	for _, mem := range members {
+		if mem.Backend == nil || seen[mem.Backend.ID] {
+			continue
+		}
+		seen[mem.Backend.ID] = true
+		backends = append(backends, *mem.Backend)
+	}
+	online := map[int64]bool{}
+	if len(backends) > 0 {
+		for id, e := range s.healthStatus().Status(ctx, backends) {
+			online[id] = e.Online
+		}
+	}
+	return store.ComputeGroupRanges(members, func(mem store.GroupMember) bool {
+		return memberBillable(mem, online)
+	})
+}
+
+func (s *Server) groupViewOf(ctx context.Context, g *store.Group, members []store.GroupMember) groupView {
+	v := groupView{Group: *g, Members: make([]groupMemberView, 0, len(members)),
+		Ranges: s.groupRangesFor(ctx, members)}
 	for _, m := range members {
 		mv := groupMemberView{ModelID: m.ModelID, Weight: m.Weight, Position: m.Position}
 		if m.Model != nil {
@@ -1174,6 +1215,8 @@ func writeGroupErr(w http.ResponseWriter, err error, fallback string) {
 		writeErr(w, http.StatusConflict, "group name taken")
 	case errors.Is(err, store.ErrNoEligibleMember):
 		writeErr(w, http.StatusConflict, "cannot enable a group with no eligible members")
+	case errors.Is(err, store.ErrSpokeFedMember):
+		writeErr(w, http.StatusConflict, "federated models cannot be group members on a spoke")
 	case errors.Is(err, store.ErrConflict):
 		writeErr(w, http.StatusConflict, "model already belongs to a group")
 	case errors.Is(err, store.ErrNotFound):
@@ -1202,7 +1245,7 @@ func (s *Server) AdminListGroups(w http.ResponseWriter, r *http.Request, c *auth
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		out = append(out, groupViewOf(g, members))
+		out = append(out, s.groupViewOf(r.Context(), g, members))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"groups": out})
 }
@@ -1225,7 +1268,7 @@ func (s *Server) AdminCreateGroup(w http.ResponseWriter, r *http.Request, c *aut
 	// that can only return empty).
 	s.audit(c, "group.create", g.Name, "")
 	s.catalogChanged()
-	writeJSON(w, http.StatusCreated, groupViewOf(g, nil))
+	writeJSON(w, http.StatusCreated, s.groupViewOf(r.Context(), g, nil))
 }
 
 func (s *Server) AdminGetGroup(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
@@ -1239,7 +1282,7 @@ func (s *Server) AdminGetGroup(w http.ResponseWriter, r *http.Request, c *auth.C
 		writeGroupErr(w, err, "internal error")
 		return
 	}
-	writeJSON(w, http.StatusOK, groupViewOf(g, members))
+	writeJSON(w, http.StatusOK, s.groupViewOf(r.Context(), g, members))
 }
 
 // AdminUpdateGroup applies {name?, enabled?, members?}; nil fields stay
@@ -1254,9 +1297,10 @@ func (s *Server) AdminUpdateGroup(w http.ResponseWriter, r *http.Request, c *aut
 		return
 	}
 	var in struct {
-		Name    *string `json:"name"`
-		Enabled *bool   `json:"enabled"`
-		Members *[]struct {
+		Name          *string `json:"name"`
+		Enabled       *bool   `json:"enabled"`
+		ExposeMembers *bool   `json:"expose_members"`
+		Members       *[]struct {
 			ModelID  int64   `json:"model_id"`
 			Weight   float64 `json:"weight"`
 			Position int     `json:"position"`
@@ -1344,7 +1388,11 @@ func (s *Server) AdminUpdateGroup(w http.ResponseWriter, r *http.Request, c *aut
 			return
 		}
 	}
-	if _, err := store.UpdateGroup(s.DB, id, in.Name, in.Enabled, members); err != nil {
+	var opts []store.GroupOption
+	if in.ExposeMembers != nil {
+		opts = append(opts, store.WithExposeMembers(*in.ExposeMembers))
+	}
+	if _, err := store.UpdateGroup(s.DB, id, in.Name, in.Enabled, members, opts...); err != nil {
 		writeGroupErr(w, err, "group update failed")
 		return
 	}
@@ -1354,6 +1402,9 @@ func (s *Server) AdminUpdateGroup(w http.ResponseWriter, r *http.Request, c *aut
 	}
 	if in.Enabled != nil {
 		changed = append(changed, fmt.Sprintf("enabled=%v", *in.Enabled))
+	}
+	if in.ExposeMembers != nil {
+		changed = append(changed, fmt.Sprintf("expose_members=%v", *in.ExposeMembers))
 	}
 	if in.Members != nil {
 		changed = append(changed, fmt.Sprintf("members=%d", len(members)))
@@ -1372,7 +1423,7 @@ func (s *Server) AdminUpdateGroup(w http.ResponseWriter, r *http.Request, c *aut
 		writeGroupErr(w, err, "group updated; read-back failed")
 		return
 	}
-	writeJSON(w, http.StatusOK, groupViewOf(g, members2))
+	writeJSON(w, http.StatusOK, s.groupViewOf(r.Context(), g, members2))
 }
 
 func (s *Server) AdminDeleteGroup(w http.ResponseWriter, r *http.Request, c *auth.Claims) {

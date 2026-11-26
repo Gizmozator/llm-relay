@@ -20,13 +20,39 @@ import (
 // handlers map it to 409 with its own message.
 var ErrNoEligibleMember = fmt.Errorf("%w: no eligible group member", ErrConflict)
 
+// ErrSpokeFedMember marks a spoke-role membership write that names a
+// materialized (federated) model row. On a spoke, borrowed rows are served
+// by the hub they came from and must never be pooled locally (ticket #24
+// isolation: a spoke's groups pool the spoke's own machines). On a hub the
+// same rows are legitimate members — pooling peers is the point of a
+// provider pool (ticket #31) — so the guard fires for the spoke role only.
+// Wraps ErrConflict like ErrNoEligibleMember; handlers map it to 409.
+var ErrSpokeFedMember = fmt.Errorf("%w: federated models cannot be group members on a spoke", ErrConflict)
+
+// GroupOption is an optional UpdateGroup input. Variadic so every existing
+// call site keeps its signature.
+type GroupOption func(*groupOpts)
+
+type groupOpts struct {
+	expose *bool
+}
+
+// WithExposeMembers sets the expose_members flag (ticket #31, provider
+// pools) in the same transaction as the rest of the edit. With it set the
+// group's members stay PUBLIC — listed on /v1/models beside the pool name,
+// each billed at its own price — instead of being hidden by membership.
+func WithExposeMembers(v bool) GroupOption {
+	return func(o *groupOpts) { o.expose = &v }
+}
+
 // ---------------------------------------------------------------- groups
 
 type Group struct {
-	ID          int64  `json:"id"`
-	Name        string `json:"name"`
-	Enabled     bool   `json:"enabled"`
-	MemberCount int    `json:"member_count"`
+	ID            int64  `json:"id"`
+	Name          string `json:"name"`
+	Enabled       bool   `json:"enabled"`
+	ExposeMembers bool   `json:"expose_members"`
+	MemberCount   int    `json:"member_count"`
 }
 
 // GroupMember is one member row joined with its model and backend, so callers
@@ -47,16 +73,17 @@ type GroupMemberInput struct {
 	Position int
 }
 
-const groupCols = `g.id, g.name, g.enabled,
+const groupCols = `g.id, g.name, g.enabled, g.expose_members,
 	(SELECT COUNT(*) FROM model_group_members gm WHERE gm.group_id = g.id)`
 
 func scanGroup(row interface{ Scan(...any) error }) (*Group, error) {
 	g := &Group{}
-	var en int
-	if err := row.Scan(&g.ID, &g.Name, &en, &g.MemberCount); err != nil {
+	var en, expose int
+	if err := row.Scan(&g.ID, &g.Name, &en, &expose, &g.MemberCount); err != nil {
 		return nil, err
 	}
 	g.Enabled = en != 0
+	g.ExposeMembers = expose != 0
 	return g, nil
 }
 
@@ -291,13 +318,56 @@ func groupMembers(db *sql.DB, groupID int64) ([]GroupMember, error) {
 	return out, rows.Err()
 }
 
+// GroupMembersByIDs resolves the members of several groups in ONE query
+// (ticket #31 review: the public catalog listing must not do N+1 — one
+// members query for the whole listing instead of one per group). Groups
+// with no resolvable members are absent from the map.
+func GroupMembersByIDs(db *sql.DB, ids []int64) (map[int64][]GroupMember, error) {
+	out := map[int64][]GroupMember{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	ph := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	args := make([]any, 0, len(ids))
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	rows, err := db.Query(`SELECT gm.group_id, gm.model_id, gm.weight, gm.position, `+modelCols+`, `+backendJoinCols+`
+		FROM model_group_members gm
+		JOIN models m ON m.id=gm.model_id
+		JOIN backends b ON b.id=m.backend_id
+		WHERE gm.group_id IN (`+ph+`)
+		ORDER BY gm.group_id, gm.position, gm.model_id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var gid int64
+		gm, err := scanGroupMemberLead([]any{&gid}, rows)
+		if err != nil {
+			return nil, err
+		}
+		out[gid] = append(out[gid], gm)
+	}
+	return out, rows.Err()
+}
+
 func scanGroupMember(row interface{ Scan(...any) error }) (GroupMember, error) {
+	gm, err := scanGroupMemberLead(nil, row)
+	return gm, err
+}
+
+// scanGroupMemberLead scans one member row; lead holds scan targets for
+// extra SELECT columns placed before the membership columns (the batched
+// lookup prefixes gm.group_id).
+func scanGroupMemberLead(lead []any, row interface{ Scan(...any) error }) (GroupMember, error) {
 	var gm GroupMember
 	m := &Model{}
 	b := &Backend{}
 	// Membership targets first, then the shared model+backend projection.
 	targets, finalize := modelBackendScanTargets(m, b)
-	targets = append([]any{&gm.ModelID, &gm.Weight, &gm.Position}, targets...)
+	targets = append(lead, append([]any{&gm.ModelID, &gm.Weight, &gm.Position}, targets...)...)
 	if err := row.Scan(targets...); err != nil {
 		return GroupMember{}, err
 	}
@@ -325,8 +395,13 @@ func GetGroup(db *sql.DB, id int64) (*Group, []GroupMember, error) {
 // full replacement when non-nil (an empty non-nil slice clears the group).
 // Renames re-run the collision rules; unknown group or member model ids
 // report ErrNotFound, a name clash or a model already in a group ErrExists/
-// ErrConflict.
-func UpdateGroup(db *sql.DB, id int64, name *string, enabled *bool, members []GroupMemberInput) (*Group, error) {
+// ErrConflict. Options (GroupOption) carry the expose_members flag; see
+// WithExposeMembers.
+func UpdateGroup(db *sql.DB, id int64, name *string, enabled *bool, members []GroupMemberInput, opts ...GroupOption) (*Group, error) {
+	var o groupOpts
+	for _, opt := range opts {
+		opt(&o)
+	}
 	tx, err := db.Begin()
 	if err != nil {
 		return nil, err
@@ -348,7 +423,9 @@ func UpdateGroup(db *sql.DB, id int64, name *string, enabled *bool, members []Gr
 	// group, and blocking unrelated edits over it would protect nothing.
 	prevEnabled := 0
 	prevName := ""
-	if err := tx.QueryRow(`SELECT enabled, name FROM model_groups WHERE id=?`, id).Scan(&prevEnabled, &prevName); err != nil {
+	prevExpose := 0
+	if err := tx.QueryRow(`SELECT enabled, name, expose_members FROM model_groups WHERE id=?`,
+		id).Scan(&prevEnabled, &prevName, &prevExpose); err != nil {
 		return nil, err
 	}
 	prevEligible := 0
@@ -367,6 +444,21 @@ func UpdateGroup(db *sql.DB, id int64, name *string, enabled *bool, members []Gr
 			}
 			return nil, err
 		}
+	}
+	// The expose_members flag (ticket #31) is written before the membership
+	// block so the visibility rule below sees the FINAL value: a call that
+	// sets the flag AND replaces members must apply the new contract to the
+	// new member set in one pass.
+	finalExpose := prevExpose
+	if o.expose != nil {
+		v := 0
+		if *o.expose {
+			v = 1
+		}
+		if _, err := tx.Exec(`UPDATE model_groups SET expose_members=? WHERE id=?`, v, id); err != nil {
+			return nil, err
+		}
+		finalExpose = v
 	}
 	// Departed members (populated only when this call replaces membership):
 	// exempt from the post-condition name check below. Values are the
@@ -399,6 +491,19 @@ func UpdateGroup(db *sql.DB, id int64, name *string, enabled *bool, members []Gr
 			return nil, err
 		}
 		seen := map[int64]bool{}
+		// Spoke isolation guard (ticket #24, enforced as of #31): a spoke's
+		// groups pool the spoke's OWN machines — materialized rows are the
+		// hub's copies, serving them locally is impossible (the spoke's
+		// LocalOnly filter already refuses them at request time). A hub has
+		// no such limit: a provider pool over its peers' rows is the whole
+		// point. Read the role from settings (same tx; absent key = the
+		// standalone default, which never has synthetic rows anyway).
+		spokeGuard := false
+		var role string
+		if err := tx.QueryRow(`SELECT value FROM settings WHERE key=?`, SettingFedRole).Scan(&role); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		spokeGuard = role == FedRoleSpoke
 		if _, err := tx.Exec(`DELETE FROM model_group_members WHERE group_id=?`, id); err != nil {
 			return nil, err
 		}
@@ -407,13 +512,19 @@ func UpdateGroup(db *sql.DB, id int64, name *string, enabled *bool, members []Gr
 				return nil, fmt.Errorf("%w: model %d listed twice", ErrConflict, mem.ModelID)
 			}
 			seen[mem.ModelID] = true
-			var vis string
-			err := tx.QueryRow(`SELECT visibility FROM models WHERE id=?`, mem.ModelID).Scan(&vis)
+			var vis, baseURL string
+			err := tx.QueryRow(`SELECT m.visibility, b.base_url FROM models m
+				JOIN backends b ON b.id=m.backend_id WHERE m.id=?`, mem.ModelID).Scan(&vis, &baseURL)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, fmt.Errorf("%w: model %d", ErrNotFound, mem.ModelID)
 			}
 			if err != nil {
 				return nil, err
+			}
+			if spokeGuard {
+				if _, _, syn := SyntheticBaseURL(baseURL); syn {
+					return nil, fmt.Errorf("%w: model %d", ErrSpokeFedMember, mem.ModelID)
+				}
 			}
 			// Pre-join visibility: a model that was already a member of
 			// THIS group carries its stored record across the wholesale
@@ -438,16 +549,51 @@ func UpdateGroup(db *sql.DB, id int64, name *string, enabled *bool, members []Gr
 				return nil, err
 			}
 		}
-		if _, err := tx.Exec(`UPDATE models SET visibility='internal'
-			WHERE id IN (SELECT model_id FROM model_group_members WHERE group_id=?)`, id); err != nil {
-			return nil, err
-		}
-		for mid, prev := range was {
-			if !seen[mid] {
-				if _, err := tx.Exec(`UPDATE models SET visibility=? WHERE id=?`, prev, mid); err != nil {
-					return nil, err
+		// Visibility rule, flag-aware (ticket #31): a plain group hides its
+		// members (the group owns the public name); an expose_members pool
+		// keeps them public — pool name and member names are listed side by
+		// side on /v1/models and each bills at its own price. Departing
+		// members get their recorded pre-join visibility back, EXCEPT under
+		// the flag, where leaving must not hide the member the pool exposed:
+		// it stays public (an admin who wants it hidden hides it by hand).
+		if finalExpose == 1 {
+			if _, err := tx.Exec(`UPDATE models SET visibility='public'
+				WHERE id IN (SELECT model_id FROM model_group_members WHERE group_id=?)`, id); err != nil {
+				return nil, err
+			}
+			for mid := range was {
+				if !seen[mid] {
+					if _, err := tx.Exec(`UPDATE models SET visibility='public' WHERE id=?`, mid); err != nil {
+						return nil, err
+					}
 				}
 			}
+		} else {
+			if _, err := tx.Exec(`UPDATE models SET visibility='internal'
+				WHERE id IN (SELECT model_id FROM model_group_members WHERE group_id=?)`, id); err != nil {
+				return nil, err
+			}
+			for mid, prev := range was {
+				if !seen[mid] {
+					if _, err := tx.Exec(`UPDATE models SET visibility=? WHERE id=?`, prev, mid); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+	} else if o.expose != nil && prevExpose != finalExpose {
+		// A flag flip without a membership edit re-applies the visibility
+		// rule to the CURRENT members: turning expose_members on exposes
+		// them, turning it off hides them. The recorded pre-join visibility
+		// is not consulted — membership owns the rule while the row is a
+		// member (same contract as a membership write).
+		vis := "internal"
+		if finalExpose == 1 {
+			vis = "public"
+		}
+		if _, err := tx.Exec(`UPDATE models SET visibility=?
+			WHERE id IN (SELECT model_id FROM model_group_members WHERE group_id=?)`, vis, id); err != nil {
+			return nil, err
 		}
 	}
 	// Exemption set for both ownership checks below: departing members
@@ -564,9 +710,12 @@ func DeleteGroup(db *sql.DB, id int64) error {
 	defer tx.Rollback()
 	// Member models keep their row and get back the visibility recorded at
 	// join time (they were hidden by membership; a model the admin had
-	// hidden by hand before joining stays hidden).
+	// hidden by hand before joining stays hidden). An expose_members pool
+	// (ticket #31) instead leaves its members public: the pool exposed them,
+	// deleting the pool must not hide them.
 	if _, err := tx.Exec(`UPDATE models SET visibility=(
-			SELECT gm.prev_visibility FROM model_group_members gm
+			SELECT CASE WHEN g.expose_members=1 THEN 'public' ELSE gm.prev_visibility END
+			FROM model_group_members gm JOIN model_groups g ON g.id=gm.group_id
 			WHERE gm.model_id=models.id AND gm.group_id=?)
 		WHERE id IN (SELECT model_id FROM model_group_members WHERE group_id=?)`, id, id); err != nil {
 		return err
@@ -670,6 +819,10 @@ type PublicEntry struct {
 	Kind  TargetKind `json:"kind"`
 	Name  string     `json:"name"`
 	Model *Model     `json:"model,omitempty"`
+	// GroupID is set for group entries (0 for models): callers that need the
+	// group's members (price-range rendering) resolve them by id instead of
+	// re-running the name lookup.
+	GroupID int64 `json:"group_id,omitempty"`
 }
 
 // ListPublicCatalog lists what /v1/models should show: enabled groups that
@@ -696,7 +849,7 @@ func ListPublicCatalog(db *sql.DB) ([]PublicEntry, error) {
 			return nil, err
 		}
 		groupNames[name] = true
-		out = append(out, PublicEntry{Kind: TargetGroup, Name: name})
+		out = append(out, PublicEntry{Kind: TargetGroup, Name: name, GroupID: id})
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -719,4 +872,82 @@ func ListPublicCatalog(db *sql.DB) ([]PublicEntry, error) {
 	}
 	slices.SortFunc(out, func(a, b PublicEntry) int { return strings.Compare(a.Name, b.Name) })
 	return out, nil
+}
+
+// ---------------------------------------------------------------- ranges
+
+// MemberRange is one column's min–max span across a set of members.
+type MemberRange struct {
+	Min float64 `json:"min"`
+	Max float64 `json:"max"`
+}
+
+// GroupRanges is a group's per-column price/speed span, computed
+// server-side so a client never fetches every member to render a pool row
+// (ticket #31). The Models page renders min–max (one number when they
+// agree) where a group row used to dash. Count is how many members were
+// folded in: 0 means NOTHING was counted (a memberless group) and the
+// client must dash — without it the zero ranges of "nothing counted" are
+// indistinguishable from a genuinely FREE pool (all prices 0), which must
+// render 0.00 (ticket #31 review).
+type GroupRanges struct {
+	Count           int         `json:"count"`
+	PriceIn         MemberRange `json:"price_in"`
+	PriceOut        MemberRange `json:"price_out"`
+	PriceCacheRead  MemberRange `json:"price_cache_read"`
+	PriceCacheWrite MemberRange `json:"price_cache_write"`
+	BenchTokPerS    MemberRange `json:"bench_tok_per_s"`
+	BenchPPTokPerS  MemberRange `json:"bench_pp_tok_per_s"`
+}
+
+// ComputeGroupRanges folds members into per-column min/max. The healthy
+// predicate decides which members count: callers pass the same exclusions
+// routing applies (member model and backend enabled, backend not draining,
+// backend health-online) so the displayed range matches the prices a
+// request can actually be billed at right now. When NO member passes —
+// everything draining or offline this minute — the range falls back to ALL
+// members: the pool is still advertised and still bills at these prices
+// when it recovers, so showing them beats hiding the information the
+// moment capacity gets sick. A group with no members yields all-zero
+// ranges (advertised groups always have ≥1 member; defensive only).
+func ComputeGroupRanges(members []GroupMember, healthy func(GroupMember) bool) GroupRanges {
+	set := members
+	if healthy != nil {
+		filtered := make([]GroupMember, 0, len(members))
+		for _, mem := range members {
+			if healthy(mem) {
+				filtered = append(filtered, mem)
+			}
+		}
+		if len(filtered) > 0 {
+			set = filtered
+		}
+	}
+	var r GroupRanges
+	cols := []*MemberRange{&r.PriceIn, &r.PriceOut, &r.PriceCacheRead,
+		&r.PriceCacheWrite, &r.BenchTokPerS, &r.BenchPPTokPerS}
+	first := true
+	for _, mem := range set {
+		m := mem.Model
+		if m == nil {
+			continue
+		}
+		r.Count++
+		vals := [6]float64{float64(m.PriceIn), float64(m.PriceOut), float64(m.PriceCacheRead),
+			float64(m.PriceCacheWrite), m.BenchTokPerS, m.BenchPPTokPerS}
+		for i, c := range cols {
+			if first {
+				c.Min, c.Max = vals[i], vals[i]
+			} else {
+				if vals[i] < c.Min {
+					c.Min = vals[i]
+				}
+				if vals[i] > c.Max {
+					c.Max = vals[i]
+				}
+			}
+		}
+		first = false
+	}
+	return r
 }
