@@ -394,9 +394,37 @@ func (s *Server) fedSettingsView(f store.FederationSettings) map[string]any {
 		if s.Fed != nil {
 			connected, hubName, hubVersion = s.Fed.SpokeStatus()
 		}
-		resp["spoke"] = map[string]any{
+		spoke := map[string]any{
 			"connected": connected, "hub_name": hubName, "hub_version": hubVersion,
+			// Ticket #30: the exact set this spoke publishes to its hubs —
+			// one name per shared model AND per shared group (a group is
+			// one merged entry; its members are not named) — plus the
+			// publish validation's actionable lines for everything held
+			// back (duplicate shared names, mixed-price groups). Computed
+			// on every read, so the Federation page re-checks continuously
+			// and shows the same truth the catalog push enforces, live
+			// channels or not. On a failed publish-set query BOTH fields
+			// are OMITTED (unknown ≠ empty): an empty list would read as
+			// "shares nothing, all clean" — the client must render the
+			// state as unavailable instead.
 		}
+		if models, problems, err := store.SpokePublishSet(s.DB); err == nil {
+			names := make([]string, 0, len(models))
+			for _, m := range models {
+				names = append(names, m.Name)
+			}
+			spoke["publish_names"] = names
+			if problems == nil {
+				problems = []string{}
+			}
+			spoke["publish_problems"] = problems
+		} else {
+			// The names are the payload this field exists for; a broken
+			// publish-set query degrades to "omitted" with the failure in
+			// the log, never a 500 on the settings read.
+			log.Printf("federation: spoke publish set: %v (publish view omitted)", err)
+		}
+		resp["spoke"] = spoke
 	}
 	return resp
 }

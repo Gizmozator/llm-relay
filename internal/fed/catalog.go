@@ -238,18 +238,25 @@ func (cc *catalogCtl) pushSpokeLocked() {
 }
 
 // pushSpokeConn sends this spoke's locally-owned shareable catalog to one
-// connection. Isolation point 1 (ticket #24): ListSpokeShareable excludes
+// connection. Isolation point 1 (ticket #24): the publish set excludes
 // every synthetic (materialized) row, so nothing borrowed from any hub is
-// ever re-advertised to another.
+// ever re-advertised to another. Ticket #30: enabled local groups ride as
+// ONE merged entry each (the hub never sees that a group stands behind the
+// name), and entries the publish validation rejects (duplicate shared
+// names, mixed-price groups) are held back with an actionable problem line
+// — logged here, surfaced to the operator on the Federation page.
 func (cc *catalogCtl) pushSpokeConn(connID int64) {
 	conn := cc.mgr.spokeConnFor(connID)
 	if conn == nil || conn.Closed() {
 		return
 	}
-	models, err := store.ListSpokeShareable(cc.db)
+	models, problems, err := store.SpokePublishSet(cc.db)
 	if err != nil {
 		cc.mgr.opts.Log.Printf("fed: spoke shareable list: %v", err)
 		return
+	}
+	for _, p := range problems {
+		cc.mgr.opts.Log.Printf("fed: spoke publish (conn %d) held back: %s", connID, p)
 	}
 	// The owner segment a spoke's models get is the hub-side PEER-OWNER
 	// identity, which only the hub knows — a spoke never sends its local

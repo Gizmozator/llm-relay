@@ -899,12 +899,24 @@ func scanCatalogModel(row interface{ Scan(...any) error }) (CatalogShareableMode
 // allowlist references THIS instance's peers table, and a spoke has no peer
 // rows (peers are the hub's registry) — an allowlist model on a spoke is a
 // mis-set switch, not a hidden share.
+//
+// Ticket #30: members of an ENABLED local group are not listed — the group
+// publishes them as one merged entry (SpokePublishSet), and sharing them
+// individually too would leak the members a group exists to hide. A
+// disabled group publishes nothing, so its members stay shareable by their
+// own fed_visibility; members of a FEDERATED (hub-origin) group are the
+// spoke's own rows wearing the hub's group — they keep publishing
+// individually (isolation point 1 is about borrowed synthetic rows, which
+// the NOT(synthetic) arm already drops).
 func ListSpokeShareable(db *sql.DB) ([]CatalogShareableModel, error) {
 	rows, err := db.Query(`SELECT ` + catalogModelCols + ` FROM models m
 		JOIN backends b ON b.id=m.backend_id
 		LEFT JOIN users o ON o.id=b.owner_user_id
 		WHERE m.fed_visibility='all' AND m.enabled=1 AND b.enabled=1
 			AND NOT (` + syntheticWhereB + `)
+			AND NOT EXISTS (SELECT 1 FROM model_group_members gm
+				JOIN model_groups g ON g.id=gm.group_id
+				WHERE gm.model_id=m.id AND g.enabled=1 AND g.federated=0)
 		ORDER BY m.name`)
 	if err != nil {
 		return nil, err

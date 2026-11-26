@@ -88,6 +88,28 @@ A group pools several catalog model rows (typically the same model on different 
 - `PATCH /api/admin/groups/{id}` — partial merge of any of `{"name","enabled","members"}` → group object. `members` is a **full replacement** list of `{"model_id","weight","position"}` (≤256 entries, else `400`): `weight` 0/omitted seeds from the model's `bench_tok_per_s` (relative share of new sessions); `position` is the member order. `409` when the name would shadow a public model or another group, when a model already belongs to a different group, when the same model is listed twice in `members`, or when enabling a group with no members. A member MAY be a federated (materialized, `peer://`) model — a federated group is exactly a group whose members live on other relays. Such a member is disabled (not removed) while its peer is offline, so the group keeps serving from its remaining members; when the peer stops advertising the model the materializer clears the membership before deleting the row, leaving the group intact.
 - `DELETE /api/admin/groups/{id}` → `204` (members are released, not deleted)
 
+**Groups on a spoke** (ticket #30): the endpoints above are role-agnostic — a
+spoke admin pools models exactly like a hub admin. Publishing differs: an
+enabled local group with ≥1 *shareable* member (`fed_visibility:"all"`, model
+and backend enabled, local backend) is shared to the hubs as **one** catalog
+entry under the group name — the hub materializes a plain federated model row
+and is never told a group (or any member) exists. The entry merges the
+shareable members conservatively: `context_length`, `bench_tok_per_s` and
+`concurrency_limit` take the minimum (an unset `0` never wins over a stated
+value; `busy_threshold_pct` defaults to 80 before the min), and the four
+prices must be **uniform** across the shareable members. Members of an
+*enabled* group are never shared individually; a *disabled* group shares
+nothing and its members share by their own `fed_visibility` again. Publish
+validation holds back — with an actionable line on
+`GET /api/admin/federation`'s `spoke.publish_problems` and in the relay log —
+a duplicate name in the shareable set (`N models share the name X — create a
+model group to share them as one`) and a mixed-price group (`Group X members
+have different prices — align them to share`). The check re-runs on every
+catalog push and every settings read: fixing the data republishes with no
+restart. When every member goes down (disabled model/backend) the name drops
+from the catalog — a group that cannot serve is not advertised, the same rule
+`/v1/models` applies locally.
+
 ### Admin — settings
 - `GET /api/admin/settings` → `{"currency":"EUR","retention_days":0,"version_warn":true}` —
   `retention_days` is the `usage_log` retention window in days, `0` = keep
@@ -124,7 +146,7 @@ Admin (JWT, admin — the **Servers** page):
 - `POST /api/admin/peers/{id}/rotate` → `{"token":"fed-…"}` · `PATCH /api/admin/peers/{id}` — `{"enabled":true|false}` → peer object (disable is the incident lever: it drops the peer's live channel at once, `1008 "disabled"`) · `DELETE /api/admin/peers/{id}` → `204` (live channel dropped too) — all `404` on unknown id
 
 Federation settings (JWT, admin):
-- `GET /api/admin/federation` → `{"role":"standalone","hub_url":"","hub_token_set":false,"hub_pin":"","fed_name":"","version":"v0.1.0","version_warnings":[]}` — `role` is `standalone` (default) | `hub` | `spoke`; the stored spoke token is **never** echoed — the response carries `hub_token_set` (whether the primary connection has a token) and nothing else (ticket #24: since the legacy triple became a hub connection, the token is a create-once credential shown only when it is written, so the read path reports presence only). Spoke config is plaintext-at-rest like other DB secrets here; the spoke must present it verbatim. `hub_pin` (plan 2026-11-24-remote-tls-v1) is the optional hub cert fingerprint the spoke pins — public data, echoed for review. `fed_name` (ticket #22) is the hub's optional display name — public UI text, shown in the top bar to every user while the role is `hub`. When the stored role is `spoke` the response carries `"spoke":{"connected":bool,"hub_name":"…","hub_version":"…"}` — the live channel state and the hub's `hello_ack` identity (empty strings while disconnected) **of the primary connection** (ticket #24: every connection's state is on `GET …/connections`, below). `version` is this build's stamp; `version_warnings` lists every live channel whose reported version differs from it: `{"name","kind":"spoke"|"hub"|"remote","version","state":"older"|"newer"}` (state relative to this build; unparseable versions never appear) (plan 2026-11-25-version-awareness).
+- `GET /api/admin/federation` → `{"role":"standalone","hub_url":"","hub_token_set":false,"hub_pin":"","fed_name":"","version":"v0.1.0","version_warnings":[]}` — `role` is `standalone` (default) | `hub` | `spoke`; the stored spoke token is **never** echoed — the response carries `hub_token_set` (whether the primary connection has a token) and nothing else (ticket #24: since the legacy triple became a hub connection, the token is a create-once credential shown only when it is written, so the read path reports presence only). Spoke config is plaintext-at-rest like other DB secrets here; the spoke must present it verbatim. `hub_pin` (plan 2026-11-24-remote-tls-v1) is the optional hub cert fingerprint the spoke pins — public data, echoed for review. `fed_name` (ticket #22) is the hub's optional display name — public UI text, shown in the top bar to every user while the role is `hub`. When the stored role is `spoke` the response carries `"spoke":{"connected":bool,"hub_name":"…","hub_version":"…","publish_names":[…],"publish_problems":[…]}` — the live channel state and the hub's `hello_ack` identity (empty strings while disconnected) **of the primary connection** (ticket #24: every connection's state is on `GET …/connections`, below), plus the **publish view** (ticket #30): `publish_names` is the exact set of names this spoke shares — one per shared model AND one per shared group (a group publishes as one merged entry; its members are not named) — and `publish_problems` carries one actionable line per entry the publish validation held back (duplicate shared names, mixed-price groups). Both are computed on every read, so the Federation page re-checks continuously; the Federation page badges each hub connection with them and banners the problem lines. `version` is this build's stamp; `version_warnings` lists every live channel whose reported version differs from it: `{"name","kind":"spoke"|"hub"|"remote","version","state":"older"|"newer"}` (state relative to this build; unparseable versions never appear) (plan 2026-11-25-version-awareness).
 - `PUT /api/admin/federation` — full replacement `{"role","hub_url","hub_token","hub_pin","fed_name"}` → same shape. `400` when the role is not one of the three, or a spoke lacks an **https** `hub_url` (federation requires TLS — no cleartext, no opt-out) or the `hub_token`; a malformed `hub_pin` (not `sha256:` + 64 hex, colons/case tolerated) is `400`; a `fed_name` over 64 characters (after trimming) is `400`. Leaving spoke mode clears `hub_url`/`hub_token`/`hub_pin` and the spoke's last-known hub federation name (ticket #23 — that key belongs to the dialer: re-saving spoke settings leaves it alone); leaving hub mode clears `fed_name`. Live-safe: the spoke dialer starts/stops with the role, and moving away from `hub` closes every live channel (`1008 "role changed"`) — no restart needed. Ticket #24: the legacy triple is now the **primary hub connection** — a spoke PUT carrying a triple upserts that connection's row; a spoke PUT with an empty triple leaves the connection list untouched (a spoke with hubs managed through `/connections` stays valid).
 - `GET /api/admin/federation/connections` (ticket #24) — the spoke's hub-connection list: `[{"id","label","hub_url","hub_pin","enabled","slug","hub_name","token_set","created_at","connected","hub_version"}]`. `slug` is the namespace segment federated names are built from (`<slug>/<owner>/<model>`), renamed automatically when the hub reports a federation name in the handshake; `hub_name` is that last-reported name (display). `token_set` reports a stored `fed-` token without revealing it — the token itself is **never** returned by any read. `connected`/`hub_version` are the live channel state.
 - `POST /api/admin/federation/connections` (ticket #24) — `{"label","hub_url","fed_token","hub_pin"?,"enabled"?}` → `201 {"connection":{…},"fed_token":"fed-…"}`. The response's `fed_token` is the operator's only chance to read the token back; every later read reports `token_set` only. `400` on an invalid dial triple (same validation as the legacy form). Audited as `hubconn.create` — the audit detail never carries the token.
@@ -353,7 +375,14 @@ Remote-backend channel (relay port, `rb-` tokens, plan
   spoke: `allowlist` names rows of *this* instance's peer table, which a
   spoke does not have, and `owner` resolves against the hub's view of the
   spoke owner — neither means anything at the hub, so the spoke shares
-  nobody by name.
+  nobody by name. Ticket #30: an enabled local group rides as **one plain
+  model entry** under the group name (merged conservative metadata, uniform
+  member prices — see *Admin — model groups*); its member rows are never
+  sent, and entries the publish validation rejects are held back with a
+  logged problem line instead. The hub needs no special case: the entry
+  materializes as an ordinary spoke-origin row, and a request for it
+  tunnels the plain name home, where the spoke's own group machinery fans
+  it out to a local member.
 - The hub answers each spoke with the **merged catalog**: every other
   spoke's relayed entries (one frame per origin, `origin=<peer id>`)
   first, then its own frame (`origin:0`) — its `SharedWithPeer`-filtered
@@ -441,6 +470,18 @@ a role transition just purged.
   framing are stripped at the hop, `X-Session-Id` survives (affinity
   crosses the tunnel), and the model name on the wire stays the *catalog
   name* — the serving relay applies its own upstream mapping locally.
+  **Session stickiness across the hop** (finding, ticket #30): affinity is
+  per-hop, not global. When the client sends `X-Session-Id`, that exact
+  string reaches the serving relay and pins its member choice end to end.
+  When it does not, each relay falls back to its own `DeriveSession` (body
+  hash + *local* key id + requested name), so the hub derives one session
+  for its own routing and the spoke derives a different one for its group
+  fan-out — each stable for one conversation, so stickiness holds at every
+  hop, but the two sides' session ids (and their usage rows' `session`
+  column) intentionally differ. Cross-correlating hub and spoke usage by
+  session therefore only works for clients that send `X-Session-Id`;
+  a spoke group request is recorded on the spoke under the *member* model
+  and the spoke-derived (or forwarded) session, never under the group name.
 - Serving side: the hub serves a spoke's request as the peer's **owner
   user** with a synthetic `federation` key (`api_key_id=0`; the row is
   stamped `consumed`, see Metering below) and enforces the sharing rules —

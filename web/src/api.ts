@@ -373,8 +373,20 @@ export interface FedSettings {
    *  the top bar to every logged-in user. Cleared when the role is not hub. */
   fed_name: string;
   /** Spoke role only: the live channel state from the dialer's point of
-   *  view, with the hub's hello_ack identity (empty while disconnected). */
-  spoke?: { connected: boolean; hub_name: string; hub_version: string };
+   *  view, with the hub's hello_ack identity (empty while disconnected).
+   *  Ticket #30 adds the publish view: `publish_names` is the exact set of
+   *  names this spoke shares with its hubs — one per shared model AND one
+   *  per shared group (a group publishes as one merged entry; its members
+   *  are not named) — and `publish_problems` carries one actionable line
+   *  per entry the publish validation held back (duplicate shared names,
+   *  mixed-price groups). */
+  spoke?: {
+    connected: boolean;
+    hub_name: string;
+    hub_version: string;
+    publish_names?: string[];
+    publish_problems?: string[];
+  };
   /** This build's stamp (plan 2026-11-25-version-awareness). */
   version?: string;
   /** Live-channel version mismatches, both directions and remote
