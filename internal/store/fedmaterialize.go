@@ -15,48 +15,131 @@ import (
 
 // Synthetic backend schemes. A peer's advertised models are ordinary model
 // rows on a backend whose base_url names the federation location instead of
-// a network address: peer://<peer-id> on the hub (and on spokes, for other
-// spokes' models relayed through the hub), hub://federation on a spoke for
-// the hub's own catalog. The proxy's scheme-dispatching transport turns
-// requests against these into tunneled frames; nothing else may dial them.
+// a network address: peer://<peer-id> on the hub, and on a spoke the
+// per-connection forms hub://c<conn> (that hub's own catalog) and
+// peer://c<conn>.<peer-id> (another spoke's catalog relayed by that hub).
+// The connection segment is what ticket #24 needs: two hubs may each relay a
+// peer whose id they happen to number the same, and a spoke must know which
+// of its N channels a request belongs to. The proxy's scheme-dispatching
+// transport turns requests against these into tunneled frames; nothing else
+// may dial them.
 const (
 	FedSchemePeer = "peer"
 	FedSchemeHub  = "hub"
 
-	// FedHubBaseURL is the spoke-side synthetic backend for the hub's
-	// catalog. The host part ("federation") is a placeholder that keeps
-	// url.Parse producing a clean Host+Path split; the scheme is what the
-	// transport dispatches on.
+	// FedHubBaseURL is the pre-#24 spoke-side backend for "the hub". It
+	// never appears in a fresh DB (the startup purge removes synthetic rows
+	// before anything re-materializes them) but the parser still accepts it
+	// so an old row can never be misread as a local backend.
 	FedHubBaseURL = "hub://federation"
 )
+
+// SyntheticRef is a parsed synthetic backend URL: which side of the
+// federation it names, the hub connection it rides (0 = none: a hub-side
+// peer:// row or a pre-#24 row), and the origin peer id (0 for a hub's own
+// catalog).
+type SyntheticRef struct {
+	Kind   string
+	ConnID int64
+	PeerID int64
+}
 
 // SyntheticBaseURL parses a synthetic base_url back into its scheme and peer
 // id (hub:// carries no id → 0). ok=false for every http(s) backend.
 func SyntheticBaseURL(baseURL string) (kind string, peerID int64, ok bool) {
-	if baseURL == FedHubBaseURL || baseURL == "hub://" {
-		return FedSchemeHub, 0, true
-	}
-	if rest, found := strings.CutPrefix(baseURL, "peer://"); found {
-		n, err := strconv.ParseInt(rest, 10, 64)
-		if err == nil && n > 0 {
-			return FedSchemePeer, n, true
-		}
-	}
-	return "", 0, false
+	ref, ok := ParseSynthetic(baseURL)
+	return ref.Kind, ref.PeerID, ok
 }
 
-// PeerBackendURL is the synthetic base_url for one peer id.
+// ParseSynthetic is SyntheticBaseURL with the connection id: the spoke's
+// tunnel needs it to pick the channel, the hub's callers never do.
+//
+// It accepts a base_url with the API path already appended (a routed request
+// URL is "peer://c1/2/v1/chat/completions"), so callers can hand it either
+// the stored base_url or the full URL. The identity is the leading segments;
+// everything after them is the path. A hub:// URL that carries no numeric
+// connection segment is the pre-#24 "hub://federation" shape: still synthetic
+// (matching syntheticWhere), just with no connection to key on.
+func ParseSynthetic(baseURL string) (SyntheticRef, bool) {
+	if rest, found := strings.CutPrefix(baseURL, "hub://"); found {
+		id := idPart(rest)
+		if n, err := strconv.ParseInt(strings.TrimPrefix(id, "c"), 10, 64); err == nil && n > 0 &&
+			strings.HasPrefix(id, "c") {
+			return SyntheticRef{Kind: FedSchemeHub, ConnID: n}, true
+		}
+		return SyntheticRef{Kind: FedSchemeHub}, true
+	}
+	if rest, found := strings.CutPrefix(baseURL, "peer://"); found {
+		id := idPart(rest)
+		// Spoke form: peer://c<conn>.<peer> (relayed by one hub connection).
+		// Hub form: peer://<peer>.
+		if head, tail, found := strings.Cut(id, "."); found && strings.HasPrefix(head, "c") {
+			conn, err := strconv.ParseInt(strings.TrimPrefix(head, "c"), 10, 64)
+			peer, perr := strconv.ParseInt(tail, 10, 64)
+			if err == nil && perr == nil && conn > 0 && peer > 0 {
+				return SyntheticRef{Kind: FedSchemePeer, ConnID: conn, PeerID: peer}, true
+			}
+			return SyntheticRef{}, false
+		}
+		n, err := strconv.ParseInt(id, 10, 64)
+		if err == nil && n > 0 {
+			return SyntheticRef{Kind: FedSchemePeer, PeerID: n}, true
+		}
+	}
+	return SyntheticRef{}, false
+}
+
+// idPart returns s up to its first '/': the identity segment of a synthetic
+// URL, whether or not the API path is already appended.
+func idPart(s string) string {
+	if i := strings.IndexByte(s, '/'); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
+// SyntheticConnID reports the hub connection a synthetic backend rides
+// (0 = none).
+func SyntheticConnID(baseURL string) int64 {
+	ref, _ := ParseSynthetic(baseURL)
+	return ref.ConnID
+}
+
+// PeerBackendURL is the synthetic base_url for one peer id (hub side).
 func PeerBackendURL(peerID int64) string {
 	return "peer://" + strconv.FormatInt(peerID, 10)
+}
+
+// HubBackendURL is a spoke's synthetic backend for one hub connection's own
+// catalog.
+func HubBackendURL(connID int64) string {
+	return "hub://c" + strconv.FormatInt(connID, 10)
+}
+
+// PeerBackendURLVia is a spoke's synthetic backend for a peer's catalog as
+// relayed by one hub connection. The two ids are joined with a DOT, not a
+// slash: the synthetic identity must live entirely in the URL's authority, so
+// that the path of a routed request URL is still the API path the serving
+// relay dispatches on ("peer://c1.2/v1/chat/completions").
+func PeerBackendURLVia(connID, peerID int64) string {
+	return "peer://c" + strconv.FormatInt(connID, 10) + "." + strconv.FormatInt(peerID, 10)
 }
 
 // syntheticWhere matches synthetic backends in SQL (mirrors
 // SyntheticBaseURL: keep the two in sync). Two variants: bare for statements
 // that address `backends` directly (UPDATE/DELETE/subselect), b.-qualified
 // for the model-join queries below.
-const syntheticWhere = `base_url LIKE 'peer://%' OR base_url IN ('hub://federation','hub://')`
+const syntheticWhere = `base_url LIKE 'peer://%' OR base_url LIKE 'hub://%'`
 
-const syntheticWhereB = `b.base_url LIKE 'peer://%' OR b.base_url IN ('hub://federation','hub://')`
+const syntheticWhereB = `b.base_url LIKE 'peer://%' OR b.base_url LIKE 'hub://%'`
+
+// connSyntheticWhere matches the synthetic backends that ride ONE hub
+// connection (ticket #24: a channel died, so only ITS materialized rows go
+// offline — the other hubs stay reachable).
+func connSyntheticWhere(connID int64) string {
+	c := strconv.FormatInt(connID, 10)
+	return `base_url = 'hub://c` + c + `' OR base_url LIKE 'peer://c` + c + `.%'`
+}
 
 // ------------------------------------------------------------- backends
 
@@ -116,11 +199,59 @@ func SetSyntheticBackendsEnabled(db *sql.DB, enabled bool) error {
 	return err
 }
 
+// SetConnSyntheticBackendsEnabled enables/disables the synthetic backends that
+// ride ONE hub connection (ticket #24: that channel died or was disabled, so
+// only ITS materialized rows go offline — the other hubs stay reachable).
+func SetConnSyntheticBackendsEnabled(db *sql.DB, connID int64, enabled bool) error {
+	_, err := db.Exec(`UPDATE backends SET enabled=? WHERE `+connSyntheticWhere(connID), b2i(enabled))
+	return err
+}
+
+// DeleteConnSynthetic removes every materialized artifact (synthetic backends
+// + model rows + federated-group memberships) that rides ONE hub connection
+// (ticket #24: the connection was deleted, so nothing will re-materialize it).
+// Federated groups are hub-wide and not per-connection, so they are left for
+// the next frame to prune; only this connection's model rows and their
+// memberships go.
+func DeleteConnSynthetic(db *sql.DB, connID int64) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	mods := `SELECT id FROM models WHERE backend_id IN
+		(SELECT id FROM backends WHERE ` + connSyntheticWhere(connID) + `)`
+	if _, err := tx.Exec(`DELETE FROM model_group_members WHERE model_id IN (` + mods + `)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM fed_allowlist WHERE model_id IN (` + mods + `)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM models WHERE backend_id IN
+		(SELECT id FROM backends WHERE ` + connSyntheticWhere(connID) + `)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM backends WHERE ` + connSyntheticWhere(connID)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // SetPeerBackendEnabled enables/disables one peer's synthetic backend on
 // either side (peer://<id>), no-op when the backend does not exist yet.
 func SetPeerBackendEnabled(db *sql.DB, peerID int64, enabled bool) error {
 	_, err := db.Exec(`UPDATE backends SET enabled=? WHERE base_url=?`,
 		b2i(enabled), PeerBackendURL(peerID))
+	return err
+}
+
+// SetConnPeerBackendEnabled enables/disables one relayed peer's synthetic
+// backend as it rides ONE hub connection (peer://c<conn>.<id>), no-op when
+// the backend does not exist yet (ticket #24: a StatusFrame about a third
+// spoke arriving on connection X flips only X's copy of that peer).
+func SetConnPeerBackendEnabled(db *sql.DB, connID, peerID int64, enabled bool) error {
+	_, err := db.Exec(`UPDATE backends SET enabled=? WHERE base_url=?`,
+		b2i(enabled), PeerBackendURLVia(connID, peerID))
 	return err
 }
 
@@ -227,18 +358,117 @@ type FedModelInput struct {
 	BenchTokPerS     float64
 	ConcurrencyLimit int64
 	BusyThresholdPct int64
+	// Alias (ticket #24) is the compat name a materialized row also answers
+	// to — the frame's plain name, kept so old clients resolve the row after
+	// namespacing renamed it, AND so the proxy knows the wire name its
+	// upstream serves it under. The upsert matches an existing row by
+	// canonical name OR alias (so a slug change moves the row rather than
+	// orphaning it) and always writes the frame's alias: two hubs may share
+	// a plain name, and each row must remember its own hub's name;
+	// resolution breaks ties deterministically (see ModelByName). "" = no
+	// alias (hub-local rows, and spoke rows whose canonical name IS the
+	// wire name — hub-built global names).
+	Alias string
+	// LegacyName (hub-side global naming) is the frame's plain name when it
+	// differs from Name: the pre-namespacing row on this backend still
+	// carries the plain name with NO alias, so the upsert must also match
+	// on it to migrate that row in place (keeping its id, usage references
+	// and group memberships) instead of inserting a duplicate and letting
+	// the prune sweep delete it. "" = nothing extra to match.
+	LegacyName string
+}
+
+// UpsertFedModel inserts or updates one materialized model row. With no
+// alias or legacy name it is keyed by (backend_id, name): an update keeps
+// the row id, so usage_log.model_id references and group memberships
+// survive catalog churn (plan: model_id stability). With an alias and/or a
+// legacy name it is keyed by (backend_id, name OR alias OR legacy name):
+// the canonical name first, then the alias, then the legacy plain name, so
+// a hub that renames (slug changes) — or a namespacing upgrade meeting a
+// pre-namespacing row — moves the SAME row to the new canonical name
+// instead of inserting a duplicate and orphaning the old one. The frame's
+// alias is always written — it is the row's wire name at its upstream, not
+// a claim on the plain name globally (see the migration 0022 note).
+func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Resolve the row this frame refers to: canonical name first (the stable
+	// case), then the alias (a slug change renamed the row last time), then
+	// the legacy plain name (a pre-namespacing row awaiting migration on
+	// this backend). Each extra clause only applies when the frame carries
+	// that value.
+	var rowID int64
+	var curAlias sql.NullString
+	q := `SELECT id, alias FROM models WHERE backend_id=? AND (name=?`
+	args := []any{backendID, in.Name}
+	if in.Alias != "" {
+		q += ` OR alias=?`
+		args = append(args, in.Alias)
+	}
+	if in.LegacyName != "" && in.LegacyName != in.Name {
+		q += ` OR name=?`
+		args = append(args, in.LegacyName)
+	}
+	q += `) ORDER BY CASE WHEN name=? THEN 0 WHEN alias=? THEN 1 ELSE 2 END LIMIT 1`
+	args = append(args, in.Name, in.Alias)
+	err = tx.QueryRow(q, args...).Scan(&rowID, &curAlias)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	// The alias is the row's hub-side WIRE name (the frame's plain name) and
+	// is written whenever the frame carries one (spoke side; the hub side
+	// passes ""). It is deliberately NOT dropped when another row already
+	// answers to that name: two hubs may each share a model called "gamma",
+	// and every materialized row must remember the name its hub serves it
+	// under, or the spoke cannot forward requests there. Ambiguity is
+	// handled at resolution instead — ModelByName picks deterministically
+	// (exact canonical name first, then public, then lowest id), so the
+	// plain name keeps one stable winner and every row stays reachable by
+	// its namespaced canonical name. The index is unique per backend, which
+	// the upsert-by-name-or-alias above already guarantees.
+	wantAlias := in.Alias
+	if err == nil { // existing row: update in place, keep its id
+		if _, err := tx.Exec(`UPDATE models SET name=?, upstream_model=?, price_in=?, price_out=?,
+			price_cache_read=?, price_cache_write=?, context_length=?, bench_tok_per_s=?,
+			concurrency_limit=?, busy_threshold_pct=?, enabled=1, alias=? WHERE id=?`,
+			in.Name, in.UpstreamModel, in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite,
+			in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit, in.BusyThresholdPct,
+			nullable(wantAlias), rowID); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	// busy_threshold_pct explicit (column default is 0, cf. AddModels).
+	_, err = tx.Exec(`INSERT INTO models(backend_id, upstream_model, name, visibility,
+		enabled, price_in, price_out, price_cache_read, price_cache_write, context_length,
+		bench_tok_per_s, concurrency_limit, busy_threshold_pct, alias)
+		VALUES(?,?,?,'public',1,?,?,?,?,?,?,?,?,?)`,
+		backendID, in.UpstreamModel, in.Name, in.PriceIn, in.PriceOut, in.PriceCacheRead,
+		in.PriceCacheWrite, in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit,
+		orDefault(in.BusyThresholdPct, 80), nullable(wantAlias))
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // FedModelCollision reports why an advertised name may NOT be materialized:
-// a non-empty local group owns the name, or a local (non-synthetic) public
+// a non-empty LOCAL group owns the name, or a local (non-synthetic) public
 // model already serves it. Two peers advertising the same name is fine —
 // distinct synthetic backends — so only local (non-synthetic) rows collide.
-// A non-nil err is a DB failure, NOT a collision: the caller must keep the
-// previous row (treating it as a collision would drop the name from the
-// prune-keep set and let a transient SQLITE_BUSY delete a live row).
+// The group arm deliberately means LOCAL groups (federated=0): a namespaced
+// federated group row is itself a materialized row, and materialized-vs-
+// materialized name sharing is normal federation traffic resolved by the
+// upserts, not a reason to skip. A non-nil err is a DB failure, NOT a
+// collision: the caller must keep the previous row (treating it as a
+// collision would drop the name from the prune-keep set and let a transient
+// SQLITE_BUSY delete a live row).
 func FedModelCollision(db *sql.DB, name string) (reason string, bad bool, err error) {
 	var n int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM model_groups g WHERE g.name=? AND
+	if err := db.QueryRow(`SELECT COUNT(*) FROM model_groups g WHERE g.name=? AND g.federated=0 AND
 		EXISTS (SELECT 1 FROM model_group_members gm WHERE gm.group_id=g.id)`, name).Scan(&n); err != nil {
 		return "", false, err
 	}
@@ -255,33 +485,103 @@ func FedModelCollision(db *sql.DB, name string) (reason string, bad bool, err er
 	return "", false, nil
 }
 
-// UpsertFedModel inserts or updates one materialized model row, keyed by
-// (backend_id, name): an update keeps the row id, so usage_log.model_id
-// references and group memberships survive catalog churn (plan: model_id
-// stability).
-func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
-	res, err := db.Exec(`UPDATE models SET upstream_model=?, price_in=?, price_out=?,
-		price_cache_read=?, price_cache_write=?, context_length=?, bench_tok_per_s=?,
-		concurrency_limit=?, busy_threshold_pct=?, enabled=1
-		WHERE backend_id=? AND name=?`,
-		in.UpstreamModel, in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite,
-		in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit, in.BusyThresholdPct,
-		backendID, in.Name)
+// FederatedName builds the federation name a row carries away from its
+// origin box: <slug>/<owner>/<name>, or <slug>/<name> when the owner is
+// empty (two-segment fallback). The single builder for both sides of the
+// wire — the hub's canonical-name uniquifier and the spoke's local fallback
+// must produce byte-identical strings, so neither may keep its own copy.
+func FederatedName(slug, owner, name string) string {
+	if slug == "" {
+		return name
+	}
+	if owner == "" {
+		return slug + "/" + name
+	}
+	return slug + "/" + owner + "/" + name
+}
+
+// FedNameTaken reports whether a federation-built name is already claimed:
+// by any model row's name or alias (excluding excludeID, 0 = none) or by a
+// non-empty LOCAL group (federated=0 — a federated group row is itself a
+// materialized row and reserves nothing). The hub's canonical-name
+// uniquifier walks -2, -3 … past taken candidates (same idiom as
+// uniqueSlug).
+func FedNameTaken(db *sql.DB, name string, excludeID int64) (bool, error) {
+	var n int
+	if err := db.QueryRow(`SELECT (SELECT COUNT(*) FROM models WHERE (name=? OR alias=?) AND id != ?) +
+		(SELECT COUNT(*) FROM model_groups g WHERE g.name=? AND g.federated=0 AND
+			EXISTS (SELECT 1 FROM model_group_members gm WHERE gm.group_id=g.id))`,
+		name, name, excludeID, name).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// LocalFederatedNames builds the federation names this box's own shareable
+// rows will carry on a spoke: FederatedName(slug, backend-owner, name) for
+// every enabled model on an enabled local backend with fed_visibility !=
+// 'off'. The hub's uniquifier consults this set so a spoke-origin row never
+// builds the name one of the hub's OWN shared rows already claims on the
+// spoke side (spoke-share vs hub-local, same owner+name). Rows fed off
+// never travel, so they never namespace and reserve nothing.
+func LocalFederatedNames(db *sql.DB, slug string) (map[string]bool, error) {
+	rows, err := db.Query(`SELECT m.name, COALESCE(o.username,'') FROM models m
+		JOIN backends b ON b.id=m.backend_id
+		LEFT JOIN users o ON o.id=b.owner_user_id
+		WHERE m.enabled=1 AND b.enabled=1 AND NOT (` + syntheticWhereB + `) AND m.fed_visibility != 'off'`)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if n, _ := res.RowsAffected(); n > 0 {
-		return nil
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var name, owner string
+		if err := rows.Scan(&name, &owner); err != nil {
+			return nil, err
+		}
+		out[FederatedName(slug, owner, name)] = true
 	}
-	// busy_threshold_pct explicit (column default is 0, cf. AddModels).
-	_, err = db.Exec(`INSERT INTO models(backend_id, upstream_model, name, visibility,
-		enabled, price_in, price_out, price_cache_read, price_cache_write, context_length,
-		bench_tok_per_s, concurrency_limit, busy_threshold_pct)
-		VALUES(?,?,?,'public',1,?,?,?,?,?,?,?,?)`,
-		backendID, in.UpstreamModel, in.Name, in.PriceIn, in.PriceOut, in.PriceCacheRead,
-		in.PriceCacheWrite, in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit,
-		orDefault(in.BusyThresholdPct, 80))
-	return err
+	return out, rows.Err()
+}
+
+// PeerModelRowByName finds the row one spoke-frame entry refers to on the
+// hub side: the canonical candidate first (already migrated/uniquified),
+// then the plain frame name (a pre-namespacing row awaiting migration on
+// this backend). found=false means the frame entry is new.
+func PeerModelRowByName(db *sql.DB, backendID int64, canonical, plain string) (id int64, name string, found bool, err error) {
+	err = db.QueryRow(`SELECT id, name FROM models WHERE backend_id=? AND (name=? OR name=? OR alias=?)
+		ORDER BY CASE WHEN name=? THEN 0 ELSE 1 END LIMIT 1`,
+		backendID, canonical, plain, plain, canonical).Scan(&id, &name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", false, nil
+	}
+	if err != nil {
+		return 0, "", false, err
+	}
+	return id, name, true, nil
+}
+
+// PeerGlobalNames maps one peer's wire names to the hub's canonical names
+// for its materialized backend: COALESCE(alias, name) → name. The hub's
+// relay stamps GlobalName from this map, so every spoke materializes the
+// hub's exact string — uniquify suffixes included — instead of rebuilding
+// (and possibly diverging from) it.
+func PeerGlobalNames(db *sql.DB, peerID int64) (map[string]string, error) {
+	rows, err := db.Query(`SELECT COALESCE(m.alias, m.name), m.name FROM models m
+		JOIN backends b ON b.id=m.backend_id WHERE b.base_url=?`, PeerBackendURL(peerID))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var wire, canonical string
+		if err := rows.Scan(&wire, &canonical); err != nil {
+			return nil, err
+		}
+		out[wire] = canonical
+	}
+	return out, rows.Err()
 }
 
 func orDefault(v, def int64) int64 {
@@ -345,6 +645,10 @@ type FedGroupMember struct {
 	// nil when unowned — the 'owner' sharing mode compares it against the
 	// peer's owner (ticket #21).
 	BackendOwner *int64
+	// OwnerName (ticket #24) is that owner's username ("" when unowned): the
+	// hub forwards it on the group frame so a spoke maps the member to its
+	// namespaced row.
+	OwnerName string
 }
 
 // ResolveFedMember maps a group member name to a model row id: local
@@ -361,15 +665,28 @@ type FedGroupMember struct {
 // row can serve the name; a non-nil err is
 // a real DB failure the caller must NOT treat as "not resolvable" (a
 // transient SQLITE_BUSY must not permanently drop a member).
-func ResolveFedMember(db *sql.DB, name, groupName string) (int64, bool, error) {
+//
+// alt (ticket #24) is the namespaced form of the same member
+// (<slug>/<owner>/<name>): a spoke materializes hub rows under the
+// namespaced name, so a group member named by the hub's plain local name
+// resolves to the spoke's local copy first (plain name) and to the
+// materialized row second (alt). Pass "" for alt to match only the plain
+// name (hub side, where rows keep plain names).
+func ResolveFedMember(db *sql.DB, name, alt, groupName string) (int64, bool, error) {
 	var id int64
+	args := []any{name, groupName}
+	nameClause := `m.name=?`
+	if alt != "" && alt != name {
+		nameClause = `(m.name=? OR m.name=?)`
+		args = []any{name, alt, groupName}
+	}
 	err := db.QueryRow(`SELECT m.id FROM models m JOIN backends b ON b.id=m.backend_id
-		WHERE m.name=? AND NOT EXISTS (SELECT 1 FROM model_group_members gm
+		WHERE `+nameClause+` AND NOT EXISTS (SELECT 1 FROM model_group_members gm
 			JOIN model_groups g ON g.id=gm.group_id
 			WHERE gm.model_id=m.id AND NOT (g.federated=1 AND g.name=?))
 		ORDER BY CASE WHEN (`+syntheticWhereB+`) THEN 1 ELSE 0 END,
 			CASE WHEN m.visibility='public' THEN 0 ELSE 1 END, m.id
-		LIMIT 1`, name, groupName).Scan(&id)
+		LIMIT 1`, args...).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false, nil
 	}
@@ -479,18 +796,28 @@ func UpsertFederatedGroup(db *sql.DB, name string, memberIDs []int64, weights []
 	return tx.Commit()
 }
 
-// DeleteFederatedGroupsNotIn prunes federated groups the latest hub frame
+// DeleteFederatedGroupsNotIn prunes the federated groups ONE hub connection
 // no longer advertises; their member models return to public (the members
-// themselves are pruned by the per-backend model sweep).
-func DeleteFederatedGroupsNotIn(db *sql.DB, keep []string) error {
-	ph := strings.TrimSuffix(strings.Repeat("?,", len(keep)), ",")
-	clause := ""
-	if len(keep) > 0 {
-		clause = ` AND name NOT IN (` + ph + `)`
+// themselves are pruned by the per-backend model sweep). The sweep is
+// SCOPED to that connection's namespace (groups named `<slug>/…`, the same
+// identity the model prune gets from its backend id): a spoke dials any
+// number of hubs, and each hub's frame only knows its own groups — an
+// unscoped sweep let one hub's re-push delete every OTHER hub's federated
+// groups. An empty slug means "no namespace to scope to" (a half-initialised
+// connection): sweeping everything would be the cross-hub bug again, so the
+// prune is skipped and the next framed push corrects.
+func DeleteFederatedGroupsNotIn(db *sql.DB, keep []string, slug string) error {
+	if slug == "" {
+		return nil
 	}
-	args := make([]any, 0, len(keep))
-	for _, k := range keep {
-		args = append(args, k)
+	prefix := slug + "/"
+	clause := ` AND substr(name, 1, ?) = ?`
+	args := []any{len(prefix), prefix}
+	if len(keep) > 0 {
+		clause += ` AND name NOT IN (` + strings.TrimSuffix(strings.Repeat("?,", len(keep)), ",") + `)`
+		for _, k := range keep {
+			args = append(args, k)
+		}
 	}
 	tx, err := db.Begin()
 	if err != nil {
@@ -500,7 +827,7 @@ func DeleteFederatedGroupsNotIn(db *sql.DB, keep []string) error {
 	sel := `SELECT id FROM model_groups WHERE federated=1` + clause
 	// Members get their recorded pre-join visibility back (the UpdateGroup
 	// rule), not a blanket 'public'. The statement references `sel` twice,
-	// so the keep-list args ride twice too.
+	// so the scope + keep-list args ride twice too.
 	if _, err := tx.Exec(`UPDATE models SET visibility=(
 			SELECT gm.prev_visibility FROM model_group_members gm
 			WHERE gm.model_id=models.id AND gm.group_id IN (`+sel+`))
@@ -547,17 +874,23 @@ type CatalogShareableModel struct {
 	ConcurrencyLimit int64   `json:"concurrency_limit"`
 	BusyThresholdPct int64   `json:"busy_threshold_pct"`
 	BackendID        int64   `json:"backend_id"`
+	// Owner is the provider username behind the model (ticket #24): the
+	// backend's fairness owner, empty when the backend is unowned. The hub
+	// forwards it on the catalog frame so a spoke can build the namespaced
+	// <slug>/<owner>/<model> name; an ownerless model sends nothing and the
+	// spoke falls back to the two-segment name.
+	Owner string `json:"owner"`
 }
 
 const catalogModelCols = `m.name, m.upstream_model, m.price_in, m.price_out,
 	m.price_cache_read, m.price_cache_write, m.context_length, m.bench_tok_per_s,
-	m.concurrency_limit, m.busy_threshold_pct, m.backend_id`
+	m.concurrency_limit, m.busy_threshold_pct, m.backend_id, COALESCE(o.username,'')`
 
 func scanCatalogModel(row interface{ Scan(...any) error }) (CatalogShareableModel, error) {
 	var c CatalogShareableModel
 	err := row.Scan(&c.Name, &c.UpstreamModel, &c.PriceIn, &c.PriceOut, &c.PriceCacheRead,
 		&c.PriceCacheWrite, &c.ContextLength, &c.BenchTokPerS, &c.ConcurrencyLimit,
-		&c.BusyThresholdPct, &c.BackendID)
+		&c.BusyThresholdPct, &c.BackendID, &c.Owner)
 	return c, err
 }
 
@@ -569,6 +902,7 @@ func scanCatalogModel(row interface{ Scan(...any) error }) (CatalogShareableMode
 func ListSpokeShareable(db *sql.DB) ([]CatalogShareableModel, error) {
 	rows, err := db.Query(`SELECT ` + catalogModelCols + ` FROM models m
 		JOIN backends b ON b.id=m.backend_id
+		LEFT JOIN users o ON o.id=b.owner_user_id
 		WHERE m.fed_visibility='all' AND m.enabled=1 AND b.enabled=1
 			AND NOT (` + syntheticWhereB + `)
 		ORDER BY m.name`)
@@ -597,6 +931,7 @@ func ListSpokeShareable(db *sql.DB) ([]CatalogShareableModel, error) {
 func ListHubShareable(db *sql.DB, peerID int64) ([]CatalogShareableModel, error) {
 	rows, err := db.Query(`SELECT `+catalogModelCols+` FROM models m
 		JOIN backends b ON b.id=m.backend_id
+		LEFT JOIN users o ON o.id=b.owner_user_id
 		WHERE m.enabled=1 AND b.enabled=1 AND NOT (`+syntheticWhereB+`) AND (
 			m.fed_visibility='all'
 			OR (m.fed_visibility='allowlist' AND EXISTS (
@@ -635,11 +970,12 @@ type CatalogGroup struct {
 // groups are excluded: this instance is a hub, any federated rows are
 // stale leftovers.
 func ListHubGroups(db *sql.DB) ([]CatalogGroup, error) {
-	rows, err := db.Query(`SELECT g.name, m.name, gm.weight, m.id, b.base_url, m.fed_visibility, b.owner_user_id
+	rows, err := db.Query(`SELECT g.name, m.name, gm.weight, m.id, b.base_url, m.fed_visibility, b.owner_user_id, COALESCE(o.username,'')
 		FROM model_groups g
 		JOIN model_group_members gm ON gm.group_id=g.id
 		JOIN models m ON m.id=gm.model_id
 		JOIN backends b ON b.id=m.backend_id
+		LEFT JOIN users o ON o.id=b.owner_user_id
 		WHERE g.enabled=1 AND m.enabled=1 AND b.enabled=1 AND g.federated=0
 		ORDER BY g.name, gm.position, gm.model_id`)
 	if err != nil {
@@ -649,11 +985,11 @@ func ListHubGroups(db *sql.DB) ([]CatalogGroup, error) {
 	out := []CatalogGroup{}
 	idx := map[string]int{}
 	for rows.Next() {
-		var gname, mname, burl, vis string
+		var gname, mname, burl, vis, ownerName string
 		var w float64
 		var modelID int64
 		var owner sql.NullInt64
-		if err := rows.Scan(&gname, &mname, &w, &modelID, &burl, &vis, &owner); err != nil {
+		if err := rows.Scan(&gname, &mname, &w, &modelID, &burl, &vis, &owner, &ownerName); err != nil {
 			return nil, err
 		}
 		i, ok := idx[gname]
@@ -669,6 +1005,7 @@ func ListHubGroups(db *sql.DB) ([]CatalogGroup, error) {
 		out[i].Members = append(out[i].Members, FedGroupMember{
 			ModelName: mname, Weight: w, ModelID: modelID,
 			BaseURL: burl, FedVisibility: vis, BackendOwner: ownerPtr,
+			OwnerName: ownerName,
 		})
 	}
 	return out, rows.Err()

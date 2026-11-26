@@ -3,10 +3,12 @@
 package store_test
 
 import (
+	"context"
 	"database/sql"
 	"testing"
 	"time"
 
+	"llm-relay/internal/auth"
 	"llm-relay/internal/db"
 	"llm-relay/internal/store"
 )
@@ -544,5 +546,94 @@ func TestUsageDetailKeyOriginSignals(t *testing.T) {
 		case w.fedPeer != nil && (r.FedPeer == nil || *r.FedPeer != *w.fedPeer):
 			t.Errorf("row %d fed_peer = %v, want %q", i, r.FedPeer, *w.fedPeer)
 		}
+	}
+}
+
+// Ticket #24 alias fold: a federated model answers to two names — the
+// canonical namespaced one and the plain alias old clients still use. Both
+// resolve to the SAME model row (model_id), so the by-model rollup must
+// fold alias requests into the canonical bucket (one bucket, not two
+// forever), the model filter must match both spellings (the History view
+// and CSV export drill down through it), and a GROUP request must keep its
+// group name (its model_id names the serving member, not the group).
+func TestSummarizeUsageAliasFold(t *testing.T) {
+	d := migratedDB(t)
+	b, err := store.CreateBackend(d, "fed", "hub://c1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.CreateModel(d, b.ID, "llama-up", "ranta/alice/llama")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE models SET alias='llama' WHERE id=?`, m.ID); err != nil {
+		t.Fatal(err)
+	}
+	hash, _ := auth.HashPassword("x")
+	u, err := store.CreateUser(d, "alice", "", hash, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := func(requested string) {
+		if err := store.InsertUsage(d, &store.UsageEvent{
+			TS: "2026-11-26T12:00:00Z", Endpoint: "chat", UserID: u.ID,
+			ModelID: m.ID, ModelRequ: requested, ModelUpstream: "llama-up",
+			Prompt: 10, Completion: 5, CostTotal: 3, Status: 200,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("llama")             // old client, alias
+	seed("ranta/alice/llama") // new client, canonical
+
+	// Admin all-users view: ONE merged bucket under the canonical name.
+	_, groups, err := store.SummarizeUsage(d, &store.UsageFilter{AllUsers: true}, "model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(groups) != 1 || groups[0].Key != "ranta/alice/llama" || groups[0].Requests != 2 ||
+		groups[0].Prompt != 20 {
+		t.Fatalf("admin by-model = %+v, want one ranta/alice/llama bucket of 2/20", groups)
+	}
+	// Self view (same aggregation, user-scoped filter): same single bucket.
+	_, mine, err := store.SummarizeUsage(d, &store.UsageFilter{UserID: u.ID}, "model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mine) != 1 || mine[0].Key != "ranta/alice/llama" || mine[0].Requests != 2 {
+		t.Errorf("self by-model = %+v, want one merged bucket", mine)
+	}
+
+	// The model filter matches BOTH spellings (History view + export):
+	// drilling into the merged bucket must return every row of the model.
+	for _, name := range []string{"ranta/alice/llama", "llama"} {
+		n, err := store.CountUsageRequests(context.Background(), d, &store.UsageFilter{AllUsers: true, Model: name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n != 2 {
+			t.Errorf("filter model=%q matched %d rows, want 2 (alias-folded)", name, n)
+		}
+	}
+
+	// A group request keeps its group name: model_id points at the serving
+	// member (here the aliased row), but the requested name is the group —
+	// the fold must not rename it onto the member.
+	if err := store.InsertUsage(d, &store.UsageEvent{
+		TS: "2026-11-26T12:00:00Z", Endpoint: "chat", UserID: u.ID,
+		ModelID: m.ID, ModelRequ: "pool", ModelUpstream: "llama-up",
+		Prompt: 1, Status: 200,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, groups, err = store.SummarizeUsage(d, &store.UsageFilter{AllUsers: true}, "model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(groups) != 2 {
+		t.Fatalf("groups = %+v, want pool + ranta/alice/llama", groups)
+	}
+	if groups[0].Key != "pool" || groups[1].Key != "ranta/alice/llama" {
+		t.Errorf("group bucket renamed by the fold: %+v", groups)
 	}
 }

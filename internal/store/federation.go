@@ -1,49 +1,36 @@
 // Federation store layer (plan 2026-11-22-relay-federation, task 1):
-// instance role + spoke config in the settings table, the peers registry
-// (server tokens a spoke dials the hub with), and the per-model federation
-// visibility switch with its allowlist.
+// instance role in the settings table (plus, since ticket #24, the spoke's
+// hub-connection list in hub_connections — see hubconns.go), the peers
+// registry (server tokens a spoke dials the hub with), and the per-model
+// federation visibility switch with its allowlist.
 package store
 
 import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"net/url"
 	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"llm-relay/internal/auth"
-	"llm-relay/internal/tlscert"
 )
 
 // ---------------------------------------------------------------- settings
 
-// Settings keys. federation_role is the instance mode; hub_url/hub_token is
-// the spoke's dial-in config. hub_token is stored AS ENTERED: the spoke must
-// present it to the hub verbatim, so it cannot be hashed at rest. That is
-// plaintext-at-rest like every other secret in this DB (backend API keys) —
-// the file's permissions are the protection. Peer tokens (below) are the
-// hub side and follow the api_keys hashing rule instead.
+// Settings keys. federation_role is the instance mode and fed_name the hub's
+// label. The spoke's dial-in config used to live here as hub_url/hub_token/
+// hub_pin; ticket #24 moved it to the hub_connections table (a spoke dials a
+// LIST of hubs now) and migration 0022 absorbed the old keys into the first
+// connection row. FederationSettings still carries the triple: it mirrors the
+// PRIMARY connection (the lowest id, i.e. the auto-migrated one) so the
+// legacy single-hub API surface keeps working unchanged.
 const (
-	SettingFedRole     = "federation_role"
-	SettingFedHubURL   = "hub_url"
-	SettingFedHubToken = "hub_token"
-	// SettingFedHubPin is the optional hub certificate fingerprint pin
-	// (plan 2026-11-24-remote-tls-v1): public-ish data (a fingerprint is
-	// a hash), stored plaintext like hub_url so the Federation page can
-	// echo it back for review.
-	SettingFedHubPin = "hub_pin"
+	SettingFedRole = "federation_role"
 	// SettingFedName is the hub's human-readable federation name
 	// (ticket #22): public data (every logged-in user sees it in the top
 	// bar), stored plaintext and only meaningful while role = hub.
 	SettingFedName = "fed_name"
-	// SettingFedHubName is a spoke's last-known hub federation name
-	// (ticket #23): written from the hub's hello_ack fed_name on every
-	// successful handshake (an empty ack name clears it), so the fairness
-	// label survives disconnects and restarts. Spoke-side state, owned by
-	// the dialer — cleared when the role moves away from spoke.
-	SettingFedHubName = "hub_fed_name"
 
 	FedRoleStandalone = "standalone"
 	FedRoleHub        = "hub"
@@ -58,8 +45,10 @@ const fedNameMaxLen = 64
 // (wrapped with the reason); the API maps it to 400.
 var ErrFedConfig = errors.New("invalid federation config")
 
-// FederationSettings is the instance role plus the spoke's dial-in config
-// and the hub's federation name (ticket #22).
+// FederationSettings is the instance role, the hub's federation name, and
+// the spoke's PRIMARY dial-in config — a mirror of the first hub_connections
+// row (ticket #24: the spoke's real config is the connection LIST; this view
+// keeps the legacy single-hub API contract).
 type FederationSettings struct {
 	Role     string `json:"role"`
 	HubURL   string `json:"hub_url"`
@@ -80,35 +69,51 @@ func GetFederationSettings(db *sql.DB) (FederationSettings, error) {
 	if role != "" {
 		out.Role = role
 	}
-	if v, err := GetSetting(db, SettingFedHubURL); err == nil {
-		out.HubURL = v
-	} else if !errors.Is(err, ErrNotFound) {
-		return out, err
-	}
-	if v, err := GetSetting(db, SettingFedHubToken); err == nil {
-		out.HubToken = v
-	} else if !errors.Is(err, ErrNotFound) {
-		return out, err
-	}
-	if v, err := GetSetting(db, SettingFedHubPin); err == nil {
-		out.HubPin = v
-	} else if !errors.Is(err, ErrNotFound) {
-		return out, err
-	}
 	if v, err := GetSetting(db, SettingFedName); err == nil {
 		out.FedName = v
 	} else if !errors.Is(err, ErrNotFound) {
 		return out, err
 	}
+	if url, token, pin, ok, err := primaryDial(db); err != nil {
+		return out, err
+	} else if ok {
+		out.HubURL, out.HubToken, out.HubPin = url, token, pin
+	}
 	return out, nil
 }
 
+// primaryDial reads the primary (lowest-id) connection's dial triple. ok is
+// false when the spoke has no connection at all.
+func primaryDial(db *sql.DB) (hubURL, token, pin string, ok bool, err error) {
+	err = db.QueryRow(`SELECT hub_url, fed_token, hub_pin FROM hub_connections
+		ORDER BY id LIMIT 1`).Scan(&hubURL, &token, &pin)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", "", false, nil
+	}
+	if err != nil {
+		return "", "", "", false, err
+	}
+	return hubURL, token, pin, true, nil
+}
+
 // PutFederationSettings validates and persists the whole settings block.
-// Leaving spoke mode clears the dial-in config (a stale hub_url/token must
+// Leaving spoke mode drops every hub connection (a stale dial-in list must
 // not survive a role change), and leaving hub mode clears the federation
 // name (ticket #22 — the name belongs to the hub role). Live-safe semantics
-// of the change (dropping the channel, reconnecting) are task 2's job — this
-// just persists truth.
+// of the change (dropping channels, reconnecting) are the Manager's job —
+// this just persists truth.
+//
+// The dial triple is the PRIMARY connection's view: a spoke PUT that carries
+// a hub_url upserts that row (creating it when the spoke has none yet), which
+// is what keeps the pre-#24 single-hub client working. A spoke PUT that
+// carries no triple is a role/name save — the connection list is managed
+// through its own endpoints, and a role save must not wipe it.
+//
+// One tx (repo rule: one logical block, one tx — cf. PutFedRedLimitConfig):
+// the role key and the hub_connections mutation commit together, so a failed
+// write can never leave the connection list dropped while the role still
+// says spoke (a spoke with nothing to dial) or a new primary row under a
+// role that was never saved.
 func PutFederationSettings(db *sql.DB, in FederationSettings) error {
 	in.Role = strings.TrimSpace(in.Role)
 	switch in.Role {
@@ -128,63 +133,42 @@ func PutFederationSettings(db *sql.DB, in FederationSettings) error {
 	} else if utf8.RuneCountInString(in.FedName) > fedNameMaxLen {
 		return fmt.Errorf("%w: federation name must be at most %d characters", ErrFedConfig, fedNameMaxLen)
 	}
-	if in.Role == FedRoleSpoke {
-		in.HubURL = strings.TrimRight(strings.TrimSpace(in.HubURL), "/")
-		u, err := url.Parse(in.HubURL)
-		// Hard TLS rule (plan 2026-11-24-remote-tls-v1): the fed- token
-		// and all tunneled traffic ride this URL — https only, no
-		// opt-out. Existing http hub_urls stop working at upgrade by
-		// design (see plan Decisions).
-		if err != nil || u.Scheme != "https" || u.Host == "" {
-			return fmt.Errorf("%w: spoke requires an https:// hub_url — federation connections require TLS", ErrFedConfig)
-		}
-		// Canonicalize the scheme to lowercase https. url.Parse lowercases
-		// u.Scheme for the check above, but the raw string keeps its case;
-		// a stored "HTTPS://…" would pass here yet fail the spoke dialer's
-		// case-sensitive https:// prefix check and never connect.
-		if i := strings.Index(in.HubURL, "://"); i >= 0 {
-			in.HubURL = "https://" + in.HubURL[i+len("://"):]
-		}
-		if strings.TrimSpace(in.HubToken) == "" {
-			return fmt.Errorf("%w: spoke requires the hub server token", ErrFedConfig)
-		}
-		in.HubToken = strings.TrimSpace(in.HubToken)
-		in.HubPin = strings.TrimSpace(in.HubPin)
-		if in.HubPin != "" {
-			normalized, err := tlscert.ParsePin(in.HubPin)
-			if err != nil {
-				return fmt.Errorf("%w: hub_pin: %w", ErrFedConfig, err)
-			}
-			in.HubPin = normalized
-		}
-	} else {
-		in.HubURL, in.HubToken, in.HubPin = "", "", ""
-	}
-	// The last-known hub name (ticket #23) is NOT part of the settings
-	// form below: while the role STAYS spoke the dialer owns that key (a
-	// settings re-save must not wipe a name the hub reported), and leaving
-	// spoke mode drops it with the rest of the spoke's dial-in state.
-	// One tx: the keys are one logical block, so a half-written state
-	// (role=spoke with a stale or missing token) must never be observable.
-	// SetSetting is autocommit-only, so its UPSERT is inlined here.
 	tx, err := db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	keys := map[string]string{
-		SettingFedRole: in.Role, SettingFedHubURL: in.HubURL,
-		SettingFedHubToken: in.HubToken, SettingFedHubPin: in.HubPin,
-		SettingFedName: in.FedName,
+	if in.Role == FedRoleSpoke {
+		if strings.TrimSpace(in.HubURL) == "" {
+			// No triple in the payload: the spoke must already have a hub to
+			// dial — the legacy "spoke requires a hub" rule, now satisfiable
+			// through the connection list as well as through this form.
+			n, err := HubConnectionCount(tx)
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return fmt.Errorf("%w: spoke requires an https:// hub_url — federation connections require TLS", ErrFedConfig)
+			}
+		} else {
+			hubURL, token, pin, err := validateHubDial(in.HubURL, in.HubToken, in.HubPin)
+			if err != nil {
+				return err
+			}
+			if err := upsertPrimaryConnection(tx, hubURL, token, pin); err != nil {
+				return err
+			}
+		}
+	} else if err := DeleteHubConnections(tx); err != nil {
+		return err
 	}
-	if in.Role != FedRoleSpoke {
-		keys[SettingFedHubName] = ""
-	} else if old, err := GetSetting(db, SettingFedHubURL); err == nil && old != in.HubURL {
-		// Re-pointing at a different hub invalidates the last-known name:
-		// the previous hub's label must not decorate the new hub's row
-		// until the new handshake reports the truth. (Same URL = same
-		// hub identity, so a token-only re-pair keeps the name.)
-		keys[SettingFedHubName] = ""
+	// The keys are one logical block with the connection change above, so a
+	// half-written state (role=spoke with a stale or missing token, or a
+	// dropped list under a surviving spoke role) must never be observable.
+	// SetSetting is autocommit-only, so its UPSERT is inlined here.
+	keys := map[string]string{
+		SettingFedRole: in.Role,
+		SettingFedName: in.FedName,
 	}
 	for k, v := range keys {
 		if _, err := tx.Exec(`INSERT INTO settings(key,value) VALUES(?,?)
@@ -195,29 +179,46 @@ func PutFederationSettings(db *sql.DB, in FederationSettings) error {
 	return tx.Commit()
 }
 
-// GetHubFedName returns a spoke's last-known hub federation name ("" when
-// the hub never reported one or the name was cleared). A settings read
-// failure reads as "no name": the value only decorates the fairness
-// label, and a transient DB error must not turn the stats page into a 500.
-func GetHubFedName(db *sql.DB) string {
-	v, err := GetSetting(db, SettingFedHubName)
-	if err != nil && !errors.Is(err, ErrNotFound) {
-		return ""
+// upsertPrimaryConnection writes the dial triple onto the primary connection,
+// creating it when the spoke has none. Re-pointing at a different URL
+// invalidates the last-known hub name: the previous hub's label must not
+// decorate the new hub's row until the new handshake reports the truth.
+// Runs on the caller's executor (PutFederationSettings' tx).
+func upsertPrimaryConnection(q dbExec, hubURL, token, pin string) error {
+	var id int64
+	var oldURL, oldName, label string
+	err := q.QueryRow(`SELECT id, hub_url, hub_name, label FROM hub_connections
+		ORDER BY id LIMIT 1`).Scan(&id, &oldURL, &oldName, &label)
+	if errors.Is(err, sql.ErrNoRows) {
+		_, err := insertHubConnection(q, "Primary hub", hubURL, token, pin, true)
+		return err
 	}
-	return v
-}
-
-// SetHubFedName persists a spoke's last-known hub federation name
-// (ticket #23); empty clears it (the hub's hello_ack carried no name).
-// The hub caps its own name at fedNameMaxLen on write; a hostile or
-// buggy hub is truncated to the same bound rather than stuffing the
-// settings table through the handshake.
-func SetHubFedName(db *sql.DB, name string) error {
-	name = strings.TrimSpace(name)
-	if utf8.RuneCountInString(name) > fedNameMaxLen {
-		name = string([]rune(name)[:fedNameMaxLen])
+	if err != nil {
+		return err
 	}
-	return SetSetting(db, SettingFedHubName, name)
+	newName := oldName
+	if oldURL != hubURL {
+		newName = ""
+	}
+	res, err := q.Exec(`UPDATE hub_connections SET hub_url=?, fed_token=?, hub_pin=?, hub_name=? WHERE id=?`,
+		hubURL, token, pin, newName, id)
+	if err != nil {
+		return err
+	}
+	// The row was read a moment ago on this same executor — a zero-row UPDATE
+	// means it vanished under us (a concurrent delete). Silently succeeding
+	// would drop the dial triple with it: role says spoke, list says nothing.
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return fmt.Errorf("%w: primary connection vanished mid-write", ErrNotFound)
+	}
+	slug, err := uniqueSlug(q, id, slugSource(hubURL, label, newName))
+	if err != nil {
+		return err
+	}
+	_, err = q.Exec(`UPDATE hub_connections SET slug=? WHERE id=?`, slug, id)
+	return err
 }
 
 // ---------------------------------------------------------------- peers

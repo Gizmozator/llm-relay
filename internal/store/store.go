@@ -670,13 +670,19 @@ type Model struct {
 	// "allowlist", empty otherwise (a spoke passes the list through its owner).
 	FedVisibility string  `json:"fed_visibility"`
 	FedUserIDs    []int64 `json:"fed_user_ids"`
+	// Alias is the compat name (ticket #24): a second, globally unique name
+	// the row also answers to. The materializer moves a renamed federated
+	// row's old name here so old clients keep resolving; admins may set it on
+	// local models to rename without breaking callers. "" = none.
+	Alias string `json:"alias"`
 }
 
 const modelCols = `m.id, m.backend_id, b.name, m.name, m.upstream_model, m.visibility, m.enabled,
 	m.price_in, m.price_out, m.price_cache_read, m.price_cache_write,
 	m.context_length, m.concurrency_limit, m.busy_threshold_pct, m.bench_tok_per_s,
 	m.bench_pp_tok_per_s, COALESCE(m.bench_at,''), m.fed_visibility,
-	COALESCE((SELECT GROUP_CONCAT(fa.user_id) FROM fed_allowlist fa WHERE fa.model_id=m.id), '')`
+	COALESCE((SELECT GROUP_CONCAT(fa.user_id) FROM fed_allowlist fa WHERE fa.model_id=m.id), ''),
+	COALESCE(m.alias,'')`
 
 // backendJoinCols is backendCols qualified for joins where backends is b.
 const backendJoinCols = `b.id, b.name, b.base_url, COALESCE(b.api_key,''), b.enabled, b.draining,
@@ -703,7 +709,7 @@ func modelScanTargets(m *Model) (targets []any, finalize func()) {
 		&m.ID, &m.BackendID, &m.BackendName, &m.Name, &m.UpstreamModel, &m.Visibility, &en,
 		&m.PriceIn, &m.PriceOut, &m.PriceCacheRead, &m.PriceCacheWrite,
 		&m.ContextLength, &m.ConcurrencyLimit, &m.BusyThresholdPct, &m.BenchTokPerS,
-		&m.BenchPPTokPerS, &m.BenchAt, &m.FedVisibility, &fedUsers,
+		&m.BenchPPTokPerS, &m.BenchAt, &m.FedVisibility, &fedUsers, &m.Alias,
 	}
 	finalize = func() {
 		m.Enabled = en != 0
@@ -772,6 +778,9 @@ func CreateModel(db *sql.DB, backendID int64, upstreamModel, name string) (*Mode
 	if err := assertNoGroupName(tx, name); err != nil {
 		return nil, err
 	}
+	if err := assertAliasFree(tx, 0, name, false); err != nil {
+		return nil, err
+	}
 	res, err := tx.Exec(`INSERT INTO models(backend_id, upstream_model, name, busy_threshold_pct) VALUES(?,?,?,80)`,
 		backendID, upstreamModel, name)
 	if err != nil {
@@ -818,12 +827,19 @@ func ModelNameTakenOnOtherBackend(db *sql.DB, backendID int64, name string) (boo
 // one name: public visibility wins, then the lowest id. Internal members stay
 // directly resolvable (pin/debug). Group-aware resolution is ResolveTarget in
 // groups.go — this function is the model-only path.
+// ModelByName resolves a requested model name to its row: the exact canonical
+// name first, then the alias (ticket #24 — a renamed federated row keeps
+// answering to its old name, and an admin can give a local model a compat
+// name). Public rows win over internal ones at the same precedence level,
+// then the lowest id, so a name that several rows could answer to resolves
+// deterministically (the same tie-break the pre-alias query used).
 func ModelByName(db *sql.DB, name string) (*Model, *Backend, error) {
 	m, b, err := scanModelAndBackend(db.QueryRow(`SELECT `+modelCols+`, `+backendJoinCols+`
 		FROM models m JOIN backends b ON b.id=m.backend_id
-		WHERE m.name=? AND m.enabled=1 AND b.enabled=1
-		ORDER BY CASE WHEN m.visibility='public' THEN 0 ELSE 1 END, m.id
-		LIMIT 1`, name))
+		WHERE (m.name=? OR m.alias=?) AND m.enabled=1 AND b.enabled=1
+		ORDER BY CASE WHEN m.name=? THEN 0 ELSE 1 END,
+			CASE WHEN m.visibility='public' THEN 0 ELSE 1 END, m.id
+		LIMIT 1`, name, name, name))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, ErrNotFound
 	}
@@ -942,7 +958,9 @@ func UpdateModelBench(db *sql.DB, id int64, tokPerS float64, ppTokPerS *float64,
 
 // AddModels bulk-inserts discovered upstream ids for one backend in a single
 // transaction. A name already taken on this backend is skipped and reported,
-// never silently swallowed. The same name on a different backend is a normal
+// never silently swallowed — as is a name owned by another row's ALIAS
+// (ticket #24: two canonical spellings of one name would split resolution).
+// The same name on a different backend is a normal
 // insert since 0010 (UNIQUE(backend_id, name)): two machines may each serve
 // qwen3-coder; grouping them is a later, human decision. A name owned by a
 // group is deliberately NOT skipped: a freshly added replica syncing its
@@ -958,6 +976,19 @@ func AddModels(db *sql.DB, backendID int64, upstreamIDs []string) ([]Model, []st
 	var ids []int64
 	skipped := []string{}
 	for _, mid := range upstreamIDs {
+		// Alias guard (ticket #24): a discovered id equal to ANOTHER row's
+		// alias would create two canonical spellings of one name — the
+		// alias rewrite and the plain name would resolve to different rows.
+		// Discovery cannot rename an upstream id, so such a name is skipped
+		// and reported, exactly like a same-backend name clash.
+		var aliasTaken int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM models WHERE alias=?`, mid).Scan(&aliasTaken); err != nil {
+			return nil, nil, err
+		}
+		if aliasTaken > 0 {
+			skipped = append(skipped, mid)
+			continue
+		}
 		// busy_threshold_pct=80 explicitly: the column default is 0
 		// (SQLite cannot ALTER defaults), and synced models must show the
 		// real default like everything else.
@@ -1035,6 +1066,9 @@ func updateModelTx(tx *sql.Tx, id int64, name *string, enabled *bool, prices [4]
 		}
 		if *name != cur {
 			if err := assertNoGroupName(tx, *name); err != nil {
+				return err
+			}
+			if err := assertAliasFree(tx, id, *name, false); err != nil {
 				return err
 			}
 			if _, err := tx.Exec(`UPDATE models SET name=? WHERE id=?`, *name, id); err != nil {
@@ -1116,12 +1150,47 @@ type ModelPatch struct {
 	BenchPPTokPerS   *float64
 	FedVisibility    string
 	FedUserIDs       *[]int64
+	// Alias replaces the compat name (nil = leave alone, "" = clear).
+	Alias *string
 }
 
 // UpdateModelPatch applies a whole admin PATCH in ONE transaction: the
 // separate per-field calls it replaces could commit the early fields and
 // fail on a later one, leaving a half-applied edit the client was told
 // failed. Error taxonomy is the same as the individual calls.
+// updateModelAliasTx sets or clears one model's compat alias (ticket #24).
+// An alias is a globally unique second name, so it may not collide with any
+// other row's name or alias (ErrConflict → 409), and setting a row's alias to
+// its own canonical name is rejected as pointless rather than silently
+// clearing. Clearing writes NULL: the unique index ignores NULLs, so any
+// number of rows may have no alias.
+func updateModelAliasTx(tx *sql.Tx, id int64, alias string) error {
+	alias = strings.TrimSpace(alias)
+	var own string
+	if err := tx.QueryRow(`SELECT name FROM models WHERE id=?`, id).Scan(&own); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if alias == own {
+		return fmt.Errorf("%w: alias must differ from the model's own name", ErrInvalid)
+	}
+	if alias != "" {
+		if err := assertAliasFree(tx, id, alias, true); err != nil {
+			return err
+		}
+	}
+	res, err := tx.Exec(`UPDATE models SET alias=? WHERE id=?`, nullable(alias), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func UpdateModelPatch(db *sql.DB, id int64, p ModelPatch) (*Model, error) {
 	tx, err := db.Begin()
 	if err != nil {
@@ -1130,6 +1199,11 @@ func UpdateModelPatch(db *sql.DB, id int64, p ModelPatch) (*Model, error) {
 	defer tx.Rollback()
 	if err := updateModelTx(tx, id, p.Name, p.Enabled, p.Prices); err != nil {
 		return nil, err
+	}
+	if p.Alias != nil {
+		if err := updateModelAliasTx(tx, id, *p.Alias); err != nil {
+			return nil, err
+		}
 	}
 	if p.Visibility != nil {
 		if *p.Visibility != "public" && *p.Visibility != "internal" {

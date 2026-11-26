@@ -216,10 +216,30 @@ flowchart LR
 federation), `hub`, `spoke`. A spoke enters the hub URL + token there and sees
 its live channel status; every user mints their own `fed-…` server token on
 **My keys** and follows the **Connect server** guide (shown while the instance
-is a hub). A hub admin can also give the federation a human-readable name there
+is a hub). A spoke can also attach to **several hubs at once**: the Federation
+page lists every hub connection with its own live status, and connections are
+added, edited, disabled or deleted there (the legacy single-hub form keeps
+working — it edits the primary connection). A connection's token is shown once
+when it is saved and never echoed back; later reads only say a token is set.
+A hub admin can also give the federation a human-readable name there
 (**Federation name**, optional, ≤64 characters): while it is set, every
 logged-in user sees a 🌐 name chip beside the role chip in the top bar, so
-everyone knows which federation they are on; leaving hub mode clears it. **Share** is a per-model switch on the admin **Models** page and is
+everyone knows which federation they are on; leaving hub mode clears it.
+
+**One model, one name.** A federated model is addressed by the same string on
+every box: `<hub>/<owner>/<model>` — the hub's federation name (falling back
+to its address when unnamed), the name of the user who shares it, and the
+model name (`<hub>/<model>` when the model has no owner). On a spoke every
+borrowed model — and every borrowed group (`ranta/pool`) — carries that
+prefix, so two hubs that both share a `llama` never collide on a shared
+spoke. On the hub the spoke rows get the same shape (a genuine clash is
+suffixed `-2`, `-3 …`), and the hub's own models keep their plain names
+there. Nothing breaks for existing clients: every borrowed row remembers the
+plain name its hub serves it under as an **alias**, so the old name keeps
+resolving everywhere it used to — only the model *listing* shows the
+canonical name. Usage follows the same rule: the by-model rollup and the
+`model` filter on the usage and History views fold alias requests into the
+canonical bucket, so one model never splits into two cost lines. **Share** is a per-model switch on the admin **Models** page and is
 about *who can use the model in the federation* — a different question from
 **Visibility** (who can see it on *this* relay): `local` (stored `off`) shares
 nothing, `all` shares it with the hub and every peer, `allowlist` shares it with
@@ -267,6 +287,11 @@ owner, and the Federation row mirrors this box's account on the hub — seen fro
 the other side. When the hub has set a federation name, the spoke learns it at
 the handshake and that row reads **Federation - <hub name>**; the plain
 **Federation** label returns when the hub clears its name (or predates it).
+On a multi-hub spoke each federation gets **its own row** —
+**Federation - <hub>** per connection, fed by the connection stamped on every
+served and consumed row — so a debt to one hub never hides inside another's
+black ink; rows from before per-connection stamping fold into the plain
+**Federation** bucket.
 Summed over the table, served equals consumed: the ledger
 balances exactly when every serving backend has a fairness owner.
 

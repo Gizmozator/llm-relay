@@ -259,7 +259,9 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	// Serving gates for tunneled traffic. A spoke-side served request
 	// (LocalOnly) may only touch local engines: a plain model materialized
 	// from the federation is not servable here — the spoke must have asked
-	// the hub, not the other way around.
+	// the hub, not the other way around. Ticket #24 isolation point 2: a
+	// request arriving on a hub's channel that resolves to a hub-origin
+	// (materialized) row is refused 403, so no hub-A→spoke→hub-B transit.
 	//
 	// Both served sides enforce the sharing rules. The hub keys on the
 	// requesting peer's id; the spoke keys on LocalOnly with peer id 0 —
@@ -271,18 +273,12 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	// a clear body; for a group, invisible members are dropped before
 	// ranking (the catalog only advertises visible ones, so an invisible
 	// pick means a stale or forged request).
-	if fs != nil && fs.LocalOnly && tgt.Kind == store.TargetModel {
-		if _, _, syn := store.SyntheticBaseURL(tgt.Backend.BaseURL); syn {
-			writeError(w, http.StatusNotFound, fmt.Sprintf("model %q not found", peek.Model))
-			return
-		}
-	}
 	if fs != nil && (fs.OriginPeer != 0 || fs.LocalOnly) {
 		switch tgt.Kind {
 		case store.TargetGroup:
 			keep := make([]store.GroupMember, 0, len(tgt.Members))
 			for _, mem := range tgt.Members {
-				vis, err := fedShareVisible(h.DB, mem, fs.OriginPeer)
+				vis, err := fedShareVisible(h.DB, mem, fs.OriginPeer, fs.LocalOnly)
 				if err != nil {
 					log.Printf("fed serve: %v", err)
 					writeError(w, http.StatusInternalServerError, "internal error")
@@ -300,7 +296,7 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 			tgt.Members = keep
 		case store.TargetModel:
 			mem := store.GroupMember{Model: tgt.Model, Backend: tgt.Backend}
-			vis, err := fedShareVisible(h.DB, mem, fs.OriginPeer)
+			vis, err := fedShareVisible(h.DB, mem, fs.OriginPeer, fs.LocalOnly)
 			if err != nil {
 				log.Printf("fed serve: %v", err)
 				writeError(w, http.StatusInternalServerError, "internal error")
@@ -386,7 +382,7 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 			if fs.FedDirection == "" {
 				return nil
 			}
-			a := &fedAttrib{direction: fs.FedDirection, user: fs.FedUser}
+			a := &fedAttrib{direction: fs.FedDirection, user: fs.FedUser, connID: fs.FedConnID}
 			if fs.FedDirection == FedConsumed && syn {
 				// Uniform convention: a consumed row names the peer whose
 				// hardware SERVED (the resolved member's host); hub
@@ -703,6 +699,10 @@ type fedAttrib struct {
 	direction string // proxy.FedServed | proxy.FedConsumed
 	user      string // hub-stamped hub-side consumer name (served rows)
 	peerID    *int64 // counterparty peer (nil = none)
+	// connID (ticket #24) is the spoke's hub-connection a spoke-side served
+	// row belongs to (0 = none: a hub row). Stamped as usage_log.fed_conn_id
+	// so the fairness ledger buckets spoke traffic per federation.
+	connID int64
 	// mirror is the hub's double-entry counterpart of a consumed row: a
 	// served row crediting the hosting peer's owner with the same counts
 	// (nil = no mirror: local members, spoke-side rows).
@@ -785,6 +785,10 @@ func (h *Handler) record(record bool, start time.Time, u *store.User, k *store.A
 		ev.FedDirection = fed.direction
 		ev.FedUser = fed.user
 		ev.FedPeerID = fed.peerID
+		if fed.connID != 0 {
+			c := fed.connID
+			ev.FedConnID = &c
+		}
 	}
 	// Console mirror of every error row: the usage table shows these, but a
 	// `docker logs` tail should catch them too — with the fields that tell a

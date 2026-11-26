@@ -23,6 +23,7 @@ import (
 type dialer struct {
 	db      *sql.DB
 	mgr     *Manager
+	connID  int64 // the hub_connections row this dialer owns
 	hubURL  string
 	token   string
 	pin     string // optional hub cert fingerprint (plan 2026-11-24-remote-tls-v1)
@@ -41,15 +42,22 @@ type dialer struct {
 	pinErr error
 }
 
-func newDialer(db *sql.DB, f store.FederationSettings, opts Options, mgr *Manager) *dialer {
+// sameDial reports whether a live dialer still matches its connection's dial
+// triple. Reload keeps the channel when it does — a label-only edit (or a
+// sibling connection's edit) must not drop a healthy connection and re-dial.
+func (d *dialer) sameDial(c store.HubConnection) bool {
+	return d.hubURL == c.HubURL && d.token == c.Token() && d.pin == c.HubPin
+}
+
+func newDialer(db *sql.DB, c store.HubConnection, opts Options, mgr *Manager) *dialer {
 	ctx, cancel := context.WithCancel(context.Background())
 	d := &dialer{
-		db: db, mgr: mgr, hubURL: f.HubURL, token: f.HubToken, pin: f.HubPin, opts: opts,
-		ctx: ctx, cancel: cancel, done: make(chan struct{}),
+		db: db, mgr: mgr, connID: c.ID, hubURL: c.HubURL, token: c.Token(), pin: c.HubPin,
+		opts: opts, ctx: ctx, cancel: cancel, done: make(chan struct{}),
 		dialSem: make(chan struct{}, 1),
 	}
-	if f.HubPin != "" {
-		tlsCfg, err := tlscert.DialConfig(f.HubPin)
+	if c.HubPin != "" {
+		tlsCfg, err := tlscert.DialConfig(c.HubPin)
 		if err != nil {
 			d.pinErr = err
 		} else {
@@ -142,24 +150,35 @@ func (d *dialer) dialOnce() error {
 		_ = ws.Close(websocket.StatusPolicyViolation, "handshake failed")
 		return err
 	}
-	// Ticket #23: persist the hub's federation name from its hello_ack so
-	// the fairness label survives disconnects and restarts. An ack
-	// without a name (old hub, or the hub cleared its name) overwrites
-	// the stored one with "" — the last handshake is the truth. A failed
-	// write only costs the label; the channel is healthy, so log and go.
-	if err := store.SetHubFedName(d.db, ack.FedName); err != nil {
-		d.opts.Log.Printf("fed: store hub federation name: %v", err)
+	// Ticket #23/#24: persist the hub's federation name from its hello_ack so
+	// the fairness label and slug survive disconnects and restarts. An ack
+	// without a name (old hub, or the hub cleared its name) overwrites the
+	// stored one with "" — the last handshake is the truth. A failed write
+	// only costs the label; the channel is healthy, so log and go.
+	if err := store.SetHubConnectionName(d.db, d.connID, ack.FedName); err != nil {
+		d.opts.Log.Printf("fed: store hub federation name (conn %d): %v", d.connID, err)
+	}
+	// The slug may have moved with the reported name (slugSource prefers it),
+	// so re-derive it and read it back: the materializer namespaces this
+	// connection's rows with it.
+	if err := store.EnsureConnectionSlugs(d.db); err != nil {
+		d.opts.Log.Printf("fed: refresh connection slug (conn %d): %v", d.connID, err)
+	}
+	slug := ""
+	if hc, err := store.HubConnectionByID(d.db, d.connID); err == nil {
+		slug = hc.Slug
 	}
 	conn := NewConn(ws, d.opts)
-	d.mgr.attachChannel(conn, nil)
-	d.mgr.setSpokeConn(conn, ack.Name, ack.Version)
+	d.mgr.attachChannel(conn, nil, d.connID)
+	d.mgr.setSpokeConn(d.connID, conn, ack.Name, ack.Version, slug)
+	d.mgr.mat.connOnline(d.connID)
 	defer func() {
-		d.mgr.clearSpokeConn(conn)
-		d.mgr.mat.allOffline()
+		d.mgr.clearSpokeConn(d.connID, conn)
+		d.mgr.mat.connOffline(d.connID)
 	}()
 	// Announce our catalog right away; the hub answers with the merged
 	// catalog (its own entries + the other spokes' relayed ones).
-	d.mgr.cats.pushSpokeCatalog()
+	d.mgr.cats.pushSpokeCatalog(d.connID)
 	return conn.Serve(d.ctx)
 }
 

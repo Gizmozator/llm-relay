@@ -258,6 +258,12 @@ func main() {
 	adminMux.Handle("DELETE /api/admin/peers/{id}", apiSrv.Admin(apiSrv.AdminDeletePeer))
 	adminMux.Handle("GET /api/admin/federation", apiSrv.Admin(apiSrv.AdminGetFederation))
 	adminMux.Handle("PUT /api/admin/federation", apiSrv.Admin(apiSrv.AdminPutFederation))
+	// Hub connections (ticket #24): the spoke's LIST of hubs it dials. The
+	// fed- token is returned once, on create, and audited without it.
+	adminMux.Handle("GET /api/admin/federation/connections", apiSrv.Admin(apiSrv.AdminListHubConnections))
+	adminMux.Handle("POST /api/admin/federation/connections", apiSrv.Admin(apiSrv.AdminCreateHubConnection))
+	adminMux.Handle("PATCH /api/admin/federation/connections/{id}", apiSrv.Admin(apiSrv.AdminUpdateHubConnection))
+	adminMux.Handle("DELETE /api/admin/federation/connections/{id}", apiSrv.Admin(apiSrv.AdminDeleteHubConnection))
 	adminMux.Handle("GET /api/admin/federation/stats", apiSrv.Admin(apiSrv.AdminFedStats))
 	// Fairness red limit (ticket #26): the global limit + unit + reset
 	// window block the proxy gates /v1 consumption on.

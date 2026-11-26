@@ -41,8 +41,8 @@ type Manager struct {
 	reloadMu sync.Mutex
 
 	mu        sync.Mutex
-	dialer    *dialer
-	roleVal   atomic.Pointer[string] // reconciled role, lock-free reads
+	dialers   map[int64]*dialer // one per enabled hub connection (role=spoke)
+	roleVal   atomic.Pointer[string]
 	roleKnown bool
 	serve     http.Handler // proxy mux for tunneled requests (AttachServe)
 
@@ -52,8 +52,13 @@ type Manager struct {
 	// startup via SetRedGate (nil = transit ungated).
 	redGate func(userID int64) (retry time.Duration, blocked bool)
 
-	spoke   atomic.Pointer[Conn]          // live spoke channel (role=spoke)
-	spokeID atomic.Pointer[hubIdent]      // hub identity from its hello_ack
+	// spokes is the per-connection live-channel registry (ticket #24): a
+	// spoke dials N hubs, each with its own channel + hub identity + slug.
+	// Reads are lock-free (health cache, frame handlers) off an immutable
+	// snapshot; writes copy-modify-swap under spokeMu (dialer goroutines
+	// publish/evict their own entry concurrently).
+	spokes  atomic.Pointer[map[int64]*spokeState]
+	spokeMu sync.Mutex                    // serializes the snapshot copy-modify-swap only
 	served  map[string]context.CancelFunc // tunneled requests being served
 	transit map[string]int64              // hub transit: request id → target peer
 
@@ -63,6 +68,17 @@ type Manager struct {
 
 	servedWg       sync.WaitGroup // served requests (Close waits, bounded)
 	servedShutdown bool           // Close began: refuse new served work
+}
+
+// spokeState is one hub connection's live spoke-side state: the channel (nil
+// until it connects), the hub's hello_ack identity, and the slug the
+// materializer namespaces this connection's model names with.
+type spokeState struct {
+	connID  int64 // the hub_connections row this state belongs to
+	conn    *Conn
+	name    string // hub hello_ack name
+	version string // hub hello_ack version
+	slug    string // namespace segment for this connection's models
 }
 
 // peerEventMsg is one queued registry liveness event.
@@ -98,13 +114,15 @@ func NewManager(db *sql.DB, opts *Options) *Manager {
 	}
 	m := &Manager{db: db, opts: o,
 		hub:     NewHub(db, o, o.InstanceName, o.Version),
-		spoke:   atomic.Pointer[Conn]{},
+		dialers: map[int64]*dialer{},
 		served:  map[string]context.CancelFunc{},
 		transit: map[string]int64{},
 		events:  make(chan peerEventMsg, peerEventQueue)}
+	empty := map[int64]*spokeState{}
+	m.spokes.Store(&empty)
 	m.mat = &materializer{db: db, logf: o.Log.Printf}
 	m.cats = newCatalogCtl(m)
-	m.hub.SetHooks(m.peerEvent, m.attachChannel)
+	m.hub.SetHooks(m.peerEvent, func(c *Conn, p *store.Peer) { m.attachChannel(c, p, 0) })
 	go m.runPeerEvents()
 	return m
 }
@@ -143,7 +161,13 @@ func (m *Manager) serveHandler() http.Handler {
 //
 // A settings read failure keeps the running configuration untouched (see
 // below): a read error is not a role change. The error reaches the caller
-// so a failed reconcile is visible instead of silently half-applied.
+// so a failed reconcile is visible instead of silently half-applied. The
+// same rule now covers the spoke's slug reconcile and connection-list reads:
+// they run BEFORE any live state is swapped, so a failure there leaves the
+// running dialers tracked and the committed role unchanged. (The previous
+// order — swap m.dialers to empty, then read — orphaned every running
+// dialer on this path: untracked, unreachable to Close and to the next
+// Reload, still dialing a role the manager no longer records.)
 //
 // CRITICAL LOCKING RULE: dialer.stop waits for the dialer goroutine to
 // exit, and that goroutine may be inside conn.Serve dispatching a frame
@@ -164,6 +188,22 @@ func (m *Manager) Reload() error {
 		// spoke permanently). The caller reports the failed reconcile;
 		// the next Reload retries.
 		return fmt.Errorf("fed: reload: settings read failed: %w", err)
+	}
+
+	// Read the spoke's whole dial set BEFORE touching anything live, so a
+	// failure here is a true no-op (see the header): the caller's retry
+	// reconciles from the still-running state.
+	var conns []store.HubConnection
+	if f.Role == store.FedRoleSpoke {
+		// Re-derive every connection's slug from its current identity inputs
+		// (a hub that gained a federation name gets its slug without an admin
+		// round-trip), then run one dialer per ENABLED connection.
+		if err := store.EnsureConnectionSlugs(m.db); err != nil {
+			return fmt.Errorf("fed: reconcile connection slugs: %w", err)
+		}
+		if conns, err = store.ListDialableHubConnections(m.db); err != nil {
+			return fmt.Errorf("fed: reload: connection list read failed: %w", err)
+		}
 	}
 
 	// Tear live hub channels down before the purge: a dying channel's
@@ -194,24 +234,93 @@ func (m *Manager) Reload() error {
 	}
 
 	m.mu.Lock()
-	old := m.dialer
-	m.dialer = nil
+	old := m.dialers
+	m.dialers = map[int64]*dialer{}
 	role := f.Role
 	m.roleVal.Store(&role)
-	var next *dialer
+	var start, stop []*dialer
 	if f.Role == store.FedRoleSpoke {
-		next = newDialer(m.db, f, m.opts, m)
-		m.dialer = next
+		for _, c := range conns {
+			// Reuse the live dialer when nothing it dials with has changed:
+			// editing one hub's label must not drop every other channel and
+			// re-materialize every hub's catalog.
+			if d, ok := old[c.ID]; ok && d.sameDial(c) {
+				delete(old, c.ID)
+				m.dialers[c.ID] = d
+				// A label edit moves the slug without touching the dial
+				// triple, and the kept channel never re-handshakes — publish
+				// the moved slug so subsequent frames materialize under the
+				// CURRENT namespace, not the one captured at handshake.
+				m.refreshSpokeSlug(c.ID, c.Slug)
+				continue
+			}
+			d := newDialer(m.db, c, m.opts, m)
+			m.dialers[c.ID] = d
+			start = append(start, d)
+		}
+	}
+	// Whatever is left in `old` is a connection that was deleted, disabled,
+	// or re-pointed at another hub: its dialer must die.
+	stop = make([]*dialer, 0, len(old))
+	for _, d := range old {
+		stop = append(stop, d)
 	}
 	m.mu.Unlock()
 
-	if old != nil {
-		old.stop()
+	for _, d := range stop {
+		d.stop()
 	}
-	if next != nil {
-		next.start()
+	for _, d := range start {
+		d.start()
 	}
 	return nil
+}
+
+// refreshSpokeSlug publishes a connection's current slug onto its live
+// spoke state. The slug is the namespace every materialized name carries,
+// but the snapshot is taken at handshake — a kept-alive dialer (Reload's
+// sameDial reuse) never refreshes it on its own, so a label edit that moved
+// the slug would otherwise keep materializing under the stale namespace
+// until the channel dropped. mutateSpokes is CAS-based: safe to call under
+// m.mu or out of it.
+func (m *Manager) refreshSpokeSlug(connID int64, slug string) {
+	m.mutateSpokes(func(s map[int64]*spokeState) {
+		st, ok := s[connID]
+		if !ok || st.slug == slug {
+			return
+		}
+		cp := *st
+		cp.slug = slug
+		s[connID] = &cp
+	})
+}
+
+// ConnStop stops one tracked dialer and forgets it. The delete path calls it
+// when the reconcile FAILED: the reconcile would have stopped the dialer,
+// so without this an orphaned goroutine keeps dialing a deleted connection —
+// and would re-materialize rows the purge after it just deleted. Safe for
+// an unknown id. Stops outside m.mu — Reload's locking rule.
+func (m *Manager) ConnStop(connID int64) {
+	m.mu.Lock()
+	d, ok := m.dialers[connID]
+	if ok {
+		delete(m.dialers, connID)
+	}
+	m.mu.Unlock()
+	if ok {
+		d.stop()
+	}
+}
+
+// ConnRemoved tears down a deleted hub connection's materialized rows (its
+// dialer is gone, so nothing will re-materialize them). Spoke-role only, for
+// the same reason PeerRemoved is hub-role only: the synthetic rows a spoke
+// materializes are the only ones keyed by a connection id.
+func (m *Manager) ConnRemoved(connID int64) {
+	if m.currentRole() != store.FedRoleSpoke {
+		return
+	}
+	m.mat.connRemoved(connID)
 }
 
 // Close stops the spoke dialer and every live hub channel (process
@@ -223,10 +332,10 @@ func (m *Manager) Close() {
 	defer m.reloadMu.Unlock()
 
 	m.mu.Lock()
-	d := m.dialer
-	m.dialer = nil
+	ds := m.dialers
+	m.dialers = map[int64]*dialer{}
 	m.mu.Unlock()
-	if d != nil {
+	for _, d := range ds {
 		d.stop() // outside m.mu — see Reload's locking rule
 	}
 	m.hub.CloseAll("shutdown")
@@ -316,16 +425,35 @@ func (m *Manager) currentRole() string {
 	return ""
 }
 
-// hubIdent is the hub's self-report (hello_ack name + version) that a
-// spoke's live channel shook hands with; published with the channel so the
-// admin UI can show which hub it is connected to.
-type hubIdent struct{ name, version string }
+// loadSpokes returns the current immutable spoke snapshot (lock-free).
+func (m *Manager) loadSpokes() map[int64]*spokeState {
+	if p := m.spokes.Load(); p != nil {
+		return *p
+	}
+	return map[int64]*spokeState{}
+}
 
-// setSpokeConn publishes the live channel together with the hub identity
-// its handshake produced (the dialer reads hello_ack before the pumps run).
-func (m *Manager) setSpokeConn(c *Conn, hubName, hubVersion string) {
-	m.spokeID.Store(&hubIdent{name: hubName, version: hubVersion})
-	m.spoke.Store(c)
+// mutateSpokes copy-modifies-swaps the spoke snapshot under spokeMu. The
+// mutator runs on a fresh copy so concurrent readers never see a torn map.
+func (m *Manager) mutateSpokes(fn func(map[int64]*spokeState)) {
+	m.spokeMu.Lock()
+	defer m.spokeMu.Unlock()
+	cur := m.loadSpokes()
+	next := make(map[int64]*spokeState, len(cur)+1)
+	for k, v := range cur {
+		next[k] = v
+	}
+	fn(next)
+	m.spokes.Store(&next)
+}
+
+// setSpokeConn publishes one connection's live channel together with the hub
+// identity its handshake produced and the slug its names are built from (the
+// dialer reads hello_ack before the pumps run).
+func (m *Manager) setSpokeConn(connID int64, c *Conn, hubName, hubVersion, slug string) {
+	m.mutateSpokes(func(s map[int64]*spokeState) {
+		s[connID] = &spokeState{connID: connID, conn: c, name: hubName, version: hubVersion, slug: slug}
+	})
 	// Version awareness (plan 2026-11-25-version-awareness): a hub newer
 	// than this spoke means THIS server is the old one — error line for
 	// the operator (the dashboard mirrors it as the red banner for all
@@ -342,60 +470,112 @@ func (m *Manager) setSpokeConn(c *Conn, hubName, hubVersion string) {
 }
 
 // VersionWarnings reports the version mismatches on this instance's live
-// federation channels: connected spokes (hub side) or the hub (spoke
-// side). Empty on a standalone box or when every version matches (or is
-// unorderable). kind is "spoke" or "hub"; state is older|newer relative
+// federation channels: connected spokes (hub side) or every connected hub
+// (spoke side). Empty on a standalone box or when every version matches (or
+// is unorderable). kind is "spoke" or "hub"; state is older|newer relative
 // to THIS build.
 func (m *Manager) VersionWarnings() []version.Warn {
 	switch m.currentRole() {
 	case store.FedRoleHub:
 		return m.hub.VersionWarnings()
 	case store.FedRoleSpoke:
-		if id := m.spokeID.Load(); id != nil && m.spokeConn() != nil {
-			st := version.State(m.opts.Version, id.version)
-			if st == version.Older || st == version.Newer {
-				return []version.Warn{{Name: id.name, Kind: "hub", Version: id.version, State: st}}
+		var out []version.Warn
+		for _, st := range m.loadSpokes() {
+			if st.conn == nil || st.conn.Closed() {
+				continue
+			}
+			if s := version.State(m.opts.Version, st.version); s == version.Older || s == version.Newer {
+				out = append(out, version.Warn{Name: st.name, Kind: "hub", Version: st.version, State: s})
 			}
 		}
+		return out
 	}
 	return nil
 }
 
-// clearSpokeConn drops the pointer only if it still names c (a replaced
-// channel must not be evicted by the old one's exit). The hub identity
-// rides the same CAS: it is cleared only together with the channel it
-// belongs to, so a replacement's fresh identity is never evicted.
-func (m *Manager) clearSpokeConn(c *Conn) {
-	for {
-		cur := m.spoke.Load()
-		if cur != c {
-			return
+// clearSpokeConn drops one connection's entry only if it still names c (a
+// replaced channel must not be evicted by the old one's exit).
+func (m *Manager) clearSpokeConn(connID int64, c *Conn) {
+	removed := false
+	m.mutateSpokes(func(s map[int64]*spokeState) {
+		if st, ok := s[connID]; ok && st.conn == c {
+			delete(s, connID)
+			removed = true
 		}
-		if m.spoke.CompareAndSwap(cur, nil) {
-			m.spokeID.Store(nil)
-			// Audit: the channel died (the dialer reconnects with backoff).
-			if err := store.InsertAudit(m.db, store.AuditSystem, "fed.hub.disconnect", "hub", ""); err != nil {
-				m.opts.Log.Printf("AUDIT: fed.hub.disconnect: %v", err)
-			}
-			return
+	})
+	if removed {
+		// Audit: the channel died (the dialer reconnects with backoff).
+		if err := store.InsertAudit(m.db, store.AuditSystem, "fed.hub.disconnect", "hub", ""); err != nil {
+			m.opts.Log.Printf("AUDIT: fed.hub.disconnect: %v", err)
 		}
 	}
 }
 
-// SpokeStatus reports the spoke-side channel for the admin UI: whether a
-// live channel to the hub exists, and the hub's hello_ack identity (empty
-// strings when disconnected or before the identity was recorded).
-func (m *Manager) SpokeStatus() (connected bool, hubName, hubVersion string) {
-	if c := m.spokeConn(); c == nil || c.Closed() {
+// ConnStatus reports one connection's spoke-side channel for the admin UI:
+// whether a live channel to that hub exists and the hub's hello_ack identity
+// (empty strings when disconnected or before the identity was recorded).
+func (m *Manager) ConnStatus(connID int64) (connected bool, hubName, hubVersion string) {
+	st := m.loadSpokes()[connID]
+	if st == nil || st.conn == nil || st.conn.Closed() {
 		return false, "", ""
 	}
-	if p := m.spokeID.Load(); p != nil {
-		return true, p.name, p.version
-	}
-	return true, "", ""
+	return true, st.name, st.version
 }
 
-func (m *Manager) spokeConn() *Conn { return m.spoke.Load() }
+// spokeConnFor reports one connection's live channel (nil when disconnected).
+// connID 0 is the pre-#24 shape (a synthetic row whose URL names no
+// connection): any live channel will do, which is exactly the old behavior.
+func (m *Manager) spokeConnFor(connID int64) *Conn {
+	if connID == 0 {
+		return m.spokeConn()
+	}
+	if st := m.loadSpokes()[connID]; st != nil {
+		return st.conn
+	}
+	return nil
+}
+
+// spokeSlug reports the slug a connection's materialized names are built from
+// ("" when the connection has no live channel yet — the dialer re-derives it
+// from the store on connect).
+func (m *Manager) spokeSlug(connID int64) string {
+	if st := m.loadSpokes()[connID]; st != nil {
+		return st.slug
+	}
+	return ""
+}
+
+// SpokeStatus reports the PRIMARY live channel (the lowest connection id —
+// the row the legacy single-hub settings API mirrors) for the admin UI.
+// Lock-free and DB-free on purpose: a failed settings read must never make a
+// healthy channel look disconnected (see the reload-storm triage test).
+// Per-connection status rides the connection list instead.
+func (m *Manager) SpokeStatus() (connected bool, hubName, hubVersion string) {
+	var best *spokeState
+	for _, st := range m.loadSpokes() {
+		if st.conn == nil || st.conn.Closed() {
+			continue
+		}
+		if best == nil || st.connID < best.connID {
+			best = st
+		}
+	}
+	if best == nil {
+		return false, "", ""
+	}
+	return true, best.name, best.version
+}
+
+// spokeConn reports any live spoke channel (the pre-#24 single-hub callers:
+// a relay that dials one hub). nil when none is live.
+func (m *Manager) spokeConn() *Conn {
+	for _, st := range m.loadSpokes() {
+		if st.conn != nil && !st.conn.Closed() {
+			return st.conn
+		}
+	}
+	return nil
+}
 
 // peerEvent is the hub registry's connect/die hook: propagate liveness to
 // the other spokes (StatusFrame), flip the local synthetic backend, and
@@ -466,18 +646,18 @@ func (m *Manager) runPeerEvents() {
 }
 
 // SyntheticOnline answers the health cache for a synthetic backend: the
-// channel IS the health. peer:// on the hub consults the registry; on a
-// spoke everything materialized rides the single hub channel (a dead third
-// spoke is handled by the StatusFrame disabling its backend).
+// channel IS the health. peer:// on the hub consults the registry; on a spoke
+// every materialized row rides the hub connection named in its base_url
+// (hub://c<conn> or peer://c<conn>.<peer>) — a dead channel disables only its
+// own rows, the other hubs stay reachable.
 func (m *Manager) SyntheticOnline(b store.Backend) bool {
-	kind, peerID, ok := store.SyntheticBaseURL(b.BaseURL)
+	ref, ok := store.ParseSynthetic(b.BaseURL)
 	if !ok {
 		return true
 	}
 	if m.currentRole() == store.FedRoleHub {
-		return m.hub.Online(peerID)
+		return m.hub.Online(ref.PeerID)
 	}
-	_ = kind
-	c := m.spokeConn()
+	c := m.spokeConnFor(ref.ConnID)
 	return c != nil && !c.Closed()
 }

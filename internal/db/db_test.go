@@ -215,3 +215,140 @@ func TestWriteTxSerializeUnderConcurrentCommits(t *testing.T) {
 		t.Errorf("settings rows = %d, want %d", n, 2*rounds)
 	}
 }
+
+// 0022 absorbs the legacy single-hub settings triple into the first
+// hub_connections row. A spoke paired between the federation release and
+// the TLS commit has hub_url+hub_token but NO hub_pin key — the subselect
+// for a missing key is NULL and hub_pin is NOT NULL, so without the
+// COALESCE the whole migration aborts and the relay never starts after
+// upgrade. Pinned here: full triple, missing pin, idempotence, and the
+// "both-or-nothing" guard (a half-paired spoke gets no phantom connection).
+func TestMigrate0022AbsorbsLegacyHub(t *testing.T) {
+	open0021 := func(t *testing.T) *sql.DB {
+		t.Helper()
+		d, err := Open(filepath.Join(t.TempDir(), "fed.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { d.Close() })
+		applyUpTo(t, d, "0021_fed_red_limit.sql")
+		return d
+	}
+	set := func(t *testing.T, d *sql.DB, key, value string) {
+		t.Helper()
+		if _, err := d.Exec(`INSERT INTO settings(key,value) VALUES(?,?)`, key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// connRow reads the single absorbed row (fails unless exactly one).
+	type connRow struct {
+		label, url, token, pin, hubName, slug string
+		enabled                               int
+	}
+	oneConn := func(t *testing.T, d *sql.DB) connRow {
+		t.Helper()
+		var r connRow
+		var n int
+		if err := d.QueryRow(`SELECT COUNT(*) FROM hub_connections`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 1 {
+			t.Fatalf("hub_connections rows = %d, want 1", n)
+		}
+		if err := d.QueryRow(`SELECT label, hub_url, fed_token, hub_pin, hub_name, slug, enabled
+			FROM hub_connections`).Scan(&r.label, &r.url, &r.token, &r.pin, &r.hubName, &r.slug,
+			&r.enabled); err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	legacyKeysGone := func(t *testing.T, d *sql.DB) {
+		t.Helper()
+		var n int
+		if err := d.QueryRow(`SELECT COUNT(*) FROM settings
+			WHERE key IN ('hub_url','hub_token','hub_pin','hub_fed_name')`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 0 {
+			t.Errorf("%d legacy settings keys survived, want 0", n)
+		}
+	}
+
+	t.Run("full triple", func(t *testing.T) {
+		d := open0021(t)
+		set(t, d, "hub_url", "https://hub.example.fi")
+		set(t, d, "hub_token", "fed-abc")
+		set(t, d, "hub_pin", "sha256:aa")
+		set(t, d, "hub_fed_name", "ranta")
+		if err := Migrate(d); err != nil {
+			t.Fatal(err)
+		}
+		r := oneConn(t, d)
+		if r.label != "Primary hub" || r.url != "https://hub.example.fi" || r.token != "fed-abc" ||
+			r.pin != "sha256:aa" || r.hubName != "ranta" || r.slug != "" || r.enabled != 1 {
+			t.Errorf("absorbed row = %+v", r)
+		}
+		legacyKeysGone(t, d)
+	})
+
+	t.Run("missing pin", func(t *testing.T) {
+		d := open0021(t)
+		set(t, d, "hub_url", "https://hub.example.fi")
+		set(t, d, "hub_token", "fed-abc")
+		// No hub_pin key: pre-TLS spoke. The absorb must not die on NOT NULL.
+		if err := Migrate(d); err != nil {
+			t.Fatalf("migrate without hub_pin key: %v", err)
+		}
+		r := oneConn(t, d)
+		if r.pin != "" || r.url != "https://hub.example.fi" || r.token != "fed-abc" {
+			t.Errorf("absorbed row = %+v, want empty pin", r)
+		}
+		legacyKeysGone(t, d)
+	})
+
+	t.Run("idempotent", func(t *testing.T) {
+		d := open0021(t)
+		set(t, d, "hub_url", "https://hub.example.fi")
+		set(t, d, "hub_token", "fed-abc")
+		if err := Migrate(d); err != nil {
+			t.Fatal(err)
+		}
+		if err := Migrate(d); err != nil {
+			t.Fatal(err)
+		}
+		oneConn(t, d) // still exactly one row after the second pass
+	})
+
+	t.Run("non-spoke untouched", func(t *testing.T) {
+		// No legacy keys at all (standalone/hub role): nothing to absorb.
+		d := open0021(t)
+		if err := Migrate(d); err != nil {
+			t.Fatal(err)
+		}
+		if n := func() int {
+			var n int
+			if err := d.QueryRow(`SELECT COUNT(*) FROM hub_connections`).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}(); n != 0 {
+			t.Errorf("hub_connections rows = %d, want 0", n)
+		}
+		// Half-paired (url without token): still no phantom connection —
+		// the absorb requires BOTH keys, and the stray key is dropped with
+		// the rest (one source of truth).
+		d2 := open0021(t)
+		set(t, d2, "hub_url", "https://hub.example.fi")
+		if err := Migrate(d2); err != nil {
+			t.Fatal(err)
+		}
+		var n int
+		if err := d2.QueryRow(`SELECT COUNT(*) FROM hub_connections`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 0 {
+			t.Errorf("half-paired spoke got %d connection rows, want 0", n)
+		}
+		legacyKeysGone(t, d2)
+	})
+}

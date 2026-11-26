@@ -8,7 +8,7 @@ import type {
   FedCounts,
   FedPeer,
   FedRole,
-  FedSettings,
+  HubConnection,
 } from '../api';
 import { fmtAgo, fmtDateTime, fmtInt, fmtMoney, inNewTokens } from '../format';
 import { FairnessPanel } from '../components/FairnessPanel';
@@ -19,7 +19,6 @@ import type { LoadState } from '../useLoad';
 import { useToast } from '../components/Toast';
 import {
   Banner,
-  Card,
   ConfirmButton,
   CopyField,
   Empty,
@@ -39,8 +38,9 @@ import type { StatsWindow } from '../components/ui';
  * and bounced a hub admin between them to do one job; they are merged here into
  * three role-aware sections:
  *
- *   1. Role & connection — the instance role switch, and for a spoke its
- *      dial-in config with a live channel status plus what it shares.
+ *   1. Role & connections — the instance role switch; for a spoke the LIST of
+ *      hub connections it dials (add/edit/enable/delete, live per-channel
+ *      status) plus what it shares.
  *   2. Servers — the peer registry (tokens, online state, shared models,
  *      enable/rotate/delete). Hub only: peer channels only live at a hub.
  *   3. Ledger — the served/consumed rollup (per-user fairness + per-server on
@@ -57,12 +57,22 @@ export default function AdminFederationPage() {
   const settings = useLoad(() => api.fedSettings(), []);
   const currency = useLoad(() => api.settings(), []).data?.currency ?? '';
   const [role, setRole] = useState<FedRole | null>(null);
-  const [hubUrl, setHubUrl] = useState<string | null>(null);
-  const [hubToken, setHubToken] = useState<string | null>(null);
-  const [hubPin, setHubPin] = useState<string | null>(null);
   const [fedName, setFedName] = useState<string | null>(null);
-  const [reveal, setReveal] = useState(false);
   const [busy, setBusy] = useState(false);
+  // Hub-connection editor (ticket #24): one modal serves add and edit; id
+  // null means add. fed_token is blank on edit = keep the stored secret.
+  const [connModal, setConnModal] = useState<{
+    id: number | null;
+    label: string;
+    hub_url: string;
+    fed_token: string;
+    hub_pin: string;
+    enabled: boolean;
+  } | null>(null);
+  const [connBusy, setConnBusy] = useState(false);
+  // The create response's once-shown token, kept only in this component's
+  // state: close the modal and it is gone for good (the server never repeats it).
+  const [issuedToken, setIssuedToken] = useState<{ label: string; token: string } | null>(null);
   const [win, setWin] = useState<StatsWindow>({ kind: 'days', days: 30 });
   // Peer-registry UI state (moved from the old Servers page).
   const [rotateToken, setRotateToken] = useState<{ name: string; token: string } | null>(null);
@@ -76,34 +86,32 @@ export default function AdminFederationPage() {
   // panels preview as you switch role before saving.
   const persistedRole = fedRole.role ?? cur?.role ?? 'standalone';
   const curRole = role ?? persistedRole;
-  const curUrl = hubUrl ?? cur?.hub_url ?? '';
-  const curToken = hubToken ?? cur?.hub_token ?? '';
-  const curPin = hubPin ?? cur?.hub_pin ?? '';
   const curName = fedName ?? cur?.fed_name ?? '';
   // "Dirty" is always measured against what the SERVER has (the settings
   // payload), never the context echo, so Save offers exactly the pending edit.
+  // Since ticket #24 the spoke's dial-in lives in the connection list, so the
+  // role form only carries the role itself (plus the hub's federation name).
   const dirty =
     curRole !== cur?.role ||
-    curUrl !== cur?.hub_url ||
-    curToken !== cur?.hub_token ||
-    curPin !== cur?.hub_pin ||
     // Trim on the fed_name leg: save() submits curName.trim(), so an
     // untrimmed delta would light up Save for a write the store trims
     // back to what it already holds.
     curName.trim() !== cur?.fed_name;
 
-  // The spoke's connection status rides the settings payload; poll it like
-  // the Backends page polls health — the dialer reconnects on its own, the
-  // page just has to follow. A failed poll keeps the last good payload on
-  // screen (useLoad retains data on error) and rides a banner instead —
-  // transient failures must not wipe a working page. Keyed on the
-  // PERSISTED role (not the draft select): picking "spoke" in the dropdown
-  // before saving must not start polling a role the server does not have.
+  // Hub connections (ticket #24): the spoke's LIST of hubs. Same poll
+  // cadence as the channel status — the dialer reconnects on its own, the
+  // page follows. The endpoint answers on any role (a standalone simply has
+  // no rows), so the load stays live while the role select drafts "spoke"
+  // and the operator adds their first hub before saving the role.
+  const conns = useLoad(() => api.hubConnections(), []);
   useEffect(() => {
-    if (cur?.role !== 'spoke') return;
-    const t = setInterval(() => settings.reload(), 10_000);
+    if (curRole !== 'spoke') return;
+    const t = setInterval(() => {
+      settings.reload();
+      conns.reload();
+    }, 10_000);
     return () => clearInterval(t);
-  }, [cur?.role, settings.reload]);
+  }, [curRole, settings.reload, conns.reload]);
 
   // Peer registry (hub only): the registry itself, plus the catalog + backends
   // that drive the expandable shared-model list (the wire carries only the
@@ -135,11 +143,14 @@ export default function AdminFederationPage() {
     e.preventDefault();
     setBusy(true);
     try {
+      // The hub_* fields are the legacy single-hub contract: empty means
+      // "leave the connection list alone" (ticket #24 — the list is edited
+      // in its own section, not through this form).
       const res = await api.putFedSettings({
         role: curRole,
-        hub_url: curUrl.trim(),
-        hub_token: curToken.trim(),
-        hub_pin: curPin.trim(),
+        hub_url: '',
+        hub_token: '',
+        hub_pin: '',
         fed_name: curName.trim(),
       });
       // Publish the role the server says it persisted: the sidebar menu and this
@@ -150,16 +161,80 @@ export default function AdminFederationPage() {
       fedRole.saved(res.role, res.fed_name);
       toast.push('success', 'Federation settings saved.');
       setRole(null);
-      setHubUrl(null);
-      setHubToken(null);
-      setHubPin(null);
       setFedName(null);
       settings.reload();
+      conns.reload();
     } catch (err: unknown) {
       toast.push('error', errMsg(err));
     } finally {
       setBusy(false);
     }
+  };
+
+  // ---- hub connections (ticket #24) ----
+
+  const saveConn = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!connModal) return;
+    setConnBusy(true);
+    try {
+      if (connModal.id === null) {
+        const r = await api.createHubConnection({
+          label: connModal.label.trim(),
+          hub_url: connModal.hub_url.trim(),
+          fed_token: connModal.fed_token.trim(),
+          hub_pin: connModal.hub_pin.trim(),
+          enabled: connModal.enabled,
+        });
+        setIssuedToken({ label: connLabel(r.connection), token: r.fed_token });
+        toast.push('success', 'Hub connection added.');
+      } else {
+        const body: {
+          label: string;
+          hub_url: string;
+          hub_pin: string;
+          enabled: boolean;
+          fed_token?: string;
+        } = {
+          label: connModal.label.trim(),
+          hub_url: connModal.hub_url.trim(),
+          hub_pin: connModal.hub_pin.trim(),
+          enabled: connModal.enabled,
+        };
+        // Blank = keep the stored secret: the server never echoes it back,
+        // so an omitted field is the only way to say "unchanged".
+        if (connModal.fed_token.trim() !== '') body.fed_token = connModal.fed_token.trim();
+        await api.patchHubConnection(connModal.id, body);
+        toast.push('success', 'Hub connection updated.');
+      }
+      setConnModal(null);
+      conns.reload();
+      settings.reload();
+    } catch (err: unknown) {
+      toast.push('error', errMsg(err));
+    } finally {
+      setConnBusy(false);
+    }
+  };
+
+  const patchConn = async (c: HubConnection, enabled: boolean) => {
+    try {
+      await api.patchHubConnection(c.id, { enabled });
+    } catch (e: unknown) {
+      toast.push('error', errMsg(e));
+    }
+    conns.reload();
+  };
+
+  const removeConn = async (c: HubConnection) => {
+    try {
+      await api.deleteHubConnection(c.id);
+      toast.push('success', `Hub “${connLabel(c)}” removed.`);
+    } catch (e: unknown) {
+      toast.push('error', errMsg(e));
+    }
+    conns.reload();
+    settings.reload();
   };
 
   const patch = async (id: number, enabled: boolean) => {
@@ -218,13 +293,6 @@ export default function AdminFederationPage() {
     });
 
   const spokeStatus = cur?.spoke;
-  // A spoke without a usable dial-in target cannot connect: the URL must be
-  // https (hard TLS rule, plan 2026-11-24-remote-tls-v1) and the token
-  // non-empty (the server validates too, but the Save button should not
-  // offer a guaranteed 400). The pin is optional (a CA-cert hub needs none).
-  const spokeConfigValid =
-    curRole !== 'spoke' ||
-    (/^https:\/\/\S+$/i.test(curUrl.trim()) && curToken.trim() !== '');
   // The server ships fed_visibility='all' AND model-enabled AND backend-
   // enabled; the model payload carries the model flag only, so a model on
   // a disabled backend can linger in this list (residual over-count, the
@@ -295,52 +363,17 @@ export default function AdminFederationPage() {
             )}
 
             {curRole === 'spoke' && (
-              <>
-                <Field label="Hub URL (the hub relay’s base URL)">
-                  <input
-                    className="input mono"
-                    placeholder="https://hub.example.fi"
-                    value={curUrl}
-                    onChange={(e) => setHubUrl(e.target.value)}
-                  />
-                </Field>
-                <Field label="Hub token (fed-… from the hub’s My keys page)">
-                  <div className="copy-row">
-                    <input
-                      className="input mono"
-                      type={reveal ? 'text' : 'password'}
-                      value={curToken}
-                      onChange={(e) => setHubToken(e.target.value)}
-                    />
-                    <button type="button" className="btn" onClick={() => setReveal((v) => !v)}>
-                      {reveal ? 'Hide' : 'Show'}
-                    </button>
-                  </div>
-                </Field>
-                <Field label="Hub pin (optional — the hub cert fingerprint)">
-                  <input
-                    className="input mono"
-                    placeholder="sha256:…"
-                    value={curPin}
-                    onChange={(e) => setHubPin(e.target.value)}
-                  />
-                </Field>
-                <p className="dim">
-                  Required when the hub uses a self-signed cert: paste the fingerprint from
-                  the hub’s Settings → TLS page. Leave empty when the hub has a real CA cert
-                  (a TLS-terminating proxy) — it verifies normally.
-                </p>
-                {!spokeConfigValid && (
-                  <p className="dim">
-                    Hub URL must start with https:// (federation requires TLS), and the hub
-                    token is required — Save stays disabled until both are filled.
-                  </p>
-                )}
-              </>
+              <p className="dim">
+                A spoke dials a <b>list</b> of hubs — manage them in the{' '}
+                <b>Hub connections</b> section below (add at least one before
+                saving the role). Each hub gets its own channel, its own
+                namespace prefix for the models it shares with you, and its own
+                on/off switch.
+              </p>
             )}
 
             <div>
-              <button className="btn primary" type="submit" disabled={busy || !dirty || !spokeConfigValid}>
+              <button className="btn primary" type="submit" disabled={busy || !dirty}>
                 {busy ? 'Saving…' : 'Save'}
               </button>
             </div>
@@ -348,8 +381,115 @@ export default function AdminFederationPage() {
 
           {curRole === 'spoke' && (
             <section className="panel">
-              <h3>Connection</h3>
-              <SpokeConnection status={spokeStatus} />
+              <h3>Hub connections</h3>
+              {conns.loading && !conns.data ? (
+                <Loading />
+              ) : conns.error && !conns.data ? (
+                <Banner>Could not load hub connections: {conns.error}</Banner>
+              ) : (
+                <>
+                  {(conns.data ?? []).length === 0 ? (
+                    <Empty label="No hubs yet — a spoke needs at least one connection to share models over." />
+                  ) : (
+                    <div className="table-scroll">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Label</th>
+                            <th>Hub URL</th>
+                            <th>Namespace</th>
+                            <th>Hub name</th>
+                            <th>Status</th>
+                            <th>Token</th>
+                            <th>Enabled</th>
+                            <th></th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {(conns.data ?? []).map((c) => (
+                            <tr key={c.id}>
+                              <td>{connLabel(c)}</td>
+                              <td className="mono">{c.hub_url}</td>
+                              <td className="mono" title="models from this hub appear as <namespace>/<owner>/<model>">
+                                {c.slug}/
+                              </td>
+                              <td>{c.hub_name || '—'}</td>
+                              <td>
+                                {c.connected ? (
+                                  <span className="badge ok" title={c.hub_version ? `hub version ${c.hub_version}` : undefined}>
+                                    connected
+                                  </span>
+                                ) : (
+                                  <span className="badge err">offline</span>
+                                )}
+                              </td>
+                              <td>
+                                {c.token_set ? (
+                                  <span className="badge ok">set</span>
+                                ) : (
+                                  <span className="badge err">missing</span>
+                                )}
+                              </td>
+                              <td>
+                                <Toggle
+                                  checked={c.enabled}
+                                  ariaLabel={`Enable hub connection ${connLabel(c)}`}
+                                  onChange={(v) => patchConn(c, v)}
+                                />
+                              </td>
+                              <td className="actions">
+                                <button
+                                  className="btn small"
+                                  onClick={() =>
+                                    setConnModal({
+                                      id: c.id,
+                                      label: c.label,
+                                      hub_url: c.hub_url,
+                                      fed_token: '',
+                                      hub_pin: c.hub_pin,
+                                      enabled: c.enabled,
+                                    })
+                                  }
+                                >
+                                  Edit
+                                </button>
+                                <ConfirmButton label="Delete" onConfirm={() => removeConn(c)} />
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                  {conns.error && conns.data && (
+                    <Banner>Refresh failed: {conns.error}</Banner>
+                  )}
+                  <div className="modal-actions">
+                    <button
+                      className="btn primary"
+                      onClick={() =>
+                        setConnModal({ id: null, label: '', hub_url: '', fed_token: '', hub_pin: '', enabled: true })
+                      }
+                    >
+                      Add hub
+                    </button>
+                  </div>
+                  <p className="dim">
+                    The <b>namespace</b> is the prefix every model this hub shares with you
+                    carries here (<code className="mono">slug/owner/model</code>) — two hubs
+                    offering the same model never collide. The hub token is a secret: it is
+                    shown once when you add the connection and never again; edit the row to
+                    replace it.
+                  </p>
+                  {spokeStatus && !spokeStatus.connected && (conns.data ?? []).some((c) => c.enabled) && (
+                    <Banner kind="info">
+                      No live connection to any hub right now — the spoke keeps retrying
+                      with backoff; check a hub URL, that its cert pin matches, and that
+                      your token is still enabled on the hub.
+                    </Banner>
+                  )}
+                </>
+              )}
             </section>
           )}
 
@@ -530,37 +670,101 @@ export default function AdminFederationPage() {
           </div>
         </Modal>
       )}
+
+      {issuedToken && (
+        <Modal title={`Hub token stored — ${issuedToken.label}`} onClose={() => setIssuedToken(null)}>
+          <Banner kind="info">
+            Copy this token now — it is shown exactly once and the server will never
+            repeat it. If it is lost, edit the connection and paste a replacement.
+          </Banner>
+          <CopyField value={issuedToken.token} hint="" label="Hub token" />
+          <div className="modal-actions">
+            <button className="btn primary" onClick={() => setIssuedToken(null)}>
+              Done
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {connModal && (
+        <Modal
+          title={connModal.id === null ? 'Add hub connection' : 'Edit hub connection'}
+          onClose={() => setConnModal(null)}
+          dismissable={!connBusy}
+        >
+          <form className="form-stack" onSubmit={saveConn}>
+            <Field label="Label (names the row; the namespace comes from the hub)">
+              <input
+                className="input"
+                placeholder="Main hub"
+                required
+                value={connModal.label}
+                onChange={(e) => setConnModal({ ...connModal, label: e.target.value })}
+              />
+            </Field>
+            <Field label="Hub URL (the hub relay’s base URL)">
+              <input
+                className="input mono"
+                placeholder="https://hub.example.fi"
+                value={connModal.hub_url}
+                onChange={(e) => setConnModal({ ...connModal, hub_url: e.target.value })}
+              />
+            </Field>
+            <Field
+              label={
+                connModal.id === null
+                  ? 'Hub token (fed-… from the hub’s My keys page)'
+                  : 'Hub token (leave empty to keep the stored one)'
+              }
+            >
+              <input
+                className="input mono"
+                type="password"
+                autoComplete="off"
+                placeholder={connModal.id === null ? 'fed-…' : '•••• unchanged'}
+                value={connModal.fed_token}
+                onChange={(e) => setConnModal({ ...connModal, fed_token: e.target.value })}
+              />
+            </Field>
+            <Field label="Hub pin (optional — the hub cert fingerprint)">
+              <input
+                className="input mono"
+                placeholder="sha256:…"
+                value={connModal.hub_pin}
+                onChange={(e) => setConnModal({ ...connModal, hub_pin: e.target.value })}
+              />
+            </Field>
+            <p className="dim">
+              The pin is required when the hub uses a self-signed cert: paste the
+              fingerprint from the hub’s Settings → TLS page. Leave it empty when the
+              hub has a real CA cert (a TLS-terminating proxy) — it verifies normally.
+            </p>
+            <Field label="Enabled">
+              <Toggle
+                checked={connModal.enabled}
+                ariaLabel="Enable this hub connection"
+                onChange={(v) => setConnModal({ ...connModal, enabled: v })}
+              />
+            </Field>
+            <div className="modal-actions">
+              <button className="btn" type="button" disabled={connBusy} onClick={() => setConnModal(null)}>
+                Cancel
+              </button>
+              <button className="btn primary" type="submit" disabled={connBusy}>
+                {connBusy ? 'Saving…' : 'Save'}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
     </div>
   );
 }
 
-/** Spoke channel state card: connected pair of cards, a retry hint when
- *  down, an empty note before the first status arrives. A component with
- *  early returns instead of a nested ternary in the page body. */
-function SpokeConnection({ status }: { status: FedSettings['spoke'] }) {
-  if (!status) return <Empty label="No channel state yet." />;
-  if (!status.connected) {
-    return (
-      <Banner kind="info">
-        Not connected — the spoke keeps retrying with backoff; check the hub URL and
-        token above, and that your token is still enabled on the hub.
-      </Banner>
-    );
-  }
-  return (
-    <div className="cards">
-      <Card
-        label="Channel"
-        accent
-        value={
-          <span className="badge ok">
-            connected{status.hub_name ? ` → ${status.hub_name}` : ''}
-          </span>
-        }
-      />
-      <Card label="Hub version" value={status.hub_version || '—'} />
-    </div>
-  );
+/** connLabel is a connection's display name: the admin's label, falling back
+ *  to the server-derived slug when the label was left empty. */
+function connLabel(c: { label: string; slug: string }): string {
+  return c.label.trim() !== '' ? c.label : c.slug;
 }
 
 /**

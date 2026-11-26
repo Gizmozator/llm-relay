@@ -96,14 +96,39 @@ type CatalogModel struct {
 	BenchTokPerS     float64 `json:"bench_tok_per_s,omitempty"`
 	ConcurrencyLimit int64   `json:"concurrency_limit,omitempty"`
 	BusyThresholdPct int64   `json:"busy_threshold_pct,omitempty"`
+	// Owner is the provider username behind this model (ticket #24): the
+	// hub-side backend owner for the hub's own hardware, or the peer
+	// registration owner for a spoke's hardware. The spoke builds the
+	// namespaced name <hub-slug>/<owner>/<model> from it. It is an optional,
+	// backward-compatible addition: an old spoke ignores the unknown field,
+	// and an ownerless model (backend owner NULL) simply sends nothing, so
+	// the spoke falls back to the two-segment <hub-slug>/<model> name.
+	Owner string `json:"owner,omitempty"`
+	// GlobalName is the hub's canonical federation name for a spoke-origin
+	// row (hub-side global naming): <hub-slug>/<owner>/<model>, uniquified
+	// at the hub (-2, -3 …) so two spokes owned by the same user sharing one
+	// model name, or a spoke share colliding with a hub-local row's built
+	// name, still get distinct names. A receiving spoke uses it VERBATIM as
+	// the materialized key — no local construction, no parsing — which is
+	// what makes the string identical on the hub and on every spoke. Only
+	// the hub sets it, and only on relayed spoke-origin frames; the hub's
+	// own frame and spoke uploads never carry it. Optional and
+	// backward-compatible: an old spoke ignores it, and a spoke receiving it
+	// from an old hub (absent) falls back to local construction from Owner.
+	GlobalName string `json:"global_name,omitempty"`
 }
 
 // CatalogGroupMember is one group member by MODEL NAME (ids are local to
 // the advertising relay): the receiving side maps names to its own rows,
-// which is what makes local-first resolution fall out.
+// which is what makes local-first resolution fall out. Owner (ticket #24) is
+// the member's provider username, the same value CatalogModel carries, so a
+// spoke can map the member to its namespaced row (<slug>/<owner>/<model>).
+// Optional and backward-compatible: an old spoke ignores it and maps by the
+// plain name; an ownerless member sends nothing.
 type CatalogGroupMember struct {
 	ModelName string  `json:"model_name"`
 	Weight    float64 `json:"weight"`
+	Owner     string  `json:"owner,omitempty"`
 }
 
 // CatalogGroup is one federated group: a public name over several members,

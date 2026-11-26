@@ -182,26 +182,37 @@ func TestFederationName(t *testing.T) {
 }
 
 // TestHubFedNameSpokeState covers the spoke's last-known hub federation
-// name (ticket #23): dialer-owned state — SetHubFedName persists it
-// (empty clears, over-bound truncates), re-saving spoke settings must not
-// touch it, and leaving spoke mode drops it with the dial-in block.
+// name (ticket #23, per connection since #24): dialer-owned state —
+// SetHubConnectionName persists it (empty clears, over-bound truncates),
+// re-saving spoke settings must not touch it, and leaving spoke mode drops it
+// with the dial-in list.
 func TestHubFedNameSpokeState(t *testing.T) {
 	d := migratedDB(t)
+	// setName writes the PRIMARY connection's name the way the dialer does.
+	setName := func(name string) {
+		t.Helper()
+		id, ok := store.PrimaryHubConnectionID(d)
+		if !ok {
+			t.Fatal("no hub connection to name")
+		}
+		if err := store.SetHubConnectionName(d, id, name); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if got := store.GetHubFedName(d); got != "" {
 		t.Errorf("fresh DB = %q, want empty", got)
 	}
-	if err := store.SetHubFedName(d, "Home Federation"); err != nil {
+	if _, err := store.CreateHubConnection(d, "Home", "https://hub.example.fi", "fed-x", "", true); err != nil {
 		t.Fatal(err)
 	}
+	setName("Home Federation")
 	if got := store.GetHubFedName(d); got != "Home Federation" {
 		t.Errorf("stored = %q, want the set value", got)
 	}
 	// An over-bound name is truncated to the same 64-rune bound the hub
 	// enforces on its own writes — a hostile hub must not stuff the
 	// settings table through the handshake.
-	if err := store.SetHubFedName(d, strings.Repeat("x", 65)); err != nil {
-		t.Fatal(err)
-	}
+	setName(strings.Repeat("x", 65))
 	if got := store.GetHubFedName(d); got != strings.Repeat("x", 64) {
 		t.Errorf("over-bound name stored verbatim: %q", got)
 	}
@@ -218,9 +229,7 @@ func TestHubFedNameSpokeState(t *testing.T) {
 	// Re-pointing at a DIFFERENT hub invalidates the last-known name:
 	// the previous hub's label must not decorate the new hub's row
 	// before its first handshake reports the truth.
-	if err := store.SetHubFedName(d, "Other Federation"); err != nil {
-		t.Fatal(err)
-	}
+	setName("Other Federation")
 	if err := store.PutFederationSettings(d, store.FederationSettings{
 		Role: "spoke", HubURL: "https://hub2.example.fi", HubToken: "fed-y",
 	}); err != nil {
@@ -230,9 +239,7 @@ func TestHubFedNameSpokeState(t *testing.T) {
 		t.Errorf("re-point kept the old hub's name: %q", got)
 	}
 	// Same URL with a fresh token (a re-pair, not a re-point) keeps it.
-	if err := store.SetHubFedName(d, "Second Hub"); err != nil {
-		t.Fatal(err)
-	}
+	setName("Second Hub")
 	if err := store.PutFederationSettings(d, store.FederationSettings{
 		Role: "spoke", HubURL: "https://hub2.example.fi", HubToken: "fed-z",
 	}); err != nil {
@@ -241,7 +248,7 @@ func TestHubFedNameSpokeState(t *testing.T) {
 	if got := store.GetHubFedName(d); got != "Second Hub" {
 		t.Errorf("token re-pair wiped the name: %q", got)
 	}
-	// Leaving spoke mode drops it with hub_url/hub_token/hub_pin.
+	// Leaving spoke mode drops the whole dial-in list, names included.
 	for _, role := range []string{"standalone", "hub"} {
 		if err := store.PutFederationSettings(d, store.FederationSettings{Role: role}); err != nil {
 			t.Fatal(err)
@@ -249,14 +256,18 @@ func TestHubFedNameSpokeState(t *testing.T) {
 		if got := store.GetHubFedName(d); got != "" {
 			t.Errorf("role %s left a stale hub name: %q", role, got)
 		}
-		if err := store.SetHubFedName(d, "Home Federation"); err != nil {
+		if n, err := store.HubConnectionCount(d); err != nil {
+			t.Fatal(err)
+		} else if n != 0 {
+			t.Errorf("role %s left %d hub connections behind", role, n)
+		}
+		if _, err := store.CreateHubConnection(d, "Home", "https://hub.example.fi", "fed-x", "", true); err != nil {
 			t.Fatal(err)
 		}
+		setName("Home Federation")
 	}
 	// Empty clears (the hub reported no name on the last handshake).
-	if err := store.SetHubFedName(d, ""); err != nil {
-		t.Fatal(err)
-	}
+	setName("")
 	if got := store.GetHubFedName(d); got != "" {
 		t.Errorf("empty set did not clear: %q", got)
 	}
@@ -604,5 +615,53 @@ func TestSharedModelsEnabledFilter(t *testing.T) {
 	}
 	if n := count(); n != 0 {
 		t.Errorf("disabled 'all' model still counted: %d, want 0", n)
+	}
+}
+
+// PutFederationSettings is one logical block: the role key and the
+// hub_connections mutation must commit together (repo rule, cf.
+// PutFedRedLimitConfig). Before the fold, the connection delete/upsert ran
+// autocommit OUTSIDE the settings tx, so a failed settings write left the
+// connection list dropped while the role still said spoke — a spoke with
+// nothing to dial, and no error the operator could retry past. This pins the
+// all-or-nothing: a settings write that aborts mid-tx must roll the
+// connection change back too.
+func TestPutFederationSettingsAtomicWithConnections(t *testing.T) {
+	d := migratedDB(t)
+	// A spoke with one connection: the primary row the legacy triple made.
+	if err := store.PutFederationSettings(d, store.FederationSettings{
+		Role: store.FedRoleSpoke, HubURL: "https://hub.example.fi", HubToken: "fed-x",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := store.HubConnectionCount(d); n != 1 {
+		t.Fatalf("seed connections = %d, want 1", n)
+	}
+	// Abort any write of the role key: the settings half of the tx now fails,
+	// so the whole Put must fail. A BEFORE INSERT trigger fires even for an
+	// INSERT...ON CONFLICT UPSERT (it runs before the conflict resolution),
+	// so this kills the role write whether it lands as insert or update.
+	if _, err := d.Exec(`CREATE TRIGGER abort_role BEFORE INSERT ON settings
+		WHEN new.key='federation_role'
+		BEGIN SELECT RAISE(ABORT, 'boom: role write blocked'); END`); err != nil {
+		t.Fatal(err)
+	}
+	// spoke → standalone: this would DeleteHubConnections + write role.
+	err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleStandalone})
+	if err == nil {
+		t.Fatal("Put succeeded despite the blocked role write, want error")
+	}
+	// The rollback must have kept BOTH: the connection list intact and the
+	// role still spoke. A partial apply (list dropped, role spoke) is the
+	// exact inconsistency this guards.
+	if n, _ := store.HubConnectionCount(d); n != 1 {
+		t.Errorf("connections after failed Put = %d, want 1 (delete must roll back with the role write)", n)
+	}
+	f, err := store.GetFederationSettings(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Role != store.FedRoleSpoke {
+		t.Errorf("role after failed Put = %q, want spoke (unchanged)", f.Role)
 	}
 }

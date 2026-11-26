@@ -172,7 +172,7 @@ func TestHubIgnoresInboundStatus(t *testing.T) {
 
 	if n := countRows(hub.db, `SELECT COUNT(*) FROM backends b
 		JOIN models m ON m.backend_id=b.id
-		WHERE m.name='alpha' AND b.base_url=? AND b.enabled=1`,
+		WHERE m.alias='alpha' AND b.base_url=? AND b.enabled=1`,
 		store.PeerBackendURL(peerA.ID)); n != 1 {
 		t.Fatalf("inbound status changed peer A's backend (enabled rows=%d, want 1)", n)
 	}
@@ -239,8 +239,9 @@ func TestCatalogNullVsEmptyPruneRule(t *testing.T) {
 		t.Fatal(err)
 	}
 	pollLog(t, spoke, hub)("pool + m1 materialized on spoke", func() bool {
-		return countRows(spoke.db, `SELECT COUNT(*) FROM model_groups WHERE name='pool' AND federated=1`) == 1 &&
-			countRows(spoke.db, `SELECT COUNT(*) FROM models WHERE name='m1'`) == 1
+		return countRows(spoke.db, `SELECT COUNT(*) FROM model_groups WHERE name LIKE '%/pool' AND federated=1`) == 1 &&
+			// #24: the spoke's copy is namespaced, the plain name is the alias.
+			countRows(spoke.db, `SELECT COUNT(*) FROM models WHERE alias='m1'`) == 1
 	})
 	// Take the group out of the hub's catalog WITHOUT triggering a push, so
 	// the next frame on the channel is exactly what this test injects.
@@ -253,10 +254,10 @@ func TestCatalogNullVsEmptyPruneRule(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(300 * time.Millisecond)
-	if n := countRows(spoke.db, `SELECT COUNT(*) FROM model_groups WHERE name='pool' AND federated=1`); n != 1 {
+	if n := countRows(spoke.db, `SELECT COUNT(*) FROM model_groups WHERE name LIKE '%/pool' AND federated=1`); n != 1 {
 		t.Fatalf("null-groups frame pruned the federated group (%d rows, want 1)", n)
 	}
-	if n := countRows(spoke.db, `SELECT COUNT(*) FROM models WHERE name='m1'`); n != 1 {
+	if n := countRows(spoke.db, `SELECT COUNT(*) FROM models WHERE alias='m1'`); n != 1 {
 		t.Fatalf("null-models frame pruned materialized models (%d rows, want 1)", n)
 	}
 
@@ -266,8 +267,8 @@ func TestCatalogNullVsEmptyPruneRule(t *testing.T) {
 		t.Fatal(err)
 	}
 	pollLog(t, spoke, hub)("empty-list frame pruned pool and m1", func() bool {
-		return countRows(spoke.db, `SELECT COUNT(*) FROM model_groups WHERE name='pool'`) == 0 &&
-			countRows(spoke.db, `SELECT COUNT(*) FROM models WHERE name='m1'`) == 0
+		return countRows(spoke.db, `SELECT COUNT(*) FROM model_groups WHERE name LIKE '%/pool'`) == 0 &&
+			countRows(spoke.db, `SELECT COUNT(*) FROM models WHERE alias='m1'`) == 0
 	})
 }
 
@@ -311,10 +312,17 @@ func TestFederatedGroupRepushKeepsLocalFirst(t *testing.T) {
 	pollLog(t, spoke, hub)("pool materialized with the local m1", func() bool {
 		var n int
 		err := spoke.db.QueryRow(`SELECT COUNT(*) FROM model_group_members gm
-			JOIN model_groups g ON g.id=gm.group_id WHERE g.name='pool' AND gm.model_id=?`,
+			JOIN model_groups g ON g.id=gm.group_id WHERE g.name LIKE '%/pool' AND gm.model_id=?`,
 			lm.ID).Scan(&n)
 		return err == nil && n == 1
 	})
+
+	// The spoke-side group name is namespaced (#24): read it back.
+	var gname string
+	if err := spoke.db.QueryRow(
+		`SELECT name FROM model_groups WHERE name LIKE '%/pool' AND federated=1`).Scan(&gname); err != nil {
+		t.Fatal(err)
+	}
 
 	hub.mgr.CatalogChanged() // force a second hub frame over the live channel
 	time.Sleep(500 * time.Millisecond)
@@ -323,13 +331,13 @@ func TestFederatedGroupRepushKeepsLocalFirst(t *testing.T) {
 	if err := spoke.db.QueryRow(`SELECT b.base_url FROM model_group_members gm
 		JOIN model_groups g ON g.id=gm.group_id
 		JOIN models m ON m.id=gm.model_id
-		JOIN backends b ON b.id=m.backend_id WHERE g.name='pool'`).Scan(&backend); err != nil {
+		JOIN backends b ON b.id=m.backend_id WHERE g.name LIKE '%/pool'`).Scan(&backend); err != nil {
 		t.Fatal(err)
 	}
 	if strings.HasPrefix(backend, "hub://") || strings.HasPrefix(backend, "peer://") {
 		t.Errorf("group member moved to %s after re-push, want the local backend", backend)
 	}
-	if resp, body := spoke.chat("pool", "sess-1"); resp.StatusCode != 200 ||
+	if resp, body := spoke.chat(gname, "sess-1"); resp.StatusCode != 200 ||
 		!strings.Contains(string(body), "from-spoke-eng") {
 		t.Fatalf("group chat after re-push = %d %s, want 200 from-spoke-eng", resp.StatusCode, body)
 	}
@@ -459,7 +467,7 @@ func TestChannelDeathAbortsServed(t *testing.T) {
 	spoke.becomeSpoke(hub, tok)
 	poll(t, "peer online", func() bool { return hub.mgr.Online(peer.ID) })
 	poll(t, "slow materialized", func() bool {
-		return countRows(hub.db, `SELECT COUNT(*) FROM models WHERE name='slow'`) == 1
+		return countRows(hub.db, `SELECT COUNT(*) FROM models WHERE alias='slow'`) == 1
 	})
 
 	go hub.chat("slow", "") // abandoned mid-generation by the kick below
@@ -492,7 +500,7 @@ func TestCloseAbortsServedRequests(t *testing.T) {
 	spoke.becomeSpoke(hub, tok)
 	poll(t, "peer online", func() bool { return hub.mgr.Online(peer.ID) })
 	poll(t, "slow materialized", func() bool {
-		return countRows(hub.db, `SELECT COUNT(*) FROM models WHERE name='slow'`) == 1
+		return countRows(hub.db, `SELECT COUNT(*) FROM models WHERE alias='slow'`) == 1
 	})
 
 	go hub.chat("slow", "")

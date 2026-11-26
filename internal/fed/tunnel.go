@@ -8,11 +8,13 @@
 // knows how to handle.
 //
 // Routing: a spoke sends hub:// requests to the hub with TargetPeer=0
-// ("serve there") and peer://<id> requests with TargetPeer=<id> ("transit
-// to that spoke"). The hub sends peer://<id> straight to that peer with
-// TargetPeer=0. OriginPeer is left 0 on the wire: each receiver labels a
-// frame with the peer id of the channel it arrived on (a spoke does not
-// know its own id; the hub does the relabeling on transit).
+// ("serve there") and peer:// requests with TargetPeer=<id> ("transit to that
+// spoke"). Since ticket #24 the spoke's synthetic URLs name the CONNECTION
+// they ride (hub://c<conn>, peer://c<conn>.<id>), so the route picks that one
+// of the spoke's N channels. The hub sends peer://<id> straight to that peer
+// with TargetPeer=0. OriginPeer is left 0 on the wire: each receiver labels a
+// frame with the peer id of the channel it arrived on (a spoke does not know
+// its own id; the hub does the relabeling on transit).
 package fed
 
 import (
@@ -24,7 +26,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 
 	"llm-relay/internal/proxy"
@@ -152,36 +153,44 @@ type tunnel struct {
 
 // tunnelRoute resolves a synthetic URL to its tunnel, ErrNotOnline when
 // the channel it rides is not up.
+//
+// Ticket #24: a spoke's synthetic rows name the CONNECTION they ride
+// (hub://c<conn>, peer://c<conn>.<peer>), so the route picks that channel —
+// a request for hub B's model never travels down hub A's socket. The hub side
+// has one channel per peer and no connections at all.
 func (m *Manager) tunnelRoute(u *url.URL) (*tunnel, error) {
-	switch u.Scheme {
-	case "hub":
-		conn := m.spokeConn()
+	ref, ok := store.ParseSynthetic(u.String())
+	if !ok {
+		return nil, fmt.Errorf("not a federation scheme: %q", u.Scheme)
+	}
+	switch ref.Kind {
+	case store.FedSchemeHub:
+		conn := m.spokeConnFor(ref.ConnID)
 		if conn == nil || conn.Closed() {
 			return nil, ErrNotOnline
 		}
 		return &tunnel{send: conn.Send, open: conn.OpenRequest, done: conn.Done()}, nil
-	case "peer":
-		peerID, err := strconv.ParseInt(u.Host, 10, 64)
-		if err != nil || peerID <= 0 {
+	case store.FedSchemePeer:
+		if ref.PeerID <= 0 {
 			return nil, fmt.Errorf("bad peer backend %q", u.String())
 		}
 		if m.currentRole() == store.FedRoleHub {
 			// Hub → peer: straight to that peer, serve there.
 			return &tunnel{
-				send: func(f Frame) error { return m.hub.Send(peerID, f) },
+				send: func(f Frame) error { return m.hub.Send(ref.PeerID, f) },
 				open: func(id string) (<-chan Frame, func(), error) {
-					return m.hub.OpenRequest(peerID, id)
+					return m.hub.OpenRequest(ref.PeerID, id)
 				},
-				done: m.hub.connDone(peerID),
+				done: m.hub.connDone(ref.PeerID),
 			}, nil
 		}
-		// Spoke → peer: via the hub, transit to <id>.
-		conn := m.spokeConn()
+		// Spoke → peer: via THIS hub connection, transit to <peer>.
+		conn := m.spokeConnFor(ref.ConnID)
 		if conn == nil || conn.Closed() {
 			return nil, ErrNotOnline
 		}
 		return &tunnel{send: conn.Send, open: conn.OpenRequest, done: conn.Done(),
-			target: peerID}, nil
+			target: ref.PeerID}, nil
 	}
 	return nil, fmt.Errorf("not a federation scheme: %q", u.Scheme)
 }
@@ -290,6 +299,12 @@ func (m *Manager) peerOwnerName(peerID int64) (string, error) {
 	p, err := store.PeerByID(m.db, peerID)
 	if err != nil {
 		return "", err
+	}
+	if p.OwnerUserID == 0 {
+		// An ownerless peer is the ordinary case, not a failure: returning
+		// "" here (instead of UserByID(0)'s ErrNotFound) keeps the caller's
+		// log line for genuine lookup failures.
+		return "", nil
 	}
 	u, err := store.UserByID(m.db, p.OwnerUserID)
 	if err != nil {

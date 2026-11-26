@@ -1,0 +1,547 @@
+// Hub connections (ticket #24): the spoke's LIST of hubs it dials. Before
+// #24 the spoke's dial-in config was three settings keys naming exactly one
+// hub; a row here is one entry of that list — label + URL + fed- token +
+// optional pin + enable toggle — plus the per-federation identity the
+// namespacing needs (slug) and the hub's last reported federation name
+// (hub_name, ticket #23's key, now per connection).
+//
+// Token discipline: the fed- token is a secret this relay stores as entered
+// (the spoke must present it verbatim, so it cannot be hashed at rest — same
+// rule the old hub_token key had), but the API never echoes it back: it is
+// returned exactly once by CreateHubConnection, and every read path reports
+// only whether one is set. That is the invite-code / peer-token discipline
+// applied to the spoke's own credentials.
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"llm-relay/internal/tlscert"
+)
+
+// HubConnection is one spoke→hub dial target.
+type HubConnection struct {
+	ID      int64  `json:"id"`
+	Label   string `json:"label"`
+	HubURL  string `json:"hub_url"`
+	HubPin  string `json:"hub_pin"`
+	Enabled bool   `json:"enabled"`
+	// Slug is the namespace segment materialized names are built from
+	// ("<slug>/<owner>/<model>"). Stable per connection identity: it changes
+	// when the hub reports a different federation name or the label/URL is
+	// edited, and the materializer moves the displaced name to models.alias
+	// so old clients keep resolving.
+	Slug string `json:"slug"`
+	// HubName is the last federation name the hub reported in its hello_ack
+	// (empty = never reported or cleared). Display only: the fairness label
+	// and the status table.
+	HubName string `json:"hub_name"`
+	// TokenSet reports a stored fed- token without revealing it.
+	TokenSet  bool   `json:"token_set"`
+	CreatedAt string `json:"created_at"`
+	// token is the stored fed- token, populated only for the dialer (the
+	// spoke must present it verbatim). It is deliberately unexported so it
+	// never serializes: every JSON read path reports TokenSet instead.
+	token string
+}
+
+const hubConnCols = `id, label, hub_url, hub_pin, enabled, slug,
+	COALESCE(hub_name,''), (fed_token != ''), created_at`
+
+// hubConnDialCols is hubConnCols plus the raw token, for the dialer's list
+// only (ListDialableHubConnections). The token never rides the public cols.
+const hubConnDialCols = `id, label, hub_url, hub_pin, enabled, slug,
+	COALESCE(hub_name,''), (fed_token != ''), created_at, fed_token`
+
+func scanHubConn(row interface{ Scan(...any) error }) (*HubConnection, error) {
+	c := &HubConnection{}
+	var en int
+	if err := row.Scan(&c.ID, &c.Label, &c.HubURL, &c.HubPin, &en, &c.Slug,
+		&c.HubName, &c.TokenSet, &c.CreatedAt); err != nil {
+		return nil, err
+	}
+	c.Enabled = en != 0
+	return c, nil
+}
+
+// scanHubConnDial is scanHubConn plus the raw token (dialer path only).
+func scanHubConnDial(row interface{ Scan(...any) error }) (*HubConnection, error) {
+	c := &HubConnection{}
+	var en int
+	if err := row.Scan(&c.ID, &c.Label, &c.HubURL, &c.HubPin, &en, &c.Slug,
+		&c.HubName, &c.TokenSet, &c.CreatedAt, &c.token); err != nil {
+		return nil, err
+	}
+	c.Enabled = en != 0
+	return c, nil
+}
+
+// Token returns the stored fed- token for the dialer (never serialized).
+func (c *HubConnection) Token() string { return c.token }
+
+// ListHubConnections lists every connection in id order — the first row is
+// the legacy "primary" one (the auto-migrated single-hub config), which the
+// legacy settings view keeps mirroring.
+func ListHubConnections(db *sql.DB) ([]HubConnection, error) {
+	rows, err := db.Query(`SELECT ` + hubConnCols + ` FROM hub_connections ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []HubConnection{}
+	for rows.Next() {
+		c, err := scanHubConn(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *c)
+	}
+	return out, rows.Err()
+}
+
+// ListDialableHubConnections lists the enabled connections the manager must
+// keep a dialer for. This is the ONLY read path that carries the raw fed-
+// token (the dialer must present it verbatim); every other path reports
+// TokenSet only.
+func ListDialableHubConnections(db *sql.DB) ([]HubConnection, error) {
+	rows, err := db.Query(`SELECT ` + hubConnDialCols + ` FROM hub_connections WHERE enabled=1 ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []HubConnection{}
+	for rows.Next() {
+		c, err := scanHubConnDial(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *c)
+	}
+	return out, rows.Err()
+}
+
+func HubConnectionByID(db *sql.DB, id int64) (*HubConnection, error) {
+	c, err := scanHubConn(db.QueryRow(`SELECT `+hubConnCols+` FROM hub_connections WHERE id=?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return c, err
+}
+
+// HubConnectionCount counts the rows (role validation: a spoke with no
+// connection cannot be saved through the legacy single-hub form).
+func HubConnectionCount(q rowQuerier) (int, error) {
+	var n int
+	err := q.QueryRow(`SELECT COUNT(*) FROM hub_connections`).Scan(&n)
+	return n, err
+}
+
+// validateHubDial canonicalizes and checks one connection's dial-in triple:
+// https URL (hard TLS rule, plan 2026-11-24-remote-tls-v1), non-empty token,
+// optional normalized pin. Shared by the connection CRUD and the legacy
+// settings block so both doors enforce the same rules.
+func validateHubDial(hubURL, token, pin string) (string, string, string, error) {
+	hubURL = strings.TrimRight(strings.TrimSpace(hubURL), "/")
+	u, err := url.Parse(hubURL)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return "", "", "", fmt.Errorf("%w: spoke requires an https:// hub_url — federation connections require TLS", ErrFedConfig)
+	}
+	// Canonicalize the scheme to lowercase: url.Parse lowercases for the
+	// check above but the raw string keeps its case, and the dialer's
+	// case-sensitive https:// prefix check would reject "HTTPS://…".
+	if i := strings.Index(hubURL, "://"); i >= 0 {
+		hubURL = "https://" + hubURL[i+len("://"):]
+	}
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return "", "", "", fmt.Errorf("%w: spoke requires the hub server token", ErrFedConfig)
+	}
+	pin = strings.TrimSpace(pin)
+	if pin != "" {
+		normalized, err := tlscert.ParsePin(pin)
+		if err != nil {
+			return "", "", "", fmt.Errorf("%w: hub_pin: %w", ErrFedConfig, err)
+		}
+		pin = normalized
+	}
+	return hubURL, token, pin, nil
+}
+
+// CreateHubConnection adds one connection and returns it. The fed- token is
+// the ONLY place the plaintext leaves this layer: every later read reports
+// TokenSet.
+func CreateHubConnection(db *sql.DB, label, hubURL, token, pin string, enabled bool) (*HubConnection, error) {
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	c, err := insertHubConnection(tx, label, hubURL, token, pin, enabled)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// insertHubConnection is CreateHubConnection's body on an open executor, so
+// the legacy settings path (upsertPrimaryConnection → PutFederationSettings)
+// can create the primary row inside its own tx instead of committing beside
+// it.
+func insertHubConnection(q dbExec, label, hubURL, token, pin string, enabled bool) (*HubConnection, error) {
+	label = strings.TrimSpace(label)
+	if label == "" {
+		return nil, fmt.Errorf("%w: connection label required", ErrFedConfig)
+	}
+	if utf8.RuneCountInString(label) > fedNameMaxLen {
+		return nil, fmt.Errorf("%w: connection label must be at most %d characters", ErrFedConfig, fedNameMaxLen)
+	}
+	hubURL, token, pin, err := validateHubDial(hubURL, token, pin)
+	if err != nil {
+		return nil, err
+	}
+	res, err := q.Exec(`INSERT INTO hub_connections(label,hub_url,fed_token,hub_pin,enabled,slug,hub_name,created_at)
+		VALUES(?,?,?,?,?,'','',?)`, label, hubURL, token, pin, b2i(enabled), now())
+	if err != nil {
+		return nil, err
+	}
+	id, _ := res.LastInsertId()
+	slug, err := uniqueSlug(q, 0, slugSource(hubURL, label, ""))
+	if err != nil {
+		return nil, err
+	}
+	if _, err := q.Exec(`UPDATE hub_connections SET slug=? WHERE id=?`, slug, id); err != nil {
+		return nil, err
+	}
+	return scanHubConn(q.QueryRow(`SELECT `+hubConnCols+` FROM hub_connections WHERE id=?`, id))
+}
+
+// HubConnectionPatch is a partial edit: a nil field is left alone. FedToken
+// replaces the stored token silently (it is never echoed, so a client that
+// wants to change it just sends the new one).
+type HubConnectionPatch struct {
+	Label    *string
+	HubURL   *string
+	FedToken *string
+	HubPin   *string
+	Enabled  *bool
+}
+
+func UpdateHubConnection(db *sql.DB, id int64, p HubConnectionPatch) (*HubConnection, error) {
+	cur, err := HubConnectionByID(db, id)
+	if err != nil {
+		return nil, err
+	}
+	label, hubURL, pin := cur.Label, cur.HubURL, cur.HubPin
+	token := "" // "" = keep the stored token (it is never read back out)
+	if p.Label != nil {
+		label = strings.TrimSpace(*p.Label)
+		if label == "" {
+			return nil, fmt.Errorf("%w: connection label required", ErrFedConfig)
+		}
+		if utf8.RuneCountInString(label) > fedNameMaxLen {
+			return nil, fmt.Errorf("%w: connection label must be at most %d characters", ErrFedConfig, fedNameMaxLen)
+		}
+	}
+	if p.HubURL != nil {
+		hubURL = *p.HubURL
+	}
+	if p.HubPin != nil {
+		pin = *p.HubPin
+	}
+	if p.FedToken != nil {
+		token = strings.TrimSpace(*p.FedToken)
+	}
+	if p.HubURL != nil || p.HubPin != nil || p.FedToken != nil {
+		// The stored token is deliberately unreadable, so a URL/pin-only edit
+		// validates the pair against a stand-in: the URL and pin rules are
+		// what can fail here, and an existing row's token is non-empty by
+		// construction (CreateHubConnection enforces it).
+		probe := token
+		if probe == "" {
+			probe = "unchanged"
+		}
+		h, _, pinOut, err := validateHubDial(hubURL, probe, pin)
+		if err != nil {
+			return nil, err
+		}
+		hubURL, pin = h, pinOut
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	// Re-pointing at a different hub invalidates the last-known hub name
+	// (mirror of upsertPrimaryConnection): the previous hub's label must not
+	// decorate the new hub's row — neither the display name nor the slug
+	// source — until the new handshake reports the truth.
+	hubName := cur.HubName
+	if hubURL != cur.HubURL {
+		hubName = ""
+	}
+	if _, err := tx.Exec(`UPDATE hub_connections SET label=?, hub_url=?, hub_pin=?, hub_name=?, enabled=? WHERE id=?`,
+		label, hubURL, pin, hubName, b2i(boolOr(p.Enabled, cur.Enabled)), id); err != nil {
+		return nil, err
+	}
+	if token != "" {
+		if _, err := tx.Exec(`UPDATE hub_connections SET fed_token=? WHERE id=?`, token, id); err != nil {
+			return nil, err
+		}
+	}
+	// The slug follows the identity inputs: a renamed hub or label moves the
+	// namespace, and the materializer aliases the displaced names. A URL
+	// re-point feeds the slug the URL fallback (hubName was just cleared).
+	slug, err := uniqueSlug(tx, id, slugSource(hubURL, label, hubName))
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE hub_connections SET slug=? WHERE id=?`, slug, id); err != nil {
+		return nil, err
+	}
+	c, err := scanHubConn(tx.QueryRow(`SELECT `+hubConnCols+` FROM hub_connections WHERE id=?`, id))
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func boolOr(v *bool, def bool) bool {
+	if v == nil {
+		return def
+	}
+	return *v
+}
+
+func DeleteHubConnection(db *sql.DB, id int64) error {
+	res, err := db.Exec(`DELETE FROM hub_connections WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// DeleteHubConnections drops every connection (the spoke→other-role sweep:
+// the dial-in list belongs to the spoke role, same rule the old settings
+// keys followed). Takes dbExec so PutFederationSettings can delete inside the
+// same tx that writes the role key.
+func DeleteHubConnections(q dbExec) error {
+	_, err := q.Exec(`DELETE FROM hub_connections`)
+	return err
+}
+
+// SetHubConnectionName persists the federation name a hub reported in its
+// hello_ack (ticket #23, now per connection). Empty clears it (an ack with no
+// name means the hub has none). Bounded like the hub's own write so a hostile
+// hub cannot stuff the row through the handshake.
+func SetHubConnectionName(db *sql.DB, id int64, name string) error {
+	name = strings.TrimSpace(name)
+	if utf8.RuneCountInString(name) > fedNameMaxLen {
+		name = string([]rune(name)[:fedNameMaxLen])
+	}
+	_, err := db.Exec(`UPDATE hub_connections SET hub_name=? WHERE id=?`, name, id)
+	return err
+}
+
+// PrimaryHubConnectionID is the lowest-id connection — the row the legacy
+// single-hub settings API mirrors (the auto-migrated original). ok=false
+// when the spoke has no connections.
+func PrimaryHubConnectionID(db *sql.DB) (int64, bool) {
+	var id int64
+	err := db.QueryRow(`SELECT id FROM hub_connections ORDER BY id LIMIT 1`).Scan(&id)
+	if err != nil {
+		return 0, false
+	}
+	return id, true
+}
+
+// GetHubFedName returns the primary connection's last-known hub federation
+// name ("" when there is no connection or it never reported one). A read
+// failure reads as "no name": the value only decorates a label.
+func GetHubFedName(db *sql.DB) string {
+	var v string
+	err := db.QueryRow(`SELECT COALESCE(hub_name,'') FROM hub_connections ORDER BY id LIMIT 1`).Scan(&v)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return ""
+	}
+	return v
+}
+
+// HubConnectionNames maps connection id → display name (hub-reported name,
+// else the label, else the slug) for the fairness labels and status table.
+func HubConnectionNames(db *sql.DB) (map[int64]string, error) {
+	rows, err := db.Query(`SELECT id, COALESCE(NULLIF(hub_name,''), NULLIF(label,''), slug, '')
+		FROM hub_connections`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]string{}
+	for rows.Next() {
+		var id int64
+		var name string
+		if err := rows.Scan(&id, &name); err != nil {
+			return nil, err
+		}
+		out[id] = name
+	}
+	return out, rows.Err()
+}
+
+// ---------------------------------------------------------------- slugs
+
+// slugMaxLen bounds a slug: it prefixes every materialized model name, so it
+// stays short enough that the names stay readable.
+const slugMaxLen = 24
+
+// slugSource picks the slug input: the hub's reported federation name wins
+// (that is the name the operator sees), then the admin's label, then the hub
+// hostname (the always-available fallback).
+func slugSource(hubURL, label, hubName string) string {
+	for _, cand := range []string{hubName, label, hostOf(hubURL)} {
+		if s := sanitizeSlug(cand); s != "" {
+			return s
+		}
+	}
+	return "hub"
+}
+
+// hostOf extracts the hostname of a hub URL (port stripped) for the last
+// fallback slug.
+func hostOf(hubURL string) string {
+	u, err := url.Parse(hubURL)
+	if err != nil {
+		return ""
+	}
+	host := u.Hostname()
+	if host == "" {
+		return ""
+	}
+	return host
+}
+
+// sanitizeSlug lowercases and collapses every run of non-alphanumerics to a
+// single '-', trimming the result. Anything left empty (a name of pure
+// punctuation) yields "" and the caller falls through to the next source.
+func sanitizeSlug(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	var b strings.Builder
+	prevDash := true
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+			prevDash = false
+		default:
+			if !prevDash {
+				b.WriteRune('-')
+				prevDash = true
+			}
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if utf8.RuneCountInString(out) > slugMaxLen {
+		out = strings.Trim(string([]rune(out)[:slugMaxLen]), "-")
+	}
+	return out
+}
+
+// rowQuerier is the QueryRow shape *sql.DB and *sql.Tx both satisfy, so the
+// slug allocator has one body whether it runs on the open DB or inside a
+// write transaction.
+type rowQuerier interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+// dbExec is the read+write shape *sql.DB and *sql.Tx both satisfy: the
+// connection helpers run either standalone or inside a caller's transaction
+// (PutFederationSettings folds its connection changes into the settings tx,
+// so role and dial-in list commit as one logical block).
+type dbExec interface {
+	rowQuerier
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+// uniqueSlug reserves a slug for one connection (excludeID 0 = none),
+// suffixing -2, -3 … past a collision. Two hubs whose names sanitize alike
+// must still get distinct namespaces, and the unique index is the backstop
+// if two writers race.
+func uniqueSlug(q rowQuerier, excludeID int64, base string) (string, error) {
+	if base == "" {
+		base = "hub"
+	}
+	for n := 1; ; n++ {
+		cand := base
+		if n > 1 {
+			cand = base + "-" + strconv.Itoa(n)
+		}
+		var taken int
+		err := q.QueryRow(`SELECT COUNT(*) FROM hub_connections WHERE slug=? AND id != ?`,
+			cand, excludeID).Scan(&taken)
+		if err != nil {
+			return "", err
+		}
+		if taken == 0 {
+			return cand, nil
+		}
+		if n > 1000 {
+			return "", fmt.Errorf("%w: no free slug for %q", ErrFedConfig, base)
+		}
+	}
+}
+
+// HubOwnSlug is the hub's OWN federation slug — the prefix the hub stamps on
+// every canonical name it builds for spoke-origin rows (hub-side global
+// naming). It is the same sanitizeSlug the spoke-side connection slugs use,
+// fed with the hub's federation name; spokes derive their connection slug
+// from the name the hub reports in hello_ack, so with FedName set both sides
+// land on the same slug. With FedName unset the hub falls back to "hub" and
+// relayed global names carry that prefix — spokes use global names verbatim,
+// so hub and spokes still agree on every string.
+func HubOwnSlug(db *sql.DB) (string, error) {
+	name, err := GetSetting(db, SettingFedName)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return "", err
+	}
+	if s := sanitizeSlug(name); s != "" {
+		return s, nil
+	}
+	return "hub", nil
+}
+
+// EnsureConnectionSlugs fills any empty slug (rows created by the 0022
+// migration predating the slug column's population) and re-derives the rest
+// from their current identity inputs. Called on every spoke reconcile, so a
+// hub that gains a federation name gets its slug without an admin round-trip.
+func EnsureConnectionSlugs(db *sql.DB) error {
+	conns, err := ListHubConnections(db)
+	if err != nil {
+		return err
+	}
+	for _, c := range conns {
+		want, err := uniqueSlug(db, c.ID, slugSource(c.HubURL, c.Label, c.HubName))
+		if err != nil {
+			return err
+		}
+		if want != c.Slug {
+			if _, err := db.Exec(`UPDATE hub_connections SET slug=? WHERE id=?`, want, c.ID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
