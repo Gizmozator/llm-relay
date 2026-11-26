@@ -115,7 +115,7 @@ Admin (JWT, admin — the **Servers** page):
 
 Federation settings (JWT, admin):
 - `GET /api/admin/federation` → `{"role":"standalone","hub_url":"","hub_token":"","hub_pin":"","fed_name":"","version":"v0.1.0","version_warnings":[]}` — `role` is `standalone` (default) | `hub` | `spoke`; `hub_token` is echoed back (it is the hub's token the admin pasted, not a secret this server minted). Spoke config is plaintext-at-rest like other DB secrets here; the spoke must present it verbatim. `hub_pin` (plan 2026-11-24-remote-tls-v1) is the optional hub cert fingerprint the spoke pins — public data, echoed for review. `fed_name` (ticket #22) is the hub's optional display name — public UI text, shown in the top bar to every user while the role is `hub`. When the stored role is `spoke` the response carries `"spoke":{"connected":bool,"hub_name":"…","hub_version":"…"}` — the live channel state and the hub's `hello_ack` identity (empty strings while disconnected). `version` is this build's stamp; `version_warnings` lists every live channel whose reported version differs from it: `{"name","kind":"spoke"|"hub"|"remote","version","state":"older"|"newer"}` (state relative to this build; unparseable versions never appear) (plan 2026-11-25-version-awareness).
-- `PUT /api/admin/federation` — full replacement `{"role","hub_url","hub_token","hub_pin","fed_name"}` → same shape. `400` when the role is not one of the three, or a spoke lacks an **https** `hub_url` (federation requires TLS — no cleartext, no opt-out) or the `hub_token`; a malformed `hub_pin` (not `sha256:` + 64 hex, colons/case tolerated) is `400`; a `fed_name` over 64 characters (after trimming) is `400`. Leaving spoke mode clears `hub_url`/`hub_token`/`hub_pin`; leaving hub mode clears `fed_name`. Live-safe: the spoke dialer starts/stops with the role, and moving away from `hub` closes every live channel (`1008 "role changed"`) — no restart needed.
+- `PUT /api/admin/federation` — full replacement `{"role","hub_url","hub_token","hub_pin","fed_name"}` → same shape. `400` when the role is not one of the three, or a spoke lacks an **https** `hub_url` (federation requires TLS — no cleartext, no opt-out) or the `hub_token`; a malformed `hub_pin` (not `sha256:` + 64 hex, colons/case tolerated) is `400`; a `fed_name` over 64 characters (after trimming) is `400`. Leaving spoke mode clears `hub_url`/`hub_token`/`hub_pin` and the spoke's last-known hub federation name (ticket #23 — that key belongs to the dialer: re-saving spoke settings leaves it alone); leaving hub mode clears `fed_name`. Live-safe: the spoke dialer starts/stops with the role, and moving away from `hub` closes every live channel (`1008 "role changed"`) — no restart needed.
 - `GET /api/admin/tls` → the instance TLS cert view (plan 2026-11-24-remote-tls-v1): `{"configured":false}` when none, else `{"configured":true,"fingerprint":"sha256:…","sans":["relay.example.fi"],"not_after":"…","created_at":"…"}`. The private key is **never** returned.
 - `POST /api/admin/tls` — `{"hosts":["relay.example.fi","192.0.2.10"]}` mints (or regenerates) a self-signed cert for those SANs → `200 {"tls":{...view},"cert_pem":"-----BEGIN CERTIFICATE-----…"}` (`cert_pem` is shown once, for an optional install in an external proxy). `400` no valid host. Regenerating replaces the key pair: live channels survive, every peer must re-pin before reconnecting.
 - `DELETE /api/admin/tls` → removes the row → `200 {"configured":false}`. TLS handshakes fail until a new cert exists (deliberate — no silent fallback).
@@ -180,7 +180,11 @@ Federation stats (plan task 4; fairness scope per plan
     virtual account (`user_id -1`, never a real user) carries the remote
     side: its `served` is what the hub served to this box's users, its
     `consumed` is what the hub took from this box — the exact mirror of
-    this box's owner account on the hub. The ledger balances exactly when
+    this box's owner account on the hub. Its label reads
+    `Federation - <name>` once the hub has reported its federation name
+    (`hello_ack fed_name`, persisted by the dialer — ticket #23); plain
+    `Federation` before that or after the hub clears its name. `user_id`
+    stays `-1` either way — the relabel is display-only. The ledger balances exactly when
     every serving backend has a fairness owner. The two box-level panels
     stay: what this box served to which hub-stamped identity
     (`served_by_source`), and what local users spent on federated models
@@ -242,7 +246,12 @@ Federation channel (relay port, `fed-` tokens):
   spoke must send `hello {proto:1,name,version}` within **5 s**, else the
   socket closes `1008 "hello required"`; a foreign `proto` is refused
   with close `1002 "proto mismatch"`. The hub answers
-  `hello_ack {proto:1,name,version}` and records the spoke's version.
+  `hello_ack {proto:1,name,version,fed_name?}` and records the spoke's version.
+  `fed_name` (ticket #23) is the hub's federation name (ticket #22): omitted
+  when unset, and never sent by a hub that predates #23 — absence and empty
+  mean the same. The spoke persists the last-known name (survives disconnects
+  and restarts; an ack without a name clears it) and uses it to label the
+  fairness **Federation** row.
   A second connect with the same token **replaces** the live channel
   (old socket closed `1008 "replaced"`).
 - Frame envelope: JSON text frames `{"t":<type>,"id"?,"...payload"}`,

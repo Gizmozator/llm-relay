@@ -14,7 +14,8 @@ import (
 func TestCodecRoundTrip(t *testing.T) {
 	cases := []fed.Frame{
 		&fed.Hello{T: fed.THello, Proto: 1, Name: "spoke-a", Version: "0.4.2"},
-		&fed.HelloAck{T: fed.THelloAck, Proto: 1, Name: "hub-a", Version: "0.4.2"},
+		&fed.HelloAck{T: fed.THelloAck, Proto: 1, Name: "hub-a", Version: "0.4.2",
+			FedName: "Home Federation"},
 		&fed.Catalog{T: fed.TCatalog, Origin: 3, Models: []fed.CatalogModel{
 			{Name: "qwen", UpstreamModel: "qwen-up", PriceIn: 100, PriceOut: 200,
 				PriceCacheRead: 10, PriceCacheWrite: 120, ContextLength: 262144,
@@ -52,6 +53,57 @@ func TestCodecRoundTrip(t *testing.T) {
 		if string(a) != string(b) {
 			t.Errorf("round-trip %s: %s != %s", want.FrameType(), a, b)
 		}
+	}
+}
+
+// TestCodecHelloAckFedNameCompat pins the ticket #23 wire compat in both
+// directions: an old hub's ack (no fed_name) must decode cleanly on the
+// new spoke with an empty name (the spoke keeps its plain fairness label),
+// and a new hub's ack must not break an old spoke — the field rides
+// alongside the old ones and a decoder without it still parses the frame.
+func TestCodecHelloAckFedNameCompat(t *testing.T) {
+	// old hub → new spoke: absent field decodes to the empty name.
+	old := []byte(`{"t":"hello_ack","proto":1,"name":"hub-a","version":"0.4.2"}`)
+	f, err := fed.Decode(old)
+	if err != nil {
+		t.Fatalf("decode old ack: %v", err)
+	}
+	ack, ok := f.(*fed.HelloAck)
+	if !ok || ack.FedName != "" || ack.Name != "hub-a" {
+		t.Fatalf("old ack decode = %+v, want empty FedName", f)
+	}
+	// new hub → old spoke: the name is on the wire, and an old-spoke
+	// struct (no FedName field) still decodes the frame — encoding/json
+	// ignores the unknown member.
+	data, err := fed.Encode(&fed.HelloAck{T: fed.THelloAck, Proto: 1,
+		Name: "hub-a", Version: "0.4.2", FedName: "Home Federation"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"fed_name":"Home Federation"`) {
+		t.Errorf("fed_name missing from the wire: %s", data)
+	}
+	var oldSpoke struct {
+		T       string `json:"t"`
+		Proto   int    `json:"proto"`
+		Name    string `json:"name"`
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(data, &oldSpoke); err != nil {
+		t.Fatalf("old-spoke decode of a new ack: %v", err)
+	}
+	if oldSpoke.T != fed.THelloAck || oldSpoke.Name != "hub-a" || oldSpoke.Proto != 1 {
+		t.Errorf("old-spoke decode = %+v", oldSpoke)
+	}
+	// A new hub with no name set sends the old shape: the empty field is
+	// omitted, so absence and empty mean the same to the spoke.
+	data, err = fed.Encode(&fed.HelloAck{T: fed.THelloAck, Proto: 1,
+		Name: "hub-a", Version: "0.4.2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "fed_name") {
+		t.Errorf("empty fed_name must be omitted: %s", data)
 	}
 }
 

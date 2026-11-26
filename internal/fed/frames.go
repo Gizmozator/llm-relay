@@ -64,11 +64,21 @@ type Hello struct {
 }
 
 // HelloAck is the hub's reply: its own identity plus the (agreed) proto.
+// FedName (ticket #23) is the hub's human-readable federation name
+// (store.FedName, set only while role=hub) so spokes can label their
+// fairness view. It is an optional addition: an old spoke ignores the
+// unknown field, and an old hub simply never sends it. Absence and empty
+// mean the same thing — the hub has no name — so the spoke falls back to
+// its plain "Federation" label either way.
 type HelloAck struct {
 	T       string `json:"t"`
 	Proto   int    `json:"proto"`
 	Name    string `json:"name"`
 	Version string `json:"version"`
+	// FedName is omitted when the hub has no name set (and by every hub
+	// predating ticket #23); the spoke persists it verbatim, so an empty
+	// ack name clears a previously stored one.
+	FedName string `json:"fed_name,omitempty"`
 }
 
 // CatalogModel is one advertised model: everything the receiving side needs

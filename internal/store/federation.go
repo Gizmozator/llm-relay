@@ -38,6 +38,12 @@ const (
 	// (ticket #22): public data (every logged-in user sees it in the top
 	// bar), stored plaintext and only meaningful while role = hub.
 	SettingFedName = "fed_name"
+	// SettingFedHubName is a spoke's last-known hub federation name
+	// (ticket #23): written from the hub's hello_ack fed_name on every
+	// successful handshake (an empty ack name clears it), so the fairness
+	// label survives disconnects and restarts. Spoke-side state, owned by
+	// the dialer — cleared when the role moves away from spoke.
+	SettingFedHubName = "hub_fed_name"
 
 	FedRoleStandalone = "standalone"
 	FedRoleHub        = "hub"
@@ -154,6 +160,10 @@ func PutFederationSettings(db *sql.DB, in FederationSettings) error {
 	} else {
 		in.HubURL, in.HubToken, in.HubPin = "", "", ""
 	}
+	// The last-known hub name (ticket #23) is NOT part of the settings
+	// form below: while the role STAYS spoke the dialer owns that key (a
+	// settings re-save must not wipe a name the hub reported), and leaving
+	// spoke mode drops it with the rest of the spoke's dial-in state.
 	// One tx: the keys are one logical block, so a half-written state
 	// (role=spoke with a stale or missing token) must never be observable.
 	// SetSetting is autocommit-only, so its UPSERT is inlined here.
@@ -162,17 +172,52 @@ func PutFederationSettings(db *sql.DB, in FederationSettings) error {
 		return err
 	}
 	defer tx.Rollback()
-	for k, v := range map[string]string{
+	keys := map[string]string{
 		SettingFedRole: in.Role, SettingFedHubURL: in.HubURL,
 		SettingFedHubToken: in.HubToken, SettingFedHubPin: in.HubPin,
 		SettingFedName: in.FedName,
-	} {
+	}
+	if in.Role != FedRoleSpoke {
+		keys[SettingFedHubName] = ""
+	} else if old, err := GetSetting(db, SettingFedHubURL); err == nil && old != in.HubURL {
+		// Re-pointing at a different hub invalidates the last-known name:
+		// the previous hub's label must not decorate the new hub's row
+		// until the new handshake reports the truth. (Same URL = same
+		// hub identity, so a token-only re-pair keeps the name.)
+		keys[SettingFedHubName] = ""
+	}
+	for k, v := range keys {
 		if _, err := tx.Exec(`INSERT INTO settings(key,value) VALUES(?,?)
 			ON CONFLICT(key) DO UPDATE SET value=excluded.value`, k, v); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
+}
+
+// GetHubFedName returns a spoke's last-known hub federation name ("" when
+// the hub never reported one or the name was cleared). A settings read
+// failure reads as "no name": the value only decorates the fairness
+// label, and a transient DB error must not turn the stats page into a 500.
+func GetHubFedName(db *sql.DB) string {
+	v, err := GetSetting(db, SettingFedHubName)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return ""
+	}
+	return v
+}
+
+// SetHubFedName persists a spoke's last-known hub federation name
+// (ticket #23); empty clears it (the hub's hello_ack carried no name).
+// The hub caps its own name at fedNameMaxLen on write; a hostile or
+// buggy hub is truncated to the same bound rather than stuffing the
+// settings table through the handshake.
+func SetHubFedName(db *sql.DB, name string) error {
+	name = strings.TrimSpace(name)
+	if utf8.RuneCountInString(name) > fedNameMaxLen {
+		name = string([]rune(name)[:fedNameMaxLen])
+	}
+	return SetSetting(db, SettingFedHubName, name)
 }
 
 // ---------------------------------------------------------------- peers
