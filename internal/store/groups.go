@@ -118,6 +118,67 @@ func assertNoGroupName(q txLike, name string) error {
 	return nil
 }
 
+// assertAliasFree is the ticket #24 guard on the alias column: an alias is a
+// globally unique second name, so it may not step onto any OTHER row's
+// canonical name or alias (and a rename may not step onto an alias). Ambiguity
+// here would silently split or hijack resolution between two rows, so the
+// caller gets ErrConflict (409) and the admin resolves it by renaming.
+//
+// Group names count too (orchestrator steer): a group owns its public name —
+// ResolveTarget resolves the group before any model name or alias — so an
+// alias landing on a NON-EMPTY group's name would be a dead alias at best
+// and a resolution hijack at worst. Same 409, same family as assertNoGroupName
+// (which is the model-name inverse of this rule).
+func assertAliasFree(q txLike, excludeID int64, name string, isAlias bool) error {
+	var n int
+	var err error
+	if isAlias {
+		err = q.QueryRow(`SELECT (SELECT COUNT(*) FROM models WHERE id != ? AND (name=? OR alias=?)) +
+			(SELECT COUNT(*) FROM model_groups g WHERE g.name=? AND
+				EXISTS (SELECT 1 FROM model_group_members gm WHERE gm.group_id=g.id))`,
+			excludeID, name, name, name).Scan(&n)
+	} else {
+		err = q.QueryRow(`SELECT COUNT(*) FROM models WHERE id != ? AND alias=?`,
+			excludeID, name).Scan(&n)
+	}
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		if isAlias {
+			return fmt.Errorf("%w: the name %q is already a model name, alias, or group name", ErrConflict, name)
+		}
+		return fmt.Errorf("%w: another model's alias owns the name %q", ErrConflict, name)
+	}
+	return nil
+}
+
+// assertNoModelAlias is the group-side completion of the #24 alias guard
+// (the assertNoGroupName family): a group name landing on a model's ALIAS
+// silently kills that alias — ResolveTarget resolves the group before any
+// model name or alias. `except` carries the rename path's member exemption
+// (a member row is the group's own business, not an external claim); nil
+// means no exemptions (create). Reports ErrConflict, same as assertAliasFree.
+func assertNoModelAlias(q txLike, name string, except map[int64]bool) error {
+	args := []any{name}
+	clause := ""
+	if len(except) > 0 {
+		ph := strings.TrimSuffix(strings.Repeat("?,", len(except)), ",")
+		clause = ` AND id NOT IN (` + ph + `)`
+		for id := range except {
+			args = append(args, id)
+		}
+	}
+	var n int
+	if err := q.QueryRow(`SELECT COUNT(*) FROM models WHERE alias=?`+clause, args...).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return fmt.Errorf("%w: a model's alias owns the name %q", ErrConflict, name)
+	}
+	return nil
+}
+
 // (no reservedGroupNames helper by design: AddModels must NOT skip group
 // names — a new replica's same-name row is the future member; see AddModels.)
 
@@ -150,6 +211,9 @@ func CreateGroup(db *sql.DB, name string) (*Group, error) {
 	}
 	defer tx.Rollback()
 	if err := assertNoPublicModelName(tx, name); err != nil {
+		return nil, err
+	}
+	if err := assertNoModelAlias(tx, name, nil); err != nil {
 		return nil, err
 	}
 	res, err := tx.Exec(`INSERT INTO model_groups(name, enabled) VALUES(?,0)`, name)
@@ -427,6 +491,9 @@ func UpdateGroup(db *sql.DB, id int64, name *string, enabled *bool, members []Gr
 	// already shadows a public same-name import row.
 	if name != nil && strings.TrimSpace(*name) != prevName {
 		if err := assertNoPublicModelNameExcept(tx, strings.TrimSpace(*name), except); err != nil {
+			return nil, err
+		}
+		if err := assertNoModelAlias(tx, strings.TrimSpace(*name), except); err != nil {
 			return nil, err
 		}
 	}

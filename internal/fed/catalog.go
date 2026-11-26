@@ -111,7 +111,40 @@ func (cc *catalogCtl) pushAll() {
 // turning one transient query error into fleet-wide data loss.
 func (cc *catalogCtl) pushHubCatalog(peerID int64) {
 	for origin, models := range cc.others(peerID) {
-		if err := cc.mgr.hub.Send(peerID, &Catalog{T: TCatalog, Origin: origin, Models: models}); err != nil {
+		// Stamp each relayed model's Owner with the advertising peer's
+		// hub-side owner name (ticket #24): the spoke sent no owner (its
+		// local usernames stay home), and the namespaced name a receiving
+		// spoke builds must describe the provider by the identity the HUB
+		// knows — the peer registration owner. Echo ban: `others` already
+		// excluded peerID's own catalog, so nothing a peer shares is echoed
+		// back to it. GlobalName carries the hub's canonical name for the
+		// row (hub-side global naming): the receiving spoke uses it verbatim
+		// so the string — uniquify suffixes included — is identical on the
+		// hub and on every spoke. Read from the materialized rows (the DB is
+		// the naming authority); a frame that raced materialization relays
+		// without it and the next push corrects.
+		relayed := make([]CatalogModel, 0, len(models))
+		owner, oerr := cc.mgr.peerOwnerName(origin)
+		if oerr != nil {
+			// A real lookup failure (peer row gone, DB busy) must not hide
+			// behind the ordinary ownerless case: the frame still goes out
+			// two-segment, and the next push corrects — same convention as
+			// the GlobalName read below.
+			cc.mgr.opts.Log.Printf("fed: owner name for origin %d: %v (relaying ownerless)", origin, oerr)
+		}
+		globals, gerr := store.PeerGlobalNames(cc.db, origin)
+		if gerr != nil {
+			cc.mgr.opts.Log.Printf("fed: relay global names for origin %d: %v (relaying without)", origin, gerr)
+			globals = nil
+		}
+		for _, mdl := range models {
+			mdl.Owner = owner
+			if g, ok := globals[mdl.Name]; ok {
+				mdl.GlobalName = g
+			}
+			relayed = append(relayed, mdl)
+		}
+		if err := cc.mgr.hub.Send(peerID, &Catalog{T: TCatalog, Origin: origin, Models: relayed}); err != nil {
 			cc.mgr.opts.Log.Printf("fed: relay catalog origin %d → peer %d: %v", origin, peerID, err)
 		}
 	}
@@ -157,7 +190,7 @@ func visibleGroups(groups []store.CatalogGroup, peerID int64, allow map[int64]bo
 		members := make([]CatalogGroupMember, 0, len(g.Members))
 		for _, mem := range g.Members {
 			if memberVisible(mem, peerID, allow) {
-				members = append(members, CatalogGroupMember{ModelName: mem.ModelName, Weight: mem.Weight})
+				members = append(members, CatalogGroupMember{ModelName: mem.ModelName, Weight: mem.Weight, Owner: mem.OwnerName})
 			}
 		}
 		if len(members) == 0 {
@@ -187,16 +220,29 @@ func memberVisible(mem store.FedGroupMember, peerID int64, allow map[int64]bool)
 	return false
 }
 
-// pushSpokeCatalog sends the spoke's own catalog to the hub (the dialer's
+// pushSpokeCatalog sends the spoke's own catalog to ONE hub (the dialer's
 // post-connect push). Serialized with every other push via pushMu.
-func (cc *catalogCtl) pushSpokeCatalog() {
+func (cc *catalogCtl) pushSpokeCatalog(connID int64) {
 	cc.pushMu.Lock()
 	defer cc.pushMu.Unlock()
-	cc.pushSpokeLocked()
+	cc.pushSpokeConn(connID)
 }
 
+// pushSpokeLocked re-sends the spoke's own catalog to EVERY live hub
+// connection (an admin edit changed what this spoke shares, and each hub must
+// see the same locally-owned list).
 func (cc *catalogCtl) pushSpokeLocked() {
-	conn := cc.mgr.spokeConn()
+	for connID := range cc.mgr.loadSpokes() {
+		cc.pushSpokeConn(connID)
+	}
+}
+
+// pushSpokeConn sends this spoke's locally-owned shareable catalog to one
+// connection. Isolation point 1 (ticket #24): ListSpokeShareable excludes
+// every synthetic (materialized) row, so nothing borrowed from any hub is
+// ever re-advertised to another.
+func (cc *catalogCtl) pushSpokeConn(connID int64) {
+	conn := cc.mgr.spokeConnFor(connID)
 	if conn == nil || conn.Closed() {
 		return
 	}
@@ -205,8 +251,19 @@ func (cc *catalogCtl) pushSpokeLocked() {
 		cc.mgr.opts.Log.Printf("fed: spoke shareable list: %v", err)
 		return
 	}
-	if err := conn.Send(&Catalog{T: TCatalog, Models: catalogModels(models)}); err != nil {
-		cc.mgr.opts.Log.Printf("fed: spoke catalog push: %v", err)
+	// The owner segment a spoke's models get is the hub-side PEER-OWNER
+	// identity, which only the hub knows — a spoke never sends its local
+	// usernames (they must not leave the box). The hub stamps the relayed
+	// frame with the advertising peer's owner name (pushHubCatalog), so the
+	// spoke clears Owner here rather than leaking a local username.
+	// (catalogModels copies Owner through for the hub's own frame — this
+	// loop is what keeps the SPOKE's frame ownerless.)
+	frame := catalogModels(models)
+	for i := range frame {
+		frame[i].Owner = ""
+	}
+	if err := conn.Send(&Catalog{T: TCatalog, Models: frame}); err != nil {
+		cc.mgr.opts.Log.Printf("fed: spoke catalog push (conn %d): %v", connID, err)
 	}
 }
 
@@ -219,6 +276,12 @@ func catalogModels(rows []store.CatalogShareableModel) []CatalogModel {
 			PriceCacheRead: r.PriceCacheRead, PriceCacheWrite: r.PriceCacheWrite,
 			ContextLength: r.ContextLength, BenchTokPerS: r.BenchTokPerS,
 			ConcurrencyLimit: r.ConcurrencyLimit, BusyThresholdPct: r.BusyThresholdPct,
+			// Owner rides the wire (ticket #24): the spoke builds hub-local
+			// rows as <slug>/<owner>/<model> AND resolves group members
+			// with the same formula — dropping it here made the model land
+			// two-segment while its group member looked three-segment, so
+			// every owned model silently fell out of its federated group.
+			Owner: r.Owner,
 		})
 	}
 	return out

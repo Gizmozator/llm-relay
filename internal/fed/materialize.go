@@ -20,6 +20,7 @@ import (
 	"database/sql"
 	"errors"
 	"strconv"
+	"sync"
 
 	"llm-relay/internal/store"
 )
@@ -27,103 +28,249 @@ import (
 type materializer struct {
 	db   *sql.DB
 	logf func(string, ...any)
+	// mu serializes materialization across channels. Each channel reads
+	// frames on its own goroutine, and the hub's canonical-name uniquifier
+	// is a read-then-write (check taken, then upsert) — two spokes pushing
+	// the same owner+name in the same instant must not both claim the same
+	// name (models.name is only unique per backend, so nothing else stops
+	// the duplicate). One relay process, one mutex: cheap and total.
+	mu sync.Mutex
 }
 
-// peerBackend applies one spoke's catalog frame on the hub.
+// peerBackend applies one spoke's catalog frame on the hub. Under hub-side
+// global naming every spoke-origin row is materialized under the hub's
+// canonical federation name <own-slug>/<peer-owner>/<model> (uniquified),
+// with the spoke's plain frame name kept as the alias — the wire name the
+// hub rewrites forwarded requests to when it tunnels them back to that
+// spoke. Stamping failures fall back to the plain name (today's shape) for
+// that frame; the next frame migrates.
 func (m *materializer) peerBackend(peerID int64, peerName string, cat *Catalog) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	b, err := store.EnsureSyntheticBackend(m.db, "federation: "+peerName,
 		store.PeerBackendURL(peerID))
 	if err != nil {
 		m.logf("fed: materialize peer %d backend: %v", peerID, err)
 		return
 	}
-	m.applyModels(b.ID, cat.Models)
+	m.applyModels(b.ID, m.stampGlobal(b.ID, peerID, cat.Models), "")
 	if err := store.SetBackendEnabled(m.db, b.ID, true); err != nil {
 		m.logf("fed: enable peer %d backend: %v", peerID, err)
 	}
 }
 
-// hubBackend applies one frame of the hub's merged catalog on a spoke:
-// Origin 0 lands on the hub:// backend (and carries the groups), Origin A
-// (another spoke's relayed entries) lands on peer://A.
-func (m *materializer) hubFrame(cat *Catalog) {
+// stampGlobal builds the hub's canonical federation name for every row of
+// one spoke frame (hub-side global naming): <own-slug>/<peer-owner>/<name>,
+// two-segment when the peer has no owner. Names are STABLE: a row that
+// already carries a namespaced name keeps it (re-pushes never churn), only a
+// new row — or a pre-namespacing row still named plain — gets a fresh
+// candidate, uniquified -2/-3 past any row name/alias, any non-empty local
+// group, and any name the hub's OWN shared rows will carry on spokes
+// (LocalFederatedNames: spoke-share vs hub-local same owner+name). The
+// stamped slice is a copy: the in-memory relay cache keeps the raw frame.
+// Transient failures leave entries unstamped (plain name this frame, next
+// frame migrates) — never a half-renamed backend.
+func (m *materializer) stampGlobal(backendID, peerID int64, models []CatalogModel) []CatalogModel {
+	if models == nil {
+		return nil
+	}
+	ownSlug, err := store.HubOwnSlug(m.db)
+	if err != nil {
+		m.logf("fed: own federation slug: %v (materializing plain names this frame)", err)
+		return models
+	}
+	owner := ""
+	if p, err := store.PeerByID(m.db, peerID); err == nil && p.OwnerUserID != 0 {
+		if u, err := store.UserByID(m.db, p.OwnerUserID); err == nil {
+			owner = u.Username
+		}
+	}
+	localBuilt, err := store.LocalFederatedNames(m.db, ownSlug)
+	if err != nil {
+		m.logf("fed: local federated-name set: %v (uniquifying against rows only)", err)
+		localBuilt = map[string]bool{}
+	}
+	out := make([]CatalogModel, len(models))
+	copy(out, models)
+	for i := range out {
+		cm := &out[i]
+		candidate := store.FederatedName(ownSlug, owner, cm.Name)
+		id, cur, found, err := store.PeerModelRowByName(m.db, backendID, candidate, cm.Name)
+		if err != nil {
+			m.logf("fed: name lookup for spoke model %q: %v (plain name this frame)", cm.Name, err)
+			continue
+		}
+		if found && cur != cm.Name {
+			cm.GlobalName = cur // already migrated (or uniquified earlier): stable
+			continue
+		}
+		exclude := int64(0)
+		if found {
+			exclude = id // the pre-namespacing row being renamed: not a collision
+		}
+		final := candidate
+		for n := 2; ; n++ {
+			taken, err := store.FedNameTaken(m.db, final, exclude)
+			if err != nil {
+				m.logf("fed: name-free check for %q: %v (keeping candidate)", final, err)
+				break
+			}
+			if !taken && !localBuilt[final] {
+				break
+			}
+			final = candidate + "-" + strconv.Itoa(n)
+		}
+		cm.GlobalName = final
+	}
+	return out
+}
+
+// namespacedName builds a federated name locally (ticket #24):
+// <hub-slug>/<owner>/<model>, or <hub-slug>/<model> when the provider has no
+// owner (backend owner NULL). An empty slug (a connection that has not been
+// slugged yet) falls back to the plain name so a half-initialised connection
+// never produces a leading-slash name. This is the OLD-HUB fallback: a frame
+// carrying the hub's GlobalName is used verbatim instead. Names are BUILT
+// here and never parsed back: a model name may itself contain '/', so the
+// full string is the opaque key and the UI splits the first two segments for
+// grouping. Delegates to store.FederatedName so the hub's uniquifier and the
+// spoke's fallback can never drift apart.
+func namespacedName(slug, owner, model string) string {
+	return store.FederatedName(slug, owner, model)
+}
+
+// frameNames resolves the canonical name, compat alias and legacy plain
+// name for one frame entry on THIS box:
+//
+//   - GlobalName present (hub-built canonical, relayed spoke-origin rows):
+//     use it VERBATIM — that is what makes the string identical on the hub
+//     and on every spoke, uniquify suffixes included. On a spoke the alias
+//     stays empty: the hub serves the row under exactly this name, so the
+//     canonical name IS the wire name. On the hub the alias is the frame's
+//     plain name — the name the ORIGIN spoke serves it under, which the hub
+//     rewrites forwarded requests back to.
+//   - spoke side, no GlobalName (hub-local rows, or an old hub): build
+//     <slug>/<owner>/<model> locally; the alias is the frame's plain name,
+//     the name the hub serves it under.
+//   - hub side, no GlobalName (stamping failed this frame): plain name, no
+//     alias — today's shape, the next frame migrates.
+//
+// The legacy name (the frame's plain name, when it differs from the
+// canonical) lets the upsert migrate a pre-namespacing row in place.
+func frameNames(slug string, cm CatalogModel) (canonical, alias, legacy string) {
+	switch {
+	case slug == "" && cm.GlobalName != "": // hub side, hub-built
+		return cm.GlobalName, cm.Name, cm.Name
+	case slug == "": // hub side, unstamped frame
+		return cm.Name, "", ""
+	case cm.GlobalName != "": // spoke side, verbatim
+		return cm.GlobalName, "", cm.Name
+	default: // spoke side, local build
+		return namespacedName(slug, cm.Owner, cm.Name), cm.Name, cm.Name
+	}
+}
+
+// hubFrame applies one frame of one hub's merged catalog on a spoke, keyed to
+// the hub connection it arrived on (ticket #24): Origin 0 lands on that
+// connection's hub://c<conn> backend (and carries the groups), Origin A
+// (another spoke's relayed entries) lands on peer://c<conn>.<A>. Relayed
+// entries carry the hub's global name and are materialized under it
+// VERBATIM; hub-local entries are namespaced <slug>/<owner>/<model> with the
+// frame's plain name kept as the alias, so two hubs sharing a name never
+// collide and old clients still resolve the plain name.
+func (m *materializer) hubFrame(connID int64, slug string, cat *Catalog) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	var b *store.Backend
 	var err error
 	if cat.Origin == 0 {
-		b, err = store.EnsureSyntheticBackend(m.db, "federation: hub", store.FedHubBaseURL)
+		b, err = store.EnsureSyntheticBackend(m.db, "federation: hub "+strconv.FormatInt(connID, 10),
+			store.HubBackendURL(connID))
 	} else {
 		// The frame carries no name for a relayed peer; the id is all the
 		// spoke has to label it.
 		b, err = store.EnsureSyntheticBackend(m.db,
-			"federation: peer #"+strconv.FormatInt(cat.Origin, 10), store.PeerBackendURL(cat.Origin))
+			"federation: peer #"+strconv.FormatInt(cat.Origin, 10),
+			store.PeerBackendURLVia(connID, cat.Origin))
 	}
 	if err != nil {
-		m.logf("fed: materialize origin %d backend: %v", cat.Origin, err)
+		m.logf("fed: materialize conn %d origin %d backend: %v", connID, cat.Origin, err)
 		return
 	}
-	m.applyModels(b.ID, cat.Models)
+	m.applyModels(b.ID, cat.Models, slug)
 	if err := store.SetBackendEnabled(m.db, b.ID, true); err != nil {
-		m.logf("fed: enable origin %d backend: %v", cat.Origin, err)
+		m.logf("fed: enable conn %d origin %d backend: %v", connID, cat.Origin, err)
 	}
 	if cat.Origin == 0 && cat.Groups != nil {
 		// nil Groups = "this frame carries no group data" (partial or
 		// malformed frame): skip entirely, never prune. An explicit []
 		// (non-nil, empty) is a legitimate "no groups" and does prune.
-		m.applyGroups(cat.Groups)
+		m.applyGroups(cat.Groups, slug)
 	}
 }
 
 // applyModels upserts every advertised model that passes the collision
 // policy, then prunes rows the frame no longer advertises. A nil list is
 // "no data in this frame" (see the Catalog wire comment) and must never
-// prune; [] legitimately means "shares nothing".
-func (m *materializer) applyModels(backendID int64, models []CatalogModel) {
+// prune; [] legitimately means "shares nothing". Names follow frameNames:
+// hub-built global names verbatim, local namespacing as the fallback, the
+// frame's plain name kept as the alias wherever the upstream serves the row
+// under it.
+func (m *materializer) applyModels(backendID int64, models []CatalogModel, slug string) {
 	if models == nil {
 		return
 	}
 	keep := make([]string, 0, len(models))
 	for _, cm := range models {
-		reason, bad, cerr := store.FedModelCollision(m.db, cm.Name)
+		canonical, alias, legacy := frameNames(slug, cm)
+		reason, bad, cerr := store.FedModelCollision(m.db, canonical)
 		if cerr != nil {
 			// Transient failure: keep the existing row (add to keep) — a
 			// collision verdict here is unknown, and leaving the name out
 			// would let one SQLITE_BUSY delete a live materialized model.
-			m.logf("fed: collision check for shared model %q: %v (keeping previous row)", cm.Name, cerr)
-			keep = append(keep, cm.Name)
+			m.logf("fed: collision check for shared model %q: %v (keeping previous row)", canonical, cerr)
+			keep = append(keep, canonical)
 			continue
 		}
 		if bad {
-			m.logf("fed: skipping shared model %q: %s", cm.Name, reason)
+			m.logf("fed: skipping shared model %q: %s", canonical, reason)
 			continue
 		}
 		in := store.FedModelInput{
-			Name: cm.Name, UpstreamModel: cm.UpstreamModel,
+			Name: canonical, UpstreamModel: cm.UpstreamModel,
 			PriceIn: cm.PriceIn, PriceOut: cm.PriceOut,
 			PriceCacheRead: cm.PriceCacheRead, PriceCacheWrite: cm.PriceCacheWrite,
 			ContextLength: cm.ContextLength, BenchTokPerS: cm.BenchTokPerS,
 			ConcurrencyLimit: cm.ConcurrencyLimit, BusyThresholdPct: cm.BusyThresholdPct,
+			Alias: alias, LegacyName: legacy,
 		}
 		if err := store.UpsertFedModel(m.db, backendID, in); err != nil {
 			// Transient failure: keep the existing row (add to keep) —
 			// leaving it out would let one SQLITE_BUSY delete a live
 			// materialized model and its group memberships, churning the
 			// model id that usage rows reference.
-			m.logf("fed: upsert shared model %q: %v (keeping previous row)", cm.Name, err)
-			keep = append(keep, cm.Name)
+			m.logf("fed: upsert shared model %q: %v (keeping previous row)", canonical, err)
+			keep = append(keep, canonical)
 			continue
 		}
-		keep = append(keep, cm.Name)
+		keep = append(keep, canonical)
 	}
 	if err := store.DeleteFedModelsNotIn(m.db, backendID, keep); err != nil {
 		m.logf("fed: prune backend %d models: %v", backendID, err)
 	}
 }
 
-// applyGroups materializes the hub's federated groups on a spoke: member
-// names map to local rows first, materialized rows second (local-first
+// applyGroups materializes the hub's federated groups on a spoke. Under the
+// #24 namespace rule every hub-origin row carries the hub slug prefix, so
+// the group lands as <hub-slug>/<group-name> — the two-segment form (hub
+// groups are admin-created pools, the frame carries no owner). A `/` in a
+// name therefore always means "federated", uniformly for models and groups.
+//
+// Member names map to local rows first, materialized rows second (local-first
 // resolution falls out of the group membership itself — a spoke with its own
-// copy hashes to it). A group name owned by a local group or a public model
-// is skipped with a log; unresolvable members are dropped.
+// copy hashes to it). A namespaced name owned by a spoke-local group (or a
+// public model) that happens to collide is skipped with a log; unresolvable
+// members are dropped.
 //
 // Transient errors never degrade a group: a member whose resolution FAILS
 // (DB error, not "no row") aborts re-applying THAT group — its current
@@ -131,48 +278,57 @@ func (m *materializer) applyModels(backendID int64, models []CatalogModel) {
 // prune-keep set so the sweep leaves it alone. Same for a failed upsert
 // (except the ownership conflicts, where the federated row legitimately
 // must not exist under that name).
-func (m *materializer) applyGroups(groups []CatalogGroup) {
+func (m *materializer) applyGroups(groups []CatalogGroup, slug string) {
 	keep := make([]string, 0, len(groups))
 	for _, g := range groups {
+		// The spoke-side group name: <slug>/<group> (slug "" on the hub
+		// side keeps the plain name — applyGroups only runs on spokes,
+		// but the fallback keeps the rule uniform).
+		canonical := namespacedName(slug, "", g.Name)
 		var ids []int64
 		var weights []float64
 		broken := false
 		for _, mem := range g.Members {
-			id, ok, err := store.ResolveFedMember(m.db, mem.ModelName, g.Name)
+			// On a spoke the member's materialized row is namespaced, so
+			// resolve the plain name (local-first) and the namespaced form
+			// (the materialized row). On the hub (slug "") alt is empty and
+			// only the plain name matches.
+			alt := namespacedName(slug, mem.Owner, mem.ModelName)
+			id, ok, err := store.ResolveFedMember(m.db, mem.ModelName, alt, canonical)
 			if err != nil {
 				m.logf("fed: group %q: member %q resolve failed: %v (keeping current group)",
-					g.Name, mem.ModelName, err)
+					canonical, mem.ModelName, err)
 				broken = true
 				break
 			}
 			if !ok {
-				m.logf("fed: group %q: member %q not resolvable, dropping", g.Name, mem.ModelName)
+				m.logf("fed: group %q: member %q not resolvable, dropping", canonical, mem.ModelName)
 				continue
 			}
 			ids = append(ids, id)
 			weights = append(weights, mem.Weight)
 		}
 		if broken {
-			keep = append(keep, g.Name) // preserve the current composition
+			keep = append(keep, canonical) // preserve the current composition
 			continue
 		}
 		if len(ids) == 0 {
-			m.logf("fed: group %q: no resolvable members, skipping", g.Name)
+			m.logf("fed: group %q: no resolvable members, skipping", canonical)
 			continue
 		}
-		if err := store.UpsertFederatedGroup(m.db, g.Name, ids, weights); err != nil {
+		if err := store.UpsertFederatedGroup(m.db, canonical, ids, weights); err != nil {
 			if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrExists) {
-				m.logf("fed: group %q skipped: %v", g.Name, err)
+				m.logf("fed: group %q skipped: %v", canonical, err)
 			} else {
-				m.logf("fed: group %q: %v (keeping current group)", g.Name, err)
-				keep = append(keep, g.Name) // transient: preserve the row
+				m.logf("fed: group %q: %v (keeping current group)", canonical, err)
+				keep = append(keep, canonical) // transient: preserve the row
 			}
 			continue
 		}
-		keep = append(keep, g.Name)
+		keep = append(keep, canonical)
 	}
-	if err := store.DeleteFederatedGroupsNotIn(m.db, keep); err != nil {
-		m.logf("fed: prune federated groups: %v", err)
+	if err := store.DeleteFederatedGroupsNotIn(m.db, keep, slug); err != nil {
+		m.logf("fed: prune federated groups (conn slug %q): %v", slug, err)
 	}
 }
 
@@ -186,11 +342,47 @@ func (m *materializer) setPeerOnline(peerID int64, online bool) {
 	}
 }
 
+// connPeerOnline enables/disables one relayed peer's synthetic backend as it
+// rides ONE hub connection (peer://c<conn>.<peer>): a spoke received a
+// StatusFrame about a third spoke from THIS hub, so only this connection's
+// copy of that peer goes offline (ticket #24).
+func (m *materializer) connPeerOnline(connID, peerID int64, online bool) {
+	if err := store.SetConnPeerBackendEnabled(m.db, connID, peerID, online); err != nil {
+		m.logf("fed: set conn %d peer %d backend online=%v: %v", connID, peerID, online, err)
+	}
+}
+
 // allOffline disables every synthetic backend (this spoke's channel to the
 // hub died: nothing materialized is reachable).
 func (m *materializer) allOffline() {
 	if err := store.SetSyntheticBackendsEnabled(m.db, false); err != nil {
 		m.logf("fed: disable synthetic backends: %v", err)
+	}
+}
+
+// connOffline disables the synthetic backends riding ONE hub connection
+// (ticket #24: that channel died or was disabled — the other hubs stay
+// reachable). Rows are kept so model ids survive the reconnect.
+func (m *materializer) connOffline(connID int64) {
+	if err := store.SetConnSyntheticBackendsEnabled(m.db, connID, false); err != nil {
+		m.logf("fed: disable conn %d synthetic backends: %v", connID, err)
+	}
+}
+
+// connOnline re-enables the synthetic backends riding ONE hub connection
+// (the channel came back up; the next catalog frames re-materialize what
+// still exists).
+func (m *materializer) connOnline(connID int64) {
+	if err := store.SetConnSyntheticBackendsEnabled(m.db, connID, true); err != nil {
+		m.logf("fed: enable conn %d synthetic backends: %v", connID, err)
+	}
+}
+
+// connRemoved deletes every materialized row riding ONE hub connection (the
+// connection was deleted: nothing will re-materialize it).
+func (m *materializer) connRemoved(connID int64) {
+	if err := store.DeleteConnSynthetic(m.db, connID); err != nil {
+		m.logf("fed: remove conn %d synthetic rows: %v", connID, err)
 	}
 }
 

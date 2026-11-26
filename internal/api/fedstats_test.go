@@ -346,17 +346,26 @@ func TestFedStatsSpokeHubNameLabel(t *testing.T) {
 	if got := fedLabel(); got != "Federation" {
 		t.Errorf("never-seen label = %q, want Federation", got)
 	}
-	// Hub reported its name: labeled.
-	if err := store.SetHubFedName(e.db, "Home Federation"); err != nil {
-		t.Fatal(err)
+	// Hub reported its name: labeled. The name is per connection (#24); this
+	// spoke has the one the settings PUT created, and the row above carries
+	// no fed_conn_id (pre-#24 shape), so it rides the plain -1 bucket that
+	// the API relabels from the PRIMARY connection's name.
+	setHubName := func(name string) {
+		t.Helper()
+		id, ok := store.PrimaryHubConnectionID(e.db)
+		if !ok {
+			t.Fatal("spoke settings PUT created no connection")
+		}
+		if err := store.SetHubConnectionName(e.db, id, name); err != nil {
+			t.Fatal(err)
+		}
 	}
+	setHubName("Home Federation")
 	if got := fedLabel(); got != "Federation - Home Federation" {
 		t.Errorf("named label = %q, want Federation - Home Federation", got)
 	}
 	// Hub cleared its name (empty ack on the next handshake): fallback.
-	if err := store.SetHubFedName(e.db, ""); err != nil {
-		t.Fatal(err)
-	}
+	setHubName("")
 	if got := fedLabel(); got != "Federation" {
 		t.Errorf("cleared label = %q, want Federation", got)
 	}

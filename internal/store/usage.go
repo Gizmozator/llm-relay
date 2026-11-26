@@ -43,6 +43,10 @@ type UsageEvent struct {
 	FedDirection string
 	FedPeerID    *int64
 	FedUser      string
+	// FedConnID (ticket #24, migration 0022) is the spoke's hub-connection
+	// row a spoke-side federation row belongs to — the per-federation bucket
+	// the fairness ledger groups by. nil on a hub row and on pre-#24 rows.
+	FedConnID *int64
 }
 
 func InsertUsage(db *sql.DB, e *UsageEvent) error {
@@ -51,14 +55,14 @@ func InsertUsage(db *sql.DB, e *UsageEvent) error {
 			prompt_tokens, completion_tokens, cached_tokens, cache_write_tokens,
 			cost_in, cost_out, cost_cache, cost_write, cost_total,
 			streamed, usage_estimated, status_code, latency_ms, error,
-			fed_direction, fed_peer_id, fed_user)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			fed_direction, fed_peer_id, fed_user, fed_conn_id)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		e.TS, e.UserID, e.KeyID, e.ClientIP, nullable(e.SessionID), e.Endpoint,
 		e.ModelID, e.ModelRequ, e.ModelUpstream,
 		e.Prompt, e.Completion, e.Cached, e.CacheWrite,
 		e.CostIn, e.CostOut, e.CostCache, e.CostWrite, e.CostTotal,
 		b2i(e.Streamed), b2i(e.Estimated), e.Status, e.LatencyMS, nullable(e.Error),
-		e.FedDirection, e.FedPeerID, e.FedUser)
+		e.FedDirection, e.FedPeerID, e.FedUser, e.FedConnID)
 	return err
 }
 
@@ -78,7 +82,7 @@ type UsageFilter struct {
 	AllUsers bool
 	UserID   int64 // 0 = unscoped (requires AllUsers)
 	KeyID    int64
-	Model    string // exact model_requested match, "" = any
+	Model    string // model match, alias-folded (see where()); "" = any
 	Session  string // exact session_id match, "" = any (History view, #27)
 	From     string // YYYY-MM-DD inclusive, "" = open
 	To       string // YYYY-MM-DD inclusive, "" = open
@@ -118,8 +122,15 @@ func (f *UsageFilter) where() (string, []any) {
 		args = append(args, f.KeyID)
 	}
 	if f.Model != "" {
-		conds = append(conds, `u.model_requested = ?`)
-		args = append(args, f.Model)
+		// Alias-folded match (ticket #24): a filter by a model's canonical
+		// name must also return rows recorded under the plain alias (and
+		// vice versa), so drill-downs from the folded summary buckets — and
+		// the History view/export — never split one model across two names.
+		// The raw clause keeps matching rows whose model row is gone
+		// (dangling model_id: nothing left to fold through).
+		conds = append(conds, `(u.model_requested = ? OR u.model_id IN
+			(SELECT id FROM models WHERE name = ? OR alias = ?))`)
+		args = append(args, f.Model, f.Model, f.Model)
 	}
 	if f.Session != "" {
 		conds = append(conds, `u.session_id = ?`)
@@ -196,12 +207,27 @@ var groupExprs = map[string]string{
 	// peer ONLY in the admin all-users view (keyGroupExprAdmin); a personal
 	// route must not learn another user's peer name, so it uses the bare
 	// marker (keyGroupExprScoped). SummarizeUsage picks per scope.
-	"key":      keyGroupExprAdmin,
-	"model":    `COALESCE(u.model_requested, '(unknown)')`,
+	"key": keyGroupExprAdmin,
+	// Alias-folded (ticket #24): a client that still asks for the plain
+	// name and one that asks for the canonical namespaced name resolve to
+	// the SAME model row (model_id), so grouping on the raw
+	// model_requested would split one model into two buckets forever.
+	// The fold rewrites ONLY a request whose name is the resolved row's
+	// alias — group requests keep the group name (their model_id is the
+	// serving MEMBER, whose alias is not the group name), and rows whose
+	// model row is gone keep the raw name. See modelFoldExpr.
+	"model":    modelFoldExpr,
 	"ip":       `COALESCE(u.client_ip, '(unknown)')`,
 	"endpoint": `u.endpoint`,
 	"session":  `COALESCE(substr(u.session_id, 1, 12), '(none)')`,
 }
+
+// modelFoldExpr buckets a usage row by its model's CANONICAL name: when the
+// requested name is the resolved row's alias (models m joined on
+// u.model_id), the bucket is m.name; otherwise the raw requested name
+// stands. Requires `LEFT JOIN models m ON m.id = u.model_id`.
+const modelFoldExpr = `COALESCE(CASE WHEN m.alias IS NOT NULL AND u.model_requested = m.alias
+			THEN m.name ELSE u.model_requested END, '(unknown)')`
 
 // The by-key label has two shapes. Both keep a real key's name and reserve
 // "(deleted key)" for a row whose local key row is gone; they differ only in
@@ -271,7 +297,8 @@ func SummarizeUsage(db *sql.DB, f *UsageFilter, groupBy string) (UsageGroup, []U
 		FROM usage_log u
 		LEFT JOIN api_keys k ON k.id = u.api_key_id
 		LEFT JOIN users us ON us.id = u.user_id
-		LEFT JOIN peers p ON p.id = u.fed_peer_id`+where+
+		LEFT JOIN peers p ON p.id = u.fed_peer_id
+		LEFT JOIN models m ON m.id = u.model_id`+where+
 		` GROUP BY gk ORDER BY gk`, append(exprArgs, args...)...)
 	if err != nil {
 		return totals, nil, err
@@ -370,8 +397,9 @@ func BusyByModel(db *sql.DB, f *UsageFilter, now time.Time, minutes int) ([]Mode
 	f2.Since = start.Format(time.RFC3339)
 	where, args := f2.where()
 
-	rows, err := db.Query(`SELECT u.ts, u.latency_ms, COALESCE(u.model_requested,'(unknown)')
-		FROM usage_log u`+where, args...)
+	rows, err := db.Query(`SELECT u.ts, u.latency_ms, `+modelFoldExpr+`
+		FROM usage_log u
+		LEFT JOIN models m ON m.id = u.model_id`+where, args...)
 	if err != nil {
 		return nil, err
 	}

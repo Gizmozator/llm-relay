@@ -257,6 +257,18 @@ func (r *relay) shareLocalEngine(name string, e *engine) *store.Model {
 	return m
 }
 
+// relayedBase is the synthetic backend a SPOKE carries for a peer that its
+// PRIMARY hub connection relays (ticket #24: peer://c<conn>.<peer>, so two
+// hubs numbering the same peer differently never share a backend).
+func relayedBase(t *testing.T, spoke *relay, peerID int64) string {
+	t.Helper()
+	id, ok := store.PrimaryHubConnectionID(spoke.db)
+	if !ok {
+		t.Fatal("spoke has no hub connection")
+	}
+	return store.PeerBackendURLVia(id, peerID)
+}
+
 // forgeSyntheticModel plants a model row on a synthetic backend without any
 // catalog frame behind it — the stale/forged-catalog shape the serving
 // gates must catch. kind is "hub" or a peer id string ("5").
@@ -408,7 +420,7 @@ func federationUp(t *testing.T) (hub, spoke *relay, peer *store.Peer) {
 	poll(t, "peer online at hub", func() bool { return hub.mgr.Online(peer.ID) })
 	pollLog(t, spoke, hub)("alpha materialized at hub", func() bool {
 		return countRows(hub.db, `SELECT COUNT(*) FROM models m JOIN backends b ON b.id=m.backend_id
-			WHERE m.name='alpha' AND b.base_url=?`, store.PeerBackendURL(peer.ID)) == 1
+			WHERE m.alias='alpha' AND b.base_url=?`, store.PeerBackendURL(peer.ID)) == 1
 	})
 	return
 }
@@ -526,9 +538,12 @@ func TestNotSharedAbsentAndForbidden(t *testing.T) {
 	// consumed with fed_peer_id NULL (hub hardware served — no peer to
 	// credit; the spender is the row's user).
 	hub.shareLocal("open", "hub")
+	// Ticket #24: the row is namespaced (<slug>/<owner>/open) on the
+	// connection-scoped hub://c<conn> backend, and keeps the hub's plain
+	// name as its alias — which is what the spoke puts on the wire.
 	pollLog(t, spoke, hub)("open materialized on spoke", func() bool {
 		return countRows(spoke.db, `SELECT COUNT(*) FROM models m JOIN backends b ON b.id=m.backend_id
-			WHERE m.name='open' AND b.base_url='hub://federation'`) == 1
+			WHERE m.alias='open' AND m.name LIKE '%/open' AND b.base_url LIKE 'hub://c%'`) == 1
 	})
 	resp, body = spoke.chat("open", "")
 	if resp.StatusCode != 200 || !strings.Contains(string(body), "from-hub") {
@@ -548,10 +563,62 @@ func TestNotSharedAbsentAndForbidden(t *testing.T) {
 	})
 }
 
+// Group-awareness pin (orchestrator steer on #24): the spoke-side serve gate
+// (isolation point 2) must not break model GROUPS. A spoke-local group whose
+// members are local rows is locally-owned: a request arriving on the hub's
+// channel that resolves to the group is served from the spoke's own engines
+// (members ride the same sharing rule as plain models — shareLocal sets
+// 'all'). What stays refused is a resolution landing on a materialized
+// (hub-origin) row — the group path must not become a side door either way.
+func TestServedGroupLocalMembersServedMaterializedForbidden(t *testing.T) {
+	hub := newRelay(t, "hub")
+	hub.becomeHub()
+	peer, tok := hub.enroll("spoke-a")
+	hub.serveConnect()
+	hub.shareLocal("alpha", "from-hub")
+
+	spoke := newRelay(t, "spoke-a")
+	spoke.shareLocal("m1", "spoke-eng-1")
+	spoke.shareLocal("m2", "spoke-eng-2")
+	g, err := store.CreateGroup(spoke.db, "pool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateGroup(spoke.db, g.ID, nil, ptrBool(true),
+		[]store.GroupMemberInput{
+			{ModelID: mustModelID(t, spoke.db, "m1"), Weight: 1},
+			{ModelID: mustModelID(t, spoke.db, "m2"), Weight: 1},
+		}); err != nil {
+		t.Fatal(err)
+	}
+	spoke.becomeSpoke(hub, tok)
+	poll(t, "peer online", func() bool { return hub.mgr.Online(peer.ID) })
+	poll(t, "alpha materialized on spoke", func() bool {
+		return countRows(spoke.db, `SELECT COUNT(*) FROM models m JOIN backends b ON b.id=m.backend_id
+			WHERE m.alias='alpha' AND m.name LIKE '%/alpha' AND b.base_url LIKE 'hub://c%'`) == 1
+	})
+
+	// The group resolves (group rows never carry a backend of their own —
+	// the gate filters MEMBERS, and both members are local + shared) and
+	// one of the spoke's two engines serves it.
+	status, body := hub.tunnelReq(t, peer.ID, "pool")
+	if status != 200 || !(strings.Contains(body, "from-spoke-eng-1") || strings.Contains(body, "from-spoke-eng-2")) {
+		t.Fatalf("group over the hub channel = %d %s, want 200 from a spoke engine", status, body)
+	}
+	// The materialized row — asked by its alias (the hub's plain name) —
+	// is still hub-origin: refused 403 exactly like a plain borrowed model.
+	if status, body := hub.tunnelReq(t, peer.ID, "alpha"); status != 403 {
+		t.Fatalf("materialized row over the hub channel = %d %s, want 403", status, body)
+	}
+}
+
 func mustModelID(t *testing.T, db *sql.DB, name string) int64 {
 	t.Helper()
 	var id int64
-	if err := db.QueryRow(`SELECT id FROM models WHERE name=?`, name).Scan(&id); err != nil {
+	// Canonical name first, then the compat alias (a materialized row on a
+	// hub or spoke answers to its plain frame name through the alias).
+	if err := db.QueryRow(`SELECT id FROM models WHERE name=? OR alias=?
+		ORDER BY CASE WHEN name=? THEN 0 ELSE 1 END LIMIT 1`, name, name, name).Scan(&id); err != nil {
 		t.Fatal(err)
 	}
 	return id
@@ -604,7 +671,7 @@ func TestSpokeServingSharingGate(t *testing.T) {
 			JOIN model_groups g ON g.id=gm.group_id
 			JOIN models m ON m.id=gm.model_id
 			JOIN backends b ON b.id=m.backend_id
-			WHERE g.name='pool' AND m.name='pool-member'
+			WHERE g.name LIKE '%/pool' AND g.federated=1 AND m.name='pool-member'
 			  AND b.base_url NOT LIKE 'hub://%' AND b.base_url NOT LIKE 'peer://%'`).Scan(&n)
 		return err == nil && n == 1
 	})
@@ -618,8 +685,15 @@ func TestSpokeServingSharingGate(t *testing.T) {
 		t.Errorf("off-model engine took %d hits, want 0", n)
 	}
 	// 2. The same model smuggled through the federated group: the 'off'
-	// member is filtered, the pool empties → 403 at the gate.
-	if status, body := hub.tunnelReq(t, peer.ID, "pool"); status != 403 ||
+	// member is filtered, the pool empties → 403 at the gate. (#24: the
+	// spoke's copy of the hub's group is namespaced — ask it by its
+	// spoke-side name, the plain "pool" no longer names a group here.)
+	var gname string
+	if err := spoke.db.QueryRow(
+		`SELECT name FROM model_groups WHERE name LIKE '%/pool' AND federated=1`).Scan(&gname); err != nil {
+		t.Fatal(err)
+	}
+	if status, body := hub.tunnelReq(t, peer.ID, gname); status != 403 ||
 		!strings.Contains(body, "not shared") {
 		t.Fatalf("off-member group tunnel = %d %s, want 403 not-shared", status, body)
 	}
@@ -650,12 +724,16 @@ func TestSpokeToSpokeTransit(t *testing.T) {
 	spokeA := newRelay(t, "spoke-a")
 	spokeA.becomeSpoke(hub, tokA)
 	poll(t, "A online", func() bool { return hub.mgr.Online(pa.ID) })
-	poll(t, "gamma relayed to A", func() bool {
-		return countRows(spokeA.db, `SELECT COUNT(*) FROM models m JOIN backends b ON b.id=m.backend_id
-			WHERE m.name='gamma' AND b.base_url=?`, store.PeerBackendURL(pb.ID)) == 1
+	// The relayed row carries the hub's global name VERBATIM and no alias:
+	// the global name is the one federation-wide address, on the hub and on
+	// every spoke (the plain frame name is not a name on A at all).
+	var global string
+	poll(t, "gamma relayed to A under the hub's global name", func() bool {
+		return spokeA.db.QueryRow(`SELECT m.name FROM models m JOIN backends b ON b.id=m.backend_id
+			WHERE b.base_url=? AND m.alias IS NULL`, relayedBase(t, spokeA, pb.ID)).Scan(&global) == nil
 	})
 
-	resp, body := spokeA.chat("gamma", "")
+	resp, body := spokeA.chat(global, "")
 	if resp.StatusCode != 200 || !strings.Contains(string(body), "from-spoke-b") {
 		t.Fatalf("transit chat = %d %s", resp.StatusCode, body)
 	}
@@ -664,18 +742,19 @@ func TestSpokeToSpokeTransit(t *testing.T) {
 	}
 	// Hub ledger: consumed (A's owner spent B's capacity)…
 	poll(t, "hub consumed row", func() bool {
-		return countRows(hub.db, `SELECT COUNT(*) FROM usage_log WHERE model_requested='gamma'
+		return countRows(hub.db, `SELECT COUNT(*) FROM usage_log WHERE model_requested=?
 			AND fed_direction='consumed' AND fed_peer_id=? AND prompt_tokens=10
-			AND completion_tokens=5`, pb.ID) == 1
+			AND completion_tokens=5`, global, pb.ID) == 1
 	})
 	// …and served (B's owner gave it — the served row credits the HOST B,
 	// attributed to A's owner by name).
 	poll(t, "hub served row", func() bool {
-		return countRows(hub.db, `SELECT COUNT(*) FROM usage_log WHERE model_requested='gamma'
-			AND fed_direction='served' AND fed_peer_id=? AND fed_user='hub'`, pb.ID) == 1
+		return countRows(hub.db, `SELECT COUNT(*) FROM usage_log WHERE model_requested=?
+			AND fed_direction='served' AND fed_peer_id=? AND fed_user='hub'`, global, pb.ID) == 1
 	})
 	// B's own box: served row with the hub-stamped identity (A's owner
-	// name — never A's local username), no local peer row for the hub.
+	// name — never A's local username), no local peer row for the hub. The
+	// hub rewrote the wire name back to B's local "gamma" on the last hop.
 	poll(t, "B served row", func() bool {
 		return countRows(spokeB.db, `SELECT COUNT(*) FROM usage_log WHERE model_requested='gamma'
 			AND fed_direction='served' AND fed_user='hub' AND fed_peer_id IS NULL
@@ -684,8 +763,8 @@ func TestSpokeToSpokeTransit(t *testing.T) {
 	// A's own box: its local user's row stays plain (consumed-slice is
 	// identified by the peer:// backend scheme, not by fed columns).
 	poll(t, "A local row unstamped", func() bool {
-		return countRows(spokeA.db, `SELECT COUNT(*) FROM usage_log WHERE model_requested='gamma'
-			AND fed_direction=''`) == 1
+		return countRows(spokeA.db, `SELECT COUNT(*) FROM usage_log WHERE model_requested=?
+			AND fed_direction=''`, global) == 1
 	})
 }
 
@@ -713,9 +792,10 @@ func TestTransitRedLimit(t *testing.T) {
 	spokeA := newRelay(t, "spoke-a")
 	spokeA.becomeSpoke(hub, tokA)
 	poll(t, "A online", func() bool { return hub.mgr.Online(pa.ID) })
-	poll(t, "gamma relayed to A", func() bool {
-		return countRows(spokeA.db, `SELECT COUNT(*) FROM models m JOIN backends b ON b.id=m.backend_id
-			WHERE m.name='gamma' AND b.base_url=?`, store.PeerBackendURL(pb.ID)) == 1
+	var global string
+	poll(t, "gamma relayed to A under the hub's global name", func() bool {
+		return spokeA.db.QueryRow(`SELECT m.name FROM models m JOIN backends b ON b.id=m.backend_id
+			WHERE b.base_url=? AND m.alias IS NULL`, relayedBase(t, spokeA, pb.ID)).Scan(&global) == nil
 	})
 
 	// A's hub-side owner (the hub's own user) runs red: consumed 5 EUR
@@ -731,14 +811,14 @@ func TestTransitRedLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	resp, body := spokeA.chat("gamma", "")
+	resp, body := spokeA.chat(global, "")
 	if resp.StatusCode == 200 {
 		t.Fatalf("transit over the red limit passed: %d %s", resp.StatusCode, body)
 	}
 	// The refusal happens BEFORE forwarding: B never sees the request and
 	// the hub writes no ledger rows for a blocked transit.
 	time.Sleep(250 * time.Millisecond)
-	if n := countRows(hub.db, `SELECT COUNT(*) FROM usage_log WHERE model_requested='gamma'`); n != 0 {
+	if n := countRows(hub.db, `SELECT COUNT(*) FROM usage_log WHERE model_requested=?`, global); n != 0 {
 		t.Errorf("hub ledger rows = %d, want 0 (blocked transit must not meter)", n)
 	}
 	if hits := spokeB.engineHits("gamma"); hits != 0 {
@@ -750,13 +830,13 @@ func TestTransitRedLimit(t *testing.T) {
 		Limit: store.FedRedOff, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}); err != nil {
 		t.Fatal(err)
 	}
-	resp, body = spokeA.chat("gamma", "")
+	resp, body = spokeA.chat(global, "")
 	if resp.StatusCode != 200 || !strings.Contains(string(body), "from-spoke-b") {
 		t.Fatalf("transit after clearing the limit = %d %s", resp.StatusCode, body)
 	}
 	poll(t, "hub consumed row after clear", func() bool {
-		return countRows(hub.db, `SELECT COUNT(*) FROM usage_log WHERE model_requested='gamma'
-			AND fed_direction='consumed' AND user_id=?`, hub.uid) == 1
+		return countRows(hub.db, `SELECT COUNT(*) FROM usage_log WHERE model_requested=?
+			AND fed_direction='consumed' AND user_id=?`, global, hub.uid) == 1
 	})
 }
 
@@ -928,7 +1008,7 @@ func TestAdminGroupSyntheticLifecycle(t *testing.T) {
 	}
 	spoke.mgr.CatalogChanged()
 	poll(t, "alpha pruned on hub", func() bool {
-		return countRows(hub.db, `SELECT COUNT(*) FROM models WHERE name='alpha'`) == 0
+		return countRows(hub.db, `SELECT COUNT(*) FROM models WHERE alias='alpha'`) == 0
 	})
 	if n := countRows(hub.db, `SELECT COUNT(*) FROM model_group_members WHERE model_id=?`, alphaID); n != 0 {
 		t.Errorf("pruned synthetic member left %d membership rows behind", n)
@@ -966,7 +1046,7 @@ func TestLoopGuard(t *testing.T) {
 func TestDisconnectVanishReconnectReturn(t *testing.T) {
 	hub, spoke, peer := federationUp(t)
 	var idBefore int64
-	if err := hub.db.QueryRow(`SELECT id FROM models WHERE name='alpha'`).Scan(&idBefore); err != nil {
+	if err := hub.db.QueryRow(`SELECT id FROM models WHERE alias='alpha'`).Scan(&idBefore); err != nil {
 		t.Fatal(err)
 	}
 
@@ -983,7 +1063,7 @@ func TestDisconnectVanishReconnectReturn(t *testing.T) {
 		return strings.Contains(modelsList(body), "alpha")
 	})
 	var idAfter int64
-	if err := hub.db.QueryRow(`SELECT id FROM models WHERE name='alpha'`).Scan(&idAfter); err != nil {
+	if err := hub.db.QueryRow(`SELECT id FROM models WHERE alias='alpha'`).Scan(&idAfter); err != nil {
 		t.Fatal(err)
 	}
 	if idAfter != idBefore {
@@ -1019,7 +1099,7 @@ func TestCancelAbortsUpstream(t *testing.T) {
 	spoke.becomeSpoke(hub, tok)
 	poll(t, "peer online", func() bool { return hub.mgr.Online(peer.ID) })
 	poll(t, "slow materialized", func() bool {
-		return countRows(hub.db, `SELECT COUNT(*) FROM models WHERE name='slow'`) == 1
+		return countRows(hub.db, `SELECT COUNT(*) FROM models WHERE alias='slow'`) == 1
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1065,7 +1145,7 @@ func TestInflightCapFailsOver(t *testing.T) {
 	spoke.becomeSpoke(hub, tok)
 	poll(t, "peer online", func() bool { return hub.mgr.Online(peer.ID) })
 	poll(t, "slow materialized", func() bool {
-		return countRows(hub.db, `SELECT COUNT(*) FROM models WHERE name='slow'`) == 1
+		return countRows(hub.db, `SELECT COUNT(*) FROM models WHERE alias='slow'`) == 1
 	})
 
 	const n = fed.MaxInflight + 1
@@ -1092,14 +1172,248 @@ func TestInflightCapFailsOver(t *testing.T) {
 	}
 }
 
-// A shared model whose name collides with a local public model is skipped
-// with a logged warning — the local row keeps serving its own backend.
-func TestCollisionSkipsAndLogs(t *testing.T) {
+// Hub-side global naming, local-row arm: a spoke's "dup" never disturbs the
+// hub's own "dup". The hub builds <own-slug>/<peer-owner>/<model> for the
+// spoke row; that name is already claimed on the spoke side by the hub's
+// OWN shared "dup" (same owner), so the uniquifier walks it to -2 — the
+// local row is never renamed, keeps its id, and keeps winning the plain
+// name (exact canonical match beats the spoke row's alias). The spoke's
+// copy lands beside it, reachable by its suffixed global name and served
+// through the tunnel (the hub rewrites the wire name back to "dup" for the
+// origin spoke).
+func TestHubLocalNeverRenamedByMaterialization(t *testing.T) {
+	hub := newRelay(t, "hub")
+	if err := store.PutFederationSettings(hub.db, store.FederationSettings{
+		Role: store.FedRoleHub, FedName: "hub"}); err != nil {
+		t.Fatal(err)
+	}
+	hub.mgr.Reload()
+	peer, tok := hub.enroll("spoke-a") // owner = the hub's own user "hub"
+	hub.serveConnect()
+
+	local := newEngine(t, "hub-local", 0)
+	sb, err := store.CreateBackendWithOwner(hub.db, "local", local.srv.URL, "", &hub.uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lm, err := store.CreateModel(hub.db, sb.ID, "dup-up", "dup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetModelFedVisibility(hub.db, lm.ID, store.FedVisAll, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	spoke := newRelay(t, "spoke-a")
+	spoke.shareLocal("dup", "spoke-dup")
+	spoke.becomeSpoke(hub, tok)
+	poll(t, "peer online", func() bool { return hub.mgr.Online(peer.ID) })
+	poll(t, "spoke dup materialized under the suffixed global name", func() bool {
+		return countRows(hub.db, `SELECT COUNT(*) FROM models
+			WHERE name='hub/hub/dup-2' AND alias='dup'`) == 1
+	})
+
+	// The local row is untouched: same name, same backend, same id.
+	var backendID, idNow int64
+	if err := hub.db.QueryRow(`SELECT backend_id, id FROM models WHERE name='dup'`).Scan(&backendID, &idNow); err != nil {
+		t.Fatal(err)
+	}
+	if backendID != sb.ID || idNow != lm.ID {
+		t.Errorf("local dup moved to backend %d id %d, want %d/%d", backendID, idNow, sb.ID, lm.ID)
+	}
+	// Plain "dup" resolves local-first; the global name reaches the spoke.
+	if resp, body := hub.chat("dup", ""); resp.StatusCode != 200 ||
+		!strings.Contains(string(body), "from-hub-local") {
+		t.Fatalf("plain dup chat = %d %s, want 200 from the hub engine", resp.StatusCode, body)
+	}
+	if resp, body := hub.chat("hub/hub/dup-2", ""); resp.StatusCode != 200 ||
+		!strings.Contains(string(body), "from-spoke-dup") {
+		t.Fatalf("global-name dup chat = %d %s, want 200 from the spoke engine", resp.StatusCode, body)
+	}
+	// /v1/models advertises both canonical names (aliases stay hidden).
+	_, body := hub.get("/v1/models")
+	list := "," + modelsList(body) + ","
+	if !strings.Contains(list, ",dup,") || !strings.Contains(list, ",hub/hub/dup-2,") {
+		t.Errorf("hub /v1/models = %s, want both dup and hub/hub/dup-2", list)
+	}
+	if strings.Contains(list, ",hub/hub/dup,") {
+		t.Errorf("hub /v1/models = %s, want only the suffixed canonical name (alias not advertised)", list)
+	}
+}
+
+// Hub-side global naming, the owner rule: a federated model has ONE name
+// everywhere. Spoke alice shares "llama"; the hub materializes it as
+// <own-slug>/<owner>/<model> = ranta/alice/llama and advertises THAT to
+// its own users — the same string a spoke user uses through their spoke.
+// The pre-namespacing compat path stays alive through the alias: a hub
+// client that still asks for the plain "llama" resolves (canonical-first,
+// then alias) and is served through the tunnel, exactly as before.
+func TestHubGlobalNamingServedBothNames(t *testing.T) {
+	hub := newRelay(t, "hub")
+	if err := store.PutFederationSettings(hub.db, store.FederationSettings{
+		Role: store.FedRoleHub, FedName: "ranta"}); err != nil {
+		t.Fatal(err)
+	}
+	hub.mgr.Reload()
+	hash, _ := auth.HashPassword("x")
+	alice, err := store.CreateUser(hub.db, "alice", "", hash, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, tok := hub.enrollAs("spoke-a", alice.ID)
+	hub.serveConnect()
+
+	spoke := newRelay(t, "spoke-a")
+	spoke.shareLocal("llama", "spoke-llama")
+	spoke.becomeSpoke(hub, tok)
+	poll(t, "peer online", func() bool { return hub.mgr.Online(peer.ID) })
+	poll(t, "materialized under the global name with the wire alias", func() bool {
+		return countRows(hub.db, `SELECT COUNT(*) FROM models
+			WHERE name='ranta/alice/llama' AND alias='llama'`) == 1
+	})
+
+	// /v1/models advertises the canonical global name only.
+	_, body := hub.get("/v1/models")
+	list := "," + modelsList(body) + ","
+	if !strings.Contains(list, ",ranta/alice/llama,") {
+		t.Errorf("hub /v1/models = %s, want ranta/alice/llama", list)
+	}
+	if strings.Contains(list, ",llama,") {
+		t.Errorf("hub /v1/models = %s, want the alias NOT advertised", list)
+	}
+	// Both names serve through the tunnel: the global name (the one name,
+	// same string as on any spoke) and the legacy plain name via alias.
+	if resp, body := hub.chat("ranta/alice/llama", ""); resp.StatusCode != 200 ||
+		!strings.Contains(string(body), "from-spoke-llama") {
+		t.Fatalf("global-name chat = %d %s, want 200 from the spoke engine", resp.StatusCode, body)
+	}
+	if resp, body := hub.chat("llama", ""); resp.StatusCode != 200 ||
+		!strings.Contains(string(body), "from-spoke-llama") {
+		t.Fatalf("legacy plain-name chat = %d %s, want 200 via the alias", resp.StatusCode, body)
+	}
+}
+
+// Two spokes owned by the SAME user sharing the same model name: the owner
+// segment cannot disambiguate them, so the hub's uniquifier walks the
+// second row to ranta/alice/llama-2 — and every other spoke materializes
+// that exact string VERBATIM from the frame's global_name field (a local
+// rebuild could never produce the -2 suffix). The suffixed name routes
+// end-to-end: spoke C asks for ranta/alice/llama-2, the hub resolves its
+// materialized row and rewrites the last hop back to B's own "llama".
+func TestHubUniquifySameOwnerSpokes(t *testing.T) {
+	hub := newRelay(t, "hub")
+	if err := store.PutFederationSettings(hub.db, store.FederationSettings{
+		Role: store.FedRoleHub, FedName: "ranta"}); err != nil {
+		t.Fatal(err)
+	}
+	hub.mgr.Reload()
+	hash, _ := auth.HashPassword("x")
+	alice, err := store.CreateUser(hub.db, "alice", "", hash, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pa, tokA := hub.enrollAs("spoke-a", alice.ID)
+	pb, tokB := hub.enrollAs("spoke-b", alice.ID)
+	pc, tokC := hub.enroll("spoke-c")
+	hub.serveConnect()
+
+	// Deterministic order: A lands first and takes the unsuffixed name.
+	spokeA := newRelay(t, "spoke-a")
+	spokeA.shareLocal("llama", "spoke-a-llama")
+	spokeA.becomeSpoke(hub, tokA)
+	poll(t, "A online", func() bool { return hub.mgr.Online(pa.ID) })
+	poll(t, "A under the plain global name", func() bool {
+		return countRows(hub.db, `SELECT COUNT(*) FROM models WHERE name='ranta/alice/llama'`) == 1
+	})
+
+	spokeB := newRelay(t, "spoke-b")
+	spokeB.shareLocal("llama", "spoke-b-llama")
+	spokeB.becomeSpoke(hub, tokB)
+	poll(t, "B online", func() bool { return hub.mgr.Online(pb.ID) })
+	poll(t, "B uniquified to -2", func() bool {
+		return countRows(hub.db, `SELECT COUNT(*) FROM models
+			WHERE name='ranta/alice/llama-2' AND alias='llama'`) == 1
+	})
+
+	spokeC := newRelay(t, "spoke-c")
+	spokeC.becomeSpoke(hub, tokC)
+	poll(t, "C online", func() bool { return hub.mgr.Online(pc.ID) })
+	// C carries BOTH relayed rows under the hub's exact strings — the -2
+	// could only have come from the frame, not from local construction.
+	poll(t, "C materializes both global names verbatim", func() bool {
+		return countRows(spokeC.db, `SELECT COUNT(*) FROM models WHERE name='ranta/alice/llama'`) == 1 &&
+			countRows(spokeC.db, `SELECT COUNT(*) FROM models WHERE name='ranta/alice/llama-2'`) == 1
+	})
+	// And the suffixed name routes: C → hub → B, with the hub rewriting
+	// the last hop to B's own catalog name.
+	if resp, body := spokeC.chat("ranta/alice/llama-2", ""); resp.StatusCode != 200 ||
+		!strings.Contains(string(body), "from-spoke-b-llama") {
+		t.Fatalf("C chat on the suffixed name = %d %s, want 200 from spoke B", resp.StatusCode, body)
+	}
+	if resp, body := spokeC.chat("ranta/alice/llama", ""); resp.StatusCode != 200 ||
+		!strings.Contains(string(body), "from-spoke-a-llama") {
+		t.Fatalf("C chat on the plain global name = %d %s, want 200 from spoke A", resp.StatusCode, body)
+	}
+}
+
+// The surviving skip arm: on a SPOKE, names are built locally (no hub
+// uniquifier runs for hub-local rows), so a spoke-local public model that
+// already owns the built name <slug>/<owner>/<model> keeps it — the hub's
+// row is skipped with a logged warning, exactly as the plain-name guard did
+// before global naming existed.
+func TestSpokeCollisionSkipsBuiltName(t *testing.T) {
 	hub := newRelay(t, "hub")
 	hub.becomeHub()
 	peer, tok := hub.enroll("spoke-a")
 	hub.serveConnect()
-	hub.shareLocal("dup", "hub")
+	hub.shareLocal("llama", "from-hub")
+
+	spoke := newRelay(t, "spoke-a")
+	own := newEngine(t, "spoke-own", 0)
+	sb, err := store.CreateBackend(spoke.db, "own", own.srv.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spoke.becomeSpoke(hub, tok)
+	poll(t, "peer online", func() bool { return hub.mgr.Online(peer.ID) })
+	// The name the spoke will build for the hub's ownerless "llama":
+	// <conn-slug>/llama (two-segment — shareLocal leaves the backend owner
+	// NULL). The spoke's own public row must own exactly that name.
+	var slug string
+	if err := spoke.db.QueryRow(`SELECT slug FROM hub_connections ORDER BY id LIMIT 1`).Scan(&slug); err != nil {
+		t.Fatal(err)
+	}
+	built := slug + "/llama"
+	if _, err := store.CreateModel(spoke.db, sb.ID, "own-up", built); err != nil {
+		t.Fatal(err)
+	}
+	poll(t, "collision logged on the spoke", func() bool {
+		return spoke.logs.has(`skipping shared model "` + built + `"`)
+	})
+	if n := countRows(spoke.db, `SELECT COUNT(*) FROM models WHERE name=?`, built); n != 1 {
+		t.Errorf("spoke has %d rows named %s, want 1 (the hub's must be skipped)", n, built)
+	}
+	var backendID int64
+	if err := spoke.db.QueryRow(`SELECT backend_id FROM models WHERE name=?`, built).Scan(&backendID); err != nil {
+		t.Fatal(err)
+	}
+	if backendID != sb.ID {
+		t.Errorf("%s owned by backend %d, want the spoke's own %d", built, backendID, sb.ID)
+	}
+}
+
+// The spoke side of the same clash (#24): the spoke's own public "dup" keeps
+// the plain name, and the hub's "dup" still arrives — under its namespaced
+// canonical name. The materialized row records "dup" as its alias too (that
+// is the name its hub serves it under), but resolution puts the EXACT
+// canonical match first, so asking for "dup" keeps hitting the spoke's own
+// engine, and the hub's copy stays reachable by its namespaced name.
+func TestSpokeAliasTakenByLocalStaysLocal(t *testing.T) {
+	hub := newRelay(t, "hub")
+	hub.becomeHub()
+	peer, tok := hub.enroll("spoke-a")
+	hub.serveConnect()
+	hub.shareLocal("dup", "from-hub")
 
 	spoke := newRelay(t, "spoke-a")
 	local := newEngine(t, "spoke-local", 0)
@@ -1107,14 +1421,23 @@ func TestCollisionSkipsAndLogs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lm, err := store.CreateModel(spoke.db, sb.ID, "dup-up", "dup")
-	if err != nil {
+	if _, err := store.CreateModel(spoke.db, sb.ID, "dup-up", "dup"); err != nil {
 		t.Fatal(err)
 	}
 	spoke.becomeSpoke(hub, tok)
 	poll(t, "peer online", func() bool { return hub.mgr.Online(peer.ID) })
-	poll(t, "collision logged", func() bool { return spoke.logs.has(`skipping shared model "dup"`) })
-
+	poll(t, "hub dup materialized under its namespace", func() bool {
+		return countRows(spoke.db, `SELECT COUNT(*) FROM models m
+			JOIN backends b ON b.id=m.backend_id
+			WHERE m.name LIKE '%/dup' AND m.alias='dup' AND b.base_url LIKE 'hub://c%'`) == 1
+	})
+	// The plain name still resolves to the LOCAL row: exact canonical
+	// matches beat aliases, so nothing about the spoke's own clients
+	// changed.
+	resp, body := spoke.chat("dup", "")
+	if resp.StatusCode != 200 || !strings.Contains(string(body), "from-spoke-local") {
+		t.Fatalf("local dup chat = %d %s, want 200 from the spoke engine", resp.StatusCode, body)
+	}
 	var backendID int64
 	if err := spoke.db.QueryRow(`SELECT backend_id FROM models WHERE name='dup'`).Scan(&backendID); err != nil {
 		t.Fatal(err)
@@ -1122,8 +1445,18 @@ func TestCollisionSkipsAndLogs(t *testing.T) {
 	if backendID != sb.ID {
 		t.Errorf("local dup moved to backend %d, want %d", backendID, sb.ID)
 	}
-	if lm.Name != "dup" {
-		t.Fatal("local model vanished")
+	// The hub's copy is fully reachable by its namespaced name: the row
+	// carries "dup" as its wire-name alias, so the spoke rewrites the
+	// forwarded body to the name the hub actually serves.
+	var ns string
+	if err := spoke.db.QueryRow(`SELECT m.name FROM models m
+		JOIN backends b ON b.id=m.backend_id
+		WHERE m.alias='dup' AND m.name != 'dup' AND b.base_url LIKE 'hub://c%'`).Scan(&ns); err != nil {
+		t.Fatal(err)
+	}
+	if resp, body := spoke.chat(ns, ""); resp.StatusCode != 200 ||
+		!strings.Contains(string(body), "from-hub") {
+		t.Fatalf("namespaced dup chat = %d %s, want 200 from the hub engine", resp.StatusCode, body)
 	}
 }
 
@@ -1159,13 +1492,18 @@ func TestFederatedGroupLocalFirst(t *testing.T) {
 	}
 	spoke.becomeSpoke(hub, tok)
 	poll(t, "peer online", func() bool { return hub.mgr.Online(peer.ID) })
+	// #24 group naming: the hub's group arrives namespaced (<slug>/pool) —
+	// every hub-origin row on a spoke carries the slug prefix, groups
+	// included (two-segment: hub groups have no owner).
+	var gname string
 	poll(t, "federated group materialized", func() bool {
-		return countRows(spoke.db, `SELECT COUNT(*) FROM model_groups WHERE name='pool' AND federated=1`) == 1
+		err := spoke.db.QueryRow(`SELECT name FROM model_groups WHERE name LIKE '%/pool' AND federated=1`).Scan(&gname)
+		return err == nil
 	})
 
 	var memberModel int64
 	err = spoke.db.QueryRow(`SELECT gm.model_id FROM model_group_members gm
-		JOIN model_groups g ON g.id=gm.group_id WHERE g.name='pool'`).Scan(&memberModel)
+		JOIN model_groups g ON g.id=gm.group_id WHERE g.name=?`, gname).Scan(&memberModel)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1173,7 +1511,7 @@ func TestFederatedGroupLocalFirst(t *testing.T) {
 		t.Errorf("group member = %d, want local row %d (local-first)", memberModel, lm.ID)
 	}
 
-	resp, body := spoke.chat("pool", "sess-1")
+	resp, body := spoke.chat(gname, "sess-1")
 	if resp.StatusCode != 200 || !strings.Contains(string(body), "from-spoke-eng") {
 		t.Fatalf("group chat = %d %s", resp.StatusCode, body)
 	}
@@ -1205,9 +1543,10 @@ func TestTransitTargetDeathUnblocksRequester(t *testing.T) {
 	spokeA := newRelay(t, "spoke-a")
 	spokeA.becomeSpoke(hub, tokA)
 	poll(t, "A online", func() bool { return hub.mgr.Online(pa.ID) })
-	poll(t, "slowgamma relayed to A", func() bool {
-		return countRows(spokeA.db, `SELECT COUNT(*) FROM models m JOIN backends b ON b.id=m.backend_id
-			WHERE m.name='slowgamma' AND b.base_url=?`, store.PeerBackendURL(pb.ID)) == 1
+	var global string
+	poll(t, "slowgamma relayed to A under the hub's global name", func() bool {
+		return spokeA.db.QueryRow(`SELECT m.name FROM models m JOIN backends b ON b.id=m.backend_id
+			WHERE b.base_url=? AND m.alias IS NULL`, relayedBase(t, spokeA, pb.ID)).Scan(&global) == nil
 	})
 
 	// Fire A→hub→B off the test goroutine: before the fix this request
@@ -1221,7 +1560,7 @@ func TestTransitTargetDeathUnblocksRequester(t *testing.T) {
 	done := make(chan res, 1)
 	go func() {
 		req, _ := http.NewRequest("POST", spokeA.srv.URL+"/v1/chat/completions",
-			strings.NewReader(`{"model":"slowgamma","messages":[{"role":"user","content":"hello"}]}`))
+			strings.NewReader(`{"model":"`+global+`","messages":[{"role":"user","content":"hello"}]}`))
 		req.Header.Set("Authorization", "Bearer "+spokeA.key)
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := spokeA.client.Do(req)
@@ -1251,7 +1590,233 @@ func TestTransitTargetDeathUnblocksRequester(t *testing.T) {
 	}
 	// The aborted transit must not be metered on the hub (no double-entry
 	// pair for a request that never completed).
-	if n := countRows(hub.db, `SELECT COUNT(*) FROM usage_log WHERE model_requested='slowgamma'`); n != 0 {
+	if n := countRows(hub.db, `SELECT COUNT(*) FROM usage_log WHERE model_requested=?`, global); n != 0 {
 		t.Errorf("hub metered %d rows for the aborted transit, want 0", n)
+	}
+}
+
+// Echo ban (ticket #24, isolation point 1): a spoke never re-advertises
+// borrowed rows. The spoke materializes the hub's "m1" and shares its own
+// "mine"; the hub's peer backend must carry exactly the spoke's own row —
+// before and after a forced re-push. If the echo ever returned, the hub
+// would re-materialize its own model as a spoke row: duplicate names,
+// double metering, and a catalog that grows every round trip.
+func TestSpokeNeverEchoesBorrowedRows(t *testing.T) {
+	hub := newRelay(t, "hub")
+	hub.becomeHub()
+	peer, tok := hub.enroll("spoke-a")
+	hub.serveConnect()
+	hub.shareLocal("m1", "hub-m1")
+
+	spoke := newRelay(t, "spoke-a")
+	spoke.shareLocal("mine", "spoke-mine")
+	spoke.becomeSpoke(hub, tok)
+	poll(t, "peer online", func() bool { return hub.mgr.Online(peer.ID) })
+	poll(t, "hub row materialized on the spoke", func() bool {
+		return countRows(spoke.db, `SELECT COUNT(*) FROM models m
+			JOIN backends b ON b.id=m.backend_id WHERE b.base_url LIKE 'hub://c%' AND m.alias='m1'`) == 1
+	})
+	poll(t, "spoke's own row on the hub", func() bool {
+		return countRows(hub.db, `SELECT COUNT(*) FROM models WHERE alias='mine'`) == 1
+	})
+
+	// The push that carried "mine" carried the whole spoke catalog: had
+	// the borrowed row been in it, the hub would already have a second
+	// row on the peer backend.
+	if n := countRows(hub.db, `SELECT COUNT(*) FROM models m
+		JOIN backends b ON b.id=m.backend_id WHERE b.base_url=?`,
+		store.PeerBackendURL(peer.ID)); n != 1 {
+		t.Errorf("hub peer backend has %d rows, want 1 (the spoke's own only)", n)
+	}
+
+	// Force a re-push and re-check: the ban is not a connect-time
+	// accident — every push filters synthetic rows.
+	spoke.mgr.CatalogChanged()
+	time.Sleep(900 * time.Millisecond) // debounce ~500ms + margin
+	if n := countRows(hub.db, `SELECT COUNT(*) FROM models WHERE alias='m1'`); n != 0 {
+		t.Errorf("hub has %d rows aliased m1, want 0 (the spoke must never echo the hub's own model back)", n)
+	}
+	if n := countRows(hub.db, `SELECT COUNT(*) FROM models m
+		JOIN backends b ON b.id=m.backend_id WHERE b.base_url=?`,
+		store.PeerBackendURL(peer.ID)); n != 1 {
+		t.Errorf("after the re-push the peer backend has %d rows, want 1", n)
+	}
+}
+
+// The multi-hub spoke (ticket #24 core): one spoke dials TWO hubs. Each
+// hub's rows materialize under that connection's slug (two hubs sharing a
+// plain name cannot collide), the spoke shares its own models to BOTH,
+// nothing borrowed crosses between hubs, each tunnel serves independently,
+// and the spoke's served rows carry the connection that carried the
+// request (fed_conn_id — the per-federation fairness split).
+func TestSpokeConnectedToTwoHubs(t *testing.T) {
+	hub1 := newRelay(t, "hub1")
+	if err := store.PutFederationSettings(hub1.db, store.FederationSettings{
+		Role: store.FedRoleHub, FedName: "alpha"}); err != nil {
+		t.Fatal(err)
+	}
+	hub1.mgr.Reload()
+	p1, tok1 := hub1.enroll("spoke-a")
+	hub1.serveConnect()
+	hub1.shareLocal("one", "hub1-one")
+
+	hub2 := newRelay(t, "hub2")
+	if err := store.PutFederationSettings(hub2.db, store.FederationSettings{
+		Role: store.FedRoleHub, FedName: "beta"}); err != nil {
+		t.Fatal(err)
+	}
+	hub2.mgr.Reload()
+	p2, tok2 := hub2.enroll("spoke-a")
+	hub2.serveConnect()
+	hub2.shareLocal("two", "hub2-two")
+
+	spoke := newRelay(t, "spoke-a")
+	spoke.shareLocal("mine", "spoke-mine")
+	spoke.becomeSpoke(hub1, tok1) // legacy triple → primary connection
+	second, err := store.CreateHubConnection(spoke.db, "second", hub2.srv.URL, tok2, hub2.pin, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spoke.mgr.Reload()
+
+	poll(t, "hub1 sees the spoke", func() bool { return hub1.mgr.Online(p1.ID) })
+	poll(t, "hub2 sees the spoke", func() bool { return hub2.mgr.Online(p2.ID) })
+
+	// Each hub's catalog lands under ITS slug (the hub's federation name
+	// arrives in hello_ack and renames the connection slug); the alias
+	// keeps each hub's wire name for its own hop.
+	poll(t, "hub1 row under alpha/", func() bool {
+		return countRows(spoke.db, `SELECT COUNT(*) FROM models WHERE name='alpha/one' AND alias='one'`) == 1
+	})
+	poll(t, "hub2 row under beta/", func() bool {
+		return countRows(spoke.db, `SELECT COUNT(*) FROM models WHERE name='beta/two' AND alias='two'`) == 1
+	})
+	// The spoke shares its own model to BOTH hubs; each materializes it
+	// under its own global name (own slug + peer owner + model).
+	poll(t, "hub1 materializes the spoke row", func() bool {
+		return countRows(hub1.db, `SELECT COUNT(*) FROM models
+			WHERE name='alpha/hub1/mine' AND alias='mine'`) == 1
+	})
+	poll(t, "hub2 materializes the spoke row", func() bool {
+		return countRows(hub2.db, `SELECT COUNT(*) FROM models
+			WHERE name='beta/hub2/mine' AND alias='mine'`) == 1
+	})
+	// Isolation across hubs: hub1 never hears about hub2's model and vice
+	// versa — the spoke's push carries only its own rows (the frame that
+	// delivered "mine" would have carried any echo).
+	if n := countRows(hub1.db, `SELECT COUNT(*) FROM models WHERE alias='two'`); n != 0 {
+		t.Errorf("hub1 has %d rows aliased two, want 0 (no cross-hub echo)", n)
+	}
+	if n := countRows(hub2.db, `SELECT COUNT(*) FROM models WHERE alias='one'`); n != 0 {
+		t.Errorf("hub2 has %d rows aliased one, want 0 (no cross-hub echo)", n)
+	}
+
+	// Serving through each tunnel, by the namespaced name.
+	if resp, body := spoke.chat("alpha/one", ""); resp.StatusCode != 200 ||
+		!strings.Contains(string(body), "from-hub1-one") {
+		t.Fatalf("alpha/one chat = %d %s, want 200 from hub1", resp.StatusCode, body)
+	}
+	if resp, body := spoke.chat("beta/two", ""); resp.StatusCode != 200 ||
+		!strings.Contains(string(body), "from-hub2-two") {
+		t.Fatalf("beta/two chat = %d %s, want 200 from hub2", resp.StatusCode, body)
+	}
+	// Each hub serves the spoke's model through its own tunnel; the spoke
+	// meters a served row per request, attributed to the CONNECTION that
+	// carried it (the hub rewrote the wire name back to "mine").
+	if resp, body := hub1.chat("alpha/hub1/mine", ""); resp.StatusCode != 200 ||
+		!strings.Contains(string(body), "from-spoke-mine") {
+		t.Fatalf("hub1 chat on the spoke model = %d %s", resp.StatusCode, body)
+	}
+	if resp, body := hub2.chat("beta/hub2/mine", ""); resp.StatusCode != 200 ||
+		!strings.Contains(string(body), "from-spoke-mine") {
+		t.Fatalf("hub2 chat on the spoke model = %d %s", resp.StatusCode, body)
+	}
+	var conn1 int64
+	if err := spoke.db.QueryRow(`SELECT id FROM hub_connections ORDER BY id LIMIT 1`).Scan(&conn1); err != nil {
+		t.Fatal(err)
+	}
+	poll(t, "served rows split per connection", func() bool {
+		return countRows(spoke.db, `SELECT COUNT(*) FROM usage_log WHERE model_requested='mine'
+			AND fed_direction='served' AND fed_conn_id=?`, conn1) == 1 &&
+			countRows(spoke.db, `SELECT COUNT(*) FROM usage_log WHERE model_requested='mine'
+			AND fed_direction='served' AND fed_conn_id=?`, second.ID) == 1
+	})
+}
+
+// Hub-origin groups (steer 2): a hub group whose members are all hub-local
+// materializes on the spoke as <slug>/<group> — namespaced, so it can
+// never shadow a spoke-local group of the same name — with the MATERIALIZED
+// rows as members. Chat on the namespaced group name resolves through the
+// tunnel, and a re-push of the hub catalog keeps the membership pinned to
+// the same rows (re-resolution onto a different row would silently reroute
+// traffic).
+func TestFederatedGroupServedThroughTunnel(t *testing.T) {
+	hub := newRelay(t, "hub")
+	if err := store.PutFederationSettings(hub.db, store.FederationSettings{
+		Role: store.FedRoleHub, FedName: "ranta"}); err != nil {
+		t.Fatal(err)
+	}
+	hub.mgr.Reload()
+	peer, tok := hub.enroll("spoke-a")
+	hub.serveConnect()
+	hub.shareLocal("m1", "hub-m1")
+	g, err := store.CreateGroup(hub.db, "pool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateGroup(hub.db, g.ID, nil, ptrBool(true),
+		[]store.GroupMemberInput{{ModelID: mustModelID(t, hub.db, "m1"), Weight: 1}}); err != nil {
+		t.Fatal(err)
+	}
+
+	spoke := newRelay(t, "spoke-a")
+	spoke.becomeSpoke(hub, tok)
+	poll(t, "peer online", func() bool { return hub.mgr.Online(peer.ID) })
+	var gname string
+	poll(t, "group materialized under the hub slug", func() bool {
+		return spoke.db.QueryRow(`SELECT name FROM model_groups WHERE federated=1`).Scan(&gname) == nil &&
+			gname == "ranta/pool"
+	})
+
+	// The single member is the MATERIALIZED row (hub:// backend), not any
+	// local row: the member alt resolved to <slug>/<owner>/<model>.
+	var member int64
+	var memberURL string
+	if err := spoke.db.QueryRow(`SELECT m.id, b.base_url FROM model_group_members gm
+		JOIN models m ON m.id=gm.model_id JOIN backends b ON b.id=m.backend_id
+		JOIN model_groups g ON g.id=gm.group_id WHERE g.name=?`, gname).
+		Scan(&member, &memberURL); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(memberURL, "hub://c") {
+		t.Errorf("group member backend = %s, want the hub:// synthetic backend", memberURL)
+	}
+
+	// Serve: the namespaced group name resolves to the materialized member
+	// and the request rides the tunnel to the hub engine.
+	if resp, body := spoke.chat(gname, "sess-1"); resp.StatusCode != 200 ||
+		!strings.Contains(string(body), "from-hub-m1") {
+		t.Fatalf("group chat = %d %s, want 200 from the hub engine", resp.StatusCode, body)
+	}
+	if n := hub.engineHits("m1"); n != 1 {
+		t.Errorf("hub engine hits = %d, want 1", n)
+	}
+
+	// Re-push stability: a second hub frame must keep the membership on the
+	// same materialized row (id included — a re-upsert that moved the row
+	// would break the group).
+	hub.mgr.CatalogChanged()
+	time.Sleep(900 * time.Millisecond) // debounce ~500ms + margin
+	var member2 int64
+	if err := spoke.db.QueryRow(`SELECT gm.model_id FROM model_group_members gm
+		JOIN model_groups g ON g.id=gm.group_id WHERE g.name=?`, gname).Scan(&member2); err != nil {
+		t.Fatal(err)
+	}
+	if member2 != member {
+		t.Errorf("after re-push group member = %d, want %d (membership must stay pinned)", member2, member)
+	}
+	if resp, body := spoke.chat(gname, "sess-2"); resp.StatusCode != 200 ||
+		!strings.Contains(string(body), "from-hub-m1") {
+		t.Fatalf("group chat after re-push = %d %s", resp.StatusCode, body)
 	}
 }

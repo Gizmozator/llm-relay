@@ -39,6 +39,7 @@ import (
 	"database/sql"
 	"errors"
 	"sort"
+	"strconv"
 )
 
 // FedCounts is one aggregated bucket of token/cost totals.
@@ -66,6 +67,19 @@ const (
 	FedVirtualUser   = "Federation"
 	FedVirtualUserID = int64(-1)
 )
+
+// FedConnVirtualID is the ledger identity of ONE federation — the remote side
+// as seen through one hub connection (ticket #24: a spoke dials N hubs, and
+// "the Federation" as one bucket hides which hub a debt belongs to). The id is
+// negative and never collides with a users.id (AUTOINCREMENT, ≥1) or with
+// FedVirtualUserID (-1): connID ≥ 1 maps to ≤ -2. Rows that predate the
+// fed_conn_id column keep the plain FedVirtualUserID bucket.
+func FedConnVirtualID(connID int64) int64 { return -1 - connID }
+
+// FedConnVirtualUser is that account's display label: "Federation - <hub>",
+// where <hub> is the hub's reported federation name, else the admin's label,
+// else the slug (HubConnectionNames's precedence).
+func FedConnVirtualUser(name string) string { return FedVirtualUser + " - " + name }
 
 // untilBound appends the exclusive upper bound of a bounded window to a
 // WHERE clause. "" leaves it open (the rolling "last N days" shape); the
@@ -294,28 +308,50 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 		fedWhere += ` AND u.user_id = ?`
 		fedArgs = append(fedArgs, userID)
 	}
-	fcn, err := db.Query(`SELECT u.user_id, COALESCE(us.username,'(deleted user)'), `+fedCountAggs+`
+	// Per-federation identity (ticket #24): the synthetic backend a consumed
+	// row rode names the hub connection that model arrived on, so the served
+	// half of the double entry lands on THAT federation's account instead of
+	// one lump "Federation" bucket that hides which hub a debt belongs to.
+	// A row whose URL carries no connection (pre-#24 `hub://federation`,
+	// `peer://<id>`) keeps the plain FedVirtualUserID bucket.
+	connNames, err := HubConnectionNames(db)
+	if err != nil {
+		return nil, err
+	}
+	fedIdent := func(baseURL string) (int64, string) {
+		ref, ok := ParseSynthetic(baseURL)
+		if !ok || ref.ConnID == 0 {
+			return FedVirtualUserID, FedVirtualUser
+		}
+		name := connNames[ref.ConnID]
+		if name == "" {
+			name = "hub " + strconv.FormatInt(ref.ConnID, 10)
+		}
+		return FedConnVirtualID(ref.ConnID), FedConnVirtualUser(name)
+	}
+	fcn, err := db.Query(`SELECT u.user_id, COALESCE(us.username,'(deleted user)'), b.base_url, `+fedCountAggs+`
 		FROM usage_log u
 		JOIN models m ON m.id = u.model_id
 		JOIN backends b ON b.id = m.backend_id
 		LEFT JOIN users us ON us.id = u.user_id
 		WHERE `+fedWhere+`
-		GROUP BY u.user_id, us.username`, fedArgs...)
+		GROUP BY u.user_id, us.username, b.base_url`, fedArgs...)
 	if err != nil {
 		return nil, err
 	}
 	defer fcn.Close()
 	for fcn.Next() {
 		var id int64
-		var user string
+		var user, baseURL string
 		var c FedCounts
-		if err := fcn.Scan(&id, &user, &c.Requests, &c.Prompt, &c.Completion,
+		if err := fcn.Scan(&id, &user, &baseURL, &c.Requests, &c.Prompt, &c.Completion,
 			&c.Cached, &c.CacheWrite, &c.CostMicro); err != nil {
 			return nil, err
 		}
 		foldFedUser(byUser, id, user, "consumed", c)
 		if userID == 0 {
-			foldFedUser(byUser, FedVirtualUserID, FedVirtualUser, "served", c)
+			vid, vlabel := fedIdent(baseURL)
+			foldFedUser(byUser, vid, vlabel, "served", c)
 		}
 	}
 	if err := fcn.Err(); err != nil {
@@ -324,8 +360,10 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 
 	// Incoming federation (plan 2026-11-25-spoke-fairness): a served row
 	// with no local user is the remote side using THIS box's engines (the
-	// spoke's mirror of the hub's peer-owner consumed rows). The Federation
-	// virtual account is charged consumed; the served side is already
+	// spoke's mirror of the hub's peer-owner consumed rows). ONE federation
+	// account is charged consumed per hub connection the request arrived on
+	// (ticket #24: usage_log.fed_conn_id; a pre-#24 row with no connection
+	// lands on the plain "Federation" bucket). The served side is already
 	// folded by the hub-owner pass above (a spoke served row has
 	// fed_peer_id NULL, so an owned serving backend credits its owner —
 	// "my engine served the hub"). Unowned serving backends leave that
@@ -337,15 +375,34 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 		iuClause, iuArgs := untilBound("u.ts", until)
 		inWhere += iuClause
 		inArgs = append(inArgs, iuArgs...)
-		var c FedCounts
-		err := db.QueryRow(`SELECT `+fedCountAggs+`
-			FROM usage_log u WHERE `+inWhere, inArgs...).
-			Scan(&c.Requests, &c.Prompt, &c.Completion, &c.Cached, &c.CacheWrite, &c.CostMicro)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		in, err := db.Query(`SELECT COALESCE(u.fed_conn_id, 0), `+fedCountAggs+`
+			FROM usage_log u WHERE `+inWhere+` GROUP BY COALESCE(u.fed_conn_id, 0)`, inArgs...)
+		if err != nil {
 			return nil, err
 		}
-		if c.Requests > 0 {
-			foldFedUser(byUser, FedVirtualUserID, FedVirtualUser, "consumed", c)
+		defer in.Close()
+		for in.Next() {
+			var connID int64
+			var c FedCounts
+			if err := in.Scan(&connID, &c.Requests, &c.Prompt, &c.Completion,
+				&c.Cached, &c.CacheWrite, &c.CostMicro); err != nil {
+				return nil, err
+			}
+			if c.Requests == 0 {
+				continue
+			}
+			if connID == 0 {
+				foldFedUser(byUser, FedVirtualUserID, FedVirtualUser, "consumed", c)
+				continue
+			}
+			name := connNames[connID]
+			if name == "" {
+				name = "hub " + strconv.FormatInt(connID, 10)
+			}
+			foldFedUser(byUser, FedConnVirtualID(connID), FedConnVirtualUser(name), "consumed", c)
+		}
+		if err := in.Err(); err != nil {
+			return nil, err
 		}
 	}
 

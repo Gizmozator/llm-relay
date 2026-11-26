@@ -349,8 +349,10 @@ export interface VersionInfo {
 export const FED_ROLES = ['standalone', 'hub', 'spoke'] as const;
 export type FedRole = (typeof FED_ROLES)[number];
 
-/** GET/PUT /api/admin/federation. hub_token is echoed back by the server
- *  (it is the hub's token the admin pasted, not a secret this server minted). */
+/** GET/PUT /api/admin/federation. The stored hub token is NEVER echoed by
+ *  the GET (#24: the primary connection's token is a create-once secret) —
+ *  the response carries hub_token_set only. The PUT keeps the legacy
+ *  single-hub triple form ('' = leave the connection list alone). */
 // FED_NAME_MAX_LEN bounds the federation display name (ticket #22).
 // Mirrors fedNameMaxLen in internal/store/federation.go — the server counts
 // runes, this caps the input; keep the two in step when either changes.
@@ -359,7 +361,10 @@ export const FED_NAME_MAX_LEN = 64;
 export interface FedSettings {
   role: FedRole;
   hub_url: string;
-  hub_token: string;
+  /** PUT only (legacy single-hub form). Never present on the GET response. */
+  hub_token?: string;
+  /** GET only: whether the primary connection has a token stored. */
+  hub_token_set?: boolean;
   /** Spoke role only: the hub cert fingerprint to pin (plan
    *  2026-11-24-remote-tls-v1); empty = verify against the system CA store
    *  (the TLS-terminating-proxy hub). Public data, echoed back for review. */
@@ -375,6 +380,27 @@ export interface FedSettings {
   /** Live-channel version mismatches, both directions and remote
    *  backends included; drives the Federation-page notes. */
   version_warnings?: VersionWarn[];
+}
+
+/** One spoke→hub connection (ticket #24): a spoke dials a LIST of hubs, each
+ *  row one entry. `fed_token` is NEVER part of this payload — the store keeps
+ *  it and reports `token_set`; the plaintext comes back exactly once, on
+ *  create. `slug` is the namespace segment its materialized model names carry
+ *  (`<slug>/<owner>/<model>`), derived by the server and read-only here. */
+export interface HubConnection {
+  id: number;
+  label: string;
+  hub_url: string;
+  hub_pin: string;
+  enabled: boolean;
+  slug: string;
+  /** Last federation name the hub reported in its hello_ack ('' = none). */
+  hub_name: string;
+  token_set: boolean;
+  created_at: string;
+  /** Live channel state (the dialer's view; '' while disconnected). */
+  connected: boolean;
+  hub_version: string;
 }
 
 /** Fairness red-limit block (ticket #26): consuming the federation requires
@@ -923,6 +949,32 @@ export const api = {
   // silently write a name into the cert-pin field.
   putFedSettings: (body: { role: FedRole; hub_url: string; hub_token: string; hub_pin: string; fed_name: string }) =>
     request<FedSettings>('PUT', '/api/admin/federation', { body }),
+  // hub connections (ticket #24): the spoke's LIST of hubs it dials. The
+  // fed- token comes back exactly once, on create, and never again.
+  hubConnections: () => request<HubConnection[]>('GET', '/api/admin/federation/connections'),
+  createHubConnection: (body: {
+    label: string;
+    hub_url: string;
+    fed_token: string;
+    hub_pin?: string;
+    enabled?: boolean;
+  }) =>
+    request<{ connection: HubConnection; fed_token: string }>(
+      'POST',
+      '/api/admin/federation/connections',
+      { body },
+    ),
+  patchHubConnection: (
+    id: number,
+    body: {
+      label?: string;
+      hub_url?: string;
+      fed_token?: string;
+      hub_pin?: string;
+      enabled?: boolean;
+    },
+  ) => request<HubConnection>('PATCH', `/api/admin/federation/connections/${id}`, { body }),
+  deleteHubConnection: (id: number) => request<void>('DELETE', `/api/admin/federation/connections/${id}`),
   adminPeers: () => request<{ peers: FedPeer[] }>('GET', '/api/admin/peers'),
   adminRotatePeer: (id: number) => request<{ token: string }>('POST', `/api/admin/peers/${id}/rotate`),
   adminPatchPeer: (id: number, enabled: boolean) =>

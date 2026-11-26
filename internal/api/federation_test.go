@@ -257,29 +257,44 @@ func TestFederationSettingsAPI(t *testing.T) {
 		resp.Body.Close()
 	}
 
-	// Spoke round-trip, then leaving spoke clears the config.
-	if resp := e.do(t, "PUT", "/api/admin/federation",
-		`{"role":"spoke","hub_url":"https://hub.example.fi","hub_token":"fed-abc"}`, tok); resp.StatusCode != http.StatusOK {
-		t.Fatalf("valid spoke PUT = %s", bodyString(t, resp))
-	} else {
-		resp.Body.Close()
+	// Spoke round-trip, then leaving spoke clears the config. Neither the
+	// PUT response nor the GET may echo the stored token (#24 ruling): the
+	// primary connection's token is a create-once secret shown only at
+	// create — both read shapes carry hub_token_set, never the plaintext.
+	resp = e.do(t, "PUT", "/api/admin/federation",
+		`{"role":"spoke","hub_url":"https://hub.example.fi","hub_token":"fed-abc"}`, tok)
+	raw := bodyString(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("valid spoke PUT = %s", raw)
 	}
-	resp = e.do(t, "GET", "/api/admin/federation", "", tok)
-	json.NewDecoder(resp.Body).Decode(&f)
-	resp.Body.Close()
-	if f.Role != "spoke" || f.HubURL != "https://hub.example.fi" || f.HubToken != "fed-abc" {
-		t.Errorf("spoke readback = %+v", f)
+	if strings.Contains(raw, "fed-abc") {
+		t.Errorf("PUT response echoed the stored token: %s", raw)
+	}
+	raw = bodyString(t, e.do(t, "GET", "/api/admin/federation", "", tok))
+	var f2 struct {
+		store.FederationSettings
+		HubTokenSet bool `json:"hub_token_set"`
+	}
+	json.Unmarshal([]byte(raw), &f2)
+	if f2.Role != "spoke" || f2.HubURL != "https://hub.example.fi" || !f2.HubTokenSet {
+		t.Errorf("spoke readback = %+v", f2)
+	}
+	if strings.Contains(raw, "fed-abc") {
+		t.Errorf("legacy GET echoed the stored token: %s", raw)
 	}
 	if resp := e.do(t, "PUT", "/api/admin/federation", `{"role":"standalone"}`, tok); resp.StatusCode != http.StatusOK {
 		bodyString(t, resp)
 	} else {
 		resp.Body.Close()
 	}
-	resp = e.do(t, "GET", "/api/admin/federation", "", tok)
-	json.NewDecoder(resp.Body).Decode(&f)
-	resp.Body.Close()
-	if f.Role != "standalone" || f.HubURL != "" || f.HubToken != "" {
-		t.Errorf("after clear = %+v", f)
+	raw = bodyString(t, e.do(t, "GET", "/api/admin/federation", "", tok))
+	var f3 struct {
+		store.FederationSettings
+		HubTokenSet bool `json:"hub_token_set"`
+	}
+	json.Unmarshal([]byte(raw), &f3)
+	if f3.Role != "standalone" || f3.HubURL != "" || f3.HubTokenSet {
+		t.Errorf("after clear = %+v", f3)
 	}
 }
 
@@ -739,4 +754,217 @@ func peerIDByName(t *testing.T, e *testEnv, admin, name string) int64 {
 	}
 	t.Fatalf("peer %q not found", name)
 	return 0
+}
+
+// Hub-connection list (ticket #24): the fed- token is shown exactly once —
+// on create — and never echoed by any read or update path (rows carry
+// token_set instead). The endpoints are admin-only, and the audit trail
+// records every edit WITHOUT the secret.
+func TestHubConnectionTokenDiscipline(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	tok := login(t, e)
+	alice := userToken(t, e, "alice")
+
+	// Non-admin is refused across the whole surface.
+	if resp := e.do(t, "GET", "/api/admin/federation/connections", "", alice); resp.StatusCode != http.StatusForbidden {
+		bodyString(t, resp)
+		t.Errorf("alice list = %d, want 403", resp.StatusCode)
+	}
+	if resp := e.do(t, "POST", "/api/admin/federation/connections",
+		`{"label":"x","hub_url":"https://h.example.fi","fed_token":"fed-x"}`, alice); resp.StatusCode != http.StatusForbidden {
+		bodyString(t, resp)
+		t.Errorf("alice create = %d, want 403", resp.StatusCode)
+	}
+
+	// Create: 201, the token rides the response once, token_set is true.
+	resp := e.do(t, "POST", "/api/admin/federation/connections",
+		`{"label":"main","hub_url":"https://h1.example.fi","fed_token":"fed-secret1"}`, tok)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create = %d, want 201", resp.StatusCode)
+	}
+	var created struct {
+		Connection store.HubConnection `json:"connection"`
+		FedToken   string              `json:"fed_token"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if created.FedToken != "fed-secret1" {
+		t.Errorf("create fed_token = %q, want the entered token shown once", created.FedToken)
+	}
+	if !created.Connection.TokenSet || created.Connection.Label != "main" {
+		t.Errorf("created row = %+v, want token_set on label main", created.Connection)
+	}
+	id := created.Connection.ID
+
+	// List: the row is there, the secret is not.
+	resp = e.do(t, "GET", "/api/admin/federation/connections", "", tok)
+	body := bodyString(t, resp)
+	if resp.StatusCode != 200 || !strings.Contains(body, `"label":"main"`) {
+		t.Fatalf("list = %d %s", resp.StatusCode, body)
+	}
+	if strings.Contains(body, "fed-secret1") || strings.Contains(body, `"fed_token"`) ||
+		strings.Contains(body, `"token"`) {
+		t.Errorf("list leaked a token field: %s", body)
+	}
+	if !strings.Contains(body, `"token_set":true`) {
+		t.Errorf("list must report token_set: %s", body)
+	}
+
+	// PATCH without fed_token keeps the stored secret (still token_set) and
+	// still never echoes it.
+	resp = e.do(t, "PATCH", pathf("/api/admin/federation/connections/%d", id),
+		`{"label":"renamed"}`, tok)
+	body = bodyString(t, resp)
+	if resp.StatusCode != 200 || !strings.Contains(body, `"label":"renamed"`) {
+		t.Fatalf("patch = %d %s", resp.StatusCode, body)
+	}
+	if strings.Contains(body, "fed-secret1") || !strings.Contains(body, `"token_set":true`) {
+		t.Errorf("patch must keep the secret unshown: %s", body)
+	}
+
+	// Audit: create + update recorded, neither detail carrying the secret.
+	entries, n, err := store.QueryAudit(e.db, store.AuditFilter{Q: "hubconn"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n < 2 {
+		t.Fatalf("audit rows for hubconn = %d, want >= 2", n)
+	}
+	var sawCreate, sawUpdate bool
+	for _, en := range entries {
+		if strings.Contains(en.Detail, "fed-secret1") {
+			t.Errorf("audit entry %v carries the token", en)
+		}
+		switch en.Action {
+		case "hubconn.create":
+			sawCreate = true
+		case "hubconn.update":
+			sawUpdate = true
+		}
+	}
+	if !sawCreate || !sawUpdate {
+		t.Errorf("audit actions = %+v, want create and update", entries)
+	}
+
+	// Delete: 204, row gone, delete audited.
+	if resp := e.do(t, "DELETE", pathf("/api/admin/federation/connections/%d", id), "", tok); resp.StatusCode != http.StatusNoContent {
+		bodyString(t, resp)
+		t.Errorf("delete = %d, want 204", resp.StatusCode)
+	}
+	resp = e.do(t, "GET", "/api/admin/federation/connections", "", tok)
+	body = bodyString(t, resp)
+	if strings.Contains(body, "renamed") {
+		t.Errorf("connection survived delete: %s", body)
+	}
+}
+
+// blockNextReload arms the failure injection both degraded-reload tests use:
+// a synthetic row whose purge DELETE aborts (trigger), plus a role flip
+// behind the manager's back so the next Reload takes the purge path. The
+// ghost URL is deliberately NOT the connection's own synthetic backend, so
+// a later ConnRemoved purge still succeeds.
+func blockNextReload(t *testing.T, e *testEnv) {
+	t.Helper()
+	ghost := "hub://c999"
+	if _, err := e.db.Exec(`INSERT INTO backends(name,base_url,created_at)
+		VALUES('ghost', ?, '2026-01-01T00:00:00Z')`, ghost); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.db.Exec(`CREATE TRIGGER block_purge BEFORE DELETE ON backends
+		WHEN old.base_url = '` + ghost + `'
+		BEGIN SELECT RAISE(ABORT, 'boom: purge blocked'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.db.Exec(`UPDATE settings SET value='standalone' WHERE key='federation_role'`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Finding 9 (MED): a failed live reload after a COMMITTED create must not
+// swallow the one-time token — the row is stored, the secret is delivered,
+// and the degraded reconcile rides as a warning beside it. Pre-fix the 500
+// left the operator no read path to the token: delete+recreate was the only
+// recovery.
+func TestHubConnCreateDeliversTokenDespiteReloadFailure(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	tok := login(t, e)
+	if resp := e.do(t, "PUT", "/api/admin/federation",
+		`{"role":"spoke","hub_url":"https://hub.example.fi","hub_token":"fed-x"}`, tok); resp.StatusCode != http.StatusOK {
+		t.Fatalf("spoke PUT = %s", bodyString(t, resp))
+	} else {
+		resp.Body.Close()
+	}
+	blockNextReload(t, e)
+	resp := e.do(t, "POST", "/api/admin/federation/connections",
+		`{"label":"second","hub_url":"https://h2.example.fi","fed_token":"fed-2"}`, tok)
+	body := bodyString(t, resp)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create with failing reload = %d %s, want 201 + token", resp.StatusCode, body)
+	}
+	if !strings.Contains(body, "fed-2") {
+		t.Errorf("one-time token missing from the response: %s", body)
+	}
+	if !strings.Contains(body, "warning") {
+		t.Errorf("no degraded-reload warning beside the payload: %s", body)
+	}
+}
+
+// Finding 8 (MED): deleting a connection must purge its materialized rows
+// even when the live reload fails — the rows are orphaned either way, and
+// skipping the purge on the 500 left them routable-but-dead until restart.
+func TestHubConnDeletePurgesDespiteReloadFailure(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	tok := login(t, e)
+	if resp := e.do(t, "PUT", "/api/admin/federation",
+		`{"role":"spoke","hub_url":"https://hub.example.fi","hub_token":"fed-x"}`, tok); resp.StatusCode != http.StatusOK {
+		t.Fatalf("spoke PUT = %s", bodyString(t, resp))
+	} else {
+		resp.Body.Close()
+	}
+	id, ok := store.PrimaryHubConnectionID(e.db)
+	if !ok {
+		t.Fatal("primary connection missing after the spoke PUT")
+	}
+	// Stand-in materialized rows for THAT connection: its synthetic backend
+	// plus a model on it (what a live hub frame would have left behind).
+	res, err := e.db.Exec(`INSERT INTO backends(name,base_url,created_at)
+		VALUES('mat', '` + store.HubBackendURL(id) + `', '2026-01-01T00:00:00Z')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bid, _ := res.LastInsertId()
+	if _, err := e.db.Exec(`INSERT INTO models(backend_id,upstream_model,name,busy_threshold_pct)
+		VALUES(?, 'up', 'matmodel', 80)`, bid); err != nil {
+		t.Fatal(err)
+	}
+	blockNextReload(t, e)
+	resp := e.do(t, "DELETE", "/api/admin/federation/connections/"+strconv.FormatInt(id, 10), "", tok)
+	bodyString(t, resp) // the reconcile failure is honestly a 500...
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("delete with failing reload = %d, want 500", resp.StatusCode)
+	}
+	// ...but the purge must have run anyway: connection row gone, and the
+	// materialized rows with it.
+	var n int
+	if err := e.db.QueryRow(`SELECT COUNT(*) FROM hub_connections WHERE id=?`, id).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("connection row survived the delete: %d", n)
+	}
+	if err := e.db.QueryRow(`SELECT COUNT(*) FROM backends WHERE base_url=?`,
+		store.HubBackendURL(id)).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("materialized backend survived the failed-reload delete (routable-but-dead): %d rows", n)
+	}
+	if err := e.db.QueryRow(`SELECT COUNT(*) FROM models WHERE name='matmodel'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("materialized model survived the failed-reload delete: %d rows", n)
+	}
 }

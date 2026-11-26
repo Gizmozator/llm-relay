@@ -812,3 +812,51 @@ func TestFedUserTotalsOwnedSyntheticBackend(t *testing.T) {
 		t.Errorf("Federation = %+v, want served 30 / consumed 0", f)
 	}
 }
+
+// Per-federation fairness accounts (ticket #24): served rows with no local
+// user are the remote side using this box's engines — each hub connection
+// the request arrived on gets its own virtual account ("Federation - <hub>",
+// named by hello_ack name, else label, else slug). A pre-#24 row with no
+// connection stamp keeps the plain "Federation" bucket.
+func TestFedUserTotalsPerConnection(t *testing.T) {
+	d := migratedDB(t)
+	c1, err := store.CreateHubConnection(d, "primary", "https://h1.example.fi", "fed-tok1", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := store.CreateHubConnection(d, "backup", "https://h2.example.fi", "fed-tok2", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetHubConnectionName(d, c1.ID, "Big Hub"); err != nil {
+		t.Fatal(err)
+	}
+	c1id, c2id := c1.ID, c2.ID
+	insertFed(t, d, &store.UsageEvent{FedDirection: "served", FedConnID: &c1id, Prompt: 10})
+	insertFed(t, d, &store.UsageEvent{FedDirection: "served", FedConnID: &c1id, Prompt: 5})
+	insertFed(t, d, &store.UsageEvent{FedDirection: "served", FedConnID: &c2id, Prompt: 7})
+	insertFed(t, d, &store.UsageEvent{FedDirection: "served", Prompt: 3}) // legacy: no stamp
+
+	all, err := store.FedUserTotals(d, ago(24*time.Hour), "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]store.FedUserTotal{}
+	for _, e := range all {
+		byName[e.User] = e
+	}
+	if len(all) != 3 {
+		t.Fatalf("entries = %d, want 3 (one per federation + legacy): %+v", len(all), all)
+	}
+	if v := byName[store.FedConnVirtualUser("Big Hub")]; v.Consumed.Prompt != 15 ||
+		v.UserID != store.FedConnVirtualID(c1id) {
+		t.Errorf("primary federation = %+v, want consumed 15 on id %d", v, store.FedConnVirtualID(c1id))
+	}
+	if v := byName[store.FedConnVirtualUser("backup")]; v.Consumed.Prompt != 7 ||
+		v.UserID != store.FedConnVirtualID(c2id) {
+		t.Errorf("backup federation = %+v, want consumed 7 on id %d", v, store.FedConnVirtualID(c2id))
+	}
+	if v := byName[store.FedVirtualUser]; v.Consumed.Prompt != 3 {
+		t.Errorf("legacy Federation bucket = %+v, want consumed 3", v)
+	}
+}

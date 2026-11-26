@@ -27,11 +27,11 @@ All `/api/*` except login require `Authorization: Bearer <jwt>`. The embedded SP
 
 ### Usage (personal endpoints always scope to the caller — admins included; the `/api/admin/usage/*` variants are unscoped and accept `user_id` & `key_id` filters)
 Proxy requests may carry `X-Session-Id: <string>`; without it the relay derives a stable session id (hash of key+model+first user message) for conversation-shaped endpoints. Session ids appear on usage rows and as a `group_by` value.
-- `GET /api/usage/summary?from&to&model=&group_by=day|user|key|model|ip|endpoint|session&tz_offset=` (default `group_by=day`; `model` = exact `model_requested` match)
+- `GET /api/usage/summary?from&to&model=&group_by=day|user|key|model|ip|endpoint|session&tz_offset=` (default `group_by=day`; `model` = **alias-folded** match (#24): matches either the canonical name or the alias of the resolved model row, and `group_by=model` folds alias requests into the canonical bucket — one model never splits across its two names; rows whose model row is gone keep their raw name)
   → `{"currency":"EUR","totals":{"requests":0,"prompt_tokens":0,"completion_tokens":0,"cached_tokens":0,"cache_write_tokens":0,"cost_micro":0},"groups":[{"key":"2026-11-20","label":"2026-11-20","requests":0,"prompt_tokens":0,"completion_tokens":0,"cached_tokens":0,"cache_write_tokens":0,"cost_micro":0}]}`
   (`key`/`label`: day → date string; user → username (`(deleted user)` when the account is gone); key → key name, or `federation` (`federation · <peer>` when the row names a hosting peer) for rows that never had a local key — the synthetic federation key, `api_key_id 0` — and `(deleted key)` only when the row's own local key row is gone; model → model name; ip → client IP; endpoint → endpoint id)
   `tz_offset` (optional, integer **minutes east of UTC**, `-1440..1440`; non-integer or out of range → `400`): the viewer's UTC offset. It moves the **day group key** to the viewer's local date (buckets split at the viewer's local midnight instead of UTC) and reads `from`/`to` as **local** dates (local midnight at the offset; the default last-30-days range anchors on the viewer's today). Absent = `0` = plain UTC, exactly the historical behaviour — callers that do not send it are unaffected. The day keys then carry local dates. **Known limitation (fixed-offset approximation):** one offset applies to the whole range — the viewer's offset of *now* — with no DST history per day. `GET /api/usage/detail` accepts the same parameter for consistent range bounds (it has no day grouping).
-- `GET /api/usage/detail?from&to&model=&page=1&page_size=50` (`model` = exact `model_requested` match) → `{"total":123,"rows":[{"id":1,"ts":"...","username":"bob","key_name":"laptop","key_local":true,"fed_peer":null,"client_ip":"1.2.3.4","session_id":"a1b2c3d4e5f6","endpoint":"chat","model_requested":"halogen","prompt_tokens":10,"completion_tokens":20,"cached_tokens":0,"cache_write_tokens":0,"cost_micro":300,"streamed":true,"usage_estimated":false,"status_code":200,"latency_ms":1200,"error":null}]}` (newest first)
+- `GET /api/usage/detail?from&to&model=&page=1&page_size=50` (`model` filter alias-folded, same rule as the summary; the History feed and its CSV export share it) → `{"total":123,"rows":[{"id":1,"ts":"...","username":"bob","key_name":"laptop","key_local":true,"fed_peer":null,"client_ip":"1.2.3.4","session_id":"a1b2c3d4e5f6","endpoint":"chat","model_requested":"halogen","prompt_tokens":10,"completion_tokens":20,"cached_tokens":0,"cache_write_tokens":0,"cost_micro":300,"streamed":true,"usage_estimated":false,"status_code":200,"latency_ms":1200,"error":null}]}` (newest first)
   `key_local` says whether the row ever referenced a **local** API key: with an empty `key_name` it separates a genuinely deleted key (`key_local:true` — the key row is gone) from federation/spoke origin (`key_local:false` — the synthetic federation key, `api_key_id 0`; the dashboard labels those `federation`, appending ` · <peer>` from `fed_peer`, the hosting peer's name). `fed_peer` is admin-view data (another user's peer is wiring): the personal routes zero it, exactly like `model_upstream`.
 
 - `GET /api/usage/requests?from&to&model=&key_id=&session=&page=1&page_size=100` and `GET /api/admin/usage/requests?...&user_id=` — the per-request **History** feed (#27): the same row shape as `/api/usage/detail` (newest first, same `key_local`/`fed_peer` rules below), plus a `session` filter (**exact** `session_id` match). `page_size` defaults to **100**, clamped to 1–500; `page` is 1-based (a page past the end returns empty `rows` with the honest `total`). The admin route additionally accepts `user_id`; on the personal route it is ignored (own rows only, admins included). Rows obey usage retention: purged rows are gone here too. → `{"total":123,"rows":[ …same fields as detail… ]}`
@@ -124,8 +124,12 @@ Admin (JWT, admin — the **Servers** page):
 - `POST /api/admin/peers/{id}/rotate` → `{"token":"fed-…"}` · `PATCH /api/admin/peers/{id}` — `{"enabled":true|false}` → peer object (disable is the incident lever: it drops the peer's live channel at once, `1008 "disabled"`) · `DELETE /api/admin/peers/{id}` → `204` (live channel dropped too) — all `404` on unknown id
 
 Federation settings (JWT, admin):
-- `GET /api/admin/federation` → `{"role":"standalone","hub_url":"","hub_token":"","hub_pin":"","fed_name":"","version":"v0.1.0","version_warnings":[]}` — `role` is `standalone` (default) | `hub` | `spoke`; `hub_token` is echoed back (it is the hub's token the admin pasted, not a secret this server minted). Spoke config is plaintext-at-rest like other DB secrets here; the spoke must present it verbatim. `hub_pin` (plan 2026-11-24-remote-tls-v1) is the optional hub cert fingerprint the spoke pins — public data, echoed for review. `fed_name` (ticket #22) is the hub's optional display name — public UI text, shown in the top bar to every user while the role is `hub`. When the stored role is `spoke` the response carries `"spoke":{"connected":bool,"hub_name":"…","hub_version":"…"}` — the live channel state and the hub's `hello_ack` identity (empty strings while disconnected). `version` is this build's stamp; `version_warnings` lists every live channel whose reported version differs from it: `{"name","kind":"spoke"|"hub"|"remote","version","state":"older"|"newer"}` (state relative to this build; unparseable versions never appear) (plan 2026-11-25-version-awareness).
-- `PUT /api/admin/federation` — full replacement `{"role","hub_url","hub_token","hub_pin","fed_name"}` → same shape. `400` when the role is not one of the three, or a spoke lacks an **https** `hub_url` (federation requires TLS — no cleartext, no opt-out) or the `hub_token`; a malformed `hub_pin` (not `sha256:` + 64 hex, colons/case tolerated) is `400`; a `fed_name` over 64 characters (after trimming) is `400`. Leaving spoke mode clears `hub_url`/`hub_token`/`hub_pin` and the spoke's last-known hub federation name (ticket #23 — that key belongs to the dialer: re-saving spoke settings leaves it alone); leaving hub mode clears `fed_name`. Live-safe: the spoke dialer starts/stops with the role, and moving away from `hub` closes every live channel (`1008 "role changed"`) — no restart needed.
+- `GET /api/admin/federation` → `{"role":"standalone","hub_url":"","hub_token_set":false,"hub_pin":"","fed_name":"","version":"v0.1.0","version_warnings":[]}` — `role` is `standalone` (default) | `hub` | `spoke`; the stored spoke token is **never** echoed — the response carries `hub_token_set` (whether the primary connection has a token) and nothing else (ticket #24: since the legacy triple became a hub connection, the token is a create-once credential shown only when it is written, so the read path reports presence only). Spoke config is plaintext-at-rest like other DB secrets here; the spoke must present it verbatim. `hub_pin` (plan 2026-11-24-remote-tls-v1) is the optional hub cert fingerprint the spoke pins — public data, echoed for review. `fed_name` (ticket #22) is the hub's optional display name — public UI text, shown in the top bar to every user while the role is `hub`. When the stored role is `spoke` the response carries `"spoke":{"connected":bool,"hub_name":"…","hub_version":"…"}` — the live channel state and the hub's `hello_ack` identity (empty strings while disconnected) **of the primary connection** (ticket #24: every connection's state is on `GET …/connections`, below). `version` is this build's stamp; `version_warnings` lists every live channel whose reported version differs from it: `{"name","kind":"spoke"|"hub"|"remote","version","state":"older"|"newer"}` (state relative to this build; unparseable versions never appear) (plan 2026-11-25-version-awareness).
+- `PUT /api/admin/federation` — full replacement `{"role","hub_url","hub_token","hub_pin","fed_name"}` → same shape. `400` when the role is not one of the three, or a spoke lacks an **https** `hub_url` (federation requires TLS — no cleartext, no opt-out) or the `hub_token`; a malformed `hub_pin` (not `sha256:` + 64 hex, colons/case tolerated) is `400`; a `fed_name` over 64 characters (after trimming) is `400`. Leaving spoke mode clears `hub_url`/`hub_token`/`hub_pin` and the spoke's last-known hub federation name (ticket #23 — that key belongs to the dialer: re-saving spoke settings leaves it alone); leaving hub mode clears `fed_name`. Live-safe: the spoke dialer starts/stops with the role, and moving away from `hub` closes every live channel (`1008 "role changed"`) — no restart needed. Ticket #24: the legacy triple is now the **primary hub connection** — a spoke PUT carrying a triple upserts that connection's row; a spoke PUT with an empty triple leaves the connection list untouched (a spoke with hubs managed through `/connections` stays valid).
+- `GET /api/admin/federation/connections` (ticket #24) — the spoke's hub-connection list: `[{"id","label","hub_url","hub_pin","enabled","slug","hub_name","token_set","created_at","connected","hub_version"}]`. `slug` is the namespace segment federated names are built from (`<slug>/<owner>/<model>`), renamed automatically when the hub reports a federation name in the handshake; `hub_name` is that last-reported name (display). `token_set` reports a stored `fed-` token without revealing it — the token itself is **never** returned by any read. `connected`/`hub_version` are the live channel state.
+- `POST /api/admin/federation/connections` (ticket #24) — `{"label","hub_url","fed_token","hub_pin"?,"enabled"?}` → `201 {"connection":{…},"fed_token":"fed-…"}`. The response's `fed_token` is the operator's only chance to read the token back; every later read reports `token_set` only. `400` on an invalid dial triple (same validation as the legacy form). Audited as `hubconn.create` — the audit detail never carries the token.
+- `PATCH /api/admin/federation/connections/{id}` (ticket #24) — partial edit `{"label"?,"hub_url"?,"fed_token"?,"hub_pin"?,"enabled"?}` → the updated row. Omitting `fed_token` keeps the stored token (it is never echoed); sending it replaces the stored token. `404` unknown id, `400` invalid values. Audited as `hubconn.update` (no token in the detail).
+- `DELETE /api/admin/federation/connections/{id}` (ticket #24) → `204`: the dialer stops and everything this relay materialized **from that hub** is deleted (other hubs' rows are untouched). Audited as `hubconn.delete`.
 - `GET /api/admin/federation/redlimit` (ticket #26) → `{"limit":-1,"unit":"eur","window":"30d"}` — the fairness red-limit block the proxy gates `/v1` consumption on: `limit` is the maximum red (negative net = served − consumed over `window`) a non-admin user may run before being cut off, `-1` = off (the default); `unit` is `eur` (the configured display currency — costs are compared in micro-units) or `tokens` (total tokens); `window` is `7d` | `30d` (rolling) | `week` | `month` (UTC calendar) | `all` (the retained ledger). Public config, echoed back; a stored value that cannot parse falls back to its default (fail-open).
 - `PUT /api/admin/federation/redlimit` — full replacement `{"limit","unit","window"}` → the stored block (re-read). `400` when `limit` is neither `-1` nor `0..1e12`, or `unit`/`window` are not one of the documented values. Audited as `federation.redlimit` (`limit=… unit=… window=…`). Takes effect on the proxy within 30 s (verdict cache TTL).
 - `GET /api/admin/tls` → the instance TLS cert view (plan 2026-11-24-remote-tls-v1): `{"configured":false}` when none, else `{"configured":true,"fingerprint":"sha256:…","sans":["relay.example.fi"],"not_after":"…","created_at":"…"}`. The private key is **never** returned.
@@ -199,8 +203,14 @@ all-time windows).
     this box's owner account on the hub. Its label reads
     `Federation - <name>` once the hub has reported its federation name
     (`hello_ack fed_name`, persisted by the dialer — ticket #23); plain
-    `Federation` before that or after the hub clears its name. `user_id`
-    stays `-1` either way — the relabel is display-only. The ledger balances exactly when
+    `Federation` before that or after the hub clears its name. Ticket #24
+    splits this bucket **per hub connection**: a spoke dialing N hubs gets
+    one row per connection (`user_id ≤ -2`, label `Federation - <hub>` —
+    the hub's reported name, else the admin's connection label, else the
+    slug), fed by the connection the traffic's synthetic backend names
+    (served rows carry `usage_log.fed_conn_id`); rows that predate
+    per-connection stamping (`user_id -1`) keep the single bucket.
+    The ledger balances exactly when
     every serving backend has a fairness owner. The two box-level panels
     stay: what this box served to which hub-stamped identity
     (`served_by_source`), and what local users spent on federated models
@@ -317,7 +327,12 @@ Remote-backend channel (relay port, `rb-` tokens, plan
   or malformed frame — the receiver skips it, never prunes); `[]` = "shares
   nothing" and does prune the materialized rows of that section. A model
   entry carries `name`, `upstream_model`, the four prices, `context_length`
-  and the bench/concurrency meta; a group entry carries `name` plus members
+  and the bench/concurrency meta, plus optional `global_name` (ticket #24:
+  the hub stamps its canonical federation-wide name onto relayed
+  spoke-origin frames — uniquify suffixes included — and every spoke
+  materializes that string **verbatim**, so one federated model has one
+  name on every box; absent = an older hub, and the receiver builds the
+  name locally); a group entry carries `name` plus members
   as `{model_name,weight}` — **names only, ids never cross the wire**.
 - A spoke pushes its catalog right after `hello_ack` and after every
   debounced (**500 ms**) local change to model sharing/enabled, backend
@@ -342,9 +357,21 @@ Remote-backend channel (relay port, `rb-` tokens, plan
 #### Materialization
 
 A peer's catalog becomes ordinary local rows: models on a **synthetic
-backend** whose `base_url` is `peer://<peer-id>` (or `hub://federation` on
-a spoke, for the hub's own entries), and, on a spoke, the hub's groups as
-`model_groups` rows marked `federated=1`. From there HRW affinity,
+backend** whose `base_url` is `hub://c<conn>` (a spoke's own view of one
+hub connection) or `peer://c<conn>.<peer>` (another spoke's relay as seen
+through connection `conn`; a single-hub hub side uses `peer://<peer-id>`),
+and, on a spoke, the hub's groups as `model_groups` rows marked
+`federated=1`. **Names are namespaced** (ticket #24): a spoke materializes
+hub-origin models as `<hub-slug>/<owner>/<model>` (two segments when the
+owner is empty) and hub groups as `<hub-slug>/<group>`, where `<hub-slug>`
+derives from the hub's federation name (falling back to its host); the
+frame's plain wire name is kept as the row's `alias`, so pre-namespacing
+clients keep resolving it and each hop forwards the alias its serving
+relay expects. On the hub side a spoke-origin row gets the same shape from
+the hub's own slug (`<own-slug>/<peer-owner>/<model>`), walked to
+`-2`/`-3` when the name is already taken (two spokes owned by one user, or
+a spoke row clashing with a hub-local built name) — the hub-local rows
+themselves are never renamed. From there HRW affinity,
 health, drain, `/v1/models` and metering treat them like local rows.
 Rules: upsert by `(backend,name)` keeps row ids stable across catalog
 churn; a frame prunes what it no longer advertises (subject to the
@@ -361,10 +388,11 @@ never HTTP-probed — their health **is** the channel — and the admin probe
 and benchmark endpoints refuse them (`400`); the model edit and delete
 endpoints refuse the materialized **rows** the same way (they are
 read-only — even `enabled` is the peer's — and removal is per-peer).
-Collision policy: a shared name owned by a local group or a local
+Collision policy: a name owned by a local group or a local
 (non-synthetic) public model is **skipped with a logged warning** (the
-admin renames on their side); two peers advertising the same name is fine
-(distinct backends). Group members resolve local-first: a spoke with its
+admin renames on their side) — on a spoke this means the *built* namespaced
+name, on the hub the built name of a spoke row (plain-name clashes cannot
+happen there: the uniquifier walked past them with `-2`); it's fine for two peers to advertise the same name (distinct backends). Group members resolve local-first: a spoke with its
 own copy of a member model hashes its own sessions to it — and stays that
 member across re-pushes (a member row's membership in the very federated
 group being re-applied never disqualifies it). A catalog frame

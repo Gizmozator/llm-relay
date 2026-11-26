@@ -101,9 +101,18 @@ func joinBackendURL(baseURL, path string) string {
 // and applies its own upstream mapping locally — so the wire name stays
 // the catalog name. Every http(s) backend gets the admin's upstream id as
 // always.
+//
+// Ticket #24 twist: a spoke materializes hub rows under the namespaced name
+// <hub-slug>/<owner>/<model>, which the serving relay has never heard of.
+// The row's alias IS the name the serving relay's catalog carries, so the
+// alias is the wire name whenever a synthetic row has one (hub-side rows
+// keep plain names and carry no alias).
 func upstreamFor(cand store.GroupMember) string {
 	if cand.Backend != nil {
 		if _, _, syn := store.SyntheticBaseURL(cand.Backend.BaseURL); syn {
+			if cand.Model.Alias != "" {
+				return cand.Model.Alias
+			}
 			return cand.Model.Name
 		}
 	}
@@ -140,6 +149,10 @@ type FedServe struct {
 	// counterparty has no local peer row → NULL).
 	FedDirection string
 	FedUser      string
+	// FedConnID (ticket #24) is the spoke's hub-connection row the request
+	// arrived on, stamped on the spoke's served row so the fairness ledger
+	// can bucket it per federation. 0 = none (hub-side serve).
+	FedConnID int64
 }
 
 type fedServeKey struct{}
@@ -215,12 +228,19 @@ func fedMemberFilter(fs *FedServe) func(mem store.GroupMember) bool {
 // A non-nil err is a DB failure, NOT "not shared": the caller must answer
 // 500, because a 403 for a broken query tells the peer its access was
 // revoked when nothing of the sort happened.
-func fedShareVisible(db *sql.DB, mem store.GroupMember, origin int64) (bool, error) {
+func fedShareVisible(db *sql.DB, mem store.GroupMember, origin int64, localOnly bool) (bool, error) {
 	if mem.Model == nil || mem.Backend == nil {
 		return false, nil
 	}
 	kind, peerID, syn := store.SyntheticBaseURL(mem.Backend.BaseURL)
 	if syn {
+		// A spoke serving a frame (LocalOnly) may only use its own engines:
+		// a materialized (hub-origin) member is never servable here (ticket
+		// #24 isolation point 2). On the hub, a materialized member is
+		// shareable to everyone except its own origin.
+		if localOnly {
+			return false, nil
+		}
 		return kind == store.FedSchemePeer && peerID != origin, nil
 	}
 	ok, err := store.SharedWithPeer(db, mem.Model.ID, origin)

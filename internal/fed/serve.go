@@ -43,23 +43,24 @@ import (
 )
 
 // attachChannel wires the task-3 handlers onto a live channel. peer is the
-// authenticated hub-side peer (nil on a spoke's channel to its hub).
-func (m *Manager) attachChannel(c *Conn, peer *store.Peer) {
-	c.On(TCatalog, func(c *Conn, f Frame) { m.onCatalog(c, peer, f) })
+// authenticated hub-side peer (nil on a spoke's channel to its hub); connID
+// is the spoke's hub-connection row this channel rides (0 on a hub channel).
+func (m *Manager) attachChannel(c *Conn, peer *store.Peer, connID int64) {
+	c.On(TCatalog, func(c *Conn, f Frame) { m.onCatalog(c, peer, connID, f) })
 	// Status frames flow hub→spoke ONLY: a peer that could push
 	// status{victim} would flip another peer's materialized backend at the
 	// hub, so hub-side channels register no handler and the pump ignores
 	// the frame (unknown-to-this-channel types are dropped, not fatal).
 	if peer == nil {
-		c.On(TStatus, func(c *Conn, f Frame) { m.onStatus(f) })
+		c.On(TStatus, func(c *Conn, f Frame) { m.onStatus(connID, f) })
 	}
-	c.On(TReq, func(c *Conn, f Frame) { m.onReq(c, peer, f) })
+	c.On(TReq, func(c *Conn, f Frame) { m.onReq(c, peer, connID, f) })
 	c.On(TCancel, func(c *Conn, f Frame) { m.onCancel(f) })
 }
 
 // ------------------------------------------------------------- catalog/status
 
-func (m *Manager) onCatalog(c *Conn, peer *store.Peer, f Frame) {
+func (m *Manager) onCatalog(c *Conn, peer *store.Peer, connID int64, f Frame) {
 	cat, ok := f.(*Catalog)
 	if !ok {
 		return
@@ -79,8 +80,8 @@ func (m *Manager) onCatalog(c *Conn, peer *store.Peer, f Frame) {
 	case peer == nil && m.currentRole() != store.FedRoleSpoke:
 		m.opts.Log.Printf("fed: catalog from hub dropped: no longer spoke")
 		return
-	case peer == nil && c != m.spokeConn():
-		m.opts.Log.Printf("fed: catalog on replaced channel dropped")
+	case peer == nil && c != m.spokeConnFor(connID):
+		m.opts.Log.Printf("fed: catalog on replaced channel (conn %d) dropped", connID)
 		return
 	}
 	if peer != nil {
@@ -92,18 +93,21 @@ func (m *Manager) onCatalog(c *Conn, peer *store.Peer, f Frame) {
 		m.cats.changed()
 		return
 	}
-	// Spoke side: a frame of the hub's merged catalog (origin-labeled).
-	m.mat.hubFrame(cat)
+	// Spoke side: a frame of one hub's merged catalog (origin-labeled),
+	// namespaced with that connection's slug.
+	m.mat.hubFrame(connID, m.spokeSlug(connID), cat)
 }
 
-func (m *Manager) onStatus(f Frame) {
+func (m *Manager) onStatus(connID int64, f Frame) {
 	st, ok := f.(*Status)
 	if !ok {
 		return
 	}
 	// Only spokes receive these (the hub is the broadcaster): a peer went
-	// online/offline — flip its synthetic backend. Rows stay for id stability.
-	m.mat.setPeerOnline(st.PeerID, st.Online)
+	// online/offline — flip its synthetic backend. Rows stay for id
+	// stability. On a spoke the relayed peer rides THIS connection
+	// (peer://c<conn>.<peer>), so the flip is connection-scoped.
+	m.mat.connPeerOnline(connID, st.PeerID, st.Online)
 }
 
 // ------------------------------------------------------------- request serving
@@ -155,8 +159,9 @@ func (w *servedWriter) Write(p []byte) (int, error) {
 
 func (w *servedWriter) Flush() {}
 
-// onReq handles a tunneled request on the receiving side.
-func (m *Manager) onReq(c *Conn, peer *store.Peer, f Frame) {
+// onReq handles a tunneled request on the receiving side. connID is the
+// spoke's hub-connection row the request arrived on (0 on a hub channel).
+func (m *Manager) onReq(c *Conn, peer *store.Peer, connID int64, f Frame) {
 	req, ok := f.(*Req)
 	if !ok {
 		return
@@ -178,7 +183,7 @@ func (m *Manager) onReq(c *Conn, peer *store.Peer, f Frame) {
 	}
 	switch {
 	case req.TargetPeer == 0:
-		go m.serveFrame(c, peer, origin, req)
+		go m.serveFrame(c, peer, origin, connID, req)
 	case peer != nil && req.TargetPeer == peer.ID:
 		// Loop guard: never route a request back to where it came from.
 		_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: "loop guard: request returned to its origin"})
@@ -191,8 +196,9 @@ func (m *Manager) onReq(c *Conn, peer *store.Peer, f Frame) {
 }
 
 // serveFrame runs one tunneled request through the local /v1 pipeline and
-// pumps the answer back as frames on c.
-func (m *Manager) serveFrame(c *Conn, peer *store.Peer, origin int64, req *Req) {
+// pumps the answer back as frames on c. connID is the spoke's hub-connection
+// row the request arrived on (0 on a hub channel), stamped on the served row.
+func (m *Manager) serveFrame(c *Conn, peer *store.Peer, origin int64, connID int64, req *Req) {
 	handler := m.serveHandler()
 	if handler == nil {
 		_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: "federation serving not wired"})
@@ -255,6 +261,7 @@ func (m *Manager) serveFrame(c *Conn, peer *store.Peer, origin int64, req *Req) 
 		fs.LocalOnly = true
 		fs.FedDirection = proxy.FedServed
 		fs.FedUser = req.FedUser
+		fs.FedConnID = connID
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, req.Method, "http://federation"+req.Path,
@@ -286,6 +293,30 @@ func (m *Manager) serveFrame(c *Conn, peer *store.Peer, origin int64, req *Req) 
 		_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID})
 	}()
 	handler.ServeHTTP(w, httpReq)
+}
+
+// rewriteWireName replaces the JSON "model" field of a forwarded body.
+// Other fields ride verbatim (raw values, re-marshaled): engines only
+// consume the JSON semantically, byte stability is not part of the wire
+// contract. Returns the original body on any parse or marshal failure.
+func rewriteWireName(body []byte, name string) []byte {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return body
+	}
+	if _, ok := obj["model"]; !ok {
+		return body
+	}
+	mb, err := json.Marshal(name)
+	if err != nil {
+		return body
+	}
+	obj["model"] = mb
+	nb, err := json.Marshal(obj)
+	if err != nil {
+		return body
+	}
+	return nb
 }
 
 // transitFrame forwards a spoke→spoke request onward (hub side): the frame
@@ -356,6 +387,24 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 	// hop is over (and a spoke would reject a non-zero TargetPeer — it has
 	// nobody to transit to).
 	fwd.TargetPeer = 0
+	// Hub-side global naming, transit mirror of the proxy's upstreamFor:
+	// the requester addressed the row by its GLOBAL name (the one string
+	// every box agrees on), but the target spoke serves it under its own
+	// catalog name — the alias the hub carries on its materialized row.
+	// Rewrite the last hop's body so the origin resolves it local-first.
+	// Fails open: an unparseable body or unresolvable name rides unchanged
+	// and the target's own 404 stays honest.
+	var peek struct {
+		Model string `json:"model"`
+	}
+	if json.Unmarshal(req.Body, &peek) == nil && peek.Model != "" {
+		if tgt, err := store.ResolveTarget(m.db, peek.Model); err == nil && tgt.Kind == store.TargetModel &&
+			tgt.Model != nil && tgt.Model.Alias != "" && tgt.Backend != nil {
+			if _, _, syn := store.SyntheticBaseURL(tgt.Backend.BaseURL); syn {
+				fwd.Body = rewriteWireName(req.Body, tgt.Model.Alias)
+			}
+		}
+	}
 	mt := &transitMeter{start: time.Now(), path: req.Path, reqBody: req.Body}
 	if err := m.hub.Send(req.TargetPeer, &fwd); err != nil {
 		release()

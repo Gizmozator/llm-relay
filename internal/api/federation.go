@@ -95,6 +95,16 @@ type FedController interface {
 	// SpokeStatus reports the spoke's own channel: live? plus the hub's
 	// hello_ack identity (empty when disconnected).
 	SpokeStatus() (connected bool, hubName, hubVersion string)
+	// ConnStatus reports ONE hub connection's spoke-side channel (ticket
+	// #24: a spoke dials N hubs, each with its own live state).
+	ConnStatus(connID int64) (connected bool, hubName, hubVersion string)
+	// ConnRemoved drops a deleted hub connection's materialized rows (the
+	// dialer is gone, so nothing will re-materialize them).
+	ConnRemoved(connID int64)
+	// ConnStop stops one connection's live dialer now (the delete path
+	// runs it before the reconcile so the purge cannot race a live re-push
+	// even when the reconcile fails).
+	ConnStop(connID int64)
 	// VersionWarnings lists the version mismatches on live federation
 	// channels (hub: its spokes; spoke: the hub), state relative to this
 	// build. Empty when unwired or everything matches.
@@ -366,19 +376,13 @@ func (s *Server) AdminDeletePeer(w http.ResponseWriter, r *http.Request, c *auth
 
 // ---------------------------------------------------------------- settings
 
-// AdminGetFederation serves GET /api/admin/federation. hub_token is echoed
-// back: it is the hub's token the admin pasted in (not a secret this server
-// minted), and the spoke admin needs to read it to verify the config.
-// For a spoke the response carries a "spoke" object with the live channel
-// state (connected? + the hub's hello_ack identity) so the Federation page
-// can show connection status without a second round-trip.
-func (s *Server) AdminGetFederation(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
-	f, err := store.GetFederationSettings(s.DB)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal error")
-		return
-	}
-	resp := map[string]any{"role": f.Role, "hub_url": f.HubURL, "hub_token": f.HubToken,
+// fedSettingsView renders the settings response shape shared by the GET and
+// the PUT (the contract's "same shape"). The stored token NEVER appears in
+// it — only hub_token_set (#24 ruling: the primary connection's token is a
+// create-once credential; the PUT response used to serialize the whole
+// settings struct and leak the plaintext the operator had just written).
+func (s *Server) fedSettingsView(f store.FederationSettings) map[string]any {
+	resp := map[string]any{"role": f.Role, "hub_url": f.HubURL, "hub_token_set": f.HubToken != "",
 		"hub_pin": f.HubPin, "fed_name": f.FedName,
 		// Version awareness (plan 2026-11-25-version-awareness): this
 		// build's stamp plus every live-channel mismatch (both directions,
@@ -394,7 +398,26 @@ func (s *Server) AdminGetFederation(w http.ResponseWriter, r *http.Request, c *a
 			"connected": connected, "hub_name": hubName, "hub_version": hubVersion,
 		}
 	}
-	writeJSON(w, http.StatusOK, resp)
+	return resp
+}
+
+// AdminGetFederation serves GET /api/admin/federation. hub_token is NOT
+// echoed — the response carries hub_token_set only (fedSettingsView). The
+// legacy single-hub form used to return the stored token ("the admin pasted
+// it"), but since #24 the primary connection's token is a hub-minted secret
+// shown exactly once at create; echoing it here would defeat that discipline
+// for the auto-migrated first connection. The spoke form round-trips an
+// empty token (the connection list owns the credential), so nothing needs
+// the plaintext back. For a spoke the response carries a "spoke" object with
+// the live channel state (connected? + the hub's hello_ack identity) so the
+// Federation page can show connection status without a second round-trip.
+func (s *Server) AdminGetFederation(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
+	f, err := store.GetFederationSettings(s.DB)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.fedSettingsView(f))
 }
 
 // FedRole serves GET /api/federation/role (session auth, any user): the
@@ -470,7 +493,211 @@ func (s *Server) AdminPutFederation(w http.ResponseWriter, r *http.Request, c *a
 	// trail should say what the admin changed).
 	s.audit(c, "federation.update", "instance",
 		fmt.Sprintf("role=%s hub_url=%s fed_name=%q", f.Role, f.HubURL, f.FedName))
-	writeJSON(w, http.StatusOK, f)
+	// The shared view, not the raw struct: the PUT response used to serialize
+	// store.FederationSettings wholesale and echo the token the operator had
+	// just written (#24 audit).
+	writeJSON(w, http.StatusOK, s.fedSettingsView(f))
+}
+
+// ------------------------------------------------------------- hub connections
+//
+// The spoke's dial-in LIST (ticket #24). The legacy single-hub PUT above still
+// works (it upserts the PRIMARY connection), but a spoke with more than one
+// hub is managed through these endpoints. The fed- token is a secret this
+// relay mints nothing of but stores as entered: like an invite code it is
+// returned exactly once, on create, and every later read reports only
+// token_set. All four endpoints are admin-only and audited; the audit detail
+// never carries the token.
+
+// hubConnView is one connection row plus its live channel state, so the
+// Federation page renders the whole status table from one request.
+type hubConnView struct {
+	store.HubConnection
+	Connected  bool   `json:"connected"`
+	HubVersion string `json:"hub_version"`
+}
+
+// connView reads one connection and stamps its live channel state (nil-safe
+// when the federation manager is not wired).
+func (s *Server) connView(c store.HubConnection) hubConnView {
+	v := hubConnView{HubConnection: c}
+	if s.Fed != nil {
+		// The live handshake's version (empty when disconnected). The hub's
+		// NAME rides the row (the dialer persists hello_ack), so the stored
+		// HubName is the one that survives a disconnect and is shown here.
+		v.Connected, _, v.HubVersion = s.Fed.ConnStatus(c.ID)
+	}
+	return v
+}
+
+// reloadFedErr reconciles the dialer set and returns the failure without
+// writing anything: callers that owe the client a committed-write payload
+// (create's one-time token) report a degraded reconcile beside that payload
+// instead of over it.
+func (s *Server) reloadFedErr() error {
+	if s.Fed == nil {
+		return nil
+	}
+	return s.Fed.Reload()
+}
+
+// reloadFed reconciles the dialer set after a connection edit. A failure means
+// the row is stored but the live channels have not caught up — reported
+// distinctly (same rule as the settings PUT) so the operator knows to retry.
+func (s *Server) reloadFed(w http.ResponseWriter) bool {
+	if err := s.reloadFedErr(); err != nil {
+		writeErr(w, http.StatusInternalServerError, "saved but live reload failed")
+		return false
+	}
+	return true
+}
+
+// AdminListHubConnections serves GET /api/admin/federation/connections: every
+// connection with its live channel state. Tokens are never included.
+func (s *Server) AdminListHubConnections(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
+	conns, err := store.ListHubConnections(s.DB)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	out := make([]hubConnView, 0, len(conns))
+	for _, conn := range conns {
+		out = append(out, s.connView(conn))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// AdminCreateHubConnection serves POST /api/admin/federation/connections
+// {label, hub_url, fed_token, hub_pin?, enabled?}. The response carries the
+// token once — the operator's only chance to read it back.
+func (s *Server) AdminCreateHubConnection(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
+	var in struct {
+		Label    string `json:"label"`
+		HubURL   string `json:"hub_url"`
+		FedToken string `json:"fed_token"`
+		HubPin   string `json:"hub_pin"`
+		Enabled  *bool  `json:"enabled"`
+	}
+	if err := decode(r, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	enabled := true
+	if in.Enabled != nil {
+		enabled = *in.Enabled
+	}
+	conn, err := store.CreateHubConnection(s.DB, in.Label, in.HubURL, in.FedToken, in.HubPin, enabled)
+	if err != nil {
+		if errors.Is(err, store.ErrFedConfig) {
+			writeErr(w, http.StatusBadRequest, strings.TrimPrefix(err.Error(), "invalid federation config: "))
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "connection create failed")
+		return
+	}
+	// Reconcile AFTER the row is committed — and deliver the response even
+	// when the reconcile fails: this is the operator's only chance to see
+	// the token (every read path reports token_set only), so a reload
+	// failure is a degraded status reported beside the payload, never a
+	// 500 that swallows the secret and forces delete+recreate.
+	reloadErr := s.reloadFedErr()
+	s.audit(c, "hubconn.create", conn.Label, fmt.Sprintf("hub_url=%s slug=%s enabled=%v", conn.HubURL, conn.Slug, conn.Enabled))
+	body := map[string]any{
+		"connection": s.connView(*conn),
+		// Shown once: the plaintext token, exactly as the operator typed it.
+		"fed_token": in.FedToken,
+	}
+	if reloadErr != nil {
+		body["warning"] = "saved, but the live reload failed — the connection dials after the next reconcile or restart"
+	}
+	writeJSON(w, http.StatusCreated, body)
+}
+
+// AdminUpdateHubConnection serves PATCH /api/admin/federation/connections/{id}:
+// a partial edit (label, hub_url, hub_pin, enabled, and fed_token to replace
+// the stored token). The stored token is never echoed, so a client that wants
+// to keep it simply omits the field.
+func (s *Server) AdminUpdateHubConnection(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
+	id, err := pathID(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad id")
+		return
+	}
+	var in struct {
+		Label    *string `json:"label"`
+		HubURL   *string `json:"hub_url"`
+		FedToken *string `json:"fed_token"`
+		HubPin   *string `json:"hub_pin"`
+		Enabled  *bool   `json:"enabled"`
+	}
+	if err := decode(r, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	conn, err := store.UpdateHubConnection(s.DB, id, store.HubConnectionPatch{
+		Label: in.Label, HubURL: in.HubURL, FedToken: in.FedToken, HubPin: in.HubPin, Enabled: in.Enabled,
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "connection not found")
+		return
+	}
+	if errors.Is(err, store.ErrFedConfig) {
+		writeErr(w, http.StatusBadRequest, strings.TrimPrefix(err.Error(), "invalid federation config: "))
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "connection update failed")
+		return
+	}
+	if !s.reloadFed(w) {
+		return
+	}
+	s.audit(c, "hubconn.update", conn.Label, fmt.Sprintf("hub_url=%s slug=%s enabled=%v", conn.HubURL, conn.Slug, conn.Enabled))
+	writeJSON(w, http.StatusOK, s.connView(*conn))
+}
+
+// AdminDeleteHubConnection serves DELETE /api/admin/federation/connections/{id}:
+// the row goes, its live channel is stopped by the reconcile, and everything
+// that relay materialized from THAT hub is deleted (nothing will re-push it).
+func (s *Server) AdminDeleteHubConnection(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
+	id, err := pathID(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad id")
+		return
+	}
+	conn, err := store.HubConnectionByID(s.DB, id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "connection not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if err := store.DeleteHubConnection(s.DB, id); err != nil {
+		writeErr(w, http.StatusInternalServerError, "connection delete failed")
+		return
+	}
+	// Stop the live dialer NOW, not only through the reconcile below: if the
+	// reconcile fails, the orphan would keep dialing a deleted connection —
+	// and re-materialize rows the purge has already deleted.
+	if s.Fed != nil {
+		s.Fed.ConnStop(id)
+	}
+	reloaded := s.reloadFed(w)
+	// Purge the materialized rows even when the reconcile failed: the rows
+	// are orphaned either way (the connection row is gone) and nothing will
+	// re-push them, so leaving them routable-but-dead until a restart is the
+	// worse failure. The dialer stop above holds on both paths, so the purge
+	// never races a live re-push even when the reconcile failed.
+	if s.Fed != nil {
+		s.Fed.ConnRemoved(id)
+	}
+	if !reloaded {
+		return
+	}
+	s.audit(c, "hubconn.delete", conn.Label, fmt.Sprintf("hub_url=%s", conn.HubURL))
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // fedSince parses ?days=N (default 30, bounded 1..365) into the UTC
