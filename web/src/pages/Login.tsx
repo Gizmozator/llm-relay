@@ -3,13 +3,24 @@ import type { FormEvent } from 'react';
 import { Navigate } from 'react-router-dom';
 import { useAuth } from '../auth';
 import { brandName } from '../brand';
-import { errMsg } from '../api';
+import { errMsg, MIN_PASSWORD_LEN, passwordTooShort } from '../api';
 import { Banner, Field } from '../components/ui';
 
+type Mode = 'signin' | 'signup';
+
+// Submit-button label, one branch per state (busy → pending → ready).
+function submitLabel(mode: Mode, busy: boolean, ready: boolean): string {
+  if (busy) return mode === 'signup' ? 'Creating account…' : 'Signing in…';
+  if (!ready) return 'Checking…';
+  return mode === 'signup' ? 'Sign up' : 'Sign in';
+}
+
 export default function LoginPage() {
-  const { ready, user, login } = useAuth();
+  const { ready, user, login, signup } = useAuth();
+  const [mode, setMode] = useState<Mode>('signin');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [code, setCode] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -19,15 +30,32 @@ export default function LoginPage() {
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    // Same shared policy the admin user forms gate on (api.ts) — signup
+    // only: signing in with an old short password stays allowed.
+    if (mode === 'signup' && passwordTooShort(password)) {
+      setError(`password must be at least ${MIN_PASSWORD_LEN} characters`);
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
-      await login(username.trim(), password);
+      if (mode === 'signup') {
+        // A successful signup stores the session and sets the user — the
+        // Navigate above takes over, straight into the dashboard.
+        await signup(username.trim(), password, code.trim());
+      } else {
+        await login(username.trim(), password);
+      }
     } catch (err: unknown) {
       setError(errMsg(err));
     } finally {
       setBusy(false);
     }
+  };
+
+  const switchMode = (next: Mode) => {
+    setMode(next);
+    setError(null);
   };
 
   return (
@@ -54,17 +82,60 @@ export default function LoginPage() {
             className="input"
             type="password"
             value={password}
-            autoComplete="current-password"
+            autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
             disabled={!ready}
             onChange={(e) => setPassword(e.target.value)}
           />
         </Field>
+        {mode === 'signup' && password !== '' && passwordTooShort(password) && (
+          <p className="dim">Password must be at least {MIN_PASSWORD_LEN} characters.</p>
+        )}
+        {mode === 'signup' && (
+          <Field label="Invite code">
+            <input
+              className="input mono"
+              value={code}
+              placeholder="inv-…"
+              autoComplete="off"
+              disabled={!ready}
+              onChange={(e) => setCode(e.target.value)}
+            />
+          </Field>
+        )}
         {/* !ready: the stored token is still being revalidated — submitting
             (or typing) into a session that is about to be confirmed or
             dropped is a race the operator should not be able to hit. */}
         <button className="btn primary login-btn" type="submit" disabled={busy || !ready}>
-          {busy ? 'Signing in…' : ready ? 'Sign in' : 'Checking…'}
+          {submitLabel(mode, busy, ready)}
         </button>
+        {/* Registration is invite-only: the code is what opens the door. */}
+        <p className="dim login-switch">
+          {mode === 'signin' ? (
+            <>
+              Got an invite code?{' '}
+              <button
+                type="button"
+                className="btn link"
+                disabled={busy || !ready}
+                onClick={() => switchMode('signup')}
+              >
+                Sign up
+              </button>
+            </>
+          ) : (
+            <>
+              Already have an account?{' '}
+              <button
+                type="button"
+                className="btn link"
+                disabled={busy || !ready}
+                onClick={() => switchMode('signin')}
+              >
+                Sign in
+              </button>
+            </>
+          )}
+        </p>
       </form>
     </div>
   );

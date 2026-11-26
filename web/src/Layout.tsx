@@ -107,6 +107,9 @@ export default function Layout() {
               <NavLink to="/admin/users" className={navClass}>
                 Users
               </NavLink>
+              <NavLink to="/admin/invites" className={navClass}>
+                Invites
+              </NavLink>
               <NavLink to="/admin/usage" className={navClass}>
                 All usage
               </NavLink>

@@ -15,6 +15,8 @@ interface AuthContextValue {
   ready: boolean;
   user: User | null;
   login: (username: string, password: string) => Promise<void>;
+  /** Redeem an invite code and land in the new account (ticket #25). */
+  signup: (username: string, password: string, code: string) => Promise<void>;
   logout: () => void;
   /** Replace the stored user object after a /api/me update (e.g. display name). */
   refreshUser: (u: User) => void;
@@ -59,6 +61,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(s.user);
   };
 
+  const signup = async (username: string, password: string, code: string) => {
+    const s = await api.signup(username, password, code);
+    saveSession(s);
+    setUser(s.user);
+  };
+
   const logout = () => {
     clearSession();
     setUser(null);
@@ -71,7 +79,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   return (
-    <AuthContext.Provider value={{ ready, user, login, logout, refreshUser }}>
+    <AuthContext.Provider value={{ ready, user, login, signup, logout, refreshUser }}>
       {children}
     </AuthContext.Provider>
   );

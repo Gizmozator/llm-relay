@@ -102,6 +102,28 @@ export interface AdminUser {
   price_multiplier: number;
 }
 
+/** One invite_codes row (ticket #25). status is derived server-side:
+ *  unused | used | revoked | expired. expires_at "" = never; used_by_name
+ *  is the invitee's username ("" until used). The code itself is never
+ *  here — only the create response carries it, once. */
+export interface Invite {
+  id: number;
+  label: string;
+  created_by: number;
+  created_at: string;
+  expires_at: string;
+  used_by: number | null;
+  used_at: string;
+  revoked_at: string;
+  used_by_name: string;
+  status: 'unused' | 'used' | 'revoked' | 'expired';
+}
+
+export interface CreatedInvite {
+  invite: Invite;
+  code: string;
+}
+
 export interface Backend {
   id: number;
   name: string;
@@ -705,6 +727,10 @@ export const api = {
   // auth
   login: (username: string, password: string) =>
     request<Session>('POST', '/api/auth/login', { body: { username, password } }),
+  // Public invite-gated signup (ticket #25). Same response shape as login:
+  // a fresh account lands straight in. Rides the login rate limiter.
+  signup: (username: string, password: string, code: string) =>
+    request<Session>('POST', '/api/signup', { body: { username, password, code } }),
   me: () => request<User>('GET', '/api/me'),
   patchMe: (display_name: string) => request<User>('PATCH', '/api/me', { body: { display_name } }),
   changePassword: (old_password: string, new_password: string) =>
@@ -756,6 +782,14 @@ export const api = {
     },
   ) => request<AdminUser>('PATCH', `/api/admin/users/${id}`, { body: patch }),
   deleteUser: (id: number) => request<void>('DELETE', `/api/admin/users/${id}`),
+
+  // admin — invite codes (ticket #25)
+  invites: () => request<{ invites: Invite[] }>('GET', '/api/admin/invites'),
+  createInvite: (label?: string, expires_at?: string) =>
+    request<CreatedInvite>('POST', '/api/admin/invites', {
+      body: { ...(label ? { label } : {}), ...(expires_at ? { expires_at } : {}) },
+    }),
+  revokeInvite: (id: number) => request<void>('POST', `/api/admin/invites/${id}/revoke`),
 
   // admin — backends
   backends: () => request<{ backends: Backend[] }>('GET', '/api/admin/backends'),

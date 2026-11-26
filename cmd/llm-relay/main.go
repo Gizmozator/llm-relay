@@ -213,6 +213,13 @@ func main() {
 	adminMux.Handle("POST /api/admin/users", apiSrv.Admin(apiSrv.AdminCreateUser))
 	adminMux.Handle("PATCH /api/admin/users/{id}", apiSrv.Admin(apiSrv.AdminUpdateUser))
 	adminMux.Handle("DELETE /api/admin/users/{id}", apiSrv.Admin(apiSrv.AdminDeleteUser))
+	// Invite-only signup (ticket #25): admins mint one-time codes here...
+	adminMux.Handle("GET /api/admin/invites", apiSrv.Admin(apiSrv.AdminListInvites))
+	adminMux.Handle("POST /api/admin/invites", apiSrv.Admin(apiSrv.AdminCreateInvite))
+	adminMux.Handle("POST /api/admin/invites/{id}/revoke", apiSrv.Admin(apiSrv.AdminRevokeInvite))
+	// ...and the public form redeems one. Rides the tier-1 login limiter:
+	// code guessing costs the same per-IP budget as password guessing.
+	adminMux.Handle("POST /api/signup", apiSrv.RateLimitLogin(apiSrv.Signup))
 	adminMux.Handle("GET /api/admin/backends", apiSrv.Admin(apiSrv.AdminListBackends))
 	adminMux.Handle("POST /api/admin/backends", apiSrv.Admin(apiSrv.AdminCreateBackend))
 	adminMux.Handle("POST /api/admin/backends/remote", apiSrv.Admin(apiSrv.AdminCreateRemoteBackend))
