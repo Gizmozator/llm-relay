@@ -49,13 +49,25 @@ const REQUESTS: Metric = {
   value: (r) => r.requests,
 };
 
+/** TOTAL tokens: the disjoint buckets summed — in new + cached + cache-write
+ *  + out (in new clamps at 0 on inconsistent-count rows). The one shared
+ *  definition: the TOTAL_TOKENS chart metric and the fairness Local column
+ *  both read it, so a "Tokens" figure means the same thing on every page. */
+export function totalTokens(r: {
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_tokens: number;
+  cache_write_tokens: number;
+}): number {
+  return inNewTokens(r) + r.cached_tokens + r.cache_write_tokens + r.completion_tokens;
+}
+
 const TOTAL_TOKENS: Metric = {
   id: 'total_tokens',
   label: 'Total tokens',
   chartLabel: 'Tokens',
   axis: 'count',
-  // The disjoint buckets summed: in new + cached + cache-write + out.
-  value: (r) => inNewTokens(r) + r.cached_tokens + r.cache_write_tokens + r.completion_tokens,
+  value: totalTokens,
 };
 
 const IN_NEW: Metric = {

@@ -747,24 +747,30 @@ func fedWindow(r *http.Request) (since, until string, err error) {
 // — the fairness ledger, role-dependent:
 //
 //	hub:   {"role":"hub","since":…,"until":…,"users":[FedUserTotal…],
-//	       "peers":[FedPeerTotal…],"local_only":[FedLocalOnlyEntry…]}
+//	       "peers":[FedPeerTotal…],"local_only":[FedLocalOnlyEntry…],
+//	       "local":[FedLocalUsageEntry…]}
 //	       (the fairness ledger: cross-peer flows and hub-local traffic on
 //	       another account's hardware, double-entered as the host's served
 //	       and the spender's consumed; local_only names the accounts whose
 //	       window usage is attributable to nobody else — self-use or
 //	       ownerless backends only — present on the Usage page, absent from
 //	       the ledger by design, so the UI can say "nothing to attribute"
-//	       instead of showing a blank. until is "" for rolling windows.)
+//	       instead of showing a blank. until is "" for rolling windows.
+//	       local is the display-only Local column (ticket #29): each
+//	       account's self-use on hardware they own — the set the ledger
+//	       deliberately excludes — NEVER folded into served/consumed/net.)
 //	spoke: {"role":"spoke","since":…,"until":…,"users":[FedUserTotal…],
 //	       "local_only":[FedLocalOnlyEntry…],"served_by_source":[FedSourceTotals…],
-//	       "consumed":[FedConsumedEntry…]}
+//	       "consumed":[FedConsumedEntry…],"local":[FedLocalUsageEntry…]}
 //	       (the spoke's own fairness ledger (plan 2026-11-25-spoke-fairness):
 //	       per local user served/consumed — local cross-user traffic, their
 //	       hub-model spending as consumed, incoming hub traffic credited to
 //	       their owned backends — plus the Federation virtual account (user_id
 //	       -1) mirroring this box's hub-side owner account. The two box-level
 //	       panels stay: what this box served to which hub-stamped identity,
-//	       and what local users spent on federated models)
+//	       and what local users spent on federated models. local is the
+//	       display-only Local column: each account's usage on this box's own
+//	       (non-synthetic) engines, display-only as above.)
 //	other: {"role":"standalone"}
 func (s *Server) AdminFedStats(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	since, until, err := fedWindow(r)
@@ -788,9 +794,16 @@ func (s *Server) AdminFedStats(w http.ResponseWriter, r *http.Request, c *auth.C
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
 		}
+		// Local column (ticket #29): display-only context beside the ledger,
+		// never folded into served/consumed/net.
+		selfUse, err := store.FedLocalUsageHub(s.DB, since, until, 0)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "internal error")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"role": role, "since": since, "until": until, "users": users,
-			"peers": peers, "local_only": local,
+			"peers": peers, "local_only": local, "local": selfUse,
 		})
 	case store.FedRoleSpoke:
 		// The spoke's own fairness ledger (plan 2026-11-25-spoke-fairness):
@@ -826,10 +839,17 @@ func (s *Server) AdminFedStats(w http.ResponseWriter, r *http.Request, c *auth.C
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
 		}
+		// Local column (ticket #29): each account's usage on this box's own
+		// engines — display-only, never folded into served/consumed/net.
+		localUsage, err := store.FedLocalUsageSpoke(s.DB, since, until, 0)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "internal error")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"role": role, "since": since, "until": until,
 			"users": users, "local_only": local,
-			"served_by_source": served, "consumed": consumed,
+			"served_by_source": served, "consumed": consumed, "local": localUsage,
 		})
 	default:
 		writeJSON(w, http.StatusOK, map[string]any{"role": role})
@@ -839,21 +859,27 @@ func (s *Server) AdminFedStats(w http.ResponseWriter, r *http.Request, c *auth.C
 // FedStats serves GET /api/federation/stats?days=N|month=YYYY-MM — the
 // caller's own fairness totals (session auth, always scoped to the caller).
 // Both role payloads carry "currency" (the display currency, EUR default)
-// so the personal page needs no admin endpoint:
+// so the personal page needs no admin endpoint, and "local" — the caller's
+// own Local column entry (ticket #29, display-only, same definition as the
+// admin view's):
 //
-//	hub:   {"role":"hub","since":…,"until":…,"totals":[FedUserTotal],"local_only":[…]}
+//	hub:   {"role":"hub","since":…,"until":…,"totals":[FedUserTotal],"local_only":[…],
+//	       "local":[…]}
 //	       — the caller's served/consumed entry: what their hosted models
 //	       served to other accounts and what they spent on others'
 //	       hardware, local and federated alike (empty when nothing is
 //	       attributable to them; local_only then carries their own
 //	       unattributable usage, so "no fairness activity" stays
-//	       distinguishable from "no data at all").
+//	       distinguishable from "no data at all"). local carries their
+//	       self-use on hardware they own.
 //	spoke: {"role":"spoke","since":…,"until":…,"totals":[one FedUserTotal],
-//	       "local_only":[caller's entry or empty],"consumed":[caller's slice]} —
+//	       "local_only":[caller's entry or empty],"consumed":[caller's slice],
+//	       "local":[caller's entry or empty]} —
 //	       the caller's own fairness entry (their owned backends serving others
 //	       vs their spending, local cross-user and hub-model alike) plus the
 //	       raw federated-model slice. Served rows to the hub belong to the box,
-//	       not to a session user, so they only appear on the admin view.
+//	       not to a session user, so they only appear on the admin view. local
+//	       carries their usage on this box's own engines.
 //	other: {"role":"standalone"}
 func (s *Server) FedStats(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	since, until, err := fedWindow(r)
@@ -872,6 +898,11 @@ func (s *Server) FedStats(w http.ResponseWriter, r *http.Request, c *auth.Claims
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
 		}
+		selfUse, err := store.FedLocalUsageHub(s.DB, since, until, c.UserID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "internal error")
+			return
+		}
 		cur, ok := s.currencySetting()
 		if !ok {
 			writeErr(w, http.StatusInternalServerError, "internal error")
@@ -879,7 +910,7 @@ func (s *Server) FedStats(w http.ResponseWriter, r *http.Request, c *auth.Claims
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"role": role, "since": since, "until": until, "totals": totals,
-			"local_only": local, "currency": cur,
+			"local_only": local, "local": selfUse, "currency": cur,
 		})
 	case store.FedRoleSpoke:
 		// The caller's own fairness entry (scoped): their served (owned
@@ -897,6 +928,11 @@ func (s *Server) FedStats(w http.ResponseWriter, r *http.Request, c *auth.Claims
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
 		}
+		localUsage, err := store.FedLocalUsageSpoke(s.DB, since, until, c.UserID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "internal error")
+			return
+		}
 		cur, ok := s.currencySetting()
 		if !ok {
 			writeErr(w, http.StatusInternalServerError, "internal error")
@@ -904,7 +940,8 @@ func (s *Server) FedStats(w http.ResponseWriter, r *http.Request, c *auth.Claims
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"role": role, "since": since, "until": until,
-			"totals": totals, "local_only": local, "consumed": consumed, "currency": cur,
+			"totals": totals, "local_only": local, "consumed": consumed,
+			"local": localUsage, "currency": cur,
 		})
 	default:
 		writeJSON(w, http.StatusOK, map[string]any{"role": role})

@@ -27,3 +27,19 @@ export function fedLedgerState(ledgerRows: number, localOnly: number): FedLedger
 export function localOnlyLabel(r: { user: string; counts: { requests: number } }): string {
   return `${r.user} (${r.counts.requests} req)`;
 }
+
+/**
+ * The Local entries for accounts the fairness table does NOT show — the
+ * local-only accounts (ticket #29 review): their own-hardware usage must
+ * still get a Local figure in every panel state, so the panel renders these
+ * as a summary table below the ledger, or in place of it when the ledger is
+ * empty (the no-fed-activity state). Entries whose account is already a
+ * table row are dropped — that row carries their Local cells.
+ */
+export function localSummaryRows<L extends { user_id: number }>(
+  local: L[],
+  tableUserIds: Iterable<number>,
+): L[] {
+  const shown = new Set(tableUserIds);
+  return local.filter((l) => !shown.has(l.user_id));
+}
