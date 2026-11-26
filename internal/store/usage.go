@@ -2,6 +2,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -78,6 +79,7 @@ type UsageFilter struct {
 	UserID   int64 // 0 = unscoped (requires AllUsers)
 	KeyID    int64
 	Model    string // exact model_requested match, "" = any
+	Session  string // exact session_id match, "" = any (History view, #27)
 	From     string // YYYY-MM-DD inclusive, "" = open
 	To       string // YYYY-MM-DD inclusive, "" = open
 	Since    string // RFC3339 UTC inclusive, "" = open (live-window queries)
@@ -118,6 +120,10 @@ func (f *UsageFilter) where() (string, []any) {
 	if f.Model != "" {
 		conds = append(conds, `u.model_requested = ?`)
 		args = append(args, f.Model)
+	}
+	if f.Session != "" {
+		conds = append(conds, `u.session_id = ?`)
+		args = append(args, f.Session)
 	}
 	if f.From != "" {
 		conds = append(conds, `u.ts >= ?`)
@@ -474,6 +480,34 @@ type UsageRow struct {
 	Error         *string `json:"error"`
 }
 
+// usageRowSelect is the shared per-request row SELECT: the detail table and
+// the History view/export read exactly these columns. Callers append their
+// own WHERE / ORDER BY / LIMIT clauses (the joins are named so where()
+// conditions resolve).
+const usageRowSelect = `SELECT u.id, u.ts, COALESCE(us.username,''), COALESCE(k.name,''),
+		(u.api_key_id IS NOT NULL AND u.api_key_id != 0), p.name,
+		u.client_ip, u.session_id, u.endpoint, u.model_requested, u.model_upstream,
+		u.prompt_tokens, u.completion_tokens, u.cached_tokens, u.cache_write_tokens,
+		u.cost_total, u.streamed, u.usage_estimated, u.status_code, u.latency_ms, u.error
+	FROM usage_log u
+	LEFT JOIN users us ON us.id = u.user_id
+	LEFT JOIN api_keys k ON k.id = u.api_key_id
+	LEFT JOIN peers p ON p.id = u.fed_peer_id`
+
+// scanUsageRow reads one usageRowSelect row into r.
+func scanUsageRow(rows *sql.Rows, r *UsageRow) error {
+	var streamed, est, keyLocal int
+	if err := rows.Scan(&r.ID, &r.TS, &r.Username, &r.KeyName, &keyLocal, &r.FedPeer, &r.ClientIP, &r.SessionID, &r.Endpoint,
+		&r.ModelRequ, &r.ModelUpstream, &r.Prompt, &r.Completion, &r.Cached, &r.CacheWrite,
+		&r.CostMicro, &streamed, &est, &r.Status, &r.LatencyMS, &r.Error); err != nil {
+		return err
+	}
+	r.Streamed = streamed != 0
+	r.Estimated = est != 0
+	r.KeyLocal = keyLocal != 0
+	return nil
+}
+
 // UsageDetail returns one page of per-request rows, newest first.
 func UsageDetail(db *sql.DB, f *UsageFilter, page, pageSize int) (int64, []UsageRow, error) {
 	if err := f.scopedErr(); err != nil {
@@ -490,15 +524,7 @@ func UsageDetail(db *sql.DB, f *UsageFilter, page, pageSize int) (int64, []Usage
 	if pageSize < 1 || pageSize > 500 {
 		pageSize = 50
 	}
-	rows, err := db.Query(`SELECT u.id, u.ts, COALESCE(us.username,''), COALESCE(k.name,''),
-			(u.api_key_id IS NOT NULL AND u.api_key_id != 0), p.name,
-			u.client_ip, u.session_id, u.endpoint, u.model_requested, u.model_upstream,
-			u.prompt_tokens, u.completion_tokens, u.cached_tokens, u.cache_write_tokens,
-			u.cost_total, u.streamed, u.usage_estimated, u.status_code, u.latency_ms, u.error
-		FROM usage_log u
-		LEFT JOIN users us ON us.id = u.user_id
-		LEFT JOIN api_keys k ON k.id = u.api_key_id
-		LEFT JOIN peers p ON p.id = u.fed_peer_id`+where+
+	rows, err := db.Query(usageRowSelect+where+
 		` ORDER BY u.id DESC LIMIT ? OFFSET ?`, append(args, pageSize, (page-1)*pageSize)...)
 	if err != nil {
 		return total, nil, err
@@ -507,18 +533,119 @@ func UsageDetail(db *sql.DB, f *UsageFilter, page, pageSize int) (int64, []Usage
 	out := []UsageRow{}
 	for rows.Next() {
 		var r UsageRow
-		var streamed, est, keyLocal int
-		if err := rows.Scan(&r.ID, &r.TS, &r.Username, &r.KeyName, &keyLocal, &r.FedPeer, &r.ClientIP, &r.SessionID, &r.Endpoint,
-			&r.ModelRequ, &r.ModelUpstream, &r.Prompt, &r.Completion, &r.Cached, &r.CacheWrite,
-			&r.CostMicro, &streamed, &est, &r.Status, &r.LatencyMS, &r.Error); err != nil {
+		if err := scanUsageRow(rows, &r); err != nil {
 			return total, out, err
 		}
-		r.Streamed = streamed != 0
-		r.Estimated = est != 0
-		r.KeyLocal = keyLocal != 0
 		out = append(out, r)
 	}
 	return total, out, rows.Err()
+}
+
+// Request-history paging bounds (ticket #27): the History page default, the
+// explicit cap one page may ask for, and the hard row cap on the CSV export
+// (owner decision: 50 000 rows, honest note when it truncates).
+const (
+	RequestsDefaultPageSize = 100
+	RequestsMaxPageSize     = 500
+	RequestsExportCap       = 50_000
+)
+
+// CountUsageRequests reports how many per-request rows match f — the
+// History total and the export's truncation source of truth. ctx cancels
+// the count (the export runs it on the request context: a client that has
+// already hung up must not keep the pool busy).
+func CountUsageRequests(ctx context.Context, db *sql.DB, f *UsageFilter) (int64, error) {
+	if err := f.scopedErr(); err != nil {
+		return 0, err
+	}
+	where, args := f.where()
+	var total int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM usage_log u`+where, args...).Scan(&total); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+// UsageRequests returns one page of per-request rows for the History view,
+// newest first, plus the total matching count. Paging: page < 1 reads as 1;
+// pageSize defaults to RequestsDefaultPageSize and is clamped to
+// RequestsMaxPageSize. User scoping is the filter's job (see UsageFilter) —
+// the API sets it, the store never guesses.
+func UsageRequests(ctx context.Context, db *sql.DB, f *UsageFilter, page, pageSize int) (int64, []UsageRow, error) {
+	total, err := CountUsageRequests(ctx, db, f)
+	if err != nil {
+		return 0, nil, err
+	}
+	if page < 1 {
+		page = 1
+	}
+	if pageSize < 1 {
+		pageSize = RequestsDefaultPageSize
+	}
+	if pageSize > RequestsMaxPageSize {
+		pageSize = RequestsMaxPageSize
+	}
+	where, args := f.where()
+	rows, err := db.QueryContext(ctx, usageRowSelect+where+
+		` ORDER BY u.id DESC LIMIT ? OFFSET ?`, append(args, pageSize, (page-1)*pageSize)...)
+	if err != nil {
+		return total, nil, err
+	}
+	defer rows.Close()
+	out := []UsageRow{}
+	for rows.Next() {
+		var r UsageRow
+		if err := scanUsageRow(rows, &r); err != nil {
+			return total, out, err
+		}
+		out = append(out, r)
+	}
+	return total, out, rows.Err()
+}
+
+// StreamUsageRequests streams every row matching f, newest first, to fn, at
+// most limit rows (limit <= 0 = no cap), on ctx. It returns how many rows
+// were streamed; the caller compares that against CountUsageRequests to
+// know whether the stream truncated. Cancelling ctx aborts the query and
+// the row loop: the export runs this on the request context so a client
+// that hangs up mid-download releases the pooled connection instead of
+// making the relay scan 50 000 rows into a dead socket (pool is 4). fn runs
+// while the row cursor is open: it must not query the same DB handle (the
+// cursor holds the read snapshot — the export writes straight to the
+// response writer).
+func StreamUsageRequests(ctx context.Context, db *sql.DB, f *UsageFilter, limit int, fn func(*UsageRow) error) (int, error) {
+	if err := f.scopedErr(); err != nil {
+		return 0, err
+	}
+	where, args := f.where()
+	query := usageRowSelect + where + ` ORDER BY u.id DESC`
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	streamed := 0
+	for rows.Next() {
+		if ctx.Err() != nil {
+			// Client gone: stop pulling rows; the deferred Close frees
+			// the connection. (database/sql also kills the cursor on
+			// cancel — this makes the abort explicit and immediate.)
+			return streamed, ctx.Err()
+		}
+		var r UsageRow
+		if err := scanUsageRow(rows, &r); err != nil {
+			return streamed, err
+		}
+		if err := fn(&r); err != nil {
+			return streamed, err
+		}
+		streamed++
+	}
+	return streamed, rows.Err()
 }
 
 // SessionRecent reports whether a row for the session completed after

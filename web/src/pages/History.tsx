@@ -1,0 +1,385 @@
+// Per-request History page (ticket #27): every individual request the
+// caller may see — user rows on /history, all rows on /admin/history —
+// with filters, paging and a CSV export. Times render in the viewer's
+// local clock (the wire carries UTC RFC3339; fmtDateTime parses and
+// localizes, same pattern as the rest of the dashboard).
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { api, downloadUsageRequestsCsv, errMsg } from '../api';
+import type { AdminUser, ApiKey, UsageDetail, UsageRequestQuery } from '../api';
+import { daysAgoISO, fmtDateTime, fmtInt, fmtMoney, inNewTokens } from '../format';
+import { useLoad } from '../useLoad';
+import { keyOrigin } from './usageKey';
+import { useToast } from '../components/Toast';
+import { Banner, Empty, Loading } from '../components/ui';
+
+const PAGE_SIZE = 100;
+
+export default function HistoryPage({ admin }: { admin: boolean }) {
+  const toast = useToast();
+  const [from, setFrom] = useState(daysAgoISO(29));
+  const [to, setTo] = useState(daysAgoISO(0));
+  const [userId, setUserId] = useState<number | ''>('');
+  // Personal scope: a dropdown of the caller's own keys. Admin scope:
+  // there is no all-users key list to build a dropdown from, so the id is
+  // typed (the API filter is the same key_id either way). The raw box text
+  // is separate from the committed filter: only a well-formed positive
+  // integer applies, and only on Enter/blur — typing "123" must not fire
+  // key_id=1,12,123 queries.
+  const [keyInput, setKeyInput] = useState('');
+  const [keyId, setKeyId] = useState('');
+  const [modelFilter, setModelFilter] = useState('');
+  const [sessionFilter, setSessionFilter] = useState('');
+  const [page, setPage] = useState(1);
+  const [exporting, setExporting] = useState(false);
+  const [exportNote, setExportNote] = useState<string | null>(null);
+
+  // Any filter change resets the page and drops an export note that would
+  // otherwise keep describing a query that was never re-run.
+  useEffect(() => {
+    setPage(1);
+    setExportNote(null);
+  }, [from, to, userId, keyId, modelFilter, sessionFilter]);
+
+  // ISO dates compare lexicographically: From after To is an empty range.
+  const rangeInvalid = from !== '' && to !== '' && from > to;
+
+  // Viewer's minutes east of UTC (west-positive in JS), so the from/to day
+  // bounds follow the viewer's clock like the Usage page does.
+  const tzOffset = -new Date().getTimezoneOffset();
+
+  const users = useLoad(
+    () => (admin ? api.users().then((r) => r.users) : Promise.resolve([] as AdminUser[])),
+    [admin],
+  );
+  const keys = useLoad(
+    () => (admin ? Promise.resolve([] as ApiKey[]) : api.keys().then((r) => r.keys)),
+    [admin],
+  );
+
+  // Commit the admin key box: empty clears the filter, a positive integer
+  // applies, anything else (0, 1.5, "abc") is ignored — the last valid
+  // filter stands and no query fires on it.
+  function commitKeyInput() {
+    const t = keyInput.trim();
+    if (t === '') setKeyId('');
+    else if (/^[1-9]\d*$/.test(t)) setKeyId(t);
+  }
+
+  const query: UsageRequestQuery = {
+    from,
+    to,
+    user_id: admin && userId !== '' ? userId : undefined,
+    key_id: keyId === '' ? undefined : Number(keyId),
+    model: modelFilter || undefined,
+    session: sessionFilter || undefined,
+    tz_offset: tzOffset,
+  };
+
+  // Model dropdown: exactly the models used in range (fetched WITHOUT the
+  // model filter so the list stays switchable, same as the Usage page).
+  // The same response carries the configured currency for the Cost column.
+  const modelSummary = useLoad(
+    () =>
+      rangeInvalid
+        ? Promise.resolve(null)
+        : api.usageSummary(admin, {
+            from,
+            to,
+            user_id: admin && userId !== '' ? userId : undefined,
+            tz_offset: tzOffset,
+            group_by: 'model',
+          }),
+    [admin, from, to, userId, tzOffset, rangeInvalid],
+  );
+  const modelChoices = useMemo(() => {
+    const list = (modelSummary.data?.groups ?? []).map((g) => g.key);
+    if (modelFilter && !list.includes(modelFilter)) return [modelFilter, ...list];
+    return list;
+  }, [modelSummary.data, modelFilter]);
+
+  const rows = useLoad(
+    () =>
+      rangeInvalid
+        ? Promise.resolve(null as UsageDetail | null)
+        : api.usageRequests(admin, { ...query, page, page_size: PAGE_SIZE }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [admin, from, to, userId, keyId, modelFilter, sessionFilter, page, rangeInvalid],
+  );
+
+  const currency = modelSummary.data?.currency ?? '';
+  // Auxiliary loads (users/keys/model list) failing must not hide behind a
+  // successful row feed — mirror the Usage page: toast each distinct error
+  // once (seen-set); the row feed keeps its own inline banner in the panel.
+  const auxError = users.error || keys.error || modelSummary.error;
+  const push = toast.push;
+  const seen = useRef(new Set<string>());
+  useEffect(() => {
+    if (!auxError || seen.current.has(auxError)) return;
+    seen.current.add(auxError);
+    push('error', auxError);
+  }, [auxError, push]);
+
+  const totalPages = rows.data ? Math.max(1, Math.ceil(rows.data.total / PAGE_SIZE)) : 1;
+  useEffect(() => {
+    if (rows.data && page > totalPages) setPage(totalPages);
+  }, [rows.data, page, totalPages]);
+
+  async function onExport() {
+    if (exporting || rangeInvalid) return;
+    setExporting(true);
+    setExportNote(null);
+    try {
+      const r = await downloadUsageRequestsCsv(admin, query);
+      if (r.incomplete) {
+        setExportNote(
+          'Export incomplete — the file stopped early; its last line says why. Try again or narrow the filters.',
+        );
+      } else if (r.truncated) {
+        // No cap number here on purpose: the note line inside the file
+        // carries the real cap; the UI must not keep a second copy.
+        setExportNote(
+          `Export truncated — only the newest rows were written (${fmtInt(r.total)} matched the filters); narrow the filters to export the rest.`,
+        );
+      } else {
+        toast.push('success', `Export started — ${fmtInt(r.total)} rows matched the filters.`);
+      }
+    } catch (e: unknown) {
+      toast.push('error', errMsg(e));
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  const clearSessionFilter = sessionFilter !== '';
+
+  return (
+    <div className="page">
+      <div className="page-head">
+        <h2>{admin ? 'Request history — all users' : 'My request history'}</h2>
+        <button className="btn" disabled={exporting || rangeInvalid} onClick={onExport}>
+          {exporting ? 'Exporting…' : 'Export CSV'}
+        </button>
+      </div>
+
+      <p className="dim">
+        Every individual request, newest first. History lives in the same table as the usage
+        aggregates, so it follows the usage retention window: rows the retention pass has already
+        purged are gone from this list too.
+      </p>
+
+      <div className="filter-bar">
+        <label className="field">
+          <span className="field-label">From</span>
+          <input className="input" type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
+        </label>
+        <label className="field">
+          <span className="field-label">To</span>
+          <input className="input" type="date" value={to} onChange={(e) => setTo(e.target.value)} />
+        </label>
+        {admin && (
+          <label className="field">
+            <span className="field-label">User</span>
+            <select
+              className="input"
+              value={userId === '' ? '' : String(userId)}
+              onChange={(e) => setUserId(e.target.value === '' ? '' : Number(e.target.value))}
+            >
+              <option value="">All users</option>
+              {(users.data ?? []).map((u) => (
+                <option key={u.id} value={u.id}>
+                  {u.username}
+                  {u.disabled ? ' (disabled)' : ''}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        <label className="field">
+          <span className="field-label">Key</span>
+          {admin ? (
+            <input
+              className="input"
+              type="text"
+              inputMode="numeric"
+              placeholder="key id"
+              value={keyInput}
+              onChange={(e) => setKeyInput(e.target.value)}
+              onBlur={commitKeyInput}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  commitKeyInput();
+                  (e.target as HTMLInputElement).blur();
+                }
+              }}
+            />
+          ) : (
+            <select className="input" value={keyId} onChange={(e) => setKeyId(e.target.value)}>
+              <option value="">All keys</option>
+              {(keys.data ?? []).map((k) => (
+                <option key={k.id} value={k.id}>
+                  {k.name}
+                </option>
+              ))}
+            </select>
+          )}
+        </label>
+        <label className="field">
+          <span className="field-label">Model</span>
+          <select className="input" value={modelFilter} onChange={(e) => setModelFilter(e.target.value)}>
+            <option value="">All models</option>
+            {modelChoices.map((m) => (
+              <option key={m} value={m}>
+                {m}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="field">
+          <span className="field-label">Session</span>
+          <input
+            className="input"
+            placeholder="exact session id"
+            value={sessionFilter}
+            onChange={(e) => setSessionFilter(e.target.value)}
+          />
+        </label>
+        {clearSessionFilter && (
+          <button className="btn small" onClick={() => setSessionFilter('')} title="clear the session filter">
+            Clear session
+          </button>
+        )}
+      </div>
+
+      {rangeInvalid && (
+        <Banner>“From” must be on or before “To” — no query runs until the range is valid.</Banner>
+      )}
+      {exportNote && <Banner kind="info">{exportNote}</Banner>}
+
+      <section className="panel">
+        <div className="panel-head">
+          <h3>Requests</h3>
+          {rows.data && (
+            <div className="pager">
+              <button
+                className="btn small"
+                disabled={page <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+              >
+                ← Prev
+              </button>
+              <span className="pager-info">
+                {page} / {totalPages} · {fmtInt(rows.data.total)} rows
+              </span>
+              <button
+                className="btn small"
+                disabled={page >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              >
+                Next →
+              </button>
+            </div>
+          )}
+        </div>
+        {rows.loading && !rows.data ? (
+          <Loading />
+        ) : rows.error ? (
+          <Banner>{rows.error}</Banner>
+        ) : !rows.data || rows.data.rows.length === 0 ? (
+          <Empty label="No requests in this range." />
+        ) : (
+          <div className="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  {admin && <th>User</th>}
+                  <th>Key</th>
+                  <th>Model</th>
+                  <th>Endpoint</th>
+                  <th>IP</th>
+                  <th>Session</th>
+                  <th className="num">In new</th>
+                  <th className="num">Cached</th>
+                  <th className="num">Cache write</th>
+                  <th className="num">Out</th>
+                  <th className="num">Cost</th>
+                  <th className="num">Status</th>
+                  <th className="num">Latency</th>
+                  <th>Flags</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.data.rows.map((r) => (
+                  <tr key={r.id}>
+                    <td className="nowrap">{fmtDateTime(r.ts)}</td>
+                    {admin && (
+                      <td>
+                        {r.username || (
+                          // Same badge as Usage.tsx renders (fed_peer suffix
+                          // included). A shared row renderer between the two
+                          // pages is the right seam, but out of scope here.
+                          <span className="badge fed" title="Served to a hub user — this box’s own federation row">
+                            federation{r.fed_peer ? ` · ${r.fed_peer}` : ''}
+                          </span>
+                        )}
+                      </td>
+                    )}
+                    <td>
+                      {r.key_name ||
+                        (keyOrigin(r) === 'deleted' ? (
+                          <span className="dim">deleted key</span>
+                        ) : (
+                          <span className="badge fed" title="Served through the federation — this row carries the synthetic federation key, not a deleted one">
+                            federation{r.fed_peer ? ` · ${r.fed_peer}` : ''}
+                          </span>
+                        ))}
+                    </td>
+                    <td className="mono">
+                      {r.model_requested}
+                      {admin && r.model_upstream && r.model_upstream !== r.model_requested && (
+                        <div className="dim" title="upstream model id the engine served">
+                          {r.model_upstream}
+                        </div>
+                      )}
+                    </td>
+                    <td>{r.endpoint}</td>
+                    <td className="mono">{r.client_ip}</td>
+                    <td className="mono dim" title={r.session_id ?? undefined}>
+                      {r.session_id ? (
+                        <button
+                          className="link-btn"
+                          title={`${r.session_id} — click to filter by this session`}
+                          onClick={() => setSessionFilter(r.session_id ?? '')}
+                        >
+                          {r.session_id.slice(0, 8)}
+                        </button>
+                      ) : (
+                        '—'
+                      )}
+                    </td>
+                    <td className="num">{fmtInt(inNewTokens(r))}</td>
+                    <td className="num">{fmtInt(r.cached_tokens)}</td>
+                    <td className="num">{fmtInt(r.cache_write_tokens)}</td>
+                    <td className="num">{fmtInt(r.completion_tokens)}</td>
+                    <td className="num money">{fmtMoney(r.cost_micro, currency)}</td>
+                    <td className={`num ${r.status_code >= 400 ? 'text-red' : ''}`}>{r.status_code}</td>
+                    <td className="num">{fmtInt(r.latency_ms)} ms</td>
+                    <td className="flags">
+                      {r.streamed && <span className="tag">stream</span>}
+                      {r.usage_estimated && <span className="tag warn" title="Usage estimated, not reported by upstream">est.</span>}
+                      {r.error && (
+                        <span className="tag err" title={r.error}>
+                          error
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

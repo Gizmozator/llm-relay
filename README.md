@@ -31,6 +31,15 @@ same live health verdict as its Status badge (re-probed at most once a minute,
 the page re-polls every 10 s); the **Last probe** column keeps the result of
 the last manual Probe.
 
+The **History** page (admins: **All history**) lists every individual
+request — time (shown in your local clock), user, key, model, session, client
+IP, latency, status, token counts and cost — filterable by date range, user
+(admin), key, model and session, paged 100 at a time, with a **CSV export**
+of the current filter (newest first, capped at 50 000 rows; the file and the
+page both say so when it truncates). History reads the same `usage_log` as
+the aggregate Usage pages, so it obeys the usage retention window: rows a
+retention pass has purged are gone from History too.
+
 The **Agent API** page explains how to point an AI agent at the relay: hand
 your agent the public guide link (`{relay}/v1/agent-guide`), or wire the MCP
 endpoint (`{relay}/mcp`, one `check_utilization` tool) so it can check

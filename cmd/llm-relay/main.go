@@ -207,6 +207,8 @@ func main() {
 	adminMux.Handle("DELETE /api/keys/{id}", apiSrv.Auth(apiSrv.RevokeKey))
 	adminMux.Handle("GET /api/usage/summary", apiSrv.Auth(apiSrv.UsageSummary))
 	adminMux.Handle("GET /api/usage/detail", apiSrv.Auth(apiSrv.UsageDetail))
+	adminMux.Handle("GET /api/usage/requests", apiSrv.Auth(apiSrv.UsageRequests))
+	adminMux.Handle("GET /api/usage/requests/export", apiSrv.Auth(apiSrv.UsageRequestsExport))
 	adminMux.Handle("GET /api/live", apiSrv.Auth(apiSrv.Live))
 
 	adminMux.Handle("GET /api/admin/users", apiSrv.Admin(apiSrv.AdminListUsers))
@@ -265,6 +267,8 @@ func main() {
 	adminMux.Handle("GET /api/admin/audit", apiSrv.Admin(apiSrv.AdminGetAudit))
 	adminMux.Handle("GET /api/admin/usage/summary", apiSrv.Admin(apiSrv.UsageSummary))
 	adminMux.Handle("GET /api/admin/usage/detail", apiSrv.Admin(apiSrv.UsageDetail))
+	adminMux.Handle("GET /api/admin/usage/requests", apiSrv.Admin(apiSrv.UsageRequests))
+	adminMux.Handle("GET /api/admin/usage/requests/export", apiSrv.Admin(apiSrv.UsageRequestsExport))
 	adminMux.Handle("GET /api/admin/live", apiSrv.Admin(apiSrv.Live))
 
 	// Embedded SPA with index.html fallback for client-side routes.
