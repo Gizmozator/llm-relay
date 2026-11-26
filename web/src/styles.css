@@ -643,6 +643,14 @@ tr.sub-row > td {
   background: rgba(245, 158, 11, 0.1);
 }
 
+/* Neutral "not applicable / unknown" state (ticket #30 publish column:
+   channel down, or the server could not compute the publish set). */
+.badge.na {
+  color: var(--muted);
+  border-color: var(--border);
+  background: rgba(148, 163, 184, 0.08);
+}
+
 .badge.new {
   color: var(--accent);
   border-color: rgba(56, 189, 248, 0.45);
@@ -781,6 +789,12 @@ tr.sub-row > td {
   font-size: 13px;
   border: 1px solid;
   overflow-wrap: anywhere;
+}
+
+/* Lists inside banners (e.g. the spoke publish-problem lines) get a
+   hanging indent without inline styles. */
+.banner ul {
+  margin: 6px 0 0 18px;
 }
 
 .banner-error {

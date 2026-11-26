@@ -251,6 +251,20 @@ Nothing leaves the box until you opt a model in. Quickstart: hub → *My keys �
 Server token* → spoke → *Admin → Federation → spoke + hub URL + token* → spoke
 *Models* → set the models to share to `all`.
 
+**Groups on a spoke** work exactly like on a hub — same **Groups** panel, same
+routing — and an enabled group is shared with the hubs as **one** entry under
+the group name: the hub materializes a plain model row and never learns the
+members or that a pool stands behind the name. The shared entry carries
+conservative metadata (the smallest member's context, and prices must be
+uniform across the shared members). The spoke's **Federation** page shows the
+exact published set and flags everything the publish validation holds back —
+two shared models sharing one name (*create a model group to share them as
+one*) or a group whose members carry different prices (*align them to share*)
+— fix the line and the next push publishes it automatically. A hub request for
+the group name tunnels the name home, where the group picks one local member
+per session (the `X-Session-Id` affinity survives the hop); per-member usage
+stays on the spoke.
+
 **Users see models, admins see the cluster**: a federated model behaves like
 any other row (its health *is* the channel; groups may pool several peers'
 copies), while the admin **Federation** page — role switch, the **Servers**

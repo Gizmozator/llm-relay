@@ -293,6 +293,16 @@ export default function AdminFederationPage() {
     });
 
   const spokeStatus = cur?.spoke;
+  // Ticket #30: the spoke's publish view, computed server-side on every
+  // settings read — the exact names shared with the hubs (groups included,
+  // one entry each) and the validation's actionable lines for what is held
+  // back. The connections table badges each channel, the banner spells out
+  // every problem line. The fields are OMITTED when the server could not
+  // compute them (unknown ≠ empty): publishKnown then stays false and the
+  // UI says "unavailable" instead of claiming a clean empty set.
+  const publishKnown = spokeStatus?.publish_names !== undefined;
+  const publishProblems = spokeStatus?.publish_problems ?? [];
+  const publishNames = spokeStatus?.publish_names;
   // The server ships fed_visibility='all' AND model-enabled AND backend-
   // enabled; the model payload carries the model flag only, so a model on
   // a disabled backend can linger in this list (residual over-count, the
@@ -400,6 +410,9 @@ export default function AdminFederationPage() {
                             <th>Namespace</th>
                             <th>Hub name</th>
                             <th>Status</th>
+                            <th title="Publish state of the shared catalog. The publish set is spoke-global — every hub connection receives the same list — so the badge combines the channel state with that one verdict.">
+                                Publish
+                            </th>
                             <th>Token</th>
                             <th>Enabled</th>
                             <th></th>
@@ -421,6 +434,28 @@ export default function AdminFederationPage() {
                                   </span>
                                 ) : (
                                   <span className="badge err">offline</span>
+                                )}
+                              </td>
+                              <td>
+                                {!c.connected ? (
+                                  <span className="badge na" title="the channel is down — nothing is being published right now">
+                                    n/a (channel down)
+                                  </span>
+                                ) : !publishKnown ? (
+                                  <span className="badge na" title="publish status unavailable — the server could not compute the shared set">
+                                    n/a (unavailable)
+                                  </span>
+                                ) : publishProblems.length === 0 ? (
+                                  <span className="badge ok" title="Everything opted in is being published">
+                                    ok
+                                  </span>
+                                ) : (
+                                  <span
+                                    className="badge err"
+                                    title={`Held back from the shared catalog: ${publishProblems.join('; ')}`}
+                                  >
+                                    {publishProblems.length} problem{publishProblems.length === 1 ? '' : 's'}
+                                  </span>
                                 )}
                               </td>
                               <td>
@@ -490,6 +525,21 @@ export default function AdminFederationPage() {
                   )}
                 </>
               )}
+              {/* The publish diagnosis rides the SETTINGS payload, not the
+                  connections one: a first-load failure of the connections
+                  endpoint must not swallow it. Rendered from settings state
+                  alone, outside the connections ternary. */}
+              {publishKnown && publishProblems.length > 0 && (
+                <Banner>
+                  Some models are <b>not shared</b> with your hubs — fix each line and
+                  they publish automatically:
+                  <ul>
+                    {publishProblems.map((p) => (
+                      <li key={p}>{p}</li>
+                    ))}
+                  </ul>
+                </Banner>
+              )}
             </section>
           )}
 
@@ -511,13 +561,35 @@ export default function AdminFederationPage() {
           {curRole === 'spoke' && (
             <section className="panel">
               <h3>Shared models</h3>
-              {models.loading && !models.data ? (
+              {publishNames !== undefined ? (
+                // The server-computed publish set is authoritative and rides
+                // the SETTINGS payload — independent of the catalog request,
+                // so a transient catalog failure cannot hide it. It shows a
+                // group as its one shared name and never names the members.
+                publishNames.length === 0 ? (
+                  <Empty label="Nothing shared yet — set a model’s Share to “all” on the Models page, or pool same-name rows in a model group." />
+                ) : (
+                  <div>
+                    {publishNames.map((name) => (
+                      <span className="tag" key={name}>
+                        {name}
+                      </span>
+                    ))}
+                  </div>
+                )
+              ) : models.loading && !models.data ? (
                 <Loading />
               ) : models.error && !models.data ? (
-                <Banner>Could not load the model catalog: {models.error}</Banner>
+                <Banner>
+                  Could not load the model catalog: {models.error} — and the server-computed
+                  publish set is unavailable, so the shared list cannot be shown.
+                </Banner>
               ) : shared.length === 0 ? (
-                <Empty label="Nothing shared yet — set a model’s Share to “all” on the Models page." />
+                <Empty label="Nothing shared yet — set a model’s Share to “all” on the Models page, or pool same-name rows in a model group." />
               ) : (
+                // Fallback while the settings payload carries no publish view
+                // (unknown): the client-side filter, keyed by id because
+                // model names are only unique per backend.
                 <div>
                   {shared.map((m) => (
                     <span className="tag" key={m.id}>
@@ -530,7 +602,10 @@ export default function AdminFederationPage() {
               <p className="dim">
                 Only <code className="mono">all</code> is shared from a spoke;{' '}
                 <code className="mono">allowlist</code> names rows of this
-                instance’s own peer table, which a spoke does not have.
+                instance’s own peer table, which a spoke does not have. An
+                enabled <b>model group</b> is shared as one entry under the
+                group name — its members stay home; a group whose members
+                carry different prices is held back until they match.
               </p>
             </section>
           )}
