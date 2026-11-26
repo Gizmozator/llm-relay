@@ -151,6 +151,9 @@ func newRelay(t *testing.T, name string) *relay {
 	})
 	ph.Fed = mgr
 	ph.Health.Synthetic = mgr.SyntheticOnline
+	// Hub transit frames consult the proxy's cached red verdict (ticket
+	// #26) — the same wiring main.go does. Default limit off = inert.
+	mgr.SetRedGate(ph.RedCheckUser)
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", ph.Chat)
 	mux.HandleFunc("GET /v1/models", ph.Models)
@@ -683,6 +686,77 @@ func TestSpokeToSpokeTransit(t *testing.T) {
 	poll(t, "A local row unstamped", func() bool {
 		return countRows(spokeA.db, `SELECT COUNT(*) FROM usage_log WHERE model_requested='gamma'
 			AND fed_direction=''`) == 1
+	})
+}
+
+// The hub's red limit must gate spoke→spoke TRANSIT too (ticket #26
+// review): transit is consumption for the origin peer's hub-side owner —
+// exactly the account meterTransit charges. Over the limit the hub refuses
+// with an error frame and writes NO ledger rows (the 429-writes-no-row
+// rule); clearing the limit lets the same request flow and meter.
+func TestTransitRedLimit(t *testing.T) {
+	restore := proxy.RedTTL
+	proxy.RedTTL = time.Millisecond // the gate must see the mid-test changes at once
+	defer func() { proxy.RedTTL = restore }()
+
+	hub := newRelay(t, "hub")
+	hub.becomeHub()
+	pa, tokA := hub.enroll("spoke-a")
+	pb, tokB := hub.enroll("spoke-b")
+	hub.serveConnect()
+
+	spokeB := newRelay(t, "spoke-b")
+	spokeB.shareLocal("gamma", "spoke-b")
+	spokeB.becomeSpoke(hub, tokB)
+	poll(t, "B online", func() bool { return hub.mgr.Online(pb.ID) })
+
+	spokeA := newRelay(t, "spoke-a")
+	spokeA.becomeSpoke(hub, tokA)
+	poll(t, "A online", func() bool { return hub.mgr.Online(pa.ID) })
+	poll(t, "gamma relayed to A", func() bool {
+		return countRows(spokeA.db, `SELECT COUNT(*) FROM models m JOIN backends b ON b.id=m.backend_id
+			WHERE m.name='gamma' AND b.base_url=?`, store.PeerBackendURL(pb.ID)) == 1
+	})
+
+	// A's hub-side owner (the hub's own user) runs red: consumed 5 EUR
+	// against a zero limit.
+	if err := store.PutFedRedLimitConfig(hub.db, store.FedRedLimitConfig{
+		Limit: 0, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InsertUsage(hub.db, &store.UsageEvent{
+		TS: time.Now().UTC().Format(time.RFC3339), UserID: hub.uid, ModelID: 1,
+		Endpoint: "chat", FedDirection: "consumed", CostTotal: 5_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, body := spokeA.chat("gamma", "")
+	if resp.StatusCode == 200 {
+		t.Fatalf("transit over the red limit passed: %d %s", resp.StatusCode, body)
+	}
+	// The refusal happens BEFORE forwarding: B never sees the request and
+	// the hub writes no ledger rows for a blocked transit.
+	time.Sleep(250 * time.Millisecond)
+	if n := countRows(hub.db, `SELECT COUNT(*) FROM usage_log WHERE model_requested='gamma'`); n != 0 {
+		t.Errorf("hub ledger rows = %d, want 0 (blocked transit must not meter)", n)
+	}
+	if hits := spokeB.engineHits("gamma"); hits != 0 {
+		t.Errorf("B engine hits = %d, want 0 (refused before forwarding)", hits)
+	}
+
+	// Clearing the limit lets the same request through and meters it.
+	if err := store.PutFedRedLimitConfig(hub.db, store.FedRedLimitConfig{
+		Limit: store.FedRedOff, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}); err != nil {
+		t.Fatal(err)
+	}
+	resp, body = spokeA.chat("gamma", "")
+	if resp.StatusCode != 200 || !strings.Contains(string(body), "from-spoke-b") {
+		t.Fatalf("transit after clearing the limit = %d %s", resp.StatusCode, body)
+	}
+	poll(t, "hub consumed row after clear", func() bool {
+		return countRows(hub.db, `SELECT COUNT(*) FROM usage_log WHERE model_requested='gamma'
+			AND fed_direction='consumed' AND user_id=?`, hub.uid) == 1
 	})
 }
 

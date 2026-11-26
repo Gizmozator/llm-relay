@@ -41,19 +41,29 @@ type User struct {
 	CreatedAt       string  `json:"created_at"`
 	PriceMultiplier float64 `json:"price_multiplier"`
 	PassChangedAt   string  `json:"pass_changed_at"`
+	// FedRedLimit is the per-user fairness red-limit override (ticket #26):
+	// the maximum red (negative net) this account may run before its /v1
+	// consumption is cut off, in the global unit. nil = inherit the global
+	// limit (the column is NULL). Admins are exempt and never consult it.
+	FedRedLimit *float64 `json:"fed_red_limit"`
 }
 
 const userCols = `id, username, display_name, role, disabled, created_at, price_multiplier,
-	COALESCE(pass_changed_at,'')`
+	COALESCE(pass_changed_at,''), fed_red_limit`
 
 func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 	u := &User{}
 	var dis int
+	var red sql.NullFloat64
 	if err := row.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &dis, &u.CreatedAt,
-		&u.PriceMultiplier, &u.PassChangedAt); err != nil {
+		&u.PriceMultiplier, &u.PassChangedAt, &red); err != nil {
 		return nil, err
 	}
 	u.Disabled = dis != 0
+	if red.Valid {
+		v := red.Float64
+		u.FedRedLimit = &v
+	}
 	return u, nil
 }
 
@@ -208,6 +218,25 @@ func UpdateUser(db *sql.DB, id int64, passwordHash *string, disabled *bool, role
 		return nil, err
 	}
 	return UserByID(db, id)
+}
+
+// SetUserFedRedLimit writes the per-user fairness red-limit override
+// (ticket #26). nil clears it (the column goes back to NULL = inherit the
+// global limit). The value is stored as given — validation (≥ 0, finite) is
+// the caller's job, same split as UpdateUser's price multiplier.
+func SetUserFedRedLimit(db *sql.DB, id int64, limit *float64) error {
+	var v any
+	if limit != nil {
+		v = *limit
+	}
+	res, err := db.Exec(`UPDATE users SET fed_red_limit=? WHERE id=?`, v, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func UserCount(db *sql.DB) (int, error) {

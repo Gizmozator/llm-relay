@@ -15,7 +15,9 @@
 //     and pump A's answer frames on to the requester. A's channel slot is
 //     held open for the duration, so transit respects A's in-flight cap
 //     too. The hub meters transit from the pumped frames (consumed +
-//     served pair, meterTransit).
+//     served pair, meterTransit) and gates it with the same fairness red
+//     limit the proxy pipeline enforces (SetRedGate) — transit IS
+//     consumption for A's hub-side owner.
 //   - Spoke: local http(s) members only (LocalOnly: never re-forward to the
 //     hub or another spoke), stored backend keys applied locally by the
 //     normal proxy path, served rows stamped fed_direction='served' with
@@ -300,6 +302,28 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 		_ = m.hub.Send(fromPeer, &ResEnd{T: TResEnd, ID: req.ID,
 			Error: "loop guard: request returned to its origin"})
 		return
+	}
+	// Fairness red limit (ticket #26 review): transit IS consumption —
+	// meterTransit charges the consumed row to exactly this account (the
+	// origin peer's hub-side owner), so the hub's own limit must gate it
+	// too or spoke→spoke traffic would bypass the gate the hub enforces on
+	// its own /v1. Blocked → the standard error-frame refusal (same idiom
+	// as the loop guard / OpenRequest failures) and NO metering, matching
+	// handle()'s 429-writes-no-row behavior. A failed owner lookup fails
+	// open (same rule as the attribution below).
+	m.mu.Lock()
+	gate := m.redGate
+	m.mu.Unlock()
+	if gate != nil {
+		if p, err := store.PeerByID(m.db, fromPeer); err != nil {
+			m.opts.Log.Printf("fed: transit red-limit owner lookup peer %d: %v", fromPeer, err)
+		} else if p.OwnerUserID > 0 {
+			if retry, blocked := gate(p.OwnerUserID); blocked {
+				_ = m.hub.Send(fromPeer, &ResEnd{T: TResEnd, ID: req.ID,
+					Error: fmt.Sprintf("fairness red limit reached: retry in %d s", int(retry.Seconds()))})
+				return
+			}
+		}
 	}
 	ch, release, err := m.hub.OpenRequest(req.TargetPeer, req.ID)
 	if err != nil {

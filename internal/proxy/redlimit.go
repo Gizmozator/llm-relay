@@ -1,0 +1,206 @@
+// Fairness red-limit gate (ticket #26): when a consuming user's fairness
+// net (served − consumed) over the configured reset window passes the red
+// limit, their /v1 consumption requests are answered 429 + Retry-After
+// (seconds to the next window reset). The check runs after authentication
+// and before any proxy work, on the hub and the spoke alike — each box
+// enforces its own users against its own ledger.
+//
+// Cost: the settings block and each user's verdict are cached for RedTTL
+// (the HealthCache idiom), so a steady-state request costs a mutex and a
+// time compare, and the ledger query runs at most once per user per TTL.
+// A settings change takes up to one TTL to bite; a failed check FAILS OPEN
+// (logged) — a transient DB hiccup must not cut off every consumer, the
+// fairness ledger is an accounting tool, not a security boundary.
+package proxy
+
+import (
+	"database/sql"
+	"errors"
+	"log"
+	"sync"
+	"time"
+
+	"llm-relay/internal/store"
+)
+
+// RedTTL is how long a red-limit verdict — and the settings block behind
+// it — is reused. The limit is a slow-moving admin knob, not a per-request
+// truth; 30 s bounds both the ledger load and the staleness an operator
+// sees after saving a change.
+var RedTTL = 30 * time.Second
+
+// redCheckProbe, when set (tests only), is called once per REAL
+// store.FedRedCheck run — the singleflight test counts it to prove N
+// concurrent misses collapse into one ledger walk.
+var redCheckProbe func()
+
+type redVerdict struct {
+	blocked bool
+	retry   time.Duration
+	at      time.Time
+}
+
+type redCfgEntry struct {
+	cfg store.FedRedLimitConfig
+	ok  bool
+	at  time.Time
+}
+
+// redGate caches the settings block and the per-user verdicts. The mutex
+// guards ONLY the maps and the snapshot swap — no DB call ever runs under
+// it (a TTL expiry must not serialize all /v1 traffic behind three
+// settings queries, which on the 4-conn pool could mean blocking on conn
+// acquisition while holding a process-wide lock). Concurrent misses
+// collapse through singleflight channels: one ledger walk per user per
+// TTL, every waiter shares the runner's result instead of stampeding the
+// aggregation queries (the FedUserTotals family is heavy on a real
+// usage_log).
+type redGate struct {
+	db       *sql.DB
+	mu       sync.Mutex
+	cfg      *redCfgEntry
+	cfgCall  chan struct{}           // non-nil while a settings refresh is in flight
+	verdicts map[int64]redVerdict    // finished verdicts, keyed by user id
+	inflight map[int64]chan struct{} // per-user singleflight (mu)
+}
+
+func newRedGate(db *sql.DB) *redGate {
+	return &redGate{
+		db:       db,
+		verdicts: map[int64]redVerdict{},
+		inflight: map[int64]chan struct{}{},
+	}
+}
+
+// redCheck reports whether this consuming user is currently cut off, and
+// the Retry-After to hand them. Cheap when the limit is off (the default):
+// one cached config read plus one cached PK lookup per user per TTL (the
+// override column decides whether a user is limited while the global
+// switch is off — an admin may limit one account while everyone else runs
+// free), and the ledger query only for users actually under an active
+// limit.
+func (h *Handler) redCheck(u *store.User) (time.Duration, bool) {
+	cfg, ok := h.red.config()
+	if !ok {
+		return 0, false // settings read failed: fail open (logged there)
+	}
+	if u.Role == "admin" {
+		return 0, false // admins are exempt: no query at all
+	}
+	return h.red.verdict(u, cfg)
+}
+
+// RedCheckUser is the exported entry for the federation manager's transit
+// gate (ticket #26 review): resolve the consuming hub-side user and run
+// the same cached verdict. An unknown id or a failed read fails open.
+func (h *Handler) RedCheckUser(userID int64) (time.Duration, bool) {
+	u, err := store.UserByID(h.DB, userID)
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			log.Printf("relay: red limit transit user %d: %v", userID, err)
+		}
+		return 0, false
+	}
+	return h.redCheck(u)
+}
+
+// config returns the cached settings block, refreshing it on TTL expiry.
+// The refresh runs OUTSIDE the mutex; a per-slot channel makes concurrent
+// refreshers wait for the one in flight instead of each re-reading. A
+// failed read is cached too (ok=false) so a DB hiccup is not hammered —
+// and it fails open at the caller.
+func (g *redGate) config() (store.FedRedLimitConfig, bool) {
+	now := time.Now()
+	for {
+		g.mu.Lock()
+		if g.cfg != nil && now.Sub(g.cfg.at) < RedTTL {
+			e := g.cfg
+			g.mu.Unlock()
+			return e.cfg, e.ok
+		}
+		if g.cfgCall != nil {
+			ch := g.cfgCall
+			g.mu.Unlock()
+			<-ch
+			now = time.Now()
+			continue
+		}
+		ch := make(chan struct{})
+		g.cfgCall = ch
+		g.mu.Unlock()
+
+		cfg, err := store.GetFedRedLimitConfig(g.db) // no lock held
+		e := &redCfgEntry{cfg: cfg, ok: err == nil, at: time.Now()}
+
+		g.mu.Lock()
+		if err != nil {
+			log.Printf("relay: red limit settings read failed: %v", err)
+		} else if g.cfg == nil || g.cfg.cfg != cfg {
+			// The block moved: every cached verdict was computed under the
+			// old limit/unit/window, so all of them are stale — drop the
+			// whole map (also bounds it against user churn, review #8).
+			g.verdicts = map[int64]redVerdict{}
+		}
+		g.cfg = e
+		g.cfgCall = nil
+		close(ch)
+		g.mu.Unlock()
+		return cfg, e.ok
+	}
+}
+
+// verdict runs store.FedRedCheck at most once per user per TTL: the first
+// miss registers itself as the runner and computes outside the lock; any
+// concurrent request for the same user waits on the runner's channel and
+// then reads the published verdict. A failed check is NOT cached (fail
+// open for this request; the next one may retry).
+func (g *redGate) verdict(u *store.User, cfg store.FedRedLimitConfig) (time.Duration, bool) {
+	for {
+		now := time.Now()
+		g.mu.Lock()
+		if v, ok := g.verdicts[u.ID]; ok && now.Sub(v.at) < RedTTL {
+			g.mu.Unlock()
+			return v.retry, v.blocked
+		}
+		if ch, ok := g.inflight[u.ID]; ok {
+			g.mu.Unlock()
+			<-ch // runner publishes (or fails); loop re-reads or becomes the runner
+			continue
+		}
+		g.inflight[u.ID] = make(chan struct{})
+		g.mu.Unlock()
+
+		if redCheckProbe != nil {
+			redCheckProbe()
+		}
+		blocked, retry, err := store.FedRedCheck(g.db, cfg, u.ID, time.Now())
+
+		g.mu.Lock()
+		if err == nil {
+			g.pruneLocked(time.Now())
+			g.verdicts[u.ID] = redVerdict{blocked: blocked, retry: retry, at: time.Now()}
+		} else {
+			// Fail open: a broken check is not evidence the user is in the red.
+			log.Printf("relay: red limit check user %d failed: %v", u.ID, err)
+		}
+		close(g.inflight[u.ID])
+		delete(g.inflight, u.ID)
+		g.mu.Unlock()
+		if err != nil {
+			return 0, false
+		}
+		return retry, blocked
+	}
+}
+
+// pruneLocked drops verdicts whose TTL expired. Called on every fresh
+// publish: without it the map grows across user create/delete cycles
+// forever (review #8). The map holds one small entry per active user, so
+// a full scan is the cheap honest bound.
+func (g *redGate) pruneLocked(now time.Time) {
+	for id, v := range g.verdicts {
+		if now.Sub(v.at) >= RedTTL {
+			delete(g.verdicts, id)
+		}
+	}
+}

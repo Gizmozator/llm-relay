@@ -100,6 +100,10 @@ export interface AdminUser {
   created_at: string;
   /** Admin-only: never exposed on /api/me. */
   price_multiplier: number;
+  /** Per-user fairness red-limit override (ticket #26): the maximum red
+   *  allowed for this account in the global unit; null = inherit the
+   *  global limit. Admin-only, like price_multiplier. */
+  fed_red_limit: number | null;
 }
 
 /** One invite_codes row (ticket #25). status is derived server-side:
@@ -371,6 +375,18 @@ export interface FedSettings {
   /** Live-channel version mismatches, both directions and remote
    *  backends included; drives the Federation-page notes. */
   version_warnings?: VersionWarn[];
+}
+
+/** Fairness red-limit block (ticket #26): consuming the federation requires
+ *  contributing. `limit` is the maximum red (negative net = served −
+ *  consumed) a non-admin user may run over `window` before /v1 consumption
+ *  gets 429 + Retry-After; -1 = off. `unit` is 'eur' (the configured display
+ *  currency) or 'tokens' (total tokens). `window`: '7d' | '30d' | 'week' |
+ *  'month' | 'all'. */
+export interface FedRedLimit {
+  limit: number;
+  unit: 'eur' | 'tokens';
+  window: '7d' | '30d' | 'week' | 'month' | 'all';
 }
 
 /** Instance TLS certificate view (GET/POST/DELETE /api/admin/tls). The
@@ -797,6 +813,9 @@ export const api = {
       role?: Role;
       display_name?: string;
       price_multiplier?: number;
+      /** Fairness red-limit override (ticket #26): ≥ 0 sets it, a negative
+       *  value clears it back to inherit; absent leaves it unchanged. */
+      fed_red_limit?: number;
     },
   ) => request<AdminUser>('PATCH', `/api/admin/users/${id}`, { body: patch }),
   deleteUser: (id: number) => request<void>('DELETE', `/api/admin/users/${id}`),
@@ -888,7 +907,7 @@ export const api = {
   // so the honest rolling-deploy case (an older backend without the field)
   // is type-checked at the consumers instead of silently undefined.
   fedRole: () => request<{ role: FedRole; fed_name?: string }>('GET', '/api/federation/role'),
-  fedMyStats: (q: { days?: number; month?: string }) =>
+  fedMyStats: (q: { days?: number; month?: string; week?: string; all?: number }) =>
     request<FedMyStats>('GET', '/api/federation/stats', { query: q }),
 
   // federation — own servers (the My Keys surface; token shown once)
@@ -909,8 +928,14 @@ export const api = {
   adminPatchPeer: (id: number, enabled: boolean) =>
     request<FedPeer>('PATCH', `/api/admin/peers/${id}`, { body: { enabled } }),
   adminDeletePeer: (id: number) => request<void>('DELETE', `/api/admin/peers/${id}`),
-  fedAdminStats: (q: { days?: number; month?: string }) =>
+  fedAdminStats: (q: { days?: number; month?: string; week?: string; all?: number }) =>
     request<FedAdminStats>('GET', '/api/admin/federation/stats', { query: q }),
+
+  // fairness red limit (ticket #26): the global block the proxy gates /v1
+  // consumption on. Public config: GET echoes, PUT replaces + audits.
+  fedRedLimit: () => request<FedRedLimit>('GET', '/api/admin/federation/redlimit'),
+  putFedRedLimit: (in_: FedRedLimit) =>
+    request<FedRedLimit>('PUT', '/api/admin/federation/redlimit', { body: in_ }),
 };
 
 /**

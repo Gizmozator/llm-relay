@@ -46,6 +46,12 @@ type Manager struct {
 	roleKnown bool
 	serve     http.Handler // proxy mux for tunneled requests (AttachServe)
 
+	// redGate gates hub transit frames with the fairness red limit
+	// (ticket #26 review): transit is consumption for the origin peer's
+	// hub-side owner, exactly what meterTransit charges. Wired once at
+	// startup via SetRedGate (nil = transit ungated).
+	redGate func(userID int64) (retry time.Duration, blocked bool)
+
 	spoke   atomic.Pointer[Conn]          // live spoke channel (role=spoke)
 	spokeID atomic.Pointer[hubIdent]      // hub identity from its hello_ack
 	served  map[string]context.CancelFunc // tunneled requests being served
@@ -109,6 +115,15 @@ func NewManager(db *sql.DB, opts *Options) *Manager {
 func (m *Manager) AttachServe(h http.Handler) {
 	m.mu.Lock()
 	m.serve = h
+	m.mu.Unlock()
+}
+
+// SetRedGate wires the fairness red-limit verdict that gates hub transit
+// frames (ticket #26 review): the proxy handler's cached check, so transit
+// and /v1 share one verdict cache. Called once at startup; nil = ungated.
+func (m *Manager) SetRedGate(fn func(userID int64) (retry time.Duration, blocked bool)) {
+	m.mu.Lock()
+	m.redGate = fn
 	m.mu.Unlock()
 }
 

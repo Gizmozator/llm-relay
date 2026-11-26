@@ -118,6 +118,10 @@ func main() {
 	apiSrv.Fed = fedMgr
 	apiSrv.Remote = remoteReg
 	ph := proxy.New(d, rec, cfg.TrustProxyHeaders)
+	// Hub transit frames bypass the proxy pipeline but are consumption for
+	// the origin peer's hub-side owner (ticket #26): the manager consults
+	// the proxy's cached red verdict before forwarding them.
+	fedMgr.SetRedGate(ph.RedCheckUser)
 	apiSrv.Flight = ph.Flight
 	ph.RelayURL = cfg.PublicRelayURL
 	ph.DashboardURL = cfg.PublicDashboardURL
@@ -255,6 +259,10 @@ func main() {
 	adminMux.Handle("GET /api/admin/federation", apiSrv.Admin(apiSrv.AdminGetFederation))
 	adminMux.Handle("PUT /api/admin/federation", apiSrv.Admin(apiSrv.AdminPutFederation))
 	adminMux.Handle("GET /api/admin/federation/stats", apiSrv.Admin(apiSrv.AdminFedStats))
+	// Fairness red limit (ticket #26): the global limit + unit + reset
+	// window block the proxy gates /v1 consumption on.
+	adminMux.Handle("GET /api/admin/federation/redlimit", apiSrv.Admin(apiSrv.AdminGetFedRedLimit))
+	adminMux.Handle("PUT /api/admin/federation/redlimit", apiSrv.Admin(apiSrv.AdminPutFedRedLimit))
 	// Instance TLS certificate (plan 2026-11-24-remote-tls-v1): generate /
 	// view / delete the self-signed cert the TLS listener serves and peers
 	// pin.

@@ -12,6 +12,7 @@ import type {
 } from '../api';
 import { fmtAgo, fmtDateTime, fmtInt, fmtMoney, inNewTokens } from '../format';
 import { FairnessPanel } from '../components/FairnessPanel';
+import { RedLimitPanel } from '../components/RedLimitPanel';
 import { useFedRole } from '../fedrole';
 import { useLoad } from '../useLoad';
 import type { LoadState } from '../useLoad';
@@ -505,6 +506,10 @@ export default function AdminFederationPage() {
               )}
             </section>
           )}
+
+          {/* ---- Section 2½: fairness red limit — hub and spoke both gate
+              their own consumers on their own ledger (ticket #26) ---- */}
+          {curRole !== 'standalone' && <RedLimitPanel currency={currency} />}
 
           {/* ---- Section 3: Ledger — hub and spoke (standalone has none) ---- */}
           {curRole !== 'standalone' && <Ledger stats={stats} win={win} currency={currency} />}

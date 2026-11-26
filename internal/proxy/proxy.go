@@ -67,6 +67,10 @@ type Handler struct {
 	// second time and let bad keys mint unbounded buckets. nil = tier off.
 	// Returns (wait, ok); !ok means shed with wait as the Retry-After.
 	KeyLimit func(keyID int64) (wait time.Duration, ok bool)
+	// Fairness red-limit cache (ticket #26): the settings block and each
+	// user's verdict, reused for RedTTL so a steady-state request never
+	// touches the ledger. No DB work runs under its lock (see redlimit.go).
+	red *redGate
 }
 
 func New(db *sql.DB, rec *usage.Recorder, trustProxyHeaders bool) *Handler {
@@ -77,6 +81,7 @@ func New(db *sql.DB, rec *usage.Recorder, trustProxyHeaders bool) *Handler {
 		Flight:            NewInFlight(),
 		Sessions:          NewSessionTracker(),
 		Health:            NewHealthCache(),
+		red:               newRedGate(db),
 	}
 	inner := &http.Transport{
 		DialContext:         (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -189,6 +194,24 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 		if wait, ok := h.KeyLimit(key.ID); !ok {
 			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
 			writeError(w, http.StatusTooManyRequests, "rate limit exceeded for this key, slow down")
+			return
+		}
+	}
+	// Fairness red limit (ticket #26): consuming federation resources
+	// requires contributing — a user whose net (served − consumed) over the
+	// reset window passed the red limit gets 429 + Retry-After until the
+	// next reset. Only consumption is blocked: serving (FedServed tunnels —
+	// the spoke answering a hub, whose identity is the synthetic
+	// User{ID:0}) and metering keep running so the ledger can show the user
+	// climbing back out. Hub transit frames never reach handle() at all —
+	// the hub gates them in fed.Manager.transitFrame instead (SetRedGate),
+	// so transit cannot bypass the limit either.
+	if record && user != nil && user.ID > 0 &&
+		(fs == nil || fs.FedDirection == FedConsumed) {
+		if retry, blocked := h.redCheck(user); blocked {
+			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
+			writeError(w, http.StatusTooManyRequests,
+				"fairness red limit reached: you have consumed more than you serve; host models to earn quota back, or wait for the window to reset")
 			return
 		}
 	}
