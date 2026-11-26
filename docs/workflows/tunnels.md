@@ -1,0 +1,59 @@
+# Tunnels — concepts & mechanics
+
+Two independent outbound-WS tunnel systems share one frame codec + `fed.Conn` (`internal/fed/frames.go`, `conn.go`): **federation** (relay↔relay, `fed-` tokens, catalog+requests) and **remote backends** (relay↔headless box, `rb-` tokens, requests only). Bring-up runbook: [remote-backend.md](remote-backend.md); fairness tiers: [fairness.md](fairness.md).
+
+## Frame protocol (`fed/frames.go`, `Protocol=1`)
+
+JSON text frames `{"t":type,"id"?:reqid,…}`. `ReadLimit=6MiB`; `MaxBody=3MiB−4KiB` body/frame (base64 on wire). Unknown `t` ignored (forward-compat); bad envelope → close 1008 "bad frame".
+
+| `t` | direction | payload/purpose |
+|---|---|---|
+| `hello` | client→server | `{proto,name,version}` |
+| `hello_ack` | server→client | `{proto,name,version,fed_name?}` |
+| `catalog` | fed only | shared models/groups (see federation.md) |
+| `status` | fed, hub→spoke | `{peer_id,online}` liveness broadcast |
+| `req` | requester→server | `{id,target?,origin?,fed_user?,method,path,headers,body}` |
+| `res` / `res_body` / `res_end` | server→requester | head / chunk / end (`res_end.error`=transport failure) |
+| `cancel` | requester→server | abort served request |
+| `ping`/`pong` | both | liveness |
+
+## Conn plumbing (`fed/conn.go`)
+
+Single writer goroutine, `out` queue cap 64 (`Send` blocks = backpressure). Read pump: dispatch by `t`, or route id-bearing frames to `OpenRequest` registry — `MaxInflight=16` per channel (`ErrTooManyInflight`), per-request chan buffer 32, consumers must select `Done()`. Pinger: `ping` every `PingInterval=20s`; any inbound = liveness; silence > 20+10 s → close "liveness timeout"; no pong within `PongTimeout=10s` → close. `WriteTimeout=10s`. `HelloTimeout=5s`. `Touch` hook runs from read pump throttled `TouchThrottle=30s` — doubles as revocation sweep. Reconnect (both clients): jittered exp backoff 1s→60s, reset after `StableAfter=60s` held; `DialTimeout=10s`. Reconnect replaces old channel ("replaced"); unregister is CAS (old channel must not evict new).
+
+## Federation channel
+
+- Endpoint `GET /federation/v1/connect` (+ `/ping` probe) on relay port & TLS listener, `RequireTLS(PeerAuth(…))`, hub-role-gated per request (404 otherwise).
+- Token `fed-`+40hex, SHA-256 in `peers.key_hash`; minted `POST /api/peers`, shown once. Spoke stores verbatim in `hub_connections.fed_token` (read path shows only `token_set`).
+- Handshake: hello ≤5s else 1008; proto mismatch 1002; ack carries `fed_name`. Touch sweep: peer gone/disabled/owner-disabled → 1008 "revoked" (DB error keeps channel).
+- Tier 1b connect limiter shared with `/remote/v1/connect` (0.2/s burst 10 per src IP; valid token resets).
+
+## Remote-backend channel
+
+- Endpoint `GET /remote/v1/connect`, `RequireTLS(RemoteAuth(…))`, NOT role-gated (any relay hosts remote backends).
+- Token `rb-`…, hash in backend row (`store/remote.go`); minted ONLY by admin `POST /api/admin/backends/remote` (shown once); rotate = `POST /api/admin/backends/{id}/remote/rotate` + instant Kick.
+- Same hello/hello_ack; registry `remote.Registry` keyed by backend id; connector restart takes over at once. Touch sweep = `RemoteTokenLive` → "revoked".
+- Proxy seam: backend `base_url = remote://<id>`; `Registry.RoundTrip` = dial-class errors (`ErrNotConnected`, `ErrTooManyInflight`) → group failover. Health = live channel (`BackendOnline`). Probe (admin Sync/benchmark) rides the same RoundTrip, 10 s deadline.
+- Connector (`remote/client.go`): dumb pipe, binds nothing, no state. Serves `req` frames against `ENGINE_URL` (+`ENGINE_TOKEN` as Bearer). Path gate `servedPathOK`: only `/v1/*` + `GET /health`, dot-segments refused (incl. percent-encoded) — tunnel never becomes a LAN proxy. Self-cap `MaxInflight` per channel (hostile-relay defense) → ResEnd "connector at capacity". Channel death cancels all served engine calls.
+- Hard TLS rule both sides: URL must be `https://`, no opt-out.
+
+## Edge proxy (`PROXY_LISTEN`, ticket #17)
+
+Connector-side LAN `/v1` gateway (`remote/edge.go`): forwards client requests as `req` frames; relay runs them through its full mux (`Registry.AttachServe`) — sk- key auth, metering on real key/user, tier-5 bucket per `rb:<backendID>`. Client sk- rides verbatim; rb- token auths the channel only.
+- Bind: bare port/`:port` → 127.0.0.1; explicit host only = loud decision (public box undefended).
+- Fail fast never queue: local cap 64 → 503 `RA:1`; channel slots full → 503; body ≤ MaxBody → local 413; slow-loris timeouts (hdr 15s, body 120s).
+- XFF: connector strips client XFF/X-Real-IP, appends the real client IP — relay sees honest chain (honor needs `TRUST_PROXY_HEADERS`).
+- Loop guard: request arrived over backend X never routed back to X (ctx-stamped, receiver-derived).
+- Cancel both ways: client hangup → Cancel frame; channel death ends streams.
+
+## TLS (`internal/tlscert`, `api/tls.go`)
+
+Self-signed ECDSA P-256 leaf, EKU server_auth, 10 y, SANs 1..10 (DNS/IP), single row `remote_tls(id=1)`, fingerprint `sha256:<hex(sha256(DER))>`. TLS listener `GetCertificate` reads row per handshake → generate/rotate/delete live, no restart; missing row = handshake fails (no fallback). `TLS_PORT=0` disables listener (reverse-proxy case). Pinning: `hub_pin`/`RELAY_PIN` accepts `sha256:<hex>`/bare hex; `DialConfig(pin)` = InsecureSkipVerify + leaf-only VerifyPeerCertificate; empty pin = normal CA verify (real-cert proxy case). `RequireTLS` passes if `r.TLS!=nil` or `TrustProxy && !SelfTLS && X-Forwarded-Proto==https`; else 403. Gated: `/federation/v1/*`, `/remote/v1/connect`.
+
+## Failure quick-ref
+
+- Link down → jittered redial 1→60 s forever; fix config, it joins without restart (fed: update stored conn; remote: restart connector — no API on the box).
+- Rotate/revoke token → live channel kicked now ("rotated"/"revoked"), far side must update its stored token or 401-backoff forever.
+- Cert rotate → new handshakes need new pin; live channels unaffected. Cert delete → handshakes fail deliberately.
+- 429 at connect = tier 1b drained (bad-token loop); 403 "TLS required" = dialing a non-TLS endpoint (see remote-backend.md failures).
+- Mid-stream channel loss: requester sees RoundTrip error / truncated body; served side's ctx cancels (generation stops).

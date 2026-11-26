@@ -44,6 +44,13 @@ Detail lives in `docs/` — read the one file you need, never the whole folder:
 | commit / branch / issue conventions | `docs/workflows/conventions.md` |
 | what is being built now | newest file in `docs/plans/` |
 | how to run / deploy it | `README.md` + `make` |
+| server modes, listeners, env matrix | `docs/workflows/server-modes.md` |
+| federation (hub/spoke, materialization) | `docs/workflows/federation.md` |
+| tunnels (fed/remote channels, TLS pinning) | `docs/workflows/tunnels.md` |
+| rate limits, fairness ledger, red limit, selection | `docs/workflows/fairness.md` |
+| model groups & routing | `docs/workflows/model-groups.md` |
+| usage recording & retention | `docs/workflows/usage-and-retention.md` |
+| audit log | `docs/workflows/audit-log.md` |
 
 ## Verify before commit
 

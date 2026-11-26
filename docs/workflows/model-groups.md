@@ -1,0 +1,35 @@
+# Model groups — pooled replicas behind one public name
+
+Group = public name (e.g. `qwen3-coder`) backed by N model rows on N backends; one member picked per session (KV-cache warmth). Code: `store/groups.go`, `proxy/groups.go`. Selection internals also in [fairness.md](fairness.md).
+
+## Schema
+
+- `model_groups {id, name UNIQUE, enabled}` — default `enabled=0`: a bare insert must not advertise what cannot serve.
+- `model_group_members {group_id, model_id UNIQUE, weight REAL=1, position INT=0, prev_visibility}` — one group per model (no nesting); `weight` seeds HRW (≤0→1), `position` = display order + tie-break.
+- `models.visibility`: joining a group flips member `public→internal` (hidden from `/v1/models`, still directly requestable); leaving restores via `prev_visibility`.
+- `models.alias` (ticket #24): globally unique second name; may not land on any other row's name/alias or a non-empty group's name (409).
+
+Name ownership: group name may not collide with a public model name (either direction, `assertNoPublicModelName`/`assertNoGroupName`); group-vs-group via UNIQUE. An **empty** group reserves nothing (deleting its last member frees the name).
+
+## Resolution (`ResolveTarget`)
+
+Requested name → enabled group with ≥1 eligible member (member model enabled AND backend enabled — draining does NOT disqualify here) wins; else enabled model on enabled backend (public preferred, tie → lowest id); else ErrNotFound. Group with no eligible member falls through to same-name model (deliberate: empty/broken group must not dead-end). `ListPublicCatalog` (=`/v1/models`) advertises exactly the resolvable set: enabled groups with eligible member + enabled public models, deduped by name, group shadows same-name model.
+
+## Admin
+
+`GET/POST /api/admin/groups`, `GET/PATCH/DELETE /api/admin/groups/{id}` (members = full replacement list `{model_id,weight,position}`). Enabling a group with zero eligible members → 409 `ErrNoEligibleMember`. Audited `group.create/update/delete`. Members may include synthetic federation backends (subject to fed filters).
+
+## Selection at request time (`proxy/groups.go`)
+
+1. `eligibleMembers` hard exclusions: model/backend disabled, backend draining, health-cache offline (one batched cache call), fed filters (`fedMemberFilter`: hub loop guard, spoke local-only). **Saturation never reroutes** (plan Decision 3).
+2. `rankMembers`: with session id → weighted rendezvous (HRW) `score=weight/-ln(u)`, u=fnv1a(session‖0x1f‖memberModelID)+splitmix64; deterministic across restarts/instances; session share ∝ weight. Without session → least-loaded by in-flight count on member's model row (own provisional stream excluded), position breaks ties.
+3. Request enters `InFlight` between 1 and 2 (provisional identity, corrected via `SetModel`). Pre-first-byte failure walks the ranked list (dial-class only → no double billing); last candidate fails → 502 + metered row. All members excluded → 503 `Retry-After: 60`.
+
+Session key = **requested** name (group name) → affinity survives membership edits; `X-Session-Id` header overrides derivation → see fairness.md §affinity.
+
+## Operator notes
+
+- Utilization/live views show pools as synthetic rows (id `-groupID`): pool busy = EVERY accepting member ≥ its threshold; `utilization_pct` = MAX member load → [fairness.md](fairness.md).
+- Draining a backend removes its members from new picks but lets warm sessions finish (drain mode, fairness.md).
+- Weight 0 is legal (=1). Reordering `position` changes only tie-breaks/display, not HRW distribution.
+- Federated groups arrive as `<slug>/<group>` (`model_groups.federated=1`) → [federation.md](federation.md).
