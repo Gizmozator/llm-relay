@@ -233,39 +233,15 @@ export function Field({
   );
 }
 
-/** Stats-window choices for the federation pages: rolling day windows
- *  (the API accepts 1..365) plus UTC calendar months — "this month" and
- *  "last month" are the fairness-review presets. */
-export const STATS_DAY_CHOICES = [7, 30, 90, 365];
+// The window model itself is pure TS (unit-tested, shared with the API
+// client); ui.tsx re-exports it so pages keep importing from one place.
+import { STATS_DAY_CHOICES, monthOffset, weekOffset, windowLabel } from '../statswindow';
+import type { StatsWindow } from '../statswindow';
+export { STATS_DAY_CHOICES, windowToQuery, windowLabel, isoWeekOf } from '../statswindow';
+export type { StatsWindow } from '../statswindow';
 
-export type StatsWindow =
-  | { kind: 'days'; days: number }
-  | { kind: 'month'; ym: string }; // "YYYY-MM" (UTC calendar month)
-
-/** The query pair the stats endpoints take (days XOR month). */
-export function windowToQuery(w: StatsWindow): { days?: number; month?: string } {
-  return w.kind === 'days' ? { days: w.days } : { month: w.ym };
-}
-
-/** UTC "YYYY-MM" offset months from now (negative goes back). */
-function monthOffset(utcNow: Date, offset: number): string {
-  const d = new Date(Date.UTC(utcNow.getUTCFullYear(), utcNow.getUTCMonth() + offset, 1));
-  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
-}
-
-/** Human label for the window, used in the panel headings. */
-export function windowLabel(w: StatsWindow): string {
-  if (w.kind === 'days') return `last ${w.days} days`;
-  const [y, m] = w.ym.split('-').map(Number);
-  return new Date(Date.UTC(y, m - 1, 1)).toLocaleDateString('en-US', {
-    month: 'long',
-    year: 'numeric',
-    timeZone: 'UTC',
-  });
-}
-
-/** "Stats window" select (rolling days + calendar months), shared by the
- *  federation pages. */
+/** "Stats window" select (rolling days + calendar months + ISO weeks +
+ *  all-time), shared by the federation pages. */
 export function StatsWindowSelect({
   value,
   onChange,
@@ -276,9 +252,24 @@ export function StatsWindowSelect({
   const now = new Date();
   const thisMonth = monthOffset(now, 0);
   const lastMonth = monthOffset(now, -1);
-  const enc = (w: StatsWindow) => (w.kind === 'days' ? `d${w.days}` : `m:${w.ym}`);
+  const thisWeek = weekOffset(now, 0);
+  const lastWeek = weekOffset(now, -1);
+  const enc = (w: StatsWindow): string =>
+    w.kind === 'days'
+      ? `d${w.days}`
+      : w.kind === 'month'
+        ? `m:${w.ym}`
+        : w.kind === 'week'
+          ? `w:${w.yw}`
+          : 'all';
   const dec = (s: string): StatsWindow =>
-    s.startsWith('m:') ? { kind: 'month', ym: s.slice(2) } : { kind: 'days', days: Number(s.slice(1)) };
+    s === 'all'
+      ? { kind: 'all' }
+      : s.startsWith('m:')
+        ? { kind: 'month', ym: s.slice(2) }
+        : s.startsWith('w:')
+          ? { kind: 'week', yw: s.slice(2) }
+          : { kind: 'days', days: Number(s.slice(1)) };
   return (
     <Field label="Stats window">
       <select className="input" value={enc(value)} onChange={(e) => onChange(dec(e.target.value))}>
@@ -287,8 +278,11 @@ export function StatsWindowSelect({
             last {d} days
           </option>
         ))}
+        <option value={`w:${thisWeek}`}>this week ({windowLabel({ kind: 'week', yw: thisWeek })})</option>
+        <option value={`w:${lastWeek}`}>last week ({windowLabel({ kind: 'week', yw: lastWeek })})</option>
         <option value={`m:${thisMonth}`}>this month ({windowLabel({ kind: 'month', ym: thisMonth })})</option>
         <option value={`m:${lastMonth}`}>last month ({windowLabel({ kind: 'month', ym: lastMonth })})</option>
+        <option value="all">all time</option>
       </select>
     </Field>
   );

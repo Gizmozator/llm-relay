@@ -92,6 +92,12 @@ func (s *Server) AdminUpdateUser(w http.ResponseWriter, r *http.Request, c *auth
 		Role            *string  `json:"role"`
 		DisplayName     *string  `json:"display_name"`
 		PriceMultiplier *float64 `json:"price_multiplier"`
+		// FedRedLimit is the per-user fairness red-limit override
+		// (ticket #26), same tri-state as owner_user_id on backends:
+		// absent = unchanged; negative (e.g. -1) = clear the override and
+		// inherit the global limit; ≥ 0 = the maximum red for this account,
+		// in the global unit.
+		FedRedLimit *float64 `json:"fed_red_limit"`
 	}
 	if err := decode(r, &in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
@@ -99,6 +105,10 @@ func (s *Server) AdminUpdateUser(w http.ResponseWriter, r *http.Request, c *auth
 	}
 	if in.PriceMultiplier != nil && (*in.PriceMultiplier <= 0 || *in.PriceMultiplier > 1000) {
 		writeErr(w, http.StatusBadRequest, "price_multiplier must be greater than 0 and at most 1000")
+		return
+	}
+	if in.FedRedLimit != nil && *in.FedRedLimit >= 0 && *in.FedRedLimit > 1e12 {
+		writeErr(w, http.StatusBadRequest, "fed_red_limit must be at most 1e12 (negative clears the override)")
 		return
 	}
 	// An admin must not lock themselves out.
@@ -142,7 +152,9 @@ func (s *Server) AdminUpdateUser(w http.ResponseWriter, r *http.Request, c *auth
 		writeErr(w, http.StatusInternalServerError, "user update failed")
 		return
 	}
-	// Audit detail: which fields actually moved (never the password itself).
+	// Audit detail: which fields actually moved (never the password
+	// itself). Built before the override write so the failure path below
+	// can still record what DID land (review #4).
 	var changed []string
 	if in.Password != nil {
 		changed = append(changed, "password")
@@ -158,6 +170,45 @@ func (s *Server) AdminUpdateUser(w http.ResponseWriter, r *http.Request, c *auth
 	}
 	if in.PriceMultiplier != nil {
 		changed = append(changed, fmt.Sprintf("price_multiplier=%g", *in.PriceMultiplier))
+	}
+	// The red-limit override (ticket #26) rides its own single-column write
+	// (see the tri-state note on the input struct): UpdateUser's signature
+	// stays at its current width and the override is one idempotent scalar.
+	// If this write fails after the others landed, the response says failed
+	// and the admin retries — but the landed edits are audited FIRST: a
+	// committed password/role/disable change must never sit unaudited just
+	// because a later field in the same PATCH failed (review #4).
+	if in.FedRedLimit != nil {
+		var lim *float64
+		if *in.FedRedLimit >= 0 {
+			lim = in.FedRedLimit
+		}
+		if err := store.SetUserFedRedLimit(s.DB, id, lim); err != nil {
+			s.audit(c, "user.update", user.Username,
+				strings.Join(append(changed, "fed_red_limit=FAILED"), " "))
+			if errors.Is(err, store.ErrNotFound) {
+				writeErr(w, http.StatusNotFound, "user not found")
+			} else {
+				writeErr(w, http.StatusInternalServerError, "user update failed")
+			}
+			return
+		}
+		if *in.FedRedLimit < 0 {
+			changed = append(changed, "fed_red_limit=inherit")
+		} else {
+			changed = append(changed, fmt.Sprintf("fed_red_limit=%g", *in.FedRedLimit))
+		}
+		if fresh, uerr := store.UserByID(s.DB, id); uerr != nil {
+			// The override write committed; the re-read only failed. The
+			// change landed, so audit it before the 500 (review #9's rule
+			// applied to this path): the trail must never miss a commit.
+			// `user` still holds the pre-override view (never nil here).
+			s.audit(c, "user.update", user.Username, strings.Join(changed, " "))
+			writeErr(w, http.StatusInternalServerError, "user update failed")
+			return
+		} else {
+			user = fresh
+		}
 	}
 	s.audit(c, "user.update", user.Username, strings.Join(changed, " "))
 	writeJSON(w, http.StatusOK, user)

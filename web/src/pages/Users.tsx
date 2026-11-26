@@ -5,7 +5,7 @@ import type { Role, User } from '../api';
 import { fmtDateTime } from '../format';
 import { useLoad } from '../useLoad';
 import { useToast } from '../components/Toast';
-import { Banner, ConfirmButton, EditableNumber, EditableText, Empty, Field, Loading, Modal } from '../components/ui';
+import { Banner, ConfirmButton, EditableNumber, EditableText, Empty, Field, Loading, Modal, parseNumInput } from '../components/ui';
 import { useAuth } from '../auth';
 
 export default function UsersPage() {
@@ -44,7 +44,13 @@ export default function UsersPage() {
 
   const patch = async (
     id: number,
-    p: { disabled?: boolean; role?: Role; display_name?: string; price_multiplier?: number },
+    p: {
+      disabled?: boolean;
+      role?: Role;
+      display_name?: string;
+      price_multiplier?: number;
+      fed_red_limit?: number;
+    },
   ): Promise<boolean> => {
     try {
       await api.patchUser(id, p);
@@ -169,6 +175,10 @@ export default function UsersPage() {
                       Multiplier
                       <div className="th-sub">price ×</div>
                     </th>
+                    <th className="num">
+                      Red limit
+                      <div className="th-sub">max red / inherit</div>
+                    </th>
                     <th>Status</th>
                     <th>Created</th>
                     <th></th>
@@ -207,6 +217,31 @@ export default function UsersPage() {
                             ariaLabel={`Price multiplier of ${u.username}`}
                             onCommit={(n) => patch(u.id, { price_multiplier: n })}
                           />
+                        </td>
+                        <td className="num">
+                          {/* Fairness red-limit override (ticket #26). Admins
+                              are exempt server-side, so the cell says so
+                              instead of offering a dead editor. */}
+                          {u.role === 'admin' ? (
+                            <span className="dim">exempt</span>
+                          ) : (
+                            <EditableText
+                              value={u.fed_red_limit === null ? 'inherit' : String(u.fed_red_limit)}
+                              ariaLabel={`Red limit of ${u.username}`}
+                              onCommit={(v) => {
+                                const raw = v.trim().toLowerCase();
+                                if (raw === 'inherit' || raw === '-1') {
+                                  return patch(u.id, { fed_red_limit: -1 });
+                                }
+                                const n = parseNumInput(v);
+                                if (n === null || n > 1e12) {
+                                  toast.push('error', 'Red limit: a number ≥ 0, or “inherit”.');
+                                  return Promise.resolve(false);
+                                }
+                                return patch(u.id, { fed_red_limit: n });
+                              }}
+                            />
+                          )}
                         </td>
                         <td>
                           {u.disabled ? (

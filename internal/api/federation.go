@@ -477,13 +477,27 @@ func (s *Server) AdminPutFederation(w http.ResponseWriter, r *http.Request, c *a
 // RFC3339 lower bound the federation stats queries take.
 // fedWindow resolves the stats window from the query string:
 //
+//	all=1         → the retained ledger, no lower bound and no reset
+//	week=YYYY-Www → that ISO calendar week (UTC), [Mon 00:00, next Mon 00:00)
 //	month=YYYY-MM → that UTC calendar month, [first day, first day of next)
 //	days=N        → rolling last-N-days window (default 30), open upper bound
 //
-// month wins when both are present. ts is UTC RFC3339 text, so the
+// Precedence: all > week > month > days. ts is UTC RFC3339 text, so the
 // lexicographic bounds are exact; the response echoes both so the caller
 // can label the window it got.
 func fedWindow(r *http.Request) (since, until string, err error) {
+	if r.URL.Query().Get("all") == "1" {
+		// All-time: the retained ledger (usage retention purges old rows,
+		// so "all time" honestly means "everything still stored").
+		return store.FedRedAllSince, "", nil
+	}
+	if wk := r.URL.Query().Get("week"); wk != "" {
+		start, perr := store.ISOWeekStart(wk)
+		if perr != nil {
+			return "", "", errors.New("week must be YYYY-Www (ISO week)")
+		}
+		return start.Format(time.RFC3339), start.AddDate(0, 0, 7).Format(time.RFC3339), nil
+	}
 	if m := r.URL.Query().Get("month"); m != "" {
 		t, perr := time.Parse("2006-01", m)
 		if perr != nil {

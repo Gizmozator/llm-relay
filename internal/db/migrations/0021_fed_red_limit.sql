@@ -1,0 +1,13 @@
+-- 0021: per-user fairness red-limit override (ticket #26).
+--
+-- The red limit makes consuming federation resources require contributing:
+-- when a user's fairness net (served − consumed) over the reset window falls
+-- below the configured maximum red, their /v1 consumption is cut off with
+-- 429 + Retry-After until the window resets. The global limit, unit and
+-- window live in the settings table (like the other federation settings);
+-- this column carries the OPTIONAL per-user override — NULL means "inherit
+-- the global limit". A plain nullable REAL: every existing user keeps NULL
+-- (inherit) and behaves exactly as before, and the override never rewrites
+-- historical usage rows (it only changes the threshold checked going
+-- forward). Admins are exempt and never consult it.
+ALTER TABLE users ADD COLUMN fed_red_limit REAL;

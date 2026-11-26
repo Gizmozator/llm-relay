@@ -246,8 +246,9 @@ a connected server (own-model and unowned-backend usage stays out). An account
 with nothing attributable in the window has no row there by design, so the page
 names those accounts ("nothing to attribute — their usage is on the Usage
 page") instead of leaving a blank that reads as missing data. The window is a
-rolling last-N-days range or a UTC calendar month (this/last month presets on
-the page).
+rolling last-N-days range, a UTC calendar month, a UTC ISO week or the whole
+retained ledger (this/last month and week, plus all-time, presets on the
+page).
 
 **Crediting the hub's own hardware**: a spoke's served capacity is credited to
 its peer's owner user, but the hub's own backends had no such owner, so hub-local
@@ -274,6 +275,21 @@ their own ledger row (what their hosted models and owned backends served to
 other accounts vs what they spent on hardware owned by others, local and
 federated alike). The other users' rows and the Federation account are
 admin-only views.
+
+**The red limit — consuming requires contributing**: fairness bookkeeping
+becomes enforcement when the admin sets a **red limit** on the Federation
+page. A user's *net* is served − consumed over a reset window (rolling 7/30
+days, UTC calendar week or month, or the whole retained ledger); when it
+falls below the configured maximum red, their `/v1` consumption is cut off
+with `429` + `Retry-After` (seconds to the next reset) until the window
+rolls over. The limit is measured in the display currency or in total
+tokens, `-1` (the default) keeps enforcement off, and admins are exempt;
+individual accounts can carry their own override on the **Users** page
+(`inherit` by default). Only consumption is blocked — serving and metering
+keep running, so hosting models earns the quota back immediately. The check
+runs on the hub and on a spoke alike, each against its own ledger, and reuses
+exactly the fairness table's numbers, so the cutoff and the table can never
+disagree.
 
 **Security**: server tokens (`fed-…`) authenticate only the federation
 channel, never `/v1/*` (and API keys never the channel); they are hashed,
