@@ -107,6 +107,7 @@ type relay struct {
 	name string
 	db   *sql.DB
 	mgr  *fed.Manager
+	ph   *proxy.Handler // proxy pipeline — tests wire tier hooks on it
 	logs *safeBuf
 	srv  *httptest.Server
 	// pin is srv's TLS certificate fingerprint (plan 2026-11-24-remote-tls-v1:
@@ -162,7 +163,7 @@ func newRelay(t *testing.T, name string) *relay {
 	t.Cleanup(func() { srv.Close() })
 	t.Cleanup(func() { mgr.Close() })
 	t.Cleanup(func() { rec.Close(2 * time.Second) })
-	return &relay{t: t, name: name, db: d, mgr: mgr, logs: logs, srv: srv,
+	return &relay{t: t, name: name, db: d, mgr: mgr, ph: ph, logs: logs, srv: srv,
 		pin: pinOf(srv), client: srv.Client(),
 		key: plain, uid: u.ID, engines: map[string]*engine{}}
 }

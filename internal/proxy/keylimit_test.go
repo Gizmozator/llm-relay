@@ -10,15 +10,17 @@ import (
 	"time"
 )
 
-// The hook runs after auth with the RESOLVED key id (identity reuse: the
-// metering path already hashed + looked the key up), denies with 429 +
+// The hook runs after auth with the RESOLVED key's bucket (identity reuse:
+// the metering path already hashed + looked the key up; the bucket key is
+// the namespaced k:<id> — ticket #34 moved namespacing into the proxy so
+// tunneled traffic can carry p:/c: keys instead), denies with 429 +
 // Retry-After before any upstream work, and is never consulted for bad
 // keys (those are bounded per source by the mux-level tier instead).
 func TestKeyLimitHook(t *testing.T) {
 	h := newHarness(t, chatUpstream(t))
-	var got []int64
-	h.ph.KeyLimit = func(keyID int64) (time.Duration, bool) {
-		got = append(got, keyID)
+	var got []string
+	h.ph.KeyLimit = func(bucket string) (time.Duration, bool) {
+		got = append(got, bucket)
 		if len(got) >= 2 {
 			return 7 * time.Second, false
 		}
@@ -31,8 +33,8 @@ func TestKeyLimitHook(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Fatalf("first request = %d, want 200", resp.StatusCode)
 	}
-	if len(got) != 1 || got[0] != 1 {
-		t.Fatalf("hook saw %v, want the resolved key id [1]", got)
+	if len(got) != 1 || got[0] != "k:1" {
+		t.Fatalf("hook saw %v, want the resolved key bucket [k:1]", got)
 	}
 
 	resp = h.post(t, "/v1/chat/completions", body, nil)

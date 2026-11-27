@@ -12,7 +12,7 @@ In-process token buckets (`ratelimit.Store`, `StoreMax=65536` buckets, TTL sweep
 | 1b Connect | `/federation/v1/*` (PeerAuth), `/remote/v1/connect` (RemoteAuth), shared store | src IP | `CONNECT_RATE/BURST` 0.2/10 | valid token resets bucket |
 | 2 Lockout | login failures | IP+NUL+username | `LOGIN_LOCK_AFTER`=5, `LOGIN_LOCK_SECONDS`=30 | see below |
 | 3a V1IP | public `/v1/` pre-auth (`PathPrefix` scope; `/healthz` + machine channels exempt) | src IP | `V1_IP_RATE/BURST` 100/200 | |
-| 3b V1Key | per resolved key, post-auth (`Handler.KeyLimit`, key `k:<id>`) | key id | `V1_KEY_RATE/BURST` 50/100 | tunneled fed traffic = synthetic key 0 → ONE shared bucket |
+| 3b V1Key | per resolved key, post-auth (`Handler.KeyLimit`) | `k:<keyID>`; tunneled fed: hub `p:<peerID>`, spoke `c:<connID>` | `V1_KEY_RATE/BURST` 50/100 | fed buckets key on the receiver-derived channel identity, never request content (synthetic key 0 is never a bucket); per-owner-user rejected for v1 — peer identity is what the connection guarantees, owners with several peers get one bucket each (#34) |
 | 4 Admin | JWT dashboard API (`Auth` wrapper) | `u:<userID>` | `ADMIN_RATE/BURST` 100/200 | |
 | 5 RemoteChannel | edge-proxy requests over remote-backend channel | `rb:<backendID>` (never socket IP) | `REMOTE_CHANNEL_RATE/BURST` 100/200 | |
 | 6 Shed | server-wide in-flight, all listeners | counter | `GLOBAL_MAX_INFLIGHT`=1024 (0=off) | 503 + `Retry-After: 1` |
@@ -82,5 +82,6 @@ Group pick (`proxy/groups.go`): `eligibleMembers` hard-excludes model/backend di
 
 - 429 = behavior (tier, red limit, or admission queue full/expired; Retry-After tells when). 503 = capacity (shed `RA:1`, no eligible group member `RA:60`, drain refusal `RA:60`). 502 = all upstream candidates failed.
 - Tune: one env pair per tier, 0 = off. Defaults sized so honest traffic never sees 429.
+- Tunneled federation traffic rides tier 3b per tenant, not on the synthetic key 0: the hub gives each peer its own bucket (`p:<peerID>`), a spoke gives each hub connection its own (`c:<connID>`) — one loud spoke cannot starve the hub's other peers, and two hubs cannot drain each other on a multi-hub spoke (#34). Bucket count is bounded by peer/connection count.
 - Red trips: user 429s on consumption; hub refuses their spoke's transit. Climb out by hosting or window reset.
 - Env/settings/constants: all `RATELIMIT_*` above; settings `fed_red_limit/-unit/-window`; `StoreMax=65536`, `RedTTL=30s`, `fedRedAllRetry=3600s`, `drainSessionWindow=15min`, `busyPctThreshold=80.0`, util window 5 min; admission `FASTPASS_IDLE_WINDOW=300`, `FASTPASS_HOLD_SECONDS=5`, `QUEUE_MAX_WAITING=0`, `QUEUE_MAX_WAIT_SECONDS=300`, `QUEUE_RETRY_AFTER_SECONDS=10`.

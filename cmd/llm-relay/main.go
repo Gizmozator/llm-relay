@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -134,13 +133,16 @@ func main() {
 	apiSrv.Queue = ph.Admission
 	ph.RelayURL = cfg.PublicRelayURL
 	ph.DashboardURL = cfg.PublicDashboardURL
-	// Tier 3b: per-resolved-key bucket inside the proxy, after auth and
-	// before any upstream work. The hook reuses the key id the metering
-	// path already resolved (no second hash/lookup); bad keys never reach
-	// it — they are bounded per source by the mux-level tier below.
+	// Tier 3b: per-identity bucket inside the proxy, after auth and before
+	// any upstream work. The hook reuses the identity the metering path
+	// already resolved (no second hash/lookup); bad keys never reach it —
+	// they are bounded per source by the mux-level tier below. The proxy
+	// hands over the finished bucket key: k:<keyID> for local traffic,
+	// p:<peerID>/c:<connID> for tunneled federation traffic (ticket #34),
+	// so one loud tenant cannot drain another's allowance.
 	v1KeyStore := ratelimit.NewStore(lim.V1Key, ratelimit.StoreMax)
-	ph.KeyLimit = func(keyID int64) (time.Duration, bool) {
-		ok, wait := v1KeyStore.Allow("k:"+strconv.FormatInt(keyID, 10), time.Now())
+	ph.KeyLimit = func(bucket string) (time.Duration, bool) {
+		ok, wait := v1KeyStore.Allow(bucket, time.Now())
 		return wait, ok
 	}
 	// Federation seams on the proxy: the scheme-dispatching transport asks
