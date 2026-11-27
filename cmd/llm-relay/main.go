@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -434,10 +435,11 @@ func run() error {
 
 	// TLS listener for machine channels (plan 2026-11-24-remote-tls-v1):
 	// the same relay mux over TLS with the dashboard-generated cert.
-	// GetCertificate reads the row per handshake — generate, rotate or
-	// delete apply without restart, and a missing row fails handshakes
-	// (deliberately: no silent fallback). TLS_PORT=0 skips the listener
-	// entirely (the reverse-proxy deployment).
+	// GetCertificate serves the row through a short-TTL cache — generate,
+	// rotate or delete apply within the TTL without a restart, and a
+	// missing row fails handshakes (deliberately: no silent fallback).
+	// TLS_PORT=0 skips the listener entirely (the reverse-proxy
+	// deployment).
 	if cfg.TLSPort != "0" {
 		tlsSrv := &http.Server{
 			Addr:              cfg.TLSListenAddr,
@@ -445,21 +447,8 @@ func run() error {
 			ReadHeaderTimeout: 30 * time.Second,
 			IdleTimeout:       120 * time.Second,
 			TLSConfig: &tls.Config{
-				MinVersion: tls.VersionTLS12,
-				GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-					t, err := store.RemoteTLSGet(d)
-					if errors.Is(err, store.ErrNotFound) {
-						return nil, fmt.Errorf("no TLS certificate configured (generate one on the Settings page)")
-					}
-					if err != nil {
-						return nil, fmt.Errorf("TLS certificate lookup failed: %w", err)
-					}
-					cert, err := tls.X509KeyPair([]byte(t.CertPEM), []byte(t.KeyPEM))
-					if err != nil {
-						return nil, fmt.Errorf("stored TLS certificate unusable: %w", err)
-					}
-					return &cert, nil
-				},
+				MinVersion:     tls.VersionTLS12,
+				GetCertificate: (&certCache{db: d}).get,
 			},
 		}
 		servers = append(servers, tlsSrv)
@@ -506,6 +495,56 @@ func run() error {
 // every 24 h until shutdown. The drain is uncapped here — each batch is
 // its own short transaction, so even a big backlog never starves the
 // write path for long.
+// certCache serves the TLS listener's certificate (#40). The old closure
+// ran RemoteTLSGet — a DB read on the 4-conn SQLite pool — on EVERY TLS
+// handshake: a connection storm (each new client TCP connection handshakes)
+// turned into a DB stampede, and a stalled pool stalled every handshake on
+// it. One row is read per certCacheTTL and shared; failures are cached too
+// (a missing or broken row must not re-hit the DB per handshake either).
+// Generate/rotate/delete on the Settings page therefore apply within the
+// TTL — 5 s is invisible to machine channels and keeps the old no-restart
+// behavior.
+type certCache struct {
+	db   *sql.DB
+	mu   sync.Mutex
+	cert *tls.Certificate
+	err  error
+	at   time.Time
+	have bool
+}
+
+// certCacheTTL bounds how stale a served (or failed) lookup may get. A var
+// so tests can shrink it.
+var certCacheTTL = 5 * time.Second
+
+func (c *certCache) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.have && time.Since(c.at) < certCacheTTL {
+		return c.cert, c.err
+	}
+	cert, err := loadStoredCert(c.db)
+	c.cert, c.err, c.have, c.at = cert, err, true, time.Now()
+	return cert, err
+}
+
+// loadStoredCert reads and parses the stored TLS row once. Errors are
+// pre-wrapped so the cache can store and re-serve them verbatim.
+func loadStoredCert(d *sql.DB) (*tls.Certificate, error) {
+	t, err := store.RemoteTLSGet(d)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, fmt.Errorf("no TLS certificate configured (generate one on the Settings page)")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("TLS certificate lookup failed: %w", err)
+	}
+	cert, err := tls.X509KeyPair([]byte(t.CertPEM), []byte(t.KeyPEM))
+	if err != nil {
+		return nil, fmt.Errorf("stored TLS certificate unusable: %w", err)
+	}
+	return &cert, nil
+}
+
 func retentionLoop(ctx context.Context, d *sql.DB) {
 	for {
 		n, _, err := store.PurgeByRetention(d, 0)

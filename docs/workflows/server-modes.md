@@ -20,7 +20,7 @@ Headless fail-fast at `config.Load`: missing/empty required vars, non-`https` `R
 |---|---|---|
 | relay | `PORT` 8080 / `LISTEN_ADDR` | `/v1/*` (sk-key: chat/completions/responses/messages/count_tokens/embeddings/models/agent-guide/utilization), `/mcp`, `/healthz`, `/federation/v1/{ping,connect}`, `/remote/v1/connect`, fed+remote tunneled traffic (`AttachServe`) |
 | admin | `ADMIN_PORT` 8081 / `ADMIN_ADDR` | `/api/*` (JWT), `/api/admin/*`, embedded SPA (index.html fallback) — the reverse-proxy target |
-| TLS | `TLS_PORT` 8443 / `TLS_ADDR`; `0`=off | same relay mux over TLS; cert from `remote_tls` row read per handshake (generate/rotate/delete live; missing row = handshake fails, no fallback) |
+| TLS | `TLS_PORT` 8443 / `TLS_ADDR`; `0`=off | same relay mux over TLS; cert from `remote_tls` row served by a 5 s cache (generate/rotate/delete apply within it; missing row = handshake fails, no fallback) |
 
 Machine channels (`/federation/v1/*`, `/remote/v1/connect`) are TLS-gated (`RequireTLS`) on every listener: pass = `r.TLS!=nil` or (`TRUST_PROXY_HEADERS` && `TLS_PORT=0` && `X-Forwarded-Proto: https`). `TLS_PORT=0` = reverse-proxy-terminates-TLS deployment. Relay ≠ admin address enforced; TLS addr must not clash either.
 

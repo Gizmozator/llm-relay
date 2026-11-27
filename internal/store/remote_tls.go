@@ -47,7 +47,8 @@ func RemoteTLSPut(db *sql.DB, t *RemoteTLS) error {
 
 // RemoteTLSDelete removes the certificate (new handshakes fail until a new
 // one is generated; live channels and established TLS sessions are
-// unaffected — the listener's GetCertificate reads per handshake).
+// unaffected — the listener's GetCertificate serves the row through a
+// short-TTL cache, so the delete applies within that TTL, #40).
 func RemoteTLSDelete(db *sql.DB) error {
 	_, err := db.Exec(`DELETE FROM remote_tls WHERE id=1`)
 	return err
