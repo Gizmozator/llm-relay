@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api, errMsg } from '../api';
-import type { LiveConnection, LiveModel, LiveResponse } from '../api';
+import type { LiveModel, LiveResponse } from '../api';
 import { useAuth } from '../auth';
 import { fmtAgo, fmtDateTime, fmtDurationSec, fmtHourMinuteUTC, fmtInt } from '../format';
 import { formatMetricValue, LIVE_METRICS } from '../metrics';
 import type { Metric } from '../metrics';
 import { Banner, Card, Empty, Loading } from '../components/ui';
 import LineChart from '../components/LineChart';
+import { splitConnections } from './dashboardConnections';
 
 const POLL_MS = 5000;
 const WINDOW_MIN = 60;
@@ -46,24 +47,6 @@ function poolStatus() {
       —
     </span>
   );
-}
-
-/** Group connection rows per session (user+key+model+endpoint+session+IP).
- *  One busy agent session is many short requests, but the panel answers
- *  "who is on which model" — that is one row per group. Rows arrive sorted
- *  by start, so insertion order keeps the oldest group first. */
-function groupConnections(rows: LiveConnection[]): LiveConnection[][] {
-  const map = new Map<string, LiveConnection[]>();
-  for (const c of rows) {
-    // NUL separator (see keyTwin): usernames, key names and session ids are
-    // free text — a '|' join could alias across fields ("a|b" + "c" vs
-    // "a" + "b|c") and merge two different sessions into one row.
-    const k = [c.user, c.key, c.model, c.endpoint, c.session ?? '', c.ip ?? ''].join('\u0000');
-    const g = map.get(k);
-    if (g) g.push(c);
-    else map.set(k, [c]);
-  }
-  return [...map.values()];
 }
 
 /**
@@ -121,6 +104,10 @@ export default function DashboardPage() {
     () => (data?.active ?? []).reduce((s, a) => s + a.count, 0),
     [data],
   );
+  // The connections split is derived data like the cards above: recompute it
+  // only when a new /api/live payload lands, not on every render (the metric
+  // dropdown and the 5 s poll re-render this page constantly).
+  const connRows = useMemo(() => splitConnections(data?.connections ?? []), [data]);
   // Pool rows (explicit pool marker) carry no per-row online status on
   // purpose (member status is admin-only), so they are excluded from the
   // online count entirely — counting them in the denominator would claim
@@ -274,9 +261,9 @@ export default function DashboardPage() {
         <section className="panel">
           <div className="panel-head">
             <h3>Active connections</h3>
-            <span className="dim">who is on which model right now</span>
+            <span className="dim">one row per running stream · finished fold per session</span>
           </div>
-          {!data || (data.connections ?? []).length === 0 ? (
+          {connRows.length === 0 ? (
             <Empty label="No requests in the last minute." />
           ) : (
             <div className="table-scroll">
@@ -293,27 +280,16 @@ export default function DashboardPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {groupConnections(data.connections ?? []).map((rows, i) => {
-                    const first = rows[0];
-                    const running = rows.filter((c) => c.running);
-                    const done = rows.length - running.length;
-                    let cell: string;
-                    if (running.length > 0) {
-                      const secs = Math.max(...running.map((c) => c.seconds));
-                      cell =
-                        fmtDurationSec(secs) +
-                        (running.length > 1 ? ` ×${running.length}` : '') +
-                        (done > 0 ? ` · ${done} done` : '');
-                    } else {
-                      const latest = rows.reduce((a, c) =>
-                        (c.ended_at ?? '') >= (a.ended_at ?? '') ? c : a,
-                      );
-                      cell = `done ${fmtAgo(latest.ended_at)}` + (rows.length > 1 ? ` ×${rows.length}` : '');
-                    }
+                  {connRows.map((row) => {
+                    const first = row.kind === 'running' ? row.stream : row.first;
+                    const cell =
+                      row.kind === 'running'
+                        ? fmtDurationSec(row.stream.seconds)
+                        : `done ${fmtAgo(row.endedAt)}` + (row.count > 1 ? ` ×${row.count}` : '');
                     return (
                       <tr
-                        key={`${first.user}/${first.model}/${first.started_at}/${i}`}
-                        className={running.length > 0 ? undefined : 'row-muted'}
+                        key={row.key}
+                        className={row.kind === 'running' ? undefined : 'row-muted'}
                       >
                         <td>{first.user}</td>
                         <td>{first.key}</td>
@@ -330,7 +306,14 @@ export default function DashboardPage() {
                           {first.session ? first.session.slice(0, 8) : '—'}
                         </td>
                         <td className="mono">{first.ip || '—'}</td>
-                        <td className="num" title={`${running.length} running · ${done} finished in the last minute`}>
+                        <td
+                          className="num"
+                          title={
+                            row.kind === 'running'
+                              ? 'running now'
+                              : `${row.count} finished in the last minute`
+                          }
+                        >
                           {cell}
                         </td>
                       </tr>

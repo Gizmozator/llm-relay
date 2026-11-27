@@ -10,8 +10,13 @@ import (
 )
 
 // Stream is one active proxied request, recorded at routing time.
+// ID is serialized (ticket #38): the dashboard renders one row per running
+// stream and needs a stable React key — started_at is second-precision and
+// parallel subagents can start in the same second, so it cannot key rows.
+// The id is a process-local counter; it only identifies rows within one
+// live poll, which is exactly what the frontend uses it for.
 type Stream struct {
-	ID        int64     `json:"-"`
+	ID        int64     `json:"id"`
 	UserID    int64     `json:"-"`
 	ModelID   int64     `json:"-"` // physical model row; group picks count load per member
 	User      string    `json:"user"`

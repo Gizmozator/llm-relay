@@ -952,11 +952,11 @@ func TestLiveInternalRowsAdminOnly(t *testing.T) {
 
 func TestLiveConnectionsAdminOnly(t *testing.T) {
 	fl := fakeFlight{streams: map[int64][]proxy.Stream{
-		1: {{UserID: 1, User: "admin", Key: "cli", Model: "test-model", Endpoint: "chat",
+		1: {{ID: 41, UserID: 1, User: "admin", Key: "cli", Model: "test-model", Endpoint: "chat",
 			Session: "sess-abc123", IP: "10.0.0.5", Streaming: true,
 			Start: time.Now().Add(-90 * time.Second)}},
 	}, recent: map[int64][]proxy.Stream{
-		2: {{UserID: 2, User: "friend", Key: "laptop", Model: "test-model", Endpoint: "chat",
+		2: {{ID: 42, UserID: 2, User: "friend", Key: "laptop", Model: "test-model", Endpoint: "chat",
 			Start: time.Now().Add(-20 * time.Second), End: time.Now().Add(-15 * time.Second)}},
 	}}
 	e := newLiveEnv(t, fl)
@@ -966,6 +966,7 @@ func TestLiveConnectionsAdminOnly(t *testing.T) {
 	resp := liveGet(t, e, "/api/admin/live", admTok)
 	var r struct {
 		Connections []struct {
+			ID        int64  `json:"id"`
 			User      string `json:"user"`
 			Key       string `json:"key"`
 			Model     string `json:"model"`
@@ -988,12 +989,19 @@ func TestLiveConnectionsAdminOnly(t *testing.T) {
 	}
 	byUser := map[string]bool{}
 	secs := map[string]int64{}
+	ids := map[string]int64{}
 	for _, c := range r.Connections {
 		byUser[c.User] = c.Running
 		secs[c.User] = c.Seconds
+		ids[c.User] = c.ID
 		if c.Model != "test-model" || c.Key == "" {
 			t.Errorf("connection row = %+v, want model + key set", c)
 		}
+	}
+	// Ticket #38: every row carries its stream id — the frontend keys split
+	// running rows by it (started_at is second-precision, not unique).
+	if ids["admin"] != 41 || ids["friend"] != 42 {
+		t.Errorf("stream ids = admin:%d friend:%d, want 41/42", ids["admin"], ids["friend"])
 	}
 	if running, ok := byUser["admin"]; !ok || !running {
 		t.Errorf("admin row running = %v (present=%v), want true", byUser["admin"], ok)
@@ -1029,6 +1037,100 @@ func TestLiveConnectionsAdminOnly(t *testing.T) {
 	}
 	if _, ok := raw["last_used"]; ok {
 		t.Error("personal live leaked last_used")
+	}
+}
+
+// Ticket #38: the connections payload is raw per-request — N concurrent
+// streams on ONE session (same user/key/model/endpoint/session/IP, the
+// parallel-subagents case) appear as N running rows, each with a distinct
+// non-zero id. started_at is second-precision and identical here, so the id
+// is the only safe row key. When a stream finishes it moves to the finished
+// side (running:false, ended_at set) carrying the same id; the frontend
+// folds finished rows per session.
+func TestLiveConnectionsPerStreamIds(t *testing.T) {
+	fl := proxy.NewInFlight()
+	e := newLiveEnv(t, fl)
+	admID := userID(t, e.db, "admin")
+
+	// Three parallel subagent streams, started milliseconds apart — inside
+	// one RFC3339 second, so their started_at strings collide by design.
+	start := time.Now()
+	ids := make([]int64, 3)
+	for i := range ids {
+		ids[i] = fl.EnterAt(proxy.Stream{
+			UserID: admID, User: "admin", Key: "cli", Model: "test-model",
+			Endpoint: "chat", Session: "sess-parallel", IP: "10.0.0.5",
+			Streaming: true,
+		}, start.Add(time.Duration(i)*time.Millisecond))
+	}
+
+	conns := func() []struct {
+		ID      int64  `json:"id"`
+		Session string `json:"session"`
+		Running bool   `json:"running"`
+		EndedAt string `json:"ended_at"`
+	} {
+		t.Helper()
+		resp := liveGet(t, e, "/api/admin/live", liveLogin(t, e, "admin", "adminpass1"))
+		var r struct {
+			Connections []struct {
+				ID      int64  `json:"id"`
+				Session string `json:"session"`
+				Running bool   `json:"running"`
+				EndedAt string `json:"ended_at"`
+			} `json:"connections"`
+		}
+		json.NewDecoder(resp.Body).Decode(&r)
+		resp.Body.Close()
+		return r.Connections
+	}
+
+	rows := conns()
+	if len(rows) != 3 {
+		t.Fatalf("connections = %d rows, want 3 (one per running stream, no fold in the payload)", len(rows))
+	}
+	seen := map[int64]bool{}
+	for _, c := range rows {
+		if !c.Running {
+			t.Errorf("row id=%d running=false while all three streams are live", c.ID)
+		}
+		if c.Session != "sess-parallel" {
+			t.Errorf("row session = %q, want sess-parallel", c.Session)
+		}
+		if c.ID == 0 || seen[c.ID] {
+			t.Errorf("row id = %d, want distinct non-zero ids (got %v)", c.ID, ids)
+		}
+		seen[c.ID] = true
+	}
+	for _, id := range ids {
+		if !seen[id] {
+			t.Errorf("stream id %d missing from payload: %+v", id, rows)
+		}
+	}
+
+	// One stream finishes: it stays listed (recent memory) as a finished row
+	// with the SAME id — the frontend folds finished rows by session key.
+	fl.Leave(ids[1])
+	rows = conns()
+	if len(rows) != 3 {
+		t.Fatalf("connections after Leave = %d rows, want 3 (2 running + 1 finished)", len(rows))
+	}
+	var running, finished int
+	for _, c := range rows {
+		if c.ID == ids[1] {
+			if c.Running {
+				t.Errorf("finished stream id=%d still marked running", c.ID)
+			}
+			if c.EndedAt == "" {
+				t.Errorf("finished stream id=%d missing ended_at", c.ID)
+			}
+			finished++
+		} else if c.Running {
+			running++
+		}
+	}
+	if running != 2 || finished != 1 {
+		t.Errorf("after Leave: running=%d finished=%d, want 2/1", running, finished)
 	}
 }
 
