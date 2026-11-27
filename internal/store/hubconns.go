@@ -213,7 +213,10 @@ func insertHubConnection(q dbExec, label, hubURL, token, pin string, enabled boo
 	if err != nil {
 		return nil, err
 	}
-	id, _ := res.LastInsertId()
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, err
+	}
 	slug, err := uniqueSlug(q, 0, slugSource(hubURL, label, ""))
 	if err != nil {
 		return nil, err
@@ -342,7 +345,11 @@ func DeleteHubConnection(db *sql.DB, id int64) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return ErrNotFound
 	}
 	return nil

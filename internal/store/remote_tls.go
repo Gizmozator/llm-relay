@@ -1,6 +1,9 @@
 package store
 
-import "database/sql"
+import (
+	"database/sql"
+	"errors"
+)
 
 // RemoteTLS is the instance's self-signed TLS certificate row (single-row
 // table; plan 2026-11-24-remote-tls-v1). The API layer decides what to
@@ -24,7 +27,7 @@ func RemoteTLSGet(db *sql.DB) (*RemoteTLS, error) {
 	err := db.QueryRow(`SELECT cert_pem, key_pem, fingerprint, sans, not_after, created_at
 		FROM remote_tls WHERE id=1`).
 		Scan(&t.CertPEM, &t.KeyPEM, &t.Fingerprint, &t.SANs, &t.NotAfter, &t.CreatedAt)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {

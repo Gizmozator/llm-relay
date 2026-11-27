@@ -590,7 +590,7 @@ func (s *Server) RevokeKey(w http.ResponseWriter, r *http.Request, c *auth.Claim
 	}
 	err = store.RevokeKey(s.DB, id, c.UserID)
 	switch {
-	case err == store.ErrNotFound:
+	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "key not found")
 	case err != nil:
 		writeErr(w, http.StatusInternalServerError, "key revoke failed")

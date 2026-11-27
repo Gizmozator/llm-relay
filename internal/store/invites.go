@@ -102,7 +102,10 @@ func CreateInvite(db *sql.DB, label string, createdBy int64, expiresAt *string) 
 	if err != nil {
 		return nil, "", err
 	}
-	id, _ := res.LastInsertId()
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, "", err
+	}
 	inv := &Invite{ID: id, Label: label, CreatedBy: createdBy, CreatedAt: ts, Status: InviteUnused}
 	if expiresAt != nil {
 		inv.ExpiresAt = *expiresAt

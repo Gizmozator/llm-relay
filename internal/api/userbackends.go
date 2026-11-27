@@ -242,7 +242,7 @@ func (s *Server) UserCreateBackend(w http.ResponseWriter, r *http.Request, c *au
 	}
 	b, err := store.CreateBackendWithOwner(s.DB, in.Name, in.BaseURL, in.APIKey, &c.UserID)
 	switch {
-	case err == store.ErrExists:
+	case errors.Is(err, store.ErrExists):
 		writeErr(w, http.StatusConflict, "backend name taken")
 	case errors.Is(err, store.ErrInvalid):
 		writeErr(w, http.StatusBadRequest, err.Error())

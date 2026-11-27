@@ -246,7 +246,11 @@ func SetUserFedRedLimit(db *sql.DB, id int64, limit *float64) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -341,7 +345,10 @@ func CreateKey(db *sql.DB, userID int64, name, hash, prefix string) (*APIKey, er
 	if err != nil {
 		return nil, err
 	}
-	id, _ := res.LastInsertId()
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, err
+	}
 	return &APIKey{ID: id, UserID: userID, Name: name, Prefix: prefix, CreatedAt: now()}, nil
 }
 
@@ -392,7 +399,11 @@ func RevokeKey(db *sql.DB, id, userID int64) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -483,7 +494,10 @@ func CreateBackendWithOwner(db *sql.DB, name, baseURL, apiKey string, owner *int
 		}
 		return nil, err
 	}
-	id, _ := res.LastInsertId()
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, err
+	}
 	return BackendByID(db, id)
 }
 
@@ -522,7 +536,11 @@ func SetBackendOwner(db *sql.DB, id int64, owner *int64) (*Backend, error) {
 	if err != nil {
 		return nil, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
 		return nil, ErrNotFound
 	}
 	return BackendByID(db, id)
@@ -636,7 +654,11 @@ func DeleteBackend(db *sql.DB, id int64) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -831,7 +853,10 @@ func CreateModel(db *sql.DB, backendID int64, upstreamModel, name string) (*Mode
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	id, _ := res.LastInsertId()
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, err
+	}
 	return ModelByID(db, id)
 }
 
@@ -1050,7 +1075,10 @@ func AddModels(db *sql.DB, backendID int64, upstreamIDs []string) ([]Model, []st
 			}
 			return nil, nil, err
 		}
-		id, _ := res.LastInsertId()
+		id, err := res.LastInsertId()
+		if err != nil {
+			return nil, nil, err
+		}
 		ids = append(ids, id)
 	}
 	if err := tx.Commit(); err != nil {
@@ -1179,7 +1207,11 @@ func updateModelVisibilityTx(tx *sql.Tx, id int64, visibility string) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -1416,7 +1448,11 @@ func updateModelAliasTx(tx *sql.Tx, id int64, alias string) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -1508,7 +1544,11 @@ func DeleteModel(db *sql.DB, id int64) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return ErrNotFound
 	}
 	return tx.Commit()

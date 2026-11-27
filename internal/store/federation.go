@@ -311,7 +311,10 @@ func CreatePeer(db *sql.DB, name string, ownerUserID int64) (*Peer, string, erro
 	if err != nil {
 		return nil, "", err
 	}
-	id, _ := res.LastInsertId()
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, "", err
+	}
 	p, err := peerByIDQ(tx, id)
 	if err != nil {
 		return nil, "", err
@@ -420,7 +423,11 @@ func SetPeerEnabled(db *sql.DB, id int64, enabled bool) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -432,7 +439,11 @@ func DeletePeer(db *sql.DB, id int64) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -463,7 +474,11 @@ func TouchPeer(db *sql.DB, id int64, lastSeen, version string) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -519,7 +534,11 @@ func setModelFedVisibilityTx(tx *sql.Tx, modelID int64, visibility string, userI
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return ErrNotFound
 	}
 	if _, err := tx.Exec(`DELETE FROM fed_allowlist WHERE model_id=?`, modelID); err != nil {
