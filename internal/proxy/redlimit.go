@@ -68,7 +68,7 @@ func callBounded[T any](name string, fn func() (T, error)) (T, error) {
 		return b.v, b.err
 	case <-time.After(redStoreTimeout):
 		var zero T
-		return zero, fmt.Errorf("%s timed out after %v (store pool stalled?)", name, redStoreTimeout)
+		return zero, fmt.Errorf("%w: %s timed out after %v (store pool stalled?)", errBoundedTimeout, name, redStoreTimeout)
 	}
 }
 
@@ -86,6 +86,11 @@ type redVerdict struct {
 	retry   time.Duration
 	at      time.Time
 }
+
+// errBoundedTimeout marks a callBounded deadline hit (vs. an ordinary
+// store error) so the caller can apply the timeout cooldown (#40 ocr
+// round) instead of treating a stall like a transient query failure.
+var errBoundedTimeout = errors.New("bounded store call timed out")
 
 type redCfgEntry struct {
 	cfg store.FedRedLimitConfig
@@ -109,13 +114,27 @@ type redGate struct {
 	cfgCall  chan struct{}           // non-nil while a settings refresh is in flight
 	verdicts map[int64]redVerdict    // finished verdicts, keyed by user id
 	inflight map[int64]chan struct{} // per-user singleflight (mu)
+	// cool records per-user timeouts (mu): after a bounded-call timeout,
+	// the user's runner does not re-arm for redTimeoutCooldown (below).
+	cool map[int64]time.Time
 }
+
+// redTimeoutCooldown is how long a user's check stays failed-open after
+// its bounded store call timed out (#40 ocr round). Without it, a
+// sustained pool stall clears the singleflight slot on every timeout and
+// EVERY request spawns a fresh runner plus an abandoned goroutine — the
+// stall turns into an unbounded goroutine/query generator. With it, each
+// user pays at most one doomed runner per cooldown and the rest fail open
+// for free (a stale-negative: fail-open is the honest answer while the
+// store is wedged anyway). A var so tests can shrink it.
+var redTimeoutCooldown = 5 * time.Second
 
 func newRedGate(db *sql.DB) *redGate {
 	return &redGate{
 		db:       db,
 		verdicts: map[int64]redVerdict{},
 		inflight: map[int64]chan struct{}{},
+		cool:     map[int64]time.Time{},
 	}
 }
 
@@ -237,6 +256,13 @@ func (g *redGate) verdict(u *store.User, cfg store.FedRedLimitConfig) (time.Dura
 			g.mu.Unlock()
 			return v.retry, v.blocked
 		}
+		if t, ok := g.cool[u.ID]; ok && now.Sub(t) < redTimeoutCooldown {
+			// The last check for this user timed out; the store is
+			// wedged — fail open without arming another doomed runner
+			// (#40 ocr round).
+			g.mu.Unlock()
+			return 0, false
+		}
 		if ch, ok := g.inflight[u.ID]; ok {
 			g.mu.Unlock()
 			<-ch // runner publishes (or fails); loop re-reads or becomes the runner
@@ -282,6 +308,12 @@ func (g *redGate) runCheck(u *store.User, cfg store.FedRedLimitConfig, ch chan s
 		}
 		g.mu.Lock()
 		if failed {
+			if errors.Is(err, errBoundedTimeout) {
+				// A stall, not a transient query error: hold this user's
+				// runner off for the cooldown so a sustained wedge cannot
+				// spawn a runner+goroutine per request (#40 ocr round).
+				g.cool[u.ID] = time.Now()
+			}
 			if err != nil {
 				// Fail open: a broken check is not evidence the user is in the red.
 				log.Printf("relay: red limit check user %d failed: %v", u.ID, err)
@@ -315,6 +347,11 @@ func (g *redGate) pruneLocked(now time.Time) {
 	for id, v := range g.verdicts {
 		if now.Sub(v.at) >= RedTTL {
 			delete(g.verdicts, id)
+		}
+	}
+	for id, t := range g.cool {
+		if now.Sub(t) >= redTimeoutCooldown {
+			delete(g.cool, id)
 		}
 	}
 }

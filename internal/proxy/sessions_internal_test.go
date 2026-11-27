@@ -81,3 +81,22 @@ func TestSessionTrackerPrunesOnInsert(t *testing.T) {
 		t.Errorf("tracked = %d, want the %d fresh sessions", n, sessionSweep+2)
 	}
 }
+
+// #40 (ocr round): eviction is oldest-LAST-MARK first, not oldest-insertion
+// first — a re-marked session moved its live entry to a newer bucket, and
+// the stale copy left in the old bucket must be skipped, not evicted.
+func TestSessionTrackerReMarkSurvives(t *testing.T) {
+	s := NewSessionTracker()
+	s.Mark("veteran") // the oldest insertion of them all
+	for i := 0; i < sessionMax-1; i++ {
+		s.Mark(fmt.Sprintf("f-%d", i))
+	}
+	s.Mark("veteran") // re-mark: moves to the current bucket
+	s.Mark("push")    // one past the cap: evicts exactly one entry
+	if !s.Recent("veteran") {
+		t.Error("re-marked session was evicted — the stale bucket copy was not skipped")
+	}
+	if s.Recent("f-0") {
+		t.Error("the oldest never-re-marked session should have been the eviction")
+	}
+}

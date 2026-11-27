@@ -311,3 +311,79 @@ func TestRedVerdictNotPublishedAfterCfgMove(t *testing.T) {
 		t.Errorf("stale-cfg verdict was cached (%d entries) — it would stand a full RedTTL after the change", cached)
 	}
 }
+
+// #40 (ocr round, finding 10): after a check timeout the user's runner
+// must stay cooled down. Without the cooldown, a sustained pool stall
+// clears the singleflight slot on every timeout and EVERY request spawns
+// a fresh doomed runner + abandoned goroutine — the wedge becomes a
+// goroutine/query generator.
+func TestRedTimeoutCooldownSuppressesRunners(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/cool.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	u, err := store.CreateUser(d, "bob", "", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, err := store.UserByID(d, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oldTO := redStoreTimeout
+	redStoreTimeout = 50 * time.Millisecond
+	defer func() { redStoreTimeout = oldTO }()
+	oldCool := redTimeoutCooldown
+	redTimeoutCooldown = time.Hour // one long cooldown for the whole test
+	defer func() { redTimeoutCooldown = oldCool }()
+
+	g := newRedGate(d)
+	var calls atomic.Int64
+	release := make(chan struct{})
+	redCheckProbe = func() {
+		calls.Add(1)
+		<-release // stand in for a query wedged on conn acquisition
+	}
+	defer func() { redCheckProbe = nil }()
+
+	cfg := store.FedRedLimitConfig{Limit: 0, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}
+	// First verdict: runner arms, stalls, times out fail-open.
+	if retry, blocked := g.verdict(user, cfg); blocked || retry != 0 {
+		t.Errorf("stalled check = (%v,%v), want fail-open (0,false)", retry, blocked)
+	}
+	// Second verdict: cooled down — answers immediately WITHOUT arming a
+	// new runner (the probe count must stay at one).
+	done := make(chan [2]any, 1)
+	go func() {
+		retry, blocked := g.verdict(user, cfg)
+		done <- [2]any{retry, blocked}
+	}()
+	select {
+	case res := <-done:
+		if res[1].(bool) || res[0].(time.Duration) != 0 {
+			t.Errorf("cooled verdict = %v, want fail-open (0,false)", res)
+		}
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("cooled verdict did not return immediately — the runner re-armed")
+	}
+	close(release) // let the stalled first runner finish (its result lands nowhere)
+	if got := calls.Load(); got != 1 {
+		t.Errorf("store probe calls = %d, want exactly 1 (cooldown must not re-arm)", got)
+	}
+	g.mu.Lock()
+	inflight := len(g.inflight)
+	cached := len(g.verdicts)
+	g.mu.Unlock()
+	if inflight != 0 {
+		t.Errorf("inflight slot left after timeout (%d)", inflight)
+	}
+	if cached != 0 {
+		t.Errorf("timed-out check cached a verdict (%d)", cached)
+	}
+}
