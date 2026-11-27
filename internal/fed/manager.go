@@ -14,6 +14,7 @@ package fed
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -63,8 +64,20 @@ type Manager struct {
 	transit map[string]int64              // hub transit: request id → target peer
 
 	// events carries hub registry connect/die events to the single
-	// ordered worker (see peerEvent).
-	events chan peerEventMsg
+	// ordered worker (see peerEvent). eventMu guards the send/close race:
+	// senders hold it for reading, Close flips eventsClosed and closes the
+	// channel under the write lock, so a send can never follow the close.
+	// eventsDone closes when the worker exits — Close waits on it (bounded)
+	// so no PeerByID/InsertAudit outlives Close into store teardown.
+	events       chan peerEventMsg
+	eventMu      sync.RWMutex
+	eventsClosed bool
+	eventsDone   chan struct{}
+
+	// closed marks a finished Close (guarded by reloadMu, which serializes
+	// Reload and Close end-to-end): a Reload after Close must not start
+	// dialers nobody will ever stop again.
+	closed bool
 
 	servedWg       sync.WaitGroup // served requests (Close waits, bounded)
 	servedShutdown bool           // Close began: refuse new served work
@@ -117,7 +130,8 @@ func NewManager(db *sql.DB, opts *Options) *Manager {
 		dialers: map[int64]*dialer{},
 		served:  map[string]context.CancelFunc{},
 		transit: map[string]int64{},
-		events:  make(chan peerEventMsg, peerEventQueue)}
+		events:  make(chan peerEventMsg, peerEventQueue),
+		eventsDone: make(chan struct{})}
 	empty := map[int64]*spokeState{}
 	m.spokes.Store(&empty)
 	m.mat = &materializer{db: db, logf: o.Log.Printf}
@@ -179,6 +193,13 @@ func (m *Manager) serveHandler() http.Handler {
 func (m *Manager) Reload() error {
 	m.reloadMu.Lock()
 	defer m.reloadMu.Unlock()
+
+	// A Reload racing a finished Close (an admin PUT landing during
+	// shutdown) must not start dialers: Close has already run, nobody will
+	// ever stop what this call would launch.
+	if m.closed {
+		return errors.New("fed: manager closed")
+	}
 
 	f, err := store.GetFederationSettings(m.db)
 	if err != nil {
@@ -328,10 +349,15 @@ func (m *Manager) ConnRemoved(connID int64) {
 // Close stops the spoke dialer and every live hub channel (process
 // shutdown: http.Server.Shutdown does not wait for hijacked connections,
 // so the hub's sockets are ours to close), then aborts served tunnel
-// requests and waits briefly for them to unwind.
+// requests and waits briefly for them to unwind. It also retires the
+// peer-event worker (ticket #39): before this, m.events was never closed —
+// the worker goroutine leaked, its post-Close PeerByID/InsertAudit work
+// raced store teardown, and a Reload after Close started unstoppable
+// dialers.
 func (m *Manager) Close() {
 	m.reloadMu.Lock()
 	defer m.reloadMu.Unlock()
+	m.closed = true
 
 	m.mu.Lock()
 	ds := m.dialers
@@ -356,6 +382,22 @@ func (m *Manager) Close() {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		m.opts.Log.Printf("fed: close: served requests still running after 5s")
+	}
+
+	// Peer-event worker: close the queue (senders are locked out by
+	// eventMu, so no send-on-closed panic) and give the worker a bounded
+	// moment to finish its last event — its DB writes are individually
+	// bounded (busy_timeout), we just must not let them outlive Close.
+	m.eventMu.Lock()
+	if !m.eventsClosed {
+		m.eventsClosed = true
+		close(m.events)
+	}
+	m.eventMu.Unlock()
+	select {
+	case <-m.eventsDone:
+	case <-time.After(6 * time.Second):
+		m.opts.Log.Printf("fed: close: peer-event worker still busy after 6s")
 	}
 }
 
@@ -594,6 +636,14 @@ func (m *Manager) peerEvent(peerID int64, online bool) {
 	if m.currentRole() != store.FedRoleHub {
 		return
 	}
+	// Read-side lock: Close flips eventsClosed + closes m.events under the
+	// write lock, so holding RLock here makes send-after-close impossible.
+	// Leaf lock (nothing taken inside), so it cannot invert with h.mu.
+	m.eventMu.RLock()
+	defer m.eventMu.RUnlock()
+	if m.eventsClosed {
+		return // manager closing: the channel this event describes is gone
+	}
 	select {
 	case m.events <- peerEventMsg{peerID: peerID, online: online}:
 	default:
@@ -610,6 +660,7 @@ func (m *Manager) peerEvent(peerID int64, online bool) {
 // (a stalled peer's full write queue, up to WriteTimeout) — safe here,
 // nothing on the registry path waits for this worker.
 func (m *Manager) runPeerEvents() {
+	defer close(m.eventsDone)
 	for ev := range m.events {
 		if m.currentRole() != store.FedRoleHub {
 			continue // role moved while the event was queued
