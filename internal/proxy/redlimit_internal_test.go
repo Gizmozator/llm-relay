@@ -192,3 +192,114 @@ func TestRedVerdictPanicDoesNotWedge(t *testing.T) {
 		t.Errorf("panicking check cached a verdict (%d entries)", cached)
 	}
 }
+
+// #40 (finding 16): a stalled store call (pool exhaustion — the queries
+// take a bare *sql.DB and cannot be cancelled) must not hang the runner
+// and its waiters forever. The bounded call fails the check open at the
+// deadline and frees the singleflight slot.
+func TestRedStoreCallTimeoutFailsOpen(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/stall.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	u, err := store.CreateUser(d, "bob", "", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, err := store.UserByID(d, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	old := redStoreTimeout
+	redStoreTimeout = 100 * time.Millisecond
+	defer func() { redStoreTimeout = old }()
+
+	g := newRedGate(d)
+	// The probe stands in for a query wedged on conn acquisition: it never
+	// returns (the abandoned goroutine leaks until the test process ends —
+	// exactly what production does until the pool frees; the GATE must not
+	// wait for it).
+	redCheckProbe = func() { select {} }
+	defer func() { redCheckProbe = nil }()
+
+	cfg := store.FedRedLimitConfig{Limit: 0, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}
+	done := make(chan [2]any, 1)
+	go func() {
+		retry, blocked := g.verdict(user, cfg)
+		done <- [2]any{retry, blocked}
+	}()
+	select {
+	case res := <-done:
+		if res[1].(bool) || res[0].(time.Duration) != 0 {
+			t.Errorf("stalled check = %v, want fail-open (0,false)", res)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("verdict() hung on a stalled store call — the timeout bound is not working")
+	}
+	g.mu.Lock()
+	inflight := len(g.inflight)
+	cached := len(g.verdicts)
+	g.mu.Unlock()
+	if inflight != 0 {
+		t.Errorf("inflight slot left after timeout (%d): waiters would park", inflight)
+	}
+	if cached != 0 {
+		t.Errorf("timed-out check cached a verdict (%d)", cached)
+	}
+}
+
+// #40 (finding 15): a verdict computed under an OLD settings block must
+// not be published as fresh. If config() moves (refresh lands) while the
+// ledger walk runs, caching the old-cfg verdict with at=now would enforce
+// the wrong limit/unit/window for a full RedTTL after the change.
+func TestRedVerdictNotPublishedAfterCfgMove(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/cfgmove.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	u, err := store.CreateUser(d, "bob", "", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, err := store.UserByID(d, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	g := newRedGate(d)
+	oldCfg := store.FedRedLimitConfig{Limit: 1, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}
+	g.cfg = &redCfgEntry{cfg: oldCfg, ok: true, at: time.Now()}
+
+	// Mid-walk, the settings block moves (simulating the refresh that a
+	// concurrent config() miss would publish): the runner still computes
+	// under oldCfg, but must NOT cache the result.
+	redCheckProbe = func() {
+		g.mu.Lock()
+		g.cfg = &redCfgEntry{
+			cfg: store.FedRedLimitConfig{Limit: 500, Unit: store.FedRedUnitTokens, Window: store.FedRedWindow7D},
+			ok:  true, at: time.Now(),
+		}
+		g.mu.Unlock()
+	}
+	defer func() { redCheckProbe = nil }()
+
+	retry, blocked := g.verdict(user, oldCfg)
+	// This request still gets its honest answer (at most one late).
+	_ = retry
+	_ = blocked
+	g.mu.Lock()
+	cached := len(g.verdicts)
+	g.mu.Unlock()
+	if cached != 0 {
+		t.Errorf("stale-cfg verdict was cached (%d entries) — it would stand a full RedTTL after the change", cached)
+	}
+}

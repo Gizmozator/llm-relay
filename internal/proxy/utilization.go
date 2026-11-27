@@ -112,6 +112,10 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 	if err != nil {
 		return nil, err
 	}
+	rowBusy, err := store.BusyByModelRows(h.DB, &store.UsageFilter{AllUsers: true}, now, utilWindowMinutes)
+	if err != nil {
+		return nil, err
+	}
 	start := now.UTC().Truncate(time.Minute).Add(-time.Duration(utilWindowMinutes-1) * time.Minute)
 	elapsedMS := math.Max(float64(now.Sub(start).Milliseconds()), 1)
 	// Credit streams still running: their usage row only exists once they
@@ -136,6 +140,33 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 			total += ms
 		}
 		busyPct[model] = float64(total) / elapsedMS * 100
+	}
+	// Row-keyed twin of the same math (#40): the per-row verdict reads
+	// busyPct[m.Name], which every same-name row shares — an idle twin of a
+	// busy row inherited its busy % and deriveStatus fired "busy" on it.
+	// Busy is attributed to the PHYSICAL row that served (usage_log.model_id
+	// for completed work, Stream.ModelID for in-flight), matching how
+	// Active is already row-keyed. The name-keyed view above stays the pool
+	// synthesis's input (group-name busy has no single serving row).
+	rowSeries := map[int64][]int64{}
+	for id, vals := range rowBusy {
+		rowSeries[id] = vals
+	}
+	for id, since := range h.Flight.BusySinceByRow(0) {
+		vals, ok := rowSeries[id]
+		if !ok {
+			vals = make([]int64, utilWindowMinutes)
+			rowSeries[id] = vals
+		}
+		FoldBusyWindows(vals, start, since, now)
+	}
+	rowPct := map[int64]float64{}
+	for id, vals := range rowSeries {
+		var total int64
+		for _, ms := range vals {
+			total += ms
+		}
+		rowPct[id] = float64(total) / elapsedMS * 100
 	}
 
 	status := h.Health.Status(ctx, backends)
@@ -170,7 +201,7 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 				Active:           active[m.ID],
 				ConcurrencyLimit: m.ConcurrencyLimit,
 				MaxTokensCap:     m.MaxTokensCap,
-				UtilizationPct:   math.Round(busyPct[m.Name]*10) / 10,
+				UtilizationPct:   math.Round(rowPct[m.ID]*10) / 10,
 			}
 			ms.Queued, ms.FastpassArmed = snaps[m.ID].Queued, snaps[m.ID].Armed
 			ms.Online = status[m.BackendID].Online
@@ -387,7 +418,7 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 				Active:           active[m.ID],
 				ConcurrencyLimit: m.ConcurrencyLimit,
 				MaxTokensCap:     m.MaxTokensCap,
-				UtilizationPct:   math.Round(busyPct[m.Name]*10) / 10,
+				UtilizationPct:   math.Round(rowPct[m.ID]*10) / 10,
 			}
 			ms.Queued, ms.FastpassArmed = snaps[m.ID].Queued, snaps[m.ID].Armed
 			ms.Online = status[m.BackendID].Online

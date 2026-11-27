@@ -388,8 +388,44 @@ type ModelBusy struct {
 // the window if it completed inside it, so the Since bound is sufficient.
 // Values align with the same window as LiveBuckets.
 func BusyByModel(db *sql.DB, f *UsageFilter, now time.Time, minutes int) ([]ModelBusy, error) {
-	if err := f.scopedErr(); err != nil {
+	byModel, _, err := busyBuckets(db, f, now, minutes)
+	if err != nil {
 		return nil, err
+	}
+	out := []ModelBusy{}
+	for model, vals := range byModel {
+		var total int64
+		for _, v := range vals {
+			total += v
+		}
+		if total == 0 {
+			continue
+		}
+		out = append(out, ModelBusy{Model: model, Values: vals})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Model < out[j].Model })
+	return out, nil
+}
+
+// BusyByModelRows is the per-serving-row view of the same window: busy ms
+// per minute keyed by usage_log.model_id (the physical row that served)
+// instead of the folded requested name (#40). The per-row utilization
+// verdict must not read a name-keyed bucket: same-name rows would each
+// show the combined busy of every row sharing the name — a false busy on
+// the idle twin. Rows with no model_id (or a deleted one) are absent: they
+// belong to no live row.
+func BusyByModelRows(db *sql.DB, f *UsageFilter, now time.Time, minutes int) (map[int64][]int64, error) {
+	_, byRow, err := busyBuckets(db, f, now, minutes)
+	return byRow, err
+}
+
+// busyBuckets runs the one window query and folds each row's busy span
+// into minute series twice: keyed by the folded requested name (the
+// dashboard/pool view) and keyed by the serving model row id (the per-row
+// verdict). Shared so both views come from one pass over usage_log.
+func busyBuckets(db *sql.DB, f *UsageFilter, now time.Time, minutes int) (map[string][]int64, map[int64][]int64, error) {
+	if err := f.scopedErr(); err != nil {
+		return nil, nil, err
 	}
 	start := now.UTC().Truncate(time.Minute).Add(time.Duration(-minutes+1) * time.Minute)
 	// Local copy (see LiveBuckets): the caller's filter keeps its fields.
@@ -397,19 +433,21 @@ func BusyByModel(db *sql.DB, f *UsageFilter, now time.Time, minutes int) ([]Mode
 	f2.Since = start.Format(time.RFC3339)
 	where, args := f2.where()
 
-	rows, err := db.Query(`SELECT u.ts, u.latency_ms, `+modelFoldExpr+`
+	rows, err := db.Query(`SELECT u.ts, u.latency_ms, `+modelFoldExpr+`, u.model_id
 		FROM usage_log u
 		LEFT JOIN models m ON m.id = u.model_id`+where, args...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	byModel := map[string][]int64{}
+	byRow := map[int64][]int64{}
 	for rows.Next() {
 		var tsStr, model string
+		var modelID sql.NullInt64
 		var latency int64
-		if err := rows.Scan(&tsStr, &latency, &model); err != nil {
-			return nil, err
+		if err := rows.Scan(&tsStr, &latency, &model, &modelID); err != nil {
+			return nil, nil, err
 		}
 		if latency <= 0 {
 			continue
@@ -437,6 +475,14 @@ func BusyByModel(db *sql.DB, f *UsageFilter, now time.Time, minutes int) ([]Mode
 			vals = make([]int64, minutes)
 			byModel[model] = vals
 		}
+		var rowVals []int64
+		if modelID.Valid && modelID.Int64 > 0 {
+			rowVals, ok = byRow[modelID.Int64]
+			if !ok {
+				rowVals = make([]int64, minutes)
+				byRow[modelID.Int64] = rowVals
+			}
+		}
 		for i := i0; i <= i1; i++ {
 			mStart := start.Add(time.Duration(i) * time.Minute)
 			mEnd := mStart.Add(time.Minute)
@@ -449,26 +495,16 @@ func BusyByModel(db *sql.DB, f *UsageFilter, now time.Time, minutes int) ([]Mode
 			}
 			if d := ovEnd.Sub(ovStart); d > 0 {
 				vals[i] += d.Milliseconds()
+				if rowVals != nil {
+					rowVals[i] += d.Milliseconds()
+				}
 			}
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-
-	out := []ModelBusy{}
-	for model, vals := range byModel {
-		var total int64
-		for _, v := range vals {
-			total += v
-		}
-		if total == 0 {
-			continue
-		}
-		out = append(out, ModelBusy{Model: model, Values: vals})
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Model < out[j].Model })
-	return out, nil
+	return byModel, byRow, nil
 }
 
 // UsageRow is one detailed usage record for the detail table.

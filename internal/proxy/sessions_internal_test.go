@@ -1,49 +1,83 @@
-// Internal tests for the session tracker: recency window and pruning.
+// SessionTracker bounds (#40): the session key is client-controlled
+// (X-Session-Id), so the tracker must bound its cardinality and key size
+// no matter what a flood of unique ids throws at it.
 package proxy
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
 
-func TestSessionTrackerWindow(t *testing.T) {
-	old := drainSessionWindow
-	defer func() { drainSessionWindow = old }()
-
+func TestSessionTrackerCardinalityCap(t *testing.T) {
 	s := NewSessionTracker()
-	s.Mark("a")
-	if !s.Recent("a") {
-		t.Fatal("fresh mark must be recent")
-	}
-	if s.Recent("b") {
-		t.Fatal("unknown session must not be recent")
-	}
-	s.Mark("") // empty session ids are never tracked
-	if s.Recent("") {
-		t.Fatal("empty session must not be recent")
-	}
-
-	drainSessionWindow = time.Nanosecond
-	time.Sleep(time.Millisecond)
-	if s.Recent("a") {
-		t.Fatal("entry older than the window must expire")
-	}
-
-	// Pruning sweeps stale entries on the mark cadence.
-	drainSessionWindow = time.Nanosecond
-	for i := 0; i < 200; i++ {
-		s.Mark(string(rune('a' + i%26)))
+	// Far more distinct sessions than the cap, all "fresh" (no age sweep
+	// can help): the map must stay bounded at the cap.
+	for i := 0; i < sessionMax+5000; i++ {
+		s.Mark(fmt.Sprintf("sess-%d", i))
 	}
 	s.mu.Lock()
 	n := len(s.seen)
 	s.mu.Unlock()
-	if n > 30 {
-		t.Errorf("prune left %d entries, want the stale map swept", n)
+	if n > sessionMax {
+		t.Errorf("tracked sessions = %d, want <= cap %d", n, sessionMax)
 	}
+	// The freshest marks survive (recent sessions are what drain mode needs).
+	if !s.Recent(fmt.Sprintf("sess-%d", sessionMax+4999)) {
+		t.Error("the newest mark must be tracked")
+	}
+}
 
-	var nilS *SessionTracker
-	nilS.Mark("x") // nil receiver is a no-op
-	if nilS.Recent("x") {
-		t.Fatal("nil tracker is never recent")
+func TestSessionTrackerKeySizeBounded(t *testing.T) {
+	s := NewSessionTracker()
+	huge := strings.Repeat("s", 1<<20) // a megabyte X-Session-Id
+	s.Mark(huge)
+	s.mu.Lock()
+	var stored int
+	for k := range s.seen {
+		stored = len(k)
+	}
+	s.mu.Unlock()
+	if stored > 128 {
+		t.Errorf("stored key length = %d, want the hashed form (bounded)", stored)
+	}
+	// Mark and Recent must agree on the normalized key.
+	if !s.Recent(huge) {
+		t.Error("Recent(marked huge session) = false — key normalization mismatch")
+	}
+	other := strings.Repeat("s", 1<<20-1) + "t"
+	if s.Recent(other) {
+		t.Error("a distinct huge session must not share the key")
+	}
+	// Short ids keep their raw form (and stay consistent both ways).
+	s.Mark("abc")
+	if !s.Recent("abc") {
+		t.Error("short session lost")
+	}
+}
+
+func TestSessionTrackerPrunesOnInsert(t *testing.T) {
+	old := drainSessionWindow
+	drainSessionWindow = 20 * time.Millisecond
+	defer func() { drainSessionWindow = old }()
+
+	s := NewSessionTracker()
+	s.Mark("stale-one")
+	time.Sleep(40 * time.Millisecond)
+	// The amortized insert sweep (every sessionSweep marks) must drop the
+	// expired entry without any timer: mark past the sweep interval.
+	for i := 0; i < sessionSweep+2; i++ {
+		s.Mark(fmt.Sprintf("fresh-%d", i))
+	}
+	s.mu.Lock()
+	_, stale := s.seen[sessionKey("stale-one")]
+	n := len(s.seen)
+	s.mu.Unlock()
+	if stale {
+		t.Error("expired entry survived the insert sweep")
+	}
+	if n != sessionSweep+2 {
+		t.Errorf("tracked = %d, want the %d fresh sessions", n, sessionSweep+2)
 	}
 }

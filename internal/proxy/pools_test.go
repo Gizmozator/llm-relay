@@ -6,6 +6,7 @@
 package proxy_test
 
 import (
+	"context"
 	"bufio"
 	"encoding/json"
 	"fmt"
@@ -257,7 +258,7 @@ func usageRowsByGroup(t *testing.T, h *harness) map[string]store.UsageRow {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		_, rows, err := store.UsageDetail(h.db, &store.UsageFilter{AllUsers: true}, 1, 10)
+		_, rows, err := store.UsageDetail(context.Background(), h.db, &store.UsageFilter{AllUsers: true}, 1, 10)
 		if err != nil {
 			t.Fatal(err)
 		}
