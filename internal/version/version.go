@@ -6,7 +6,10 @@
 // ordering, so they are never flagged as old or new.
 package version
 
-import "regexp"
+import (
+	"regexp"
+	"strconv"
+)
 
 // describeRe matches the stamp shape above. The offset group (commits
 // since the tag) only appears in git-describe form; -dirty may follow
@@ -75,16 +78,32 @@ func parse(s string) (semver, bool) {
 		return semver{}, false
 	}
 	v := semver{}
-	atoi := func(g string) int {
-		n := 0
-		for _, c := range g {
-			n = n*10 + int(c-'0')
+	// strconv (not a hand-rolled digit loop): the regex admits any digit
+	// count, and a peer-reported "v99999999999999999999.0.0" would silently
+	// wrap int and invert the before() ordering — a hostile peer could flip
+	// the outdated banner. An overflowing number is malformed: Unknown,
+	// which never raises or silences a warning (package contract).
+	atoi := func(g string) (int, bool) {
+		n, err := strconv.Atoi(g)
+		if err != nil {
+			return 0, false
 		}
-		return n
+		return n, true
 	}
-	v.major, v.minor, v.patch = atoi(m[1]), atoi(m[2]), atoi(m[3])
+	var ok bool
+	if v.major, ok = atoi(m[1]); !ok {
+		return semver{}, false
+	}
+	if v.minor, ok = atoi(m[2]); !ok {
+		return semver{}, false
+	}
+	if v.patch, ok = atoi(m[3]); !ok {
+		return semver{}, false
+	}
 	if m[4] != "" {
-		v.offset = atoi(m[4])
+		if v.offset, ok = atoi(m[4]); !ok {
+			return semver{}, false
+		}
 	}
 	return v, true
 }

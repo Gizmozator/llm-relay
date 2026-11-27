@@ -43,6 +43,16 @@ export default function FairnessPage() {
       {!d && !stats.loading ? (
         <Banner>{stats.error ?? 'Could not load your fairness ledger.'}</Banner>
       ) : null}
+      {/* Stale data must not look fresh: while a refetch is in flight the
+          panels below still hold the PREVIOUS window's numbers even though
+          winLabel already names the new one, and a failed refetch would
+          otherwise keep showing them as current indefinitely. */}
+      {d && stats.loading ? <p className="dim">Refreshing…</p> : null}
+      {d && stats.error ? (
+        <Banner>
+          Could not refresh — the figures below are from the last successful load: {stats.error}
+        </Banner>
+      ) : null}
       {d?.role === 'standalone' && (
         <section className="panel">
           <Empty label="This instance is standalone — no federation, nothing to balance." />

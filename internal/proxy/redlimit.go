@@ -34,6 +34,10 @@ var RedTTL = 30 * time.Second
 // concurrent misses collapse into one ledger walk.
 var redCheckProbe func()
 
+// redConfigProbe, when set (tests only), is called once per REAL
+// store.GetFedRedLimitConfig run (panic-injection for the wedge test).
+var redConfigProbe func()
+
 type redVerdict struct {
 	blocked bool
 	retry   time.Duration
@@ -128,13 +132,32 @@ func (g *redGate) config() (store.FedRedLimitConfig, bool) {
 		ch := make(chan struct{})
 		g.cfgCall = ch
 		g.mu.Unlock()
+		return g.refreshConfig(ch)
+	}
+}
 
-		cfg, err := store.GetFedRedLimitConfig(g.db) // no lock held
-		e := &redCfgEntry{cfg: cfg, ok: err == nil, at: time.Now()}
-
+// refreshConfig runs the one in-flight settings read and publishes the
+// result. The defer is the invariant: publish + clear cfgCall + close the
+// waiters' channel happens on EVERY exit — including a panic inside the
+// store call — because a slot left registered with an unclosed channel
+// wedges every later request for the full TTL... forever (the waiters
+// park on a channel whose runner is gone). A panic is treated as a failed
+// read: cached as ok=false (not hammered), logged, and the caller fails
+// open like for any other failure.
+func (g *redGate) refreshConfig(ch chan struct{}) (cfg store.FedRedLimitConfig, ok bool) {
+	var err error
+	defer func() {
+		failed := err != nil
+		if r := recover(); r != nil {
+			log.Printf("relay: red limit settings read panicked: %v", r)
+			failed = true
+		}
+		e := &redCfgEntry{cfg: cfg, ok: !failed, at: time.Now()}
 		g.mu.Lock()
-		if err != nil {
-			log.Printf("relay: red limit settings read failed: %v", err)
+		if failed {
+			if err != nil {
+				log.Printf("relay: red limit settings read failed: %v", err)
+			}
 		} else if g.cfg == nil || g.cfg.cfg != cfg {
 			// The block moved: every cached verdict was computed under the
 			// old limit/unit/window, so all of them are stale — drop the
@@ -145,8 +168,13 @@ func (g *redGate) config() (store.FedRedLimitConfig, bool) {
 		g.cfgCall = nil
 		close(ch)
 		g.mu.Unlock()
-		return cfg, e.ok
+	}()
+	if redConfigProbe != nil {
+		redConfigProbe()
 	}
+	cfg, err = store.GetFedRedLimitConfig(g.db)
+	ok = err == nil
+	return cfg, ok
 }
 
 // verdict runs store.FedRedCheck at most once per user per TTL: the first
@@ -167,30 +195,48 @@ func (g *redGate) verdict(u *store.User, cfg store.FedRedLimitConfig) (time.Dura
 			<-ch // runner publishes (or fails); loop re-reads or becomes the runner
 			continue
 		}
-		g.inflight[u.ID] = make(chan struct{})
+		ch := make(chan struct{})
+		g.inflight[u.ID] = ch
 		g.mu.Unlock()
+		return g.runCheck(u, cfg, ch)
+	}
+}
 
-		if redCheckProbe != nil {
-			redCheckProbe()
+// runCheck performs the one in-flight ledger walk for u and publishes the
+// verdict. The defer is the invariant (same wedge class as refreshConfig):
+// close the waiters' channel and clear the map entry on EVERY exit — a
+// panic inside the store call must not leave the slot registered with an
+// unclosed channel, or every later request for this user parks forever.
+// A panic is a failed check: not cached, logged, fail open.
+func (g *redGate) runCheck(u *store.User, cfg store.FedRedLimitConfig, ch chan struct{}) (retry time.Duration, blocked bool) {
+	var err error
+	defer func() {
+		failed := err != nil
+		if r := recover(); r != nil {
+			log.Printf("relay: red limit check user %d panicked: %v", u.ID, r)
+			failed = true
+			retry, blocked = 0, false
 		}
-		blocked, retry, err := store.FedRedCheck(g.db, cfg, u.ID, time.Now())
-
 		g.mu.Lock()
-		if err == nil {
+		if !failed {
 			g.pruneLocked(time.Now())
 			g.verdicts[u.ID] = redVerdict{blocked: blocked, retry: retry, at: time.Now()}
-		} else {
+		} else if err != nil {
 			// Fail open: a broken check is not evidence the user is in the red.
 			log.Printf("relay: red limit check user %d failed: %v", u.ID, err)
 		}
-		close(g.inflight[u.ID])
+		close(ch)
 		delete(g.inflight, u.ID)
 		g.mu.Unlock()
-		if err != nil {
-			return 0, false
-		}
-		return retry, blocked
+	}()
+	if redCheckProbe != nil {
+		redCheckProbe()
 	}
+	blocked, retry, err = store.FedRedCheck(g.db, cfg, u.ID, time.Now())
+	if err != nil {
+		return 0, false
+	}
+	return retry, blocked
 }
 
 // pruneLocked drops verdicts whose TTL expired. Called on every fresh

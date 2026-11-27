@@ -639,7 +639,13 @@ func UpdateGroup(db *sql.DB, id int64, name *string, enabled *bool, members []Gr
 		if err := assertNoPublicModelNameExcept(tx, strings.TrimSpace(*name), except); err != nil {
 			return nil, err
 		}
-		if err := assertNoModelAlias(tx, strings.TrimSpace(*name), except); err != nil {
+		// No except exemption on the alias arm (same rule as the SERVING
+		// post-condition below): an alias is an independent public name,
+		// not the group's own business — renaming a SERVING group onto a
+		// member's own alias would silently shadow that alias (the group
+		// resolves first), exactly what the member exemption used to let
+		// through.
+		if err := assertNoModelAlias(tx, strings.TrimSpace(*name), nil); err != nil {
 			return nil, err
 		}
 	}
@@ -690,6 +696,20 @@ func UpdateGroup(db *sql.DB, id int64, name *string, enabled *bool, members []Gr
 	}
 	if finalEnabled == 1 && (prevEnabled == 0 || (prevEligible == 0 && finalEligible > 0)) {
 		if err := assertNoPublicModelNameExcept(tx, finalName, except); err != nil {
+			return nil, err
+		}
+		// Same invariant as the rename path above: a group name landing on
+		// a model's ALIAS silently kills that alias (ResolveTarget resolves
+		// the group first). An EMPTY group may take an aliased name —
+		// assertAliasFree only guards non-empty groups — so the alias
+		// claim must be re-checked on the transition that makes the group
+		// SERVING (enable, or the first eligible member), or the first
+		// member silently shadows the alias. NO except exemption here:
+		// an alias is an independent public name, not "the group's own
+		// business" — a member holding a colliding alias (legal while the
+		// group was empty) must fail the transition until the alias is
+		// cleared, or the member's own alias arm is what the group kills.
+		if err := assertNoModelAlias(tx, finalName, nil); err != nil {
 			return nil, err
 		}
 	}

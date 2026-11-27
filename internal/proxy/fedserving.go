@@ -84,15 +84,27 @@ func isRemoteURL(baseURL string) bool {
 
 // joinBackendURL builds the upstream URL for one request path. The plain
 // TrimRight would eat the slashes of a synthetic base_url ("hub://" →
-// "hub:"), so synthetic and remote bases are appended verbatim.
-func joinBackendURL(baseURL, path string) string {
+// "hub:"), so synthetic and remote bases are appended verbatim. The client's
+// query string is carried ONLY for the synthetic/remote seams: their
+// receivers (RoundTripFed, the remote Registry) rebuild a frame from this
+// URL's Path+RawQuery, so dropping it here would make the frame's Query
+// field dead plumbing. Plain engines keep today's contract (query dropped —
+// the relay's own API surface never forwarded it).
+func joinBackendURL(baseURL, path, query string) string {
 	if _, _, ok := store.SyntheticBaseURL(baseURL); ok {
-		return baseURL + path
+		return withQuery(baseURL+path, query)
 	}
 	if _, ok := store.RemoteBackendID(baseURL); ok {
-		return baseURL + path
+		return withQuery(baseURL+path, query)
 	}
 	return strings.TrimRight(baseURL, "/") + path
+}
+
+func withQuery(url, query string) string {
+	if query == "" {
+		return url
+	}
+	return url + "?" + query
 }
 
 // upstreamFor picks the model name to rewrite the forwarded body to. A

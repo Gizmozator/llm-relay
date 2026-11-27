@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"unicode/utf8"
 
@@ -45,6 +46,16 @@ func ExtractUsage(endpoint string, body []byte) (tok pricing.Tokens, ok bool) {
 		if v.Usage.PromptTokens <= 0 && v.Usage.CompletionTokens <= 0 {
 			return pricing.Tokens{}, false
 		}
+		// ANY negative field makes the block untrustworthy: a mixed
+		// payload (negative prompt, positive completion) passes the
+		// all-zero guard above and would meter negative tokens with
+		// ok=true — suppressing the estimate fallback and poisoning the
+		// ledger. Reject the whole block; the estimate is closer than a
+		// negative line in usage_log.
+		if v.Usage.PromptTokens < 0 || v.Usage.CompletionTokens < 0 ||
+			(v.Usage.Details != nil && v.Usage.Details.CachedTokens < 0) {
+			return pricing.Tokens{}, false
+		}
 		tok.Prompt = v.Usage.PromptTokens
 		tok.Completion = v.Usage.CompletionTokens
 		if v.Usage.Details != nil {
@@ -68,6 +79,12 @@ func ExtractUsage(endpoint string, body []byte) (tok pricing.Tokens, ok bool) {
 		if v.Usage.Input <= 0 && v.Usage.Output <= 0 {
 			return pricing.Tokens{}, false
 		}
+		// Same rule as the chat branch: any negative field is not
+		// authoritative usage — fall back to the estimate.
+		if v.Usage.Input < 0 || v.Usage.Output < 0 ||
+			(v.Usage.Details != nil && v.Usage.Details.Cached < 0) {
+			return pricing.Tokens{}, false
+		}
 		tok.Prompt = v.Usage.Input
 		tok.Completion = v.Usage.Output
 		if v.Usage.Details != nil {
@@ -88,9 +105,15 @@ func ExtractUsage(endpoint string, body []byte) (tok pricing.Tokens, ok bool) {
 			return tok, false
 		}
 		u := v.Usage
+		if u.Input < 0 || u.Output < 0 || u.CacheRead < 0 || u.CacheCreation < 0 {
+			return pricing.Tokens{}, false // same negative-field rule
+		}
 		// Anthropic input_tokens EXCLUDES the cache buckets; normalize to the
-		// OpenAI convention where Prompt is the total input.
-		tok.Prompt = u.Input + u.CacheRead + u.CacheCreation
+		// OpenAI convention where Prompt is the total input. The buckets are
+		// individually valid but their SUM can wrap int64 (hostile upstream,
+		// pricing.go's threat model) — saturate instead of persisting a
+		// negative Prompt.
+		tok.Prompt = addSat(addSat(u.Input, u.CacheRead), u.CacheCreation)
 		tok.Completion = u.Output
 		tok.Cached = u.CacheRead
 		tok.CacheWrite = u.CacheCreation
@@ -100,6 +123,16 @@ func ExtractUsage(endpoint string, body []byte) (tok pricing.Tokens, ok bool) {
 		return tok, true
 	}
 	return tok, false
+}
+
+// addSat adds two non-negative int64s, saturating at MaxInt64 rather than
+// wrapping (cf. pricing's maxComponent saturation: a poisoned usage row must
+// never flip a signed total negative).
+func addSat(a, b int64) int64 {
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
 }
 
 // DeriveSession returns a stable session id for a conversation-shaped request
@@ -254,14 +287,19 @@ func completionTextStats(endpoint string, body []byte) (chars, words int64) {
 		var v struct {
 			Choices []struct {
 				Message struct {
-					Content   string `json:"content"`
-					Reasoning string `json:"reasoning_content"`
+					// RawMessage, not string: content may be a content-part
+					// ARRAY (the multimodal shape), and a typed string
+					// would fail the whole unmarshal → 0 stats → the
+					// estimate bills a text-producing response at 0
+					// completion. flattenContent takes both shapes.
+					Content   json.RawMessage `json:"content"`
+					Reasoning string          `json:"reasoning_content"`
 				} `json:"message"`
 			} `json:"choices"`
 		}
 		if json.Unmarshal(body, &v) == nil {
 			for _, c := range v.Choices {
-				add(c.Message.Content)
+				add(flattenContent(c.Message.Content))
 				add(c.Message.Reasoning)
 			}
 		}

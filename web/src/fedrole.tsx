@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useLocation } from 'react-router-dom';
 import { api, errMsg } from './api';
@@ -33,6 +33,13 @@ export function FedRoleProvider({ children }: { children: ReactNode }) {
   const [role, setRole] = useState<FedRole | null>(null);
   const [fedName, setFedName] = useState('');
   const [error, setError] = useState<string | null>(null);
+  // Monotonic write counter: bumped by saved() every time the server confirms
+  // a role we just wrote. A navigation load that started BEFORE the save may
+  // still resolve AFTER it (the cancelled flag only guards superseded effect
+  // runs, not this race), and would silently revert the sidebar to the
+  // pre-save role. Loads record the counter at dispatch and drop their
+  // response if a save landed in the meantime.
+  const writeSeq = useRef(0);
 
   // The endpoint is session-auth, so the load waits for a session (a fetch on
   // the login page would only 401). Keyed on the path as the per-page load it
@@ -41,10 +48,12 @@ export function FedRoleProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!ready || !user) return;
     let cancelled = false;
+    const seen = writeSeq.current;
     api
       .fedRole()
       .then((r) => {
-        if (!cancelled) {
+        // Drop a response that predates the latest saved() write (see writeSeq).
+        if (!cancelled && writeSeq.current === seen) {
           setRole(r.role);
           setFedName(r.fed_name ?? '');
           setError(null);
@@ -53,7 +62,7 @@ export function FedRoleProvider({ children }: { children: ReactNode }) {
       .catch((e: unknown) => {
         // The sidebar has no banner surface worth dirtying; a failure just
         // hides the hub-only entry, but it must not fail silent.
-        if (!cancelled) setError(errMsg(e));
+        if (!cancelled && writeSeq.current === seen) setError(errMsg(e));
       });
     return () => {
       cancelled = true;
@@ -61,6 +70,9 @@ export function FedRoleProvider({ children }: { children: ReactNode }) {
   }, [ready, user, location.pathname]);
 
   const saved = useCallback((next: FedRole, name?: string) => {
+    // Invalidate every load dispatched before this save: its response is
+    // pre-save truth and must not overwrite what we just persisted.
+    writeSeq.current += 1;
     setRole(next);
     // Same defensive default as the load path: fed_name is runtime JSON and
     // an older backend can omit it.

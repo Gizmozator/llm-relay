@@ -25,6 +25,13 @@ func TestState(t *testing.T) {
 		{"abc1234", "def5678", Unknown}, // bare shas (untagged builds)
 		{"", "v0.1.0", Unknown},
 		{"v0.1", "v0.1.0", Unknown}, // incomplete triple
+		// Digit overflow: the regex admits any digit count, and a
+		// peer-reported absurd number must be MALFORMED (Unknown), not
+		// silently wrapped into an inverted ordering.
+		{"v1.0.0", "v99999999999999999999.0.0", Unknown},
+		{"v99999999999999999999.0.0", "v1.0.0", Unknown},
+		{"v1.0.99999999999999999999", "v1.0.1", Unknown},
+		{"v1.0.0-99999999999999999999-gabc1234", "v1.0.0", Unknown},
 	} {
 		if got := State(tc.mine, tc.theirs); got != tc.want {
 			t.Errorf("State(%q,%q) = %s, want %s", tc.mine, tc.theirs, got, tc.want)

@@ -1031,3 +1031,88 @@ func TestLiveConnectionsAdminOnly(t *testing.T) {
 		t.Error("personal live leaked last_used")
 	}
 }
+
+// A standalone PUBLIC model may share the name of some group's INTERNAL
+// member (the store's guards cover group names only). The member-name fold
+// must not swallow the public row's live traffic into the pool row: the
+// name has a visible row of its own and its streams belong there.
+func TestLiveMemberNameSharedWithPublicStandalone(t *testing.T) {
+	fl := fakeFlight{streams: map[int64][]proxy.Stream{}, since: map[int64]map[string][]time.Time{},
+		byUser: map[int64]map[string]int{}}
+	e := newLiveEnv(t, fl)
+	members, err := store.ListModels(e.db)
+	if err != nil || len(members) != 1 {
+		t.Fatalf("models = %+v, err = %v", members, err)
+	}
+	engID := members[0].BackendID
+	b2, err := store.CreateBackend(e.db, "eng2", "http://127.0.0.1:1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	yes := true
+	lim := int64(2)
+
+	// pool-s: enabled group whose internal member is named "shared".
+	g, err := store.CreateGroup(e.db, "pool-s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mem, err := store.CreateModel(e.db, engID, "up-shared", "shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateModelMeta(e.db, mem.ID, nil, &lim, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateGroup(e.db, g.ID, nil, &yes,
+		[]store.GroupMemberInput{{ModelID: mem.ID, Position: 0}}); err != nil {
+		t.Fatal(err)
+	}
+	// A standalone PUBLIC model carrying the same member name (guard-free
+	// path: names are unique per backend).
+	pub, err := store.CreateModel(e.db, b2.ID, "up-pub", "shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	usrID := userID(t, e.db, "friend")
+	fl.streams[usrID] = []proxy.Stream{{UserID: usrID, ModelID: pub.ID, Model: "shared"}}
+	fl.byUser[usrID] = map[string]int{"shared": 1}
+	fl.since[usrID] = map[string][]time.Time{"shared": {time.Now().Add(-10 * time.Second)}}
+
+	tok := liveLogin(t, e, "friend", "userpass1")
+	resp := liveGet(t, e, "/api/live", tok)
+	var r liveResp
+	json.NewDecoder(resp.Body).Decode(&r)
+	resp.Body.Close()
+
+	act := map[string]int{}
+	for _, a := range r.Active {
+		act[a.Model] = a.Count
+	}
+	if act["shared"] != 1 {
+		t.Errorf("active = %+v, want shared:1 on its own row (not swallowed into pool-s)", r.Active)
+	}
+	if _, folded := act["pool-s"]; folded {
+		t.Errorf("the public standalone's stream was folded into the pool row: %+v", r.Active)
+	}
+	var pubRow *api.LiveModel
+	for i, m := range r.Models {
+		if m.Name == "shared" {
+			pubRow = &r.Models[i]
+		}
+	}
+	if pubRow == nil || pubRow.ID != pub.ID || pubRow.Active != 1 {
+		t.Errorf("public standalone row = %+v, want id %d active 1", pubRow, pub.ID)
+	}
+	utilHas := map[string]bool{}
+	for _, u := range r.Util {
+		utilHas[u.Model] = true
+	}
+	if !utilHas["shared"] {
+		t.Errorf("util series lost the public standalone's series: %+v", r.Util)
+	}
+	if utilHas["pool-s"] {
+		t.Errorf("util series folded the shared name into the pool: %+v", r.Util)
+	}
+}

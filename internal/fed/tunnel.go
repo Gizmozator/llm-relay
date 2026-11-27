@@ -223,7 +223,8 @@ func (m *Manager) RoundTripFed(req *http.Request) (*http.Response, error) {
 		return nil, fmt.Errorf("federation tunnel: request body %d bytes over the %d cap", len(body), MaxBody)
 	}
 	frame := &Req{T: TReq, ID: id, TargetPeer: tun.target, Method: req.Method,
-		Path: req.URL.Path, Headers: StripRequestHeaders(req.Header), Body: body,
+		Path: req.URL.Path, Query: req.URL.RawQuery,
+		Headers: StripRequestHeaders(req.Header), Body: body,
 		FedUser: m.attributionFor(req.Context())}
 	if err := tun.send(frame); err != nil {
 		release()

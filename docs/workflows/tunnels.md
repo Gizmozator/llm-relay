@@ -12,10 +12,17 @@ JSON text frames `{"t":type,"id"?:reqid,…}`. `ReadLimit=6MiB`; `MaxBody=3MiB�
 | `hello_ack` | server→client | `{proto,name,version,fed_name?}` |
 | `catalog` | fed only | shared models/groups (see federation.md) |
 | `status` | fed, hub→spoke | `{peer_id,online}` liveness broadcast |
-| `req` | requester→server | `{id,target?,origin?,fed_user?,method,path,headers,body}` |
+| `req` | requester→server | `{id,target?,origin?,fed_user?,method,path,query?,headers,body}` |
 | `res` / `res_body` / `res_end` | server→requester | head / chunk / end (`res_end.error`=transport failure) |
 | `cancel` | requester→server | abort served request |
 | `ping`/`pong` | both | liveness |
+
+`query` carries the original request's query string end-to-end: each sender
+(the edge listener, the remote registry, the fed tunnel) stamps it from its
+own `RawQuery`, and each receiver re-attaches **exactly one** `?query` per hop
+(frame → engine URL on the connector, frame → pipeline URL on the relay), so
+no hop can double or drop it. Plain engine forwards still never carry a query
+(the relay's own API surface never forwarded one).
 
 ## Conn plumbing (`fed/conn.go`)
 

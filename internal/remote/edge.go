@@ -247,7 +247,7 @@ func (e *Edge) forward(w http.ResponseWriter, r *http.Request) {
 		hdr = append(hdr, [2]string{"X-Forwarded-For", ip})
 	}
 	frame := &fed.Req{T: fed.TReq, ID: id, Method: r.Method, Path: r.URL.Path,
-		Headers: hdr, Body: body}
+		Query: r.URL.RawQuery, Headers: hdr, Body: body}
 	if err := conn.Send(frame); err != nil {
 		release()
 		writeEdgeError(w, http.StatusBadGateway, "relay channel unavailable")

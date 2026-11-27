@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
 import { copyToClipboard } from '../format';
+import { parseNumInput } from '../numinput';
 import { useToast } from './Toast'; // one-way: Toast.tsx imports only React, no cycle
 
 /** Inline error/info banner. */
@@ -288,36 +289,21 @@ export function StatsWindowSelect({
   );
 }
 
-/**
- * Parse free-typed numeric input with ONE strict rule shared by every
- * numeric editor: ^\d+([.,]\d*)?$ | ^[.,]\d+$ — digits with at most ONE
- * decimal separator, dot OR comma (comma serves EU keyboards), including
- * the shorthands ".5" (→ 0.5) and "5." (→ 5); at least one digit required.
- * Anything else is invalid: no sign, no exponent, no hex, no thousands
- * separators. A dot is always the decimal separator; "1,000" is REJECTED
- * as ambiguous (comma + exactly three digits could be a thousands
- * separator) instead of silently becoming 1000 or 1 — type 1000 for one
- * thousand. Returns null when the input does not match.
- */
-export function parseNumInput(raw: string): number | null {
-  const s = raw.trim();
-  if (!/^(\d+([.,]\d*)?|[.,]\d+)$/.test(s)) return null;
-  if (/^\d+,\d{3}$/.test(s)) return null; // "1,000": ambiguous with a thousands separator
-  const n = Number(s.replace(',', '.'));
-  // The regex admits arbitrarily long digit runs; a pasted 400-digit
-  // number would otherwise commit as Infinity.
-  return Number.isFinite(n) ? n : null;
-}
+// The strict shared parser lives in numinput.ts (pure, unit-tested); ui.tsx
+// re-exports it so existing importers keep one home for the editor kit.
+export { parseNumInput } from '../numinput';
 
 /**
  * Shared machinery for the inline editors (EditableText, EditableNumber):
  * draft state adopted from the stored value, a typed-since-adopt flag, the
  * commit guard implementing the Promise<boolean> contract, and a spreadable
  * inputProps(commitDraft) bundle so the focus/blur/keydown wiring lives once.
- * adopt() snaps the draft to the stored value but stays inert while a commit
- * is in flight (the draft then holds the value being sent); discard() is the
- * revert-like variant that always fires (failed commit, rejected or abandoned
- * input).
+ * adopt() consumes the typed flag and (unless a commit is in flight) snaps the
+ * draft back to the stored value; while a commit is in flight the snap is
+ * suppressed (the draft then holds the value being sent) but the flag is still
+ * consumed, so a later blur cannot re-PATCH an Escape-cancelled draft.
+ * discard() is the revert-like variant that always fires the snap (failed
+ * commit, rejected or abandoned input).
  * A commit fails — and the draft snaps back — when onCommit resolves
  * false, rejects, or throws synchronously (a sync throw must not escape the
  * blur handler with the draft showing a value the server never accepted). The
@@ -367,10 +353,16 @@ function useEditable(stored: string, label: string) {
   };
   // User-facing adopt (Escape, unchanged short-circuits): inert while a
   // commit is in flight — the draft holds the value being sent; snapping
-  // to the stale stored value would flicker.
+  // to the stale stored value would flicker. The typed flag is still
+  // consumed: those keystrokes are legitimately spent (the draft already
+  // carries what the server is being sent, or the user just cancelled the
+  // edit with Escape), so a later blur must not re-PATCH a cancelled draft
+  // once the in-flight commit settles and the !dirty guard would otherwise
+  // let commitDraft's draft≠value branch through.
   const adopt = () => {
+    dirty.current = false;
     if (inflight.current > 0) return;
-    discard();
+    setDraft(storedRef.current);
   };
   // User keystrokes: mark the draft as actually edited.
   const typeDraft = (v: string) => {

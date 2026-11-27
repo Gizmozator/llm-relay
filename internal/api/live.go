@@ -357,6 +357,12 @@ func (s *Server) Live(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	// and no emitted pool row do. Names with no row at all (deleted or
 	// renamed models with live streams) keep showing — recorded behavior,
 	// nothing internal about a vanished row's name.
+	// Names carried by a PUBLIC row. A standalone public model may share
+	// the name of some group's internal member (the store's guards cover
+	// group names only), and its live traffic must stay on its own row —
+	// the folds below may only move a member name that is genuinely
+	// internal-only.
+	publicName := map[string]bool{}
 	internalOnly := map[string]bool{}
 	if !isAdmin {
 		for _, m := range models {
@@ -366,6 +372,7 @@ func (s *Server) Live(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		}
 		for _, m := range models {
 			if m.Visibility == "public" {
+				publicName[m.Name] = true
 				delete(internalOnly, m.Name)
 			}
 		}
@@ -379,11 +386,14 @@ func (s *Server) Live(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	// surface in the active list — nor, via the same map below, in the
 	// util series. Folding is gated on the pool being EMITTED: folding into
 	// a disabled/unservable group's name would surface that unadvertised
-	// group name instead. The member names of such groups are internal, so
-	// the internalOnly sweep below removes them.
+	// group name instead. A member name that a PUBLIC row also carries is
+	// not folded either: that name has a visible row of its own, and its
+	// live entries belong there, not in the pool. The member names of
+	// remaining non-emitted pools are internal, so the internalOnly sweep
+	// below removes them.
 	if !isAdmin {
 		for member, pool := range memberNameToPool {
-			if !poolNames[pool] {
+			if !poolNames[pool] || publicName[member] {
 				continue
 			}
 			if n, ok := active[member]; ok {
@@ -434,7 +444,7 @@ func (s *Server) Live(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	// internalOnly sweep below.
 	if !isAdmin {
 		for member, pool := range memberNameToPool {
-			if !poolNames[pool] {
+			if !poolNames[pool] || publicName[member] {
 				continue
 			}
 			vals, ok := series[member]

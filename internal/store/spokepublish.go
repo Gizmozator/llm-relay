@@ -199,12 +199,13 @@ func spokeShareableGroups(db *sql.DB) ([]spokeShareableGroup, error) {
 			cacheRe != e.priceCacheRe || cacheWr != e.priceCacheWr {
 			e.priceUniform = false
 		}
-		if ctx < e.minContext {
+		// 0 = unset (bench never run, concurrency unlimited, context never
+		// stated, threshold = default 80): a stated value is always the
+		// more conservative claim, so 0 only survives when nothing else
+		// states a number — the same rule for all four merged numbers.
+		if ctx > 0 && (e.minContext == 0 || ctx < e.minContext) {
 			e.minContext = ctx
 		}
-		// 0 = unset (bench never run, concurrency unlimited, threshold =
-		// default 80): a stated value is always the more conservative
-		// claim, so 0 only survives when nothing else states a number.
 		if conc > 0 && (e.minConc == 0 || conc < e.minConc) {
 			e.minConc = conc
 		}
