@@ -74,7 +74,19 @@ func assertProductionBcryptCost() error {
 	return nil
 }
 
+// main is the exit-code wrapper: run() does the work and returns its fatal
+// error, and the process exits non-zero only AFTER run's deferred teardown
+// has finished (ticket #39). The old trailing os.Exit(1) inside main skipped
+// every defer — the fed manager, the remote registry and the DB were never
+// closed on a server-failure shutdown, so dialers kept redialing against
+// dead listeners and the audit/usage writes raced process teardown.
 func main() {
+	if err := run(); err != nil {
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	log.SetFlags(log.LstdFlags | log.LUTC)
 	cfg, err := config.Load()
 	if err != nil {
@@ -96,7 +108,7 @@ func main() {
 	// listeners, no federation manager.
 	if cfg.Headless {
 		runHeadless(cfg)
-		return
+		return nil
 	}
 
 	d, err := db.Open(cfg.DBPath)
@@ -471,9 +483,7 @@ func main() {
 	}
 	rec.Close(5 * time.Second)
 	log.Println("bye")
-	if fatal != nil {
-		os.Exit(1)
-	}
+	return fatal
 }
 
 // retentionLoop enforces the usage retention setting (plan
