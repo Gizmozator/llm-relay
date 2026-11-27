@@ -649,20 +649,28 @@ func RecordProbe(db *sql.DB, id int64, probeErr, version *string) error {
 // ---------------------------------------------------------------- models
 
 type Model struct {
-	ID               int64   `json:"id"`
-	BackendID        int64   `json:"backend_id"`
-	BackendName      string  `json:"backend_name"`
-	Name             string  `json:"name"`
-	UpstreamModel    string  `json:"upstream_model"`
-	Visibility       string  `json:"visibility"`
-	Enabled          bool    `json:"enabled"`
-	PriceIn          int64   `json:"price_in"`
-	PriceOut         int64   `json:"price_out"`
-	PriceCacheRead   int64   `json:"price_cache_read"`
-	PriceCacheWrite  int64   `json:"price_cache_write"`
-	ContextLength    int64   `json:"context_length"`
-	ConcurrencyLimit int64   `json:"concurrency_limit"`
-	BusyThresholdPct int64   `json:"busy_threshold_pct"`
+	ID               int64  `json:"id"`
+	BackendID        int64  `json:"backend_id"`
+	BackendName      string `json:"backend_name"`
+	Name             string `json:"name"`
+	UpstreamModel    string `json:"upstream_model"`
+	Visibility       string `json:"visibility"`
+	Enabled          bool   `json:"enabled"`
+	PriceIn          int64  `json:"price_in"`
+	PriceOut         int64  `json:"price_out"`
+	PriceCacheRead   int64  `json:"price_cache_read"`
+	PriceCacheWrite  int64  `json:"price_cache_write"`
+	ContextLength    int64  `json:"context_length"`
+	ConcurrencyLimit int64  `json:"concurrency_limit"`
+	BusyThresholdPct int64  `json:"busy_threshold_pct"`
+	// Output-token limits carried from the engine (#37), in the engine's own
+	// field names so clients see the same shape through the relay as at the
+	// engine: MaxTokensCap is the hard per-request output ceiling,
+	// MaxTokensDefault what the engine generates when the client omits
+	// max_tokens. 0 = unset; informational in v1 (the relay does not clamp
+	// request max_tokens).
+	MaxTokensCap     int64   `json:"max_tokens_cap"`
+	MaxTokensDefault int64   `json:"max_tokens_default"`
 	BenchTokPerS     float64 `json:"bench_tok_per_s"`
 	BenchPPTokPerS   float64 `json:"bench_pp_tok_per_s"`
 	BenchAt          string  `json:"bench_at"`
@@ -694,7 +702,8 @@ type Model struct {
 
 const modelCols = `m.id, m.backend_id, b.name, m.name, m.upstream_model, m.visibility, m.enabled,
 	m.price_in, m.price_out, m.price_cache_read, m.price_cache_write,
-	m.context_length, m.concurrency_limit, m.busy_threshold_pct, m.bench_tok_per_s,
+	m.context_length, m.concurrency_limit, m.busy_threshold_pct,
+	m.max_tokens_cap, m.max_tokens_default, m.bench_tok_per_s,
 	m.bench_pp_tok_per_s, COALESCE(m.bench_at,''), m.fed_visibility,
 	COALESCE((SELECT GROUP_CONCAT(fa.user_id) FROM fed_allowlist fa WHERE fa.model_id=m.id), ''),
 	COALESCE(m.alias,''), m.fastpass_mode, m.fastpass_user_ids,
@@ -724,7 +733,8 @@ func modelScanTargets(m *Model) (targets []any, finalize func()) {
 	targets = []any{
 		&m.ID, &m.BackendID, &m.BackendName, &m.Name, &m.UpstreamModel, &m.Visibility, &en,
 		&m.PriceIn, &m.PriceOut, &m.PriceCacheRead, &m.PriceCacheWrite,
-		&m.ContextLength, &m.ConcurrencyLimit, &m.BusyThresholdPct, &m.BenchTokPerS,
+		&m.ContextLength, &m.ConcurrencyLimit, &m.BusyThresholdPct,
+		&m.MaxTokensCap, &m.MaxTokensDefault, &m.BenchTokPerS,
 		&m.BenchPPTokPerS, &m.BenchAt, &m.FedVisibility, &fedUsers, &m.Alias,
 		&m.FastpassMode, &fpUsers, &m.FastpassSchedule, &m.FastpassLimit, &m.FastpassSlots,
 	}
@@ -919,20 +929,20 @@ func ListPublicModels(db *sql.DB) ([]Model, error) {
 // UpdateModelMeta sets the admin-managed model meta fields (nil = leave).
 // A manually set bench speed clears bench_at: the stored value is then a
 // configured speed, not a measured benchmark result.
-func UpdateModelMeta(db *sql.DB, id int64, contextLength, concurrencyLimit, busyThresholdPct *int64, benchTokPerS, benchPPTokPerS *float64) error {
+func UpdateModelMeta(db *sql.DB, id int64, contextLength, concurrencyLimit, busyThresholdPct *int64, benchTokPerS, benchPPTokPerS *float64, maxTokensCap, maxTokensDefault *int64) error {
 	tx, err := db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	if err := updateModelMetaTx(tx, id, contextLength, concurrencyLimit, busyThresholdPct,
-		benchTokPerS, benchPPTokPerS); err != nil {
+		benchTokPerS, benchPPTokPerS, maxTokensCap, maxTokensDefault); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func updateModelMetaTx(tx *sql.Tx, id int64, contextLength, concurrencyLimit, busyThresholdPct *int64, benchTokPerS, benchPPTokPerS *float64) error {
+func updateModelMetaTx(tx *sql.Tx, id int64, contextLength, concurrencyLimit, busyThresholdPct *int64, benchTokPerS, benchPPTokPerS *float64, maxTokensCap, maxTokensDefault *int64) error {
 	if contextLength != nil {
 		if _, err := tx.Exec(`UPDATE models SET context_length=? WHERE id=?`, *contextLength, id); err != nil {
 			return err
@@ -955,6 +965,16 @@ func updateModelMetaTx(tx *sql.Tx, id int64, contextLength, concurrencyLimit, bu
 	}
 	if benchPPTokPerS != nil {
 		if _, err := tx.Exec(`UPDATE models SET bench_pp_tok_per_s=?, bench_at=NULL WHERE id=?`, *benchPPTokPerS, id); err != nil {
+			return err
+		}
+	}
+	if maxTokensCap != nil {
+		if _, err := tx.Exec(`UPDATE models SET max_tokens_cap=? WHERE id=?`, *maxTokensCap, id); err != nil {
+			return err
+		}
+	}
+	if maxTokensDefault != nil {
+		if _, err := tx.Exec(`UPDATE models SET max_tokens_default=? WHERE id=?`, *maxTokensDefault, id); err != nil {
 			return err
 		}
 	}
@@ -1332,6 +1352,10 @@ type ModelPatch struct {
 	ContextLength    *int64
 	ConcurrencyLimit *int64
 	BusyThresholdPct *int64
+	// Output-token limits (#37), nil = leave alone; the caller validates
+	// ≥0 (same rule as context_length).
+	MaxTokensCap     *int64
+	MaxTokensDefault *int64
 	BenchTokPerS     *float64
 	BenchPPTokPerS   *float64
 	FedVisibility    string
@@ -1426,7 +1450,8 @@ func updateModelPatchTx(tx *sql.Tx, id int64, p ModelPatch) error {
 		}
 	}
 	if err := updateModelMetaTx(tx, id, p.ContextLength, p.ConcurrencyLimit,
-		p.BusyThresholdPct, p.BenchTokPerS, p.BenchPPTokPerS); err != nil {
+		p.BusyThresholdPct, p.BenchTokPerS, p.BenchPPTokPerS,
+		p.MaxTokensCap, p.MaxTokensDefault); err != nil {
 		return err
 	}
 	if err := updateModelFastpassTx(tx, id, p); err != nil {

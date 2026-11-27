@@ -113,10 +113,10 @@ func TestUtilizationGroupPoolRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	three, four := int64(3), int64(4)
-	if err := store.UpdateModelMeta(h.db, m1.ID, nil, &three, nil, nil, nil); err != nil {
+	if err := store.UpdateModelMeta(h.db, m1.ID, nil, &three, nil, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateModelMeta(h.db, m2.ID, nil, &four, nil, nil, nil); err != nil {
+	if err := store.UpdateModelMeta(h.db, m2.ID, nil, &four, nil, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	// One stream on a member (streams carry the RESOLVED member name).
@@ -197,7 +197,7 @@ func TestUtilizationGroupIgnoresOfflineMember(t *testing.T) {
 	}
 	// Saturate the accepting member: low threshold + a 2-minute stream.
 	thirty := int64(30)
-	if err := store.UpdateModelMeta(h.db, m1.ID, nil, nil, &thirty, nil, nil); err != nil {
+	if err := store.UpdateModelMeta(h.db, m1.ID, nil, nil, &thirty, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	flight := h.ph.Flight.EnterAt(proxy.Stream{UserID: 1, Model: "mix-one", ModelID: m1.ID},

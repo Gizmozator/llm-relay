@@ -17,7 +17,7 @@ import { fmtDateTime } from '../format';
 import { useLoad } from '../useLoad';
 import { useToast } from '../components/Toast';
 import { Banner, ConfirmButton, Empty, Loading, Toggle } from '../components/ui';
-import { BackendFormModal, BackendSyncModal, RemoteRenameModal } from '../components/BackendModals';
+import { addModelsToastText, BackendFormModal, BackendSyncModal, RemoteRenameModal } from '../components/BackendModals';
 import { OwnedModelTable } from '../components/OwnedModelTable';
 import { fedShareTitle } from '../components/ModelCells';
 
@@ -352,13 +352,13 @@ export default function MyServersPage() {
           backend={syncTarget}
           probe={api.probeMyBackend}
           addModels={api.addMyBackendModels}
+          patchModel={api.patchMyModel}
+          metaWhere="your model row"
           onClose={() => setSyncTarget(null)}
-          onAdded={(count, skipped) => {
+          onAdded={(count, skipped, metaFailed, metaError) => {
             toast.push(
               'success',
-              skipped.length > 0
-                ? `Added ${count} model(s); skipped ${skipped.length} (name already in catalog): ${skipped.join(', ')}.`
-                : `Added ${count} model(s) to the catalog.`,
+              addModelsToastText(count, skipped, metaFailed, 'your model row', metaError),
             );
             setSyncTarget(null);
             backends.reload();

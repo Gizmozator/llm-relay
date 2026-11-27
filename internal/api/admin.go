@@ -562,6 +562,14 @@ func (s *Server) serveProbeBackend(w http.ResponseWriter, r *http.Request, id in
 		ID        string `json:"id"`
 		InCatalog bool   `json:"in_catalog"`
 		ModelID   *int64 `json:"model_id"`
+		// Engine-proposed meta (#37), omitted when the engine does not
+		// advertise a value. These are a PROPOSAL only: the probe never
+		// writes, so values already in the catalog — admin-set or not —
+		// are never overwritten by a later probe. The sync UI offers to
+		// apply them to the rows the admin chooses to add.
+		ContextLength    int64 `json:"context_length,omitempty"`
+		MaxTokensCap     int64 `json:"max_tokens_cap,omitempty"`
+		MaxTokensDefault int64 `json:"max_tokens_default,omitempty"`
 	}
 	out := struct {
 		OK      bool   `json:"ok"`
@@ -576,9 +584,10 @@ func (s *Server) serveProbeBackend(w http.ResponseWriter, r *http.Request, id in
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		for _, mid := range res.Models {
-			d := disc{ID: mid}
-			if id, ok := inCatalog[mid]; ok {
+		for _, dm := range res.Models {
+			d := disc{ID: dm.ID, ContextLength: dm.ContextLength,
+				MaxTokensCap: dm.MaxTokensCap, MaxTokensDefault: dm.MaxTokensDefault}
+			if id, ok := inCatalog[dm.ID]; ok {
 				d.InCatalog = true
 				d.ModelID = &id
 			}
@@ -652,16 +661,20 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 		return
 	}
 	var in struct {
-		Name             *string  `json:"name"`
-		Enabled          *bool    `json:"enabled"`
-		Visibility       *string  `json:"visibility"`
-		PriceIn          *int64   `json:"price_in"`
-		PriceOut         *int64   `json:"price_out"`
-		PriceCacheRead   *int64   `json:"price_cache_read"`
-		PriceCacheWrite  *int64   `json:"price_cache_write"`
-		ContextLength    *int64   `json:"context_length"`
-		ConcurrencyLimit *int64   `json:"concurrency_limit"`
-		BusyThresholdPct *int64   `json:"busy_threshold_pct"`
+		Name             *string `json:"name"`
+		Enabled          *bool   `json:"enabled"`
+		Visibility       *string `json:"visibility"`
+		PriceIn          *int64  `json:"price_in"`
+		PriceOut         *int64  `json:"price_out"`
+		PriceCacheRead   *int64  `json:"price_cache_read"`
+		PriceCacheWrite  *int64  `json:"price_cache_write"`
+		ContextLength    *int64  `json:"context_length"`
+		ConcurrencyLimit *int64  `json:"concurrency_limit"`
+		BusyThresholdPct *int64  `json:"busy_threshold_pct"`
+		// Output-token limits (#37): the engine's per-request output ceiling
+		// and default, carried in the engine's own names (0 = unset).
+		MaxTokensCap     *int64   `json:"max_tokens_cap"`
+		MaxTokensDefault *int64   `json:"max_tokens_default"`
 		BenchTokPerS     *float64 `json:"bench_tok_per_s"`
 		BenchPPTokPerS   *float64 `json:"bench_pp_tok_per_s"`
 		// Federation sharing (plan 2026-11-22-relay-federation; ticket #21):
@@ -716,7 +729,8 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 			return
 		}
 	}
-	for _, v := range []*int64{in.ContextLength, in.ConcurrencyLimit, in.FastpassLimit, in.FastpassSlots} {
+	for _, v := range []*int64{in.ContextLength, in.ConcurrencyLimit, in.FastpassLimit,
+		in.FastpassSlots, in.MaxTokensCap, in.MaxTokensDefault} {
 		if v != nil && *v < 0 {
 			writeErr(w, http.StatusBadRequest, "values cannot be negative")
 			return
@@ -727,6 +741,34 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 	if in.BusyThresholdPct != nil && (*in.BusyThresholdPct < 0 || *in.BusyThresholdPct > 10000) {
 		writeErr(w, http.StatusBadRequest, "busy_threshold_pct must be 0-10000 (0 = default 80)")
 		return
+	}
+	// Output-limit pair (#37 review): a stated default above a stated cap
+	// is self-contradictory — the engine would truncate or reject what the
+	// catalog just promised — so the pair is refused, checked against the
+	// EFFECTIVE post-PATCH state (same discipline as the fast-pass gate
+	// invariants). Clearing the cap (0 = unset) keeps a stated default:
+	// 0 never wins, an unset cap states no ceiling to contradict (the
+	// federation fold applies the same rule).
+	if in.MaxTokensCap != nil || in.MaxTokensDefault != nil {
+		cur, cerr := store.ModelByID(s.DB, id)
+		if errors.Is(cerr, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "model not found")
+			return
+		} else if cerr != nil {
+			writeErr(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		capV, defV := cur.MaxTokensCap, cur.MaxTokensDefault
+		if in.MaxTokensCap != nil {
+			capV = *in.MaxTokensCap
+		}
+		if in.MaxTokensDefault != nil {
+			defV = *in.MaxTokensDefault
+		}
+		if capV > 0 && defV > capV {
+			writeErr(w, http.StatusBadRequest, "max_tokens_default must not exceed max_tokens_cap")
+			return
+		}
 	}
 	if in.BenchTokPerS != nil && *in.BenchTokPerS < 0 {
 		writeErr(w, http.StatusBadRequest, "bench_tok_per_s cannot be negative")
@@ -872,6 +914,8 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 		ContextLength:    in.ContextLength,
 		ConcurrencyLimit: in.ConcurrencyLimit,
 		BusyThresholdPct: in.BusyThresholdPct,
+		MaxTokensCap:     in.MaxTokensCap,
+		MaxTokensDefault: in.MaxTokensDefault,
 		BenchTokPerS:     in.BenchTokPerS,
 		BenchPPTokPerS:   in.BenchPPTokPerS,
 		// The fed pair was validated up front; the store keeps the PATCH
@@ -953,6 +997,12 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 		}
 		if in.BusyThresholdPct != nil {
 			changed = append(changed, fmt.Sprintf("busy_threshold_pct=%d", *in.BusyThresholdPct))
+		}
+		if in.MaxTokensCap != nil {
+			changed = append(changed, fmt.Sprintf("max_tokens_cap=%d", *in.MaxTokensCap))
+		}
+		if in.MaxTokensDefault != nil {
+			changed = append(changed, fmt.Sprintf("max_tokens_default=%d", *in.MaxTokensDefault))
 		}
 		if in.BenchTokPerS != nil || in.BenchPPTokPerS != nil {
 			changed = append(changed, "bench speeds")

@@ -97,10 +97,10 @@ func TestSpokePublishSetPlainAndMerged(t *testing.T) {
 	fedAll(t, d, p2.ID)
 	setPrices(t, d, p1.ID, 100, 200, 10, 20)
 	setPrices(t, d, p2.ID, 100, 200, 10, 20)
-	if err := store.UpdateModelMeta(d, p1.ID, ptr(int64(32768)), ptr(int64(4)), ptr(int64(70)), ptr(40.0), nil); err != nil {
+	if err := store.UpdateModelMeta(d, p1.ID, ptr(int64(32768)), ptr(int64(4)), ptr(int64(70)), ptr(40.0), nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateModelMeta(d, p2.ID, ptr(int64(8192)), ptr(int64(8)), ptr(int64(90)), ptr(60.0), nil); err != nil {
+	if err := store.UpdateModelMeta(d, p2.ID, ptr(int64(8192)), ptr(int64(8)), ptr(int64(90)), ptr(60.0), nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	newGroup(t, d, "pool", p1.ID, p2.ID)
@@ -119,7 +119,7 @@ func TestSpokePublishSetPlainAndMerged(t *testing.T) {
 	fedAll(t, d, m1.ID)
 	setPrices(t, d, m1.ID, 5, 6, 0, 0)
 	setPrices(t, d, m2.ID, 5, 6, 0, 0)
-	if err := store.UpdateModelMeta(d, m2.ID, ptr(int64(1024)), nil, nil, nil, nil); err != nil {
+	if err := store.UpdateModelMeta(d, m2.ID, ptr(int64(1024)), nil, nil, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	newGroup(t, d, "half", m1.ID)
@@ -288,7 +288,7 @@ func TestSpokePublishSetBenchMerge(t *testing.T) {
 	// Stated member FIRST: a naive min would take 50 then let the unset
 	// member's 0 overwrite it — the order that hides the bug must fail too.
 	newGroup(t, d, "benchpool", b.ID, a.ID)
-	if err := store.UpdateModelMeta(d, b.ID, nil, nil, nil, ptr(50.0), nil); err != nil {
+	if err := store.UpdateModelMeta(d, b.ID, nil, nil, nil, ptr(50.0), nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	models, _, err := store.SpokePublishSet(d)
@@ -300,7 +300,7 @@ func TestSpokePublishSetBenchMerge(t *testing.T) {
 	}
 
 	// Once both state a number, the minimum is the conservative claim.
-	if err := store.UpdateModelMeta(d, a.ID, nil, nil, nil, ptr(30.0), nil); err != nil {
+	if err := store.UpdateModelMeta(d, a.ID, nil, nil, nil, ptr(30.0), nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	models, _, err = store.SpokePublishSet(d)
@@ -410,7 +410,7 @@ func TestSpokePublishSetIgnoresSyntheticMembers(t *testing.T) {
 		t.Fatal(err)
 	}
 	fedAll(t, d, local.ID)
-	if err := store.UpdateModelMeta(d, local.ID, ptr(int64(8192)), nil, nil, nil, nil); err != nil {
+	if err := store.UpdateModelMeta(d, local.ID, ptr(int64(8192)), nil, nil, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	borrowed, err := store.CreateModel(d, sb.ID, "up-2", "borrowed")
@@ -418,7 +418,7 @@ func TestSpokePublishSetIgnoresSyntheticMembers(t *testing.T) {
 		t.Fatal(err)
 	}
 	fedAll(t, d, borrowed.ID)
-	if err := store.UpdateModelMeta(d, borrowed.ID, ptr(int64(1024)), nil, nil, nil, nil); err != nil {
+	if err := store.UpdateModelMeta(d, borrowed.ID, ptr(int64(1024)), nil, nil, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	newGroup(t, d, "mixpool", local.ID, borrowed.ID)

@@ -159,6 +159,14 @@ func (h *Handler) Embeddings(w http.ResponseWriter, r *http.Request) {
 // Models lists the public catalog under the OpenAI /v1/models shape:
 // enabled groups plus enabled public models — internal members hidden,
 // name shadowing and dedupe resolved store-side (ListPublicCatalog).
+//
+// Beyond the OpenAI trio each entry may carry the engine's own sizing
+// fields (context_length, max_tokens_cap, max_tokens_default — #37) so a
+// client behind the relay sees at least what it would see at the engine.
+// They are OMITTED when unset (0): a model without values answers with
+// byte-identical JSON to the pre-#37 shape, and OpenAI-compatible clients
+// ignore the unknown fields when present. Field order keeps the trio first,
+// so the unset bytes match the old map-shaped output exactly.
 func (h *Handler) Models(w http.ResponseWriter, r *http.Request) {
 	if _, _, err := h.authKey(r); err != nil {
 		authError(w, err)
@@ -169,9 +177,23 @@ func (h *Handler) Models(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	data := []map[string]string{}
+	type entry struct {
+		ID               string `json:"id"`
+		Object           string `json:"object"`
+		OwnedBy          string `json:"owned_by"`
+		ContextLength    int64  `json:"context_length,omitempty"`
+		MaxTokensCap     int64  `json:"max_tokens_cap,omitempty"`
+		MaxTokensDefault int64  `json:"max_tokens_default,omitempty"`
+	}
+	data := []entry{}
 	for _, e := range entries {
-		data = append(data, map[string]string{"id": e.Name, "object": "model", "owned_by": "llm-relay"})
+		row := entry{ID: e.Name, Object: "model", OwnedBy: "llm-relay"}
+		if e.Model != nil {
+			row.ContextLength = e.Model.ContextLength
+			row.MaxTokensCap = e.Model.MaxTokensCap
+			row.MaxTokensDefault = e.Model.MaxTokensDefault
+		}
+		data = append(data, row)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
 }

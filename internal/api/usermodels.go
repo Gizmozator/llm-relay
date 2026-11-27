@@ -8,8 +8,9 @@
 // SAME audit idiom (the acting user is the actor).
 //
 // Field set = the admin model PATCH minus the platform fields. Owners edit:
-// prices, context_length, concurrency_limit, busy_threshold_pct, the fast-pass
-// block (#33), enabled, visibility, and the federation share pair (#21).
+// prices, context_length, concurrency_limit, busy_threshold_pct, the output-
+// token limits (#37), the fast-pass block (#33), enabled, visibility, and the
+// federation share pair (#21).
 // Admin-only and REFUSED with 400 when mentioned: name and alias (catalog /
 // routing identity), bench speeds (benchmark runs stay admin-only),
 // backend_id (reassignment moves a row across ownership), and group (group
@@ -97,6 +98,12 @@ func (s *Server) UserUpdateMyModel(w http.ResponseWriter, r *http.Request, c *au
 		ContextLength    *int64  `json:"context_length"`
 		ConcurrencyLimit *int64  `json:"concurrency_limit"`
 		BusyThresholdPct *int64  `json:"busy_threshold_pct"`
+		// Output-token limits (#37): meta about the owner's own engine, in
+		// the owner's field set exactly like context_length — the owner is
+		// the one who knows what their engine advertises, and the values
+		// are informational (the relay never clamps request max_tokens).
+		MaxTokensCap     *int64 `json:"max_tokens_cap"`
+		MaxTokensDefault *int64 `json:"max_tokens_default"`
 		// Federation sharing (#21) and admission fast-pass (#33): same
 		// pairing rules as the admin PATCH (the allowlists only ride their
 		// mode).
@@ -147,7 +154,8 @@ func (s *Server) UserUpdateMyModel(w http.ResponseWriter, r *http.Request, c *au
 			return
 		}
 	}
-	for _, v := range []*int64{in.ContextLength, in.ConcurrencyLimit, in.FastpassLimit, in.FastpassSlots} {
+	for _, v := range []*int64{in.ContextLength, in.ConcurrencyLimit, in.FastpassLimit,
+		in.FastpassSlots, in.MaxTokensCap, in.MaxTokensDefault} {
 		if v != nil && *v < 0 {
 			writeErr(w, http.StatusBadRequest, "values cannot be negative")
 			return
@@ -156,6 +164,22 @@ func (s *Server) UserUpdateMyModel(w http.ResponseWriter, r *http.Request, c *au
 	if in.BusyThresholdPct != nil && (*in.BusyThresholdPct < 0 || *in.BusyThresholdPct > 10000) {
 		writeErr(w, http.StatusBadRequest, "busy_threshold_pct must be 0-10000 (0 = default 80)")
 		return
+	}
+	// Output-limit pair (#37 review): same effective-value rule as the
+	// admin PATCH — a stated default may not exceed a stated cap; clearing
+	// the cap keeps a stated default (0 = no ceiling to contradict).
+	{
+		capV, defV := cur.MaxTokensCap, cur.MaxTokensDefault
+		if in.MaxTokensCap != nil {
+			capV = *in.MaxTokensCap
+		}
+		if in.MaxTokensDefault != nil {
+			defV = *in.MaxTokensDefault
+		}
+		if capV > 0 && defV > capV {
+			writeErr(w, http.StatusBadRequest, "max_tokens_default must not exceed max_tokens_cap")
+			return
+		}
 	}
 	if in.Visibility != nil && *in.Visibility != "public" && *in.Visibility != "internal" {
 		writeErr(w, http.StatusBadRequest, "visibility must be public or internal")
@@ -260,6 +284,8 @@ func (s *Server) UserUpdateMyModel(w http.ResponseWriter, r *http.Request, c *au
 		ContextLength:    in.ContextLength,
 		ConcurrencyLimit: in.ConcurrencyLimit,
 		BusyThresholdPct: in.BusyThresholdPct,
+		MaxTokensCap:     in.MaxTokensCap,
+		MaxTokensDefault: in.MaxTokensDefault,
 		FedVisibility:    fedVis,
 		FedUserIDs:       in.FedUserIDs,
 		FastpassMode:     in.FastpassMode,
@@ -331,6 +357,12 @@ func (s *Server) UserUpdateMyModel(w http.ResponseWriter, r *http.Request, c *au
 	}
 	if in.BusyThresholdPct != nil {
 		changed = append(changed, fmt.Sprintf("busy_threshold_pct=%d", *in.BusyThresholdPct))
+	}
+	if in.MaxTokensCap != nil {
+		changed = append(changed, fmt.Sprintf("max_tokens_cap=%d", *in.MaxTokensCap))
+	}
+	if in.MaxTokensDefault != nil {
+		changed = append(changed, fmt.Sprintf("max_tokens_default=%d", *in.MaxTokensDefault))
 	}
 	s.audit(c, "model.update", m.Name, strings.Join(changed, " "))
 	writeJSON(w, http.StatusOK, m)

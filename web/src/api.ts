@@ -152,6 +152,13 @@ export interface ProbeModel {
   id: string;
   in_catalog: boolean;
   model_id: number | null;
+  /** Engine-proposed meta (#37), absent when the engine does not advertise
+   *  a value. A proposal only: the probe never writes, and the sync flow
+   *  applies these to the rows the admin chooses to ADD — never to rows
+   *  already in the catalog, so admin-set values always win. */
+  context_length?: number;
+  max_tokens_cap?: number;
+  max_tokens_default?: number;
 }
 
 export interface ProbeResult {
@@ -187,6 +194,11 @@ export type ModelPatch = Partial<{
   context_length: number;
   concurrency_limit: number;
   busy_threshold_pct: number;
+  /** Engine output-token limits (#37), 0 = unset. Kept in the engine's own
+   *  names so clients see the same shape through the relay as at the
+   *  engine; informational (the relay never clamps request max_tokens). */
+  max_tokens_cap: number;
+  max_tokens_default: number;
   bench_tok_per_s: number;
   bench_pp_tok_per_s: number;
   fed_visibility: FedVisibility;
@@ -230,6 +242,9 @@ export interface CatalogModel {
   context_length: number;
   concurrency_limit: number;
   busy_threshold_pct: number;
+  /** Engine output-token limits (#37), 0 = unset — see ModelPatch. */
+  max_tokens_cap: number;
+  max_tokens_default: number;
   bench_tok_per_s: number;
   bench_pp_tok_per_s: number;
   bench_at: string;
@@ -356,6 +371,10 @@ export interface PublicModel {
   price_cache_write: number;
   context_length: number;
   concurrency_limit: number;
+  /** Engine output-token limits (#37), 0 = unset; group rows carry zeros
+   *  (their folded numbers live in `ranges`, price/speed columns only). */
+  max_tokens_cap: number;
+  max_tokens_default: number;
   bench_tok_per_s: number;
   bench_pp_tok_per_s: number;
   bench_at: string;

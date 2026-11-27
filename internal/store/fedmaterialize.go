@@ -364,6 +364,11 @@ type FedModelInput struct {
 	BenchTokPerS     float64
 	ConcurrencyLimit int64
 	BusyThresholdPct int64
+	// Output-token limits (#37): written verbatim onto the materialized row
+	// (the frame is the provider's word on its own engine), exactly like
+	// context_length.
+	MaxTokensCap     int64
+	MaxTokensDefault int64
 	// Alias (ticket #24) is the compat name a materialized row also answers
 	// to — the frame's plain name, kept so old clients resolve the row after
 	// namespacing renamed it, AND so the proxy knows the wire name its
@@ -465,13 +470,20 @@ func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
 	fpMode, fpSchedule, fpLimit, fpSlots := sanitizeFedFastpass(
 		in.FastpassMode, in.FastpassSchedule, in.FastpassLimit, in.FastpassSlots,
 		in.ConcurrencyLimit)
+	// Output limits (#37) sanitize before either arm writes: a frame must
+	// never land a negative in the columns (migration 0025 has no CHECK,
+	// and every other ingest path clamps — parseEngineMetaNum, both PATCH
+	// handlers). Same helper style as sanitizeFedFastpass.
+	capV, defV := sanitizeFedOutLimits(in.MaxTokensCap, in.MaxTokensDefault)
 	if err == nil { // existing row: update in place, keep its id
 		if _, err := tx.Exec(`UPDATE models SET name=?, upstream_model=?, price_in=?, price_out=?,
 			price_cache_read=?, price_cache_write=?, context_length=?, bench_tok_per_s=?,
-			concurrency_limit=?, busy_threshold_pct=?, enabled=1, alias=?,
+			concurrency_limit=?, busy_threshold_pct=?, max_tokens_cap=?, max_tokens_default=?,
+			enabled=1, alias=?,
 			fastpass_mode=?, fastpass_schedule=?, fastpass_limit=?, fastpass_slots=? WHERE id=?`,
 			in.Name, in.UpstreamModel, in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite,
 			in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit, in.BusyThresholdPct,
+			capV, defV,
 			nullable(wantAlias), fpMode, fpSchedule, fpLimit, fpSlots, rowID); err != nil {
 			return err
 		}
@@ -480,17 +492,34 @@ func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
 	// busy_threshold_pct explicit (column default is 0, cf. AddModels).
 	_, err = tx.Exec(`INSERT INTO models(backend_id, upstream_model, name, visibility,
 		enabled, price_in, price_out, price_cache_read, price_cache_write, context_length,
-		bench_tok_per_s, concurrency_limit, busy_threshold_pct, alias,
-		fastpass_mode, fastpass_schedule, fastpass_limit, fastpass_slots)
-		VALUES(?,?,?,'public',1,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		bench_tok_per_s, concurrency_limit, busy_threshold_pct, max_tokens_cap, max_tokens_default,
+		alias, fastpass_mode, fastpass_schedule, fastpass_limit, fastpass_slots)
+		VALUES(?,?,?,'public',1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		backendID, in.UpstreamModel, in.Name, in.PriceIn, in.PriceOut, in.PriceCacheRead,
 		in.PriceCacheWrite, in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit,
-		orDefault(in.BusyThresholdPct, 80), nullable(wantAlias),
+		orDefault(in.BusyThresholdPct, 80), capV, defV,
+		nullable(wantAlias),
 		fpMode, fpSchedule, fpLimit, fpSlots)
 	if err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// sanitizeFedOutLimits clamps a peer frame's output-token limits before
+// they touch the models columns (#37 review): a negative cap/default is
+// garbage, not a claim — it reads as unset (0), exactly like
+// parseEngineMetaNum treats garbage on the probe path. No pair rule here:
+// the spoke publish fold drops an over-cap default at the SENDER, and the
+// local PATCH refuses the pair on this box's own rows.
+func sanitizeFedOutLimits(cap, def int64) (int64, int64) {
+	if cap < 0 {
+		cap = 0
+	}
+	if def < 0 {
+		def = 0
+	}
+	return cap, def
 }
 
 // sanitizeFedFastpass normalizes a peer frame's fast-pass claim before it
@@ -986,7 +1015,13 @@ type CatalogShareableModel struct {
 	BenchTokPerS     float64 `json:"bench_tok_per_s"`
 	ConcurrencyLimit int64   `json:"concurrency_limit"`
 	BusyThresholdPct int64   `json:"busy_threshold_pct"`
-	BackendID        int64   `json:"backend_id"`
+	// Output-token limits (#37) travel with the catalog like the other
+	// numeric meta: a borrowed row carries the provider engine's own output
+	// ceiling/default so consumers behind the receiver size max_tokens the
+	// same way they would at the provider.
+	MaxTokensCap     int64 `json:"max_tokens_cap"`
+	MaxTokensDefault int64 `json:"max_tokens_default"`
+	BackendID        int64 `json:"backend_id"`
 	// Fast-pass admission meta (ticket #33): travels with the catalog like
 	// the other meta; the allowlist side (fastpass_user_ids) is local-only
 	// (ids never cross the wire).
@@ -1004,14 +1039,15 @@ type CatalogShareableModel struct {
 
 const catalogModelCols = `m.name, m.upstream_model, m.price_in, m.price_out,
 	m.price_cache_read, m.price_cache_write, m.context_length, m.bench_tok_per_s,
-	m.concurrency_limit, m.busy_threshold_pct, m.backend_id, COALESCE(o.username,''),
+	m.concurrency_limit, m.busy_threshold_pct, m.max_tokens_cap, m.max_tokens_default,
+	m.backend_id, COALESCE(o.username,''),
 	m.fastpass_mode, m.fastpass_schedule, m.fastpass_limit, m.fastpass_slots`
 
 func scanCatalogModel(row interface{ Scan(...any) error }) (CatalogShareableModel, error) {
 	var c CatalogShareableModel
 	err := row.Scan(&c.Name, &c.UpstreamModel, &c.PriceIn, &c.PriceOut, &c.PriceCacheRead,
 		&c.PriceCacheWrite, &c.ContextLength, &c.BenchTokPerS, &c.ConcurrencyLimit,
-		&c.BusyThresholdPct, &c.BackendID, &c.Owner,
+		&c.BusyThresholdPct, &c.MaxTokensCap, &c.MaxTokensDefault, &c.BackendID, &c.Owner,
 		&c.FastpassMode, &c.FastpassSchedule, &c.FastpassLimit, &c.FastpassSlots)
 	return c, err
 }

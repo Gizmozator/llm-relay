@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -51,7 +52,7 @@ func TestProbeHealthVersionShapes(t *testing.T) {
 			}
 			// Informational only: whatever /health said, the model list
 			// must still land complete.
-			if !res.OK || len(res.Models) != 1 || res.Models[0] != "m" {
+			if !res.OK || len(res.Models) != 1 || res.Models[0].ID != "m" {
 				t.Errorf("probe must still list models regardless of /health shape: %+v", res)
 			}
 		})
@@ -69,7 +70,57 @@ func TestProbeVersionFailureNeverBlocksModels(t *testing.T) {
 	if res.Error != "" {
 		t.Errorf("error = %q, want empty", res.Error)
 	}
-	if !res.OK || len(res.Models) != 1 || res.Models[0] != "m" {
+	if !res.OK || len(res.Models) != 1 || res.Models[0].ID != "m" {
 		t.Errorf("model list blocked by a version parse failure: %+v", res)
+	}
+}
+
+// Engine meta (#37): halogen-style entries advertise context_length,
+// max_tokens_cap and max_tokens_default beside the id. The probe parses
+// them defensively — absent, null, wrong type, negative or float spellings
+// never fail the probe; usable numbers land on the discovered model.
+func TestProbeParsesEngineMeta(t *testing.T) {
+	cases := []struct {
+		name        string
+		entry       string
+		wantCtx     int64
+		wantCap     int64
+		wantDefault int64
+	}{
+		{"full halogen entry", `{"id":"hal","context_length":262144,"max_tokens_cap":8192,"max_tokens_default":1024}`, 262144, 8192, 1024},
+		{"no meta", `{"id":"hal"}`, 0, 0, 0},
+		{"null meta", `{"id":"hal","max_tokens_cap":null,"max_tokens_default":null}`, 0, 0, 0},
+		{"string garbage", `{"id":"hal","max_tokens_cap":"lots","max_tokens_default":[]}`, 0, 0, 0},
+		{"negative clamps to unset", `{"id":"hal","context_length":-5,"max_tokens_cap":-1}`, 0, 0, 0},
+		{"float spelling", `{"id":"hal","max_tokens_cap":8192.0}`, 0, 8192, 0},
+		{"object garbage", `{"id":"hal","max_tokens_cap":{"a":1}}`, 0, 0, 0},
+		// Beyond int64 the float→int cast is implementation-defined on
+		// amd64 (yields INT64_MIN): an out-of-range positive must read as
+		// unset, never as a negative.
+		{"float beyond int64", `{"id":"hal","max_tokens_cap":9.3e18}`, 0, 0, 0},
+		{"float overflow exponent", `{"id":"hal","max_tokens_cap":1e999}`, 0, 0, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/models" {
+					io.WriteString(w, `{"data":[`+tc.entry+`]}`)
+				}
+			}))
+			defer up.Close()
+			res := Probe(context.Background(), up.URL, "")
+			if !res.OK || len(res.Models) != 1 {
+				t.Fatalf("garbage meta must never fail the probe: %+v", res)
+			}
+			m := res.Models[0]
+			if m.ID != "hal" {
+				t.Errorf("id = %q", m.ID)
+			}
+			if m.ContextLength != tc.wantCtx || m.MaxTokensCap != tc.wantCap || m.MaxTokensDefault != tc.wantDefault {
+				t.Errorf("meta = ctx %d cap %d def %d, want %d/%d/%d",
+					m.ContextLength, m.MaxTokensCap, m.MaxTokensDefault,
+					tc.wantCtx, tc.wantCap, tc.wantDefault)
+			}
+		})
 	}
 }

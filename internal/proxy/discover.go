@@ -7,17 +7,35 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
 
+// DiscoveredModel is one engine-advertised model id plus the optional meta
+// the engine advertises beside it. Halogen-style engines carry
+// context_length, max_tokens_cap (hard per-request output ceiling) and
+// max_tokens_default (used when the client omits max_tokens) on the same
+// /v1/models entry; the relay keeps the engine's field names so what it
+// proposes reads like what the engine said. 0 = not advertised (or
+// garbage — see parseEngineMetaNum): a probe only ever PROPOSES these,
+// nothing is written, so admin-set catalog values can never be overwritten
+// by a later probe.
+type DiscoveredModel struct {
+	ID               string
+	ContextLength    int64
+	MaxTokensCap     int64
+	MaxTokensDefault int64
+}
+
 // ProbeResult is the outcome of one backend probe.
 type ProbeResult struct {
-	OK      bool     `json:"ok"`
-	Version string   `json:"server_version"`
-	Models  []string `json:"models"`
-	Error   string   `json:"error"`
+	OK      bool
+	Version string
+	Models  []DiscoveredModel
+	Error   string
 }
 
 // Probe checks reachability via /health (open even when a key is required)
@@ -40,7 +58,7 @@ func Probe(ctx context.Context, baseURL, apiKey string) ProbeResult {
 // remote-backend probe passes one whose Transport tunnels frames to the
 // connector instead of dialing HTTP.
 func ProbeWith(ctx context.Context, client *http.Client, baseURL, apiKey string) ProbeResult {
-	res := ProbeResult{Models: []string{}}
+	res := ProbeResult{Models: []DiscoveredModel{}}
 
 	base := strings.TrimRight(baseURL, "/")
 
@@ -86,9 +104,15 @@ func ProbeWith(ctx context.Context, client *http.Client, baseURL, apiKey string)
 		res.Error = fmt.Sprintf("v1/models returned HTTP %d", resp.StatusCode)
 		return res
 	}
+	// The meta fields are parsed as raw JSON: an engine that puts garbage
+	// there (a string, an object, a negative) must not fail the whole
+	// probe — the entry keeps its id and the garbage reads as unset.
 	var parsed struct {
 		Data []struct {
-			ID string `json:"id"`
+			ID               string          `json:"id"`
+			ContextLength    json.RawMessage `json:"context_length"`
+			MaxTokensCap     json.RawMessage `json:"max_tokens_cap"`
+			MaxTokensDefault json.RawMessage `json:"max_tokens_default"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
@@ -97,11 +121,43 @@ func ProbeWith(ctx context.Context, client *http.Client, baseURL, apiKey string)
 	}
 	for _, m := range parsed.Data {
 		if m.ID != "" {
-			res.Models = append(res.Models, m.ID)
+			res.Models = append(res.Models, DiscoveredModel{
+				ID:               m.ID,
+				ContextLength:    parseEngineMetaNum(m.ContextLength),
+				MaxTokensCap:     parseEngineMetaNum(m.MaxTokensCap),
+				MaxTokensDefault: parseEngineMetaNum(m.MaxTokensDefault),
+			})
 		}
 	}
 	res.OK = true
 	return res
+}
+
+// parseEngineMetaNum reads one optional numeric meta field off an engine
+// /v1/models entry: absent, null, non-numeric, or negative all read as 0
+// (unset). Integers and float spellings of whole numbers (8192.0) both
+// parse; anything else is the engine's problem, not the probe's. A float
+// beyond int64 range ("9.3e18", "1e999" → +Inf) is garbage too: it reads
+// as 0, never as a wrapped or INT64_MIN value — a positive spelling must
+// never produce a negative.
+func parseEngineMetaNum(raw json.RawMessage) int64 {
+	if len(raw) == 0 {
+		return 0
+	}
+	if n, err := strconv.ParseInt(string(raw), 10, 64); err == nil {
+		if n < 0 {
+			return 0
+		}
+		return n
+	}
+	f, err := strconv.ParseFloat(string(raw), 64)
+	// >= (not >): float64(math.MaxInt64) rounds UP to 2^63, so an f that
+	// already equals 2^63 would still overflow the cast below. A genuine
+	// int64 max never reaches here (ParseInt takes it first).
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f >= float64(math.MaxInt64) {
+		return 0
+	}
+	return int64(f)
 }
 
 // healthVersion pulls a server version out of a backend /health body.

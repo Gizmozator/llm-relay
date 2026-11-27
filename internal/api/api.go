@@ -382,9 +382,14 @@ func (s *Server) PublicModels(w http.ResponseWriter, r *http.Request, c *auth.Cl
 		PriceCacheWrite  int64              `json:"price_cache_write"`
 		ContextLength    int64              `json:"context_length"`
 		ConcurrencyLimit int64              `json:"concurrency_limit"`
-		BenchTokPerS     float64            `json:"bench_tok_per_s"`
-		BenchPPTokPerS   float64            `json:"bench_pp_tok_per_s"`
-		BenchAt          string             `json:"bench_at"`
+		// Output-token limits (#37), 0 = unset — same rule as
+		// context_length; group rows carry zeros (their numbers live in
+		// `ranges`, which folds only the price/speed columns).
+		MaxTokensCap     int64   `json:"max_tokens_cap"`
+		MaxTokensDefault int64   `json:"max_tokens_default"`
+		BenchTokPerS     float64 `json:"bench_tok_per_s"`
+		BenchPPTokPerS   float64 `json:"bench_pp_tok_per_s"`
+		BenchAt          string  `json:"bench_at"`
 	}
 	// Pool ranges are batched (ticket #31 review): ONE members query for
 	// every group row and ONE cached health read, so the listing costs a
@@ -444,6 +449,7 @@ func (s *Server) PublicModels(w http.ResponseWriter, r *http.Request, c *auth.Cl
 			PriceIn: m.PriceIn, PriceOut: m.PriceOut,
 			PriceCacheRead: m.PriceCacheRead, PriceCacheWrite: m.PriceCacheWrite,
 			ContextLength: m.ContextLength, ConcurrencyLimit: m.ConcurrencyLimit,
+			MaxTokensCap: m.MaxTokensCap, MaxTokensDefault: m.MaxTokensDefault,
 			BenchTokPerS: m.BenchTokPerS, BenchPPTokPerS: m.BenchPPTokPerS, BenchAt: m.BenchAt,
 		})
 	}

@@ -81,6 +81,7 @@ func SpokePublishSet(db *sql.DB) (models []CatalogShareableModel, problems []str
 				PriceCacheRead: g.priceCacheRe, PriceCacheWrite: g.priceCacheWr,
 				ContextLength: g.minContext, BenchTokPerS: g.minBench,
 				ConcurrencyLimit: g.minConc, BusyThresholdPct: g.minBusy,
+				MaxTokensCap: g.minCap, MaxTokensDefault: g.minDefault,
 				FastpassMode: g.mode, FastpassSchedule: g.schedule,
 				FastpassLimit: g.minLimit, FastpassSlots: g.minSlots,
 			},
@@ -148,6 +149,11 @@ type spokeShareableGroup struct {
 	minBench     float64
 	minConc      int64
 	minBusy      int64
+	// Output-token limits (#37) fold with the same conservative rule as
+	// context: min over the shareable members, 0 = unset never wins over a
+	// stated value — a request sized to the merged cap fits every member.
+	minCap     int64
+	minDefault int64
 	// Fast-pass fold (ticket #33, reviewer round 1): the merged entry may
 	// only advertise what EVERY shareable member actually honors — any
 	// disagreement drops the fast-pass claim entirely (post-fold zeroing:
@@ -186,7 +192,7 @@ type spokeShareableGroup struct {
 func spokeShareableGroups(db *sql.DB) ([]spokeShareableGroup, error) {
 	rows, err := db.Query(`SELECT g.id, g.name, m.price_in, m.price_out,
 		m.price_cache_read, m.price_cache_write, m.context_length, m.bench_tok_per_s,
-		m.concurrency_limit, m.busy_threshold_pct,
+		m.concurrency_limit, m.busy_threshold_pct, m.max_tokens_cap, m.max_tokens_default,
 		m.fastpass_mode, m.fastpass_schedule, m.fastpass_limit, m.fastpass_slots
 		FROM model_groups g
 		JOIN model_group_members gm ON gm.group_id=g.id
@@ -206,10 +212,11 @@ func spokeShareableGroups(db *sql.DB) ([]spokeShareableGroup, error) {
 		var name string
 		var priceIn, priceOut, cacheRe, cacheWr, ctx, conc, busy int64
 		var bench float64
+		var capV, defV int64
 		var fpMode, fpSchedule string
 		var fpLimit, fpSlots int64
 		if err := rows.Scan(&id, &name, &priceIn, &priceOut, &cacheRe, &cacheWr,
-			&ctx, &bench, &conc, &busy,
+			&ctx, &bench, &conc, &busy, &capV, &defV,
 			&fpMode, &fpSchedule, &fpLimit, &fpSlots); err != nil {
 			return nil, err
 		}
@@ -226,6 +233,7 @@ func spokeShareableGroups(db *sql.DB) ([]spokeShareableGroup, error) {
 				priceCacheRe: cacheRe, priceCacheWr: cacheWr,
 				minContext: ctx, minBench: bench,
 				minConc: conc, minBusy: busy,
+				minCap: capV, minDefault: defV,
 				mode: representableMode(fpMode), schedule: fpSchedule,
 				scheduleOK: true,
 				minLimit:   fpLimit, minSlots: fpSlots,
@@ -253,6 +261,15 @@ func spokeShareableGroups(db *sql.DB) ([]spokeShareableGroup, error) {
 		if busy < e.minBusy {
 			e.minBusy = busy
 		}
+		// Output limits (#37): same conservative fold as context — a stated
+		// value is the more conservative claim, 0 only survives when nothing
+		// else states a number.
+		if capV > 0 && (e.minCap == 0 || capV < e.minCap) {
+			e.minCap = capV
+		}
+		if defV > 0 && (e.minDefault == 0 || defV < e.minDefault) {
+			e.minDefault = defV
+		}
 		// Fast-pass fold: a mixed claim collapses to nothing (the merged
 		// entry may only advertise what every member actually honors —
 		// see the field docs on spokeShareableGroup).
@@ -277,9 +294,20 @@ func spokeShareableGroups(db *sql.DB) ([]spokeShareableGroup, error) {
 	// Post-fold honesty pass: drop the fast-pass claim (mode off + zeroed
 	// satellites) when the members disagreed or the folded combination
 	// violates the local PATCH invariants — never publish a claim a member
-	// cannot honor or a combination the receiver would refuse.
+	// cannot honor or a combination the receiver would refuse. The output
+	// pair gets the same treatment: cap and default fold INDEPENDENTLY, so
+	// the merged entry can pair a cap stated by one member with a larger
+	// default stated by another — a default above the merged cap is a claim
+	// no member honors (whichever member enforces the cap truncates or
+	// rejects it). The cap is the ceiling every member was folded to, so the
+	// DEFAULT is the violating half: it drops to unset, the cap stands.
+	// (A default with no stated cap at all is fine — 0 never wins, there is
+	// no ceiling to contradict.)
 	for i := range out {
 		e := &out[i]
+		if e.minCap > 0 && e.minDefault > e.minCap {
+			e.minDefault = 0
+		}
 		gate := e.minConc
 		if gate == 0 {
 			gate = e.minLimit

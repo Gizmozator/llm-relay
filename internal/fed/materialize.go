@@ -266,6 +266,7 @@ func (m *materializer) applyModels(backendID int64, models []CatalogModel, slug 
 			PriceCacheRead: cm.PriceCacheRead, PriceCacheWrite: cm.PriceCacheWrite,
 			ContextLength: cm.ContextLength, BenchTokPerS: cm.BenchTokPerS,
 			ConcurrencyLimit: cm.ConcurrencyLimit, BusyThresholdPct: cm.BusyThresholdPct,
+			MaxTokensCap: cm.MaxTokensCap, MaxTokensDefault: cm.MaxTokensDefault,
 			Alias: alias, LegacyName: legacy, Owner: cm.Owner,
 			FastpassMode: cm.FastpassMode, FastpassSchedule: cm.FastpassSchedule,
 			FastpassLimit: cm.FastpassLimit, FastpassSlots: cm.FastpassSlots,

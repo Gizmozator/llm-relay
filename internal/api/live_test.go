@@ -322,7 +322,7 @@ func TestLiveUtilization(t *testing.T) {
 		t.Fatalf("models = %+v, err = %v", models, err)
 	}
 	four := int64(4)
-	if err := store.UpdateModelMeta(e.db, models[0].ID, nil, &four, nil, nil, nil); err != nil {
+	if err := store.UpdateModelMeta(e.db, models[0].ID, nil, &four, nil, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	// A 90 s request completed one minute ago: total busy = 90 s = 150 %
@@ -490,10 +490,10 @@ func TestLiveSameNamePool(t *testing.T) {
 		t.Fatal(err)
 	}
 	two, three := int64(2), int64(3)
-	if err := store.UpdateModelMeta(e.db, mA, nil, &two, nil, nil, nil); err != nil {
+	if err := store.UpdateModelMeta(e.db, mA, nil, &two, nil, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateModelMeta(e.db, mBModel.ID, nil, &three, nil, nil, nil); err != nil {
+	if err := store.UpdateModelMeta(e.db, mBModel.ID, nil, &three, nil, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -541,7 +541,7 @@ func TestLiveSameNamePool(t *testing.T) {
 	// One member without a limit makes the pool limit unknown (0): the
 	// frontend auto-scales instead of clipping the axis below real capacity.
 	zero := int64(0)
-	if err := store.UpdateModelMeta(e.db, mBModel.ID, nil, &zero, nil, nil, nil); err != nil {
+	if err := store.UpdateModelMeta(e.db, mBModel.ID, nil, &zero, nil, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	resp = liveGet(t, e, "/api/admin/live", tok)
@@ -555,7 +555,7 @@ func TestLiveSameNamePool(t *testing.T) {
 	// A disabled member must not inflate the pool denominator: with B back
 	// at limit 3 but disabled, only A's 2 slots count.
 	off := false
-	if err := store.UpdateModelMeta(e.db, mBModel.ID, nil, &three, nil, nil, nil); err != nil {
+	if err := store.UpdateModelMeta(e.db, mBModel.ID, nil, &three, nil, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.UpdateModel(e.db, mBModel.ID, nil, &off, [4]*int64{}); err != nil {
@@ -621,7 +621,7 @@ func TestLiveInternalRowsAdminOnly(t *testing.T) {
 	yes := true
 	meta := func(id, limit int64) {
 		t.Helper()
-		if err := store.UpdateModelMeta(e.db, id, nil, &limit, nil, nil, nil); err != nil {
+		if err := store.UpdateModelMeta(e.db, id, nil, &limit, nil, nil, nil, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1163,7 +1163,7 @@ func TestLiveMemberNameSharedWithPublicStandalone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateModelMeta(e.db, mem.ID, nil, &lim, nil, nil, nil); err != nil {
+	if err := store.UpdateModelMeta(e.db, mem.ID, nil, &lim, nil, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.UpdateGroup(e.db, g.ID, nil, &yes,
