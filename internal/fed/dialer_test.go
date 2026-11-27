@@ -65,7 +65,8 @@ func newStubHub(t *testing.T) (*stubHub, *httptest.Server) {
 		if err != nil {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		// Convergence: wait for the spoke's hello + write the ack.
+		ctx, cancel := context.WithTimeout(context.Background(), fedWaitTimeout)
 		defer cancel()
 		_, data, err := c.Read(ctx)
 		if err != nil {
@@ -120,7 +121,7 @@ func recv[T any](t *testing.T, ch <-chan T, what string) T {
 	select {
 	case v := <-ch:
 		return v
-	case <-time.After(5 * time.Second):
+	case <-time.After(fedWaitTimeout):
 		t.Fatalf("timeout waiting for %s", what)
 		var zero T
 		return zero
@@ -146,6 +147,9 @@ func TestSpokeDialerWrongPinNeverConnects(t *testing.T) {
 		t.Fatal(err)
 	}
 	mgr.Reload()
+	// Short by design (negative assertion): a wrong pin fails the TLS
+	// handshake outright, so any hello arriving at all is the bug — a long
+	// wait here only slows the suite down.
 	select {
 	case h := <-stub.hellos:
 		t.Fatalf("wrong pin must not reach the hub, got hello %+v", h)
@@ -196,6 +200,9 @@ func TestSpokeDialerLifecycle(t *testing.T) {
 	}
 	mgr.Reload()
 	<-closed2 // the stub saw the spoke close its socket
+	// Short by design (negative assertion): after leaving the spoke role no
+	// dial may arrive at all; 500 ms is several times BackoffMax, so a stale
+	// dialer would have shown up. A longer wait buys nothing but suite time.
 	select {
 	case extra := <-stub.hellos:
 		t.Errorf("dial after leaving spoke role: %+v", extra)
@@ -207,7 +214,7 @@ func TestSpokeDialerLifecycle(t *testing.T) {
 // want (the dialer writes it asynchronously after the handshake).
 func waitHubFedName(t *testing.T, db *sql.DB, want string) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(fedWaitTimeout)
 	for {
 		got := store.GetHubFedName(db)
 		if got == want {
@@ -323,6 +330,9 @@ func TestConcurrentReloadConverges(t *testing.T) {
 		t.Fatal(err)
 	}
 	mgr.Reload()
+	// Short by design (negative assertion): 300 ms of quiet proves no stale
+	// dialer survives the final Reload; the 2 s outer bound only caps how
+	// long we wait for that quiet window. Raising it just slows the failure.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		select {

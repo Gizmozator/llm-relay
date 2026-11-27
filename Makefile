@@ -57,8 +57,30 @@ css: ## Fetch shared base.css from base-styles
 web: css ## build the web dashboard -> web/dist (Docker build does this automatically)
 	cd web && npm ci && npm run build
 
+# Ticket #32: internal/fed runs as its own step, alone, before the rest. Its
+# convergence waits flake when every other package's tests share the box with
+# it (CI: the suite stretched to 120-135 s under parallel load and waits blew
+# at ~3 s while the identical tree passed standalone in 0.3 s). Running it
+# first — with no other test binary competing — removes the contention at the
+# source; the remaining packages then run concurrently as before, minus fed.
+# Same -race, same package set, same `make ci` semantics; a fed failure stops
+# the run before the rest (fail fast).
+#
+# The isolated package is named ONCE (FED_PKG) and the rest-list is derived
+# from it, so the two cannot drift. The guard fails LOUD when the derivation
+# yields an empty list: an unquoted empty list would degrade `go test -race`
+# to the root package ("no test files", exit 0) — a green CI with zero tests.
+FED_PKG := ./internal/fed
+
+# Ticket #32 review: `make -j ci` must not overlap steps — vet compiling the
+# whole tree (or the second test step) next to the isolated fed run
+# reintroduces exactly the CPU starvation this split exists to remove.
+.NOTPARALLEL:
+
 test: ## run unit tests
-	go test -race ./...
+	rest="$$(go list ./... | grep -v '$(FED_PKG)$$')"; \
+	[ -n "$$rest" ] || { echo "make test: excluding $(FED_PKG) left NO packages — exclusion pattern broken; refusing to pass CI with zero tests"; exit 1; }; \
+	go test -race $(FED_PKG) && go test -race $$rest
 
 test-js: ## run web unit tests (node --test on *.test.ts)
 	@find web/src -name '*.test.ts' | grep -q . || { echo "test-js: no web tests"; exit 0; }

@@ -103,7 +103,7 @@ func wsPair(t *testing.T) (*websocket.Conn, *websocket.Conn) {
 		<-release
 	}))
 	t.Cleanup(func() { close(release); srv.Close() })
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
 	t.Cleanup(cancel)
 	client, _, err := websocket.Dial(ctx, srv.URL, nil)
 	if err != nil {
@@ -180,7 +180,7 @@ func TestConnectorForwardsQueryString(t *testing.T) {
 		if got != "path=/v1/files q=purpose=search" {
 			t.Fatalf("engine saw %q, want the query string re-attached", got)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(waitTimeout):
 		t.Fatal("no response from the connector")
 	}
 }

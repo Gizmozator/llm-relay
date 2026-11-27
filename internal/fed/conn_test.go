@@ -27,7 +27,7 @@ func TestOpenRequestRouting(t *testing.T) {
 	}))
 	defer func() { close(release); srv.Close() }()
 
-	dctx, dcancel := context.WithTimeout(context.Background(), 3*time.Second)
+	dctx, dcancel := context.WithTimeout(context.Background(), fedWaitTimeout)
 	defer dcancel()
 	client, _, err := websocket.Dial(dctx, srv.URL, nil)
 	if err != nil {
@@ -48,7 +48,7 @@ func TestOpenRequestRouting(t *testing.T) {
 	}
 	defer done()
 
-	wctx, wcancel := context.WithTimeout(context.Background(), 3*time.Second)
+	wctx, wcancel := context.WithTimeout(context.Background(), fedWaitTimeout)
 	defer wcancel()
 	for _, msg := range []string{
 		`{"t":"res","id":"r1","status":200}`,
@@ -64,7 +64,7 @@ func TestOpenRequestRouting(t *testing.T) {
 		if !ok || res.Status != 200 || res.ID != "r1" {
 			t.Errorf("routed frame = %v", f)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(fedWaitTimeout):
 		t.Fatal("res frame never routed to the opener")
 	}
 
@@ -102,7 +102,7 @@ func livePair(t *testing.T) (*websocket.Conn, *websocket.Conn) {
 		<-release // coder/websocket closes the conn when the handler returns
 	}))
 	t.Cleanup(func() { close(release); srv.Close() })
-	dctx, dcancel := context.WithTimeout(context.Background(), 3*time.Second)
+	dctx, dcancel := context.WithTimeout(context.Background(), fedWaitTimeout)
 	defer dcancel()
 	client, _, err := websocket.Dial(dctx, srv.URL, nil)
 	if err != nil {
@@ -120,6 +120,9 @@ func TestConnDone(t *testing.T) {
 		ws, _ := livePair(t)
 		conn := fed.NewConn(ws, quietOpts())
 		go conn.Serve(context.Background())
+		// Short by design (negative assertion): Done must NOT fire while
+		// the pump is live; the window is the observation, a longer one
+		// only slows the suite.
 		select {
 		case <-conn.Done():
 			t.Fatal("Done fired while the channel was live")
@@ -128,7 +131,7 @@ func TestConnDone(t *testing.T) {
 		conn.Close(websocket.StatusNormalClosure, "bye")
 		select {
 		case <-conn.Done():
-		case <-time.After(3 * time.Second):
+		case <-time.After(fedWaitTimeout):
 			t.Fatal("Done did not fire after Close")
 		}
 	})
@@ -139,7 +142,7 @@ func TestConnDone(t *testing.T) {
 		client.CloseNow()
 		select {
 		case <-conn.Done():
-		case <-time.After(3 * time.Second):
+		case <-time.After(fedWaitTimeout):
 			t.Fatal("Done did not fire after the peer died")
 		}
 	})
@@ -149,7 +152,7 @@ func TestConnDone(t *testing.T) {
 		conn.Close(websocket.StatusNormalClosure, "never served")
 		select {
 		case <-conn.Done():
-		case <-time.After(3 * time.Second):
+		case <-time.After(fedWaitTimeout):
 			t.Fatal("Done did not fire when Close ran without Serve")
 		}
 	})

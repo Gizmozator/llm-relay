@@ -22,6 +22,11 @@ import (
 	"llm-relay/internal/store"
 )
 
+// waitTimeout mirrors fedWaitTimeout (wait_test.go, package fed_test):
+// internal tests cannot see that constant, so the value is kept in lockstep
+// here. Same rule: bounds only eventually-converges waits.
+const waitTimeout = 20 * time.Second
+
 // wsPair is a live (server, client) websocket pair on a throwaway listener.
 func wsPair(t *testing.T) (*websocket.Conn, *websocket.Conn) {
 	t.Helper()
@@ -36,7 +41,7 @@ func wsPair(t *testing.T) (*websocket.Conn, *websocket.Conn) {
 		<-release
 	}))
 	t.Cleanup(func() { close(release); srv.Close() })
-	dctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	dctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
 	defer cancel()
 	client, _, err := websocket.Dial(dctx, srv.URL, nil)
 	if err != nil {
@@ -89,7 +94,7 @@ func TestCloseAllAndWaitQuiescesPumps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wctx, wcancel := context.WithTimeout(context.Background(), 3*time.Second)
+	wctx, wcancel := context.WithTimeout(context.Background(), waitTimeout)
 	defer wcancel()
 	if err := client.Write(wctx, websocket.MessageText, data); err != nil {
 		t.Fatal(err)
@@ -136,7 +141,7 @@ func TestCloseAllAndWaitLogsEveryStuckPump(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		wctx, wcancel := context.WithTimeout(context.Background(), 3*time.Second)
+		wctx, wcancel := context.WithTimeout(context.Background(), waitTimeout)
 		defer wcancel()
 		if err := client.Write(wctx, websocket.MessageText, data); err != nil {
 			t.Fatal(err)
@@ -185,7 +190,7 @@ func TestCloseAllAndWaitHealthyPumpNotReportedStuck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wctx, wcancel := context.WithTimeout(context.Background(), 3*time.Second)
+	wctx, wcancel := context.WithTimeout(context.Background(), waitTimeout)
 	defer wcancel()
 	if err := client.Write(wctx, websocket.MessageText, data); err != nil {
 		t.Fatal(err)

@@ -348,7 +348,7 @@ func modelsList(body []byte) string {
 
 func poll(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(fedWaitTimeout)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
@@ -385,7 +385,7 @@ func (r *relay) tunnelReq(t *testing.T, peerID int64, model string) (int, string
 	}
 	var status int
 	var text strings.Builder
-	deadline := time.After(5 * time.Second)
+	deadline := time.After(fedWaitTimeout)
 	for {
 		select {
 		case f := <-ch:
@@ -430,7 +430,7 @@ func federationUp(t *testing.T) (hub, spoke *relay, peer *store.Peer) {
 func pollLog(t *testing.T, relays ...*relay) func(string, func() bool) {
 	return func(what string, cond func() bool) {
 		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(fedWaitTimeout)
 		for time.Now().Before(deadline) {
 			if cond() {
 				return
@@ -874,6 +874,14 @@ func TestHubGroupServeDoubleEntry(t *testing.T) {
 	spokeB.shareLocal("gamma", "spoke-b")
 	spokeB.becomeSpoke(hub, tokB)
 	poll(t, "B online", func() bool { return hub.mgr.Online(pb.ID) })
+	// "Online" only means the channel is up — the catalog round trip that
+	// materializes B's "gamma" at the hub lands later. mustModelID below
+	// reads that row; without this wait it raced the advertisement and
+	// failed fast-but-real under parallel load (ticket #32).
+	pollLog(t, spokeB, hub)("gamma materialized at hub", func() bool {
+		return countRows(hub.db, `SELECT COUNT(*) FROM models m JOIN backends b ON b.id=m.backend_id
+			WHERE m.alias='gamma' AND b.base_url=?`, store.PeerBackendURL(pb.ID)) == 1
+	})
 
 	// A real admin group: hub-local member + the synthetic peer://B member.
 	// The local member is then disabled so the walk deterministically
@@ -1585,7 +1593,7 @@ func TestTransitTargetDeathUnblocksRequester(t *testing.T) {
 		if r.status == 200 {
 			t.Fatalf("transit returned 200 after target death, want an error: %s", r.body)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(fedWaitTimeout):
 		t.Fatal("requester still hanging: the transit pump did not notice the target channel death")
 	}
 	// The aborted transit must not be metered on the hub (no double-entry
