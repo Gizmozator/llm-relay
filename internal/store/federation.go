@@ -505,6 +505,16 @@ func SetModelFedVisibility(db *sql.DB, modelID int64, visibility string, userIDs
 }
 
 func setModelFedVisibilityTx(tx *sql.Tx, modelID int64, visibility string, userIDs []int64) error {
+	// Validate here, not only in the exported SetModelFedVisibility (#40,
+	// defense in depth): UpdateModelPatch reaches this fn directly with the
+	// admin-supplied string, and today's admin API pre-validates — a
+	// future caller (or a loosened handler) must not be able to store a
+	// fed_visibility the sharing logic has no case for.
+	switch visibility {
+	case FedVisOff, FedVisAll, FedVisAllowlist, FedVisOwner:
+	default:
+		return fmt.Errorf("%w: fed_visibility must be off, all, allowlist or owner", ErrFedConfig)
+	}
 	res, err := tx.Exec(`UPDATE models SET fed_visibility=? WHERE id=?`, visibility, modelID)
 	if err != nil {
 		return err

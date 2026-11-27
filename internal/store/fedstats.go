@@ -476,7 +476,16 @@ func FedLocalOnlyUsers(db *sql.DB, since, until string, userID int64) ([]FedLoca
 	// (starts at 1, never 0), so the 0 bucket is exclusively the anonymous
 	// group. The sums count local rows only (CASE WHEN fed_direction
 	// = ''), matching the old outer WHERE fed_direction = '' filter.
-	where := `u.ts >= ?`
+	//
+	// The 0 bucket is EXCLUDED (#40): this list answers "which ACCOUNTS
+	// have local-only usage", and anonymous rows belong to no account —
+	// FedLedger can never pair the phantom "(deleted user)" entry with a
+	// ledger row (the ledger is keyed by real user ids), so it used to
+	// stand forever and the UI note ("this account's usage is local") lied
+	// about an account that does not exist. A deleted user's rows keep
+	// their real user_id and still appear (label "(deleted user)", keyed by
+	// id) — they are accounts, just gone.
+	where := `u.ts >= ? AND COALESCE(u.user_id,0) != 0`
 	args := []any{since}
 	uClause, uArgs := untilBound("u.ts", until)
 	where += uClause

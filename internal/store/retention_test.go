@@ -6,6 +6,7 @@ package store_test
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -149,5 +150,34 @@ func TestPurgeByRetention(t *testing.T) {
 	}
 	if n != 1 || countUsage(t, d) != 1 {
 		t.Fatalf("30-day purge = %d deleted; want exactly the old row", n)
+	}
+}
+
+// #40: a stored value the API could never write (out-of-band UPDATE,
+// restored DB) must not purge more than the nearest valid setting would.
+func TestRetentionDaysClampsOutOfRange(t *testing.T) {
+	d := migratedDB(t)
+	set := func(v string) {
+		if err := store.SetSetting(d, store.SettingUsageRetentionDays, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct{ in, want string }{
+		{"5", "30"},  // below the API floor → floor
+		{"29", "30"}, // just below → floor
+		{"30", "30"}, // valid passes
+		{"3650", "3650"},
+		{"99999", "3650"}, // above the ceiling → ceiling (keeps MORE than intended, never less)
+		{"junk", "0"},     // unparseable → forever (unchanged)
+		{"-3", "0"},       // negative → forever (unchanged)
+	} {
+		set(tc.in)
+		got, err := store.RetentionDays(d)
+		if err != nil {
+			t.Fatalf("%q: %v", tc.in, err)
+		}
+		if fmt.Sprint(got) != tc.want {
+			t.Errorf("stored %q read as %d, want %s", tc.in, got, tc.want)
+		}
 	}
 }

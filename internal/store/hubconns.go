@@ -258,7 +258,20 @@ func UpdateHubConnection(db *sql.DB, id int64, p HubConnectionPatch) (*HubConnec
 		pin = *p.HubPin
 	}
 	if p.FedToken != nil {
+		// #40: an explicitly SENT token must never collapse into the ""
+		// keep-sentinel — that silently dropped a replace (and a
+		// whitespace-only value) behind a success response. The contract
+		// is now strict: OMIT the field to keep the stored token; SEND it
+		// with a real value to replace; send it empty or whitespace-only
+		// and the call is refused (400). "Clear the token" is not a
+		// representable state — the dial triple requires a token (create
+		// enforces it), and disabling a connection is what `enabled` is
+		// for — so the honest answer to an empty send is an error, not a
+		// silent keep.
 		token = strings.TrimSpace(*p.FedToken)
+		if token == "" {
+			return nil, fmt.Errorf("%w: fed_token cannot be empty — omit the field to keep the stored token", ErrFedConfig)
+		}
 	}
 	if p.HubURL != nil || p.HubPin != nil || p.FedToken != nil {
 		// The stored token is deliberately unreadable, so a URL/pin-only edit
@@ -523,17 +536,49 @@ func HubOwnSlug(db *sql.DB) (string, error) {
 	return "hub", nil
 }
 
+// slugIsOwnVariant reports whether an existing slug is consistent with a
+// connection's own identity base: the bare base, or base with a uniquifying
+// suffix (-2, -3 …) as uniqueSlug would have minted it. Such a slug needs
+// no re-derivation no matter what OTHER rows did — see EnsureConnectionSlugs.
+func slugIsOwnVariant(slug, base string) bool {
+	if slug == base {
+		return true
+	}
+	rest, ok := strings.CutPrefix(slug, base+"-")
+	if !ok || rest == "" {
+		return false
+	}
+	for _, r := range rest {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // EnsureConnectionSlugs fills any empty slug (rows created by the 0022
-// migration predating the slug column's population) and re-derives the rest
-// from their current identity inputs. Called on every spoke reconcile, so a
-// hub that gains a federation name gets its slug without an admin round-trip.
+// migration predating the slug column's population) and re-derives a
+// non-empty one ONLY when its own identity inputs moved (#40). Re-running
+// uniqueSlug for every row on every spoke reconcile used to let a
+// SIBLING's delete or rename re-shuffle an untouched connection's slug
+// (the freed "hub" base got snatched from its "-2" holder), rewriting the
+// namespace segment of every materialized name that connection serves —
+// churn the slug-stability rule (materialized names must not move under
+// the consumer's feet) forbids. A slug that is still a variant of its own
+// base is therefore left alone even when a collision-free better form
+// exists; a hub that gains a federation name (slugSource changes) still
+// re-derives, which is what this call exists for.
 func EnsureConnectionSlugs(db *sql.DB) error {
 	conns, err := ListHubConnections(db)
 	if err != nil {
 		return err
 	}
 	for _, c := range conns {
-		want, err := uniqueSlug(db, c.ID, slugSource(c.HubURL, c.Label, c.HubName))
+		base := slugSource(c.HubURL, c.Label, c.HubName)
+		if c.Slug != "" && slugIsOwnVariant(c.Slug, base) {
+			continue
+		}
+		want, err := uniqueSlug(db, c.ID, base)
 		if err != nil {
 			return err
 		}

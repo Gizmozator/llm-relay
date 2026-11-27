@@ -39,6 +39,14 @@ func ValidRetentionDays(days int) bool {
 
 // RetentionDays reads the configured retention. Unset or unparseable
 // values read as forever: a junk setting must never cause deletion.
+// A parseable but out-of-range value is CLAMPED to the nearest valid
+// bound (#40): SetRetentionDays only ever writes 0 or 30..3650, but an
+// out-of-band UPDATE or a restored older DB can hold anything — and a
+// stored "5" would otherwise purge 25 days of history the API never
+// allowed deleting. Clamping keeps the read monotonic in the stored value
+// and never deletes more than the closest API-representable setting
+// would have (1..29 → 30; >3650 → 3650, which keeps at least as much as
+// any oversized value intends).
 func RetentionDays(db *sql.DB) (int, error) {
 	v, err := GetSetting(db, SettingUsageRetentionDays)
 	if errors.Is(err, ErrNotFound) {
@@ -51,7 +59,16 @@ func RetentionDays(db *sql.DB) (int, error) {
 	if perr != nil || d < 0 {
 		return RetentionForever, nil
 	}
-	return d, nil
+	switch {
+	case d == 0:
+		return RetentionForever, nil
+	case d < retentionMinDays:
+		return retentionMinDays, nil
+	case d > retentionMaxDays:
+		return retentionMaxDays, nil
+	default:
+		return d, nil
+	}
 }
 
 // SetRetentionDays stores the retention setting (validated).
