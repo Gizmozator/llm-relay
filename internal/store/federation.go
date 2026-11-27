@@ -311,7 +311,10 @@ func CreatePeer(db *sql.DB, name string, ownerUserID int64) (*Peer, string, erro
 	if err != nil {
 		return nil, "", err
 	}
-	id, _ := res.LastInsertId()
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, "", err
+	}
 	p, err := peerByIDQ(tx, id)
 	if err != nil {
 		return nil, "", err
@@ -420,7 +423,11 @@ func SetPeerEnabled(db *sql.DB, id int64, enabled bool) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -432,7 +439,11 @@ func DeletePeer(db *sql.DB, id int64) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -463,7 +474,11 @@ func TouchPeer(db *sql.DB, id int64, lastSeen, version string) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -505,11 +520,25 @@ func SetModelFedVisibility(db *sql.DB, modelID int64, visibility string, userIDs
 }
 
 func setModelFedVisibilityTx(tx *sql.Tx, modelID int64, visibility string, userIDs []int64) error {
+	// Validate here, not only in the exported SetModelFedVisibility (#40,
+	// defense in depth): UpdateModelPatch reaches this fn directly with the
+	// admin-supplied string, and today's admin API pre-validates — a
+	// future caller (or a loosened handler) must not be able to store a
+	// fed_visibility the sharing logic has no case for.
+	switch visibility {
+	case FedVisOff, FedVisAll, FedVisAllowlist, FedVisOwner:
+	default:
+		return fmt.Errorf("%w: fed_visibility must be off, all, allowlist or owner", ErrFedConfig)
+	}
 	res, err := tx.Exec(`UPDATE models SET fed_visibility=? WHERE id=?`, visibility, modelID)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return ErrNotFound
 	}
 	if _, err := tx.Exec(`DELETE FROM fed_allowlist WHERE model_id=?`, modelID); err != nil {

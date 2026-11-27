@@ -64,7 +64,7 @@ func (s *Server) AdminCreateUser(w http.ResponseWriter, r *http.Request, c *auth
 		return
 	}
 	user, err := store.CreateUser(s.DB, in.Username, strings.TrimSpace(in.DisplayName), hash, in.Role)
-	if err == store.ErrExists {
+	if errors.Is(err, store.ErrExists) {
 		writeErr(w, http.StatusConflict, "username taken")
 		return
 	}
@@ -312,7 +312,7 @@ func (s *Server) AdminCreateBackend(w http.ResponseWriter, r *http.Request, c *a
 	owner := ownerFromBody(in.OwnerUserID)
 	b, err := store.CreateBackendWithOwner(s.DB, in.Name, in.BaseURL, in.APIKey, owner)
 	switch {
-	case err == store.ErrExists:
+	case errors.Is(err, store.ErrExists):
 		writeErr(w, http.StatusConflict, "backend name taken")
 		return
 	case errors.Is(err, store.ErrInvalid):
@@ -490,7 +490,7 @@ func (s *Server) AdminDeleteBackend(w http.ResponseWriter, r *http.Request, c *a
 	}
 	err = store.DeleteBackend(s.DB, id)
 	switch {
-	case err == store.ErrNotFound:
+	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "backend not found")
 	case errors.Is(err, store.ErrConflict):
 		writeErr(w, http.StatusConflict, err.Error())
@@ -1159,7 +1159,7 @@ func (s *Server) AdminBenchmarkModel(w http.ResponseWriter, r *http.Request, c *
 		return
 	}
 	m, err := store.ModelByID(s.DB, id)
-	if err == store.ErrNotFound {
+	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "model not found")
 		return
 	}
@@ -1320,7 +1320,7 @@ func (s *Server) AdminDeleteModel(w http.ResponseWriter, r *http.Request, c *aut
 	if m, err := store.ModelByID(s.DB, id); err == nil {
 		name = m.Name
 	}
-	if err := store.DeleteModel(s.DB, id); err == store.ErrNotFound {
+	if err := store.DeleteModel(s.DB, id); errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "model not found")
 		return
 	} else if err != nil {

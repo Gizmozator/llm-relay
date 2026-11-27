@@ -6,6 +6,7 @@
 package proxy
 
 import (
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -190,5 +191,249 @@ func TestRedVerdictPanicDoesNotWedge(t *testing.T) {
 	g.mu.Unlock()
 	if cached != 0 {
 		t.Errorf("panicking check cached a verdict (%d entries)", cached)
+	}
+}
+
+// #40 (finding 16): a stalled store call (pool exhaustion — the queries
+// take a bare *sql.DB and cannot be cancelled) must not hang the runner
+// and its waiters forever. The bounded call fails the check open at the
+// deadline and frees the singleflight slot.
+func TestRedStoreCallTimeoutFailsOpen(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/stall.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	u, err := store.CreateUser(d, "bob", "", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, err := store.UserByID(d, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	old := redStoreTimeout
+	redStoreTimeout = 100 * time.Millisecond
+	defer func() { redStoreTimeout = old }()
+
+	g := newRedGate(d)
+	// The probe stands in for a query wedged on conn acquisition: it parks
+	// until the test releases it (production would keep waiting for the
+	// pool; the GATE must not). The entered handshake is also the test's
+	// happens-before edge with the helper goroutine's read of the probe
+	// hook — without it the deferred hook reset below races the parked
+	// goroutine under -race.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	redCheckProbe = func() { close(entered); <-release }
+	defer func() { redCheckProbe = nil }()
+
+	cfg := store.FedRedLimitConfig{Limit: 0, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}
+	done := make(chan [2]any, 1)
+	go func() {
+		retry, blocked := g.verdict(user, cfg)
+		done <- [2]any{retry, blocked}
+	}()
+	<-entered // the walk is now wedged inside the store call
+	var res [2]any
+	select {
+	case res = <-done:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("verdict() hung on a stalled store call — the timeout bound is not working")
+	}
+	close(release) // let the abandoned helper finish (it lands nowhere: done is buffered)
+	if res[1].(bool) || res[0].(time.Duration) != 0 {
+		t.Errorf("stalled check = %v, want fail-open (0,false)", res)
+	}
+	g.mu.Lock()
+	inflight := len(g.inflight)
+	cached := len(g.verdicts)
+	g.mu.Unlock()
+	if inflight != 0 {
+		t.Errorf("inflight slot left after timeout (%d): waiters would park", inflight)
+	}
+	if cached != 0 {
+		t.Errorf("timed-out check cached a verdict (%d)", cached)
+	}
+}
+
+// #40 (finding 15): a verdict computed under an OLD settings block must
+// not be published as fresh. If config() moves (refresh lands) while the
+// ledger walk runs, caching the old-cfg verdict with at=now would enforce
+// the wrong limit/unit/window for a full RedTTL after the change.
+func TestRedVerdictNotPublishedAfterCfgMove(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/cfgmove.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	u, err := store.CreateUser(d, "bob", "", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, err := store.UserByID(d, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	g := newRedGate(d)
+	oldCfg := store.FedRedLimitConfig{Limit: 1, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}
+	g.cfg = &redCfgEntry{cfg: oldCfg, ok: true, at: time.Now()}
+
+	// Mid-walk, the settings block moves (simulating the refresh that a
+	// concurrent config() miss would publish): the runner still computes
+	// under oldCfg, but must NOT cache the result.
+	redCheckProbe = func() {
+		g.mu.Lock()
+		g.cfg = &redCfgEntry{
+			cfg: store.FedRedLimitConfig{Limit: 500, Unit: store.FedRedUnitTokens, Window: store.FedRedWindow7D},
+			ok:  true, at: time.Now(),
+		}
+		g.mu.Unlock()
+	}
+	defer func() { redCheckProbe = nil }()
+
+	retry, blocked := g.verdict(user, oldCfg)
+	// This request still gets its honest answer (at most one late).
+	_ = retry
+	_ = blocked
+	g.mu.Lock()
+	cached := len(g.verdicts)
+	g.mu.Unlock()
+	if cached != 0 {
+		t.Errorf("stale-cfg verdict was cached (%d entries) — it would stand a full RedTTL after the change", cached)
+	}
+}
+
+// #40 (ocr round, finding 10): after a check timeout the user's runner
+// must stay cooled down. Without the cooldown, a sustained pool stall
+// clears the singleflight slot on every timeout and EVERY request spawns
+// a fresh doomed runner + abandoned goroutine — the wedge becomes a
+// goroutine/query generator.
+func TestRedTimeoutCooldownSuppressesRunners(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/cool.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	u, err := store.CreateUser(d, "bob", "", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, err := store.UserByID(d, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oldTO := redStoreTimeout
+	redStoreTimeout = 50 * time.Millisecond
+	defer func() { redStoreTimeout = oldTO }()
+	oldCool := redTimeoutCooldown
+	redTimeoutCooldown = time.Hour // one long cooldown for the whole test
+	defer func() { redTimeoutCooldown = oldCool }()
+
+	g := newRedGate(d)
+	var calls atomic.Int64
+	release := make(chan struct{})
+	redCheckProbe = func() {
+		calls.Add(1)
+		<-release // stand in for a query wedged on conn acquisition
+	}
+	defer func() { redCheckProbe = nil }()
+
+	cfg := store.FedRedLimitConfig{Limit: 0, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}
+	// First verdict: runner arms, stalls, times out fail-open.
+	if retry, blocked := g.verdict(user, cfg); blocked || retry != 0 {
+		t.Errorf("stalled check = (%v,%v), want fail-open (0,false)", retry, blocked)
+	}
+	// Second verdict: cooled down — answers immediately WITHOUT arming a
+	// new runner (the probe count must stay at one).
+	done := make(chan [2]any, 1)
+	go func() {
+		retry, blocked := g.verdict(user, cfg)
+		done <- [2]any{retry, blocked}
+	}()
+	select {
+	case res := <-done:
+		if res[1].(bool) || res[0].(time.Duration) != 0 {
+			t.Errorf("cooled verdict = %v, want fail-open (0,false)", res)
+		}
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("cooled verdict did not return immediately — the runner re-armed")
+	}
+	close(release) // let the stalled first runner finish (its result lands nowhere)
+	if got := calls.Load(); got != 1 {
+		t.Errorf("store probe calls = %d, want exactly 1 (cooldown must not re-arm)", got)
+	}
+	g.mu.Lock()
+	inflight := len(g.inflight)
+	cached := len(g.verdicts)
+	g.mu.Unlock()
+	if inflight != 0 {
+		t.Errorf("inflight slot left after timeout (%d)", inflight)
+	}
+	if cached != 0 {
+		t.Errorf("timed-out check cached a verdict (%d)", cached)
+	}
+}
+
+// Leak scan (#40 ocr round): the timeout path abandons the helper goroutine
+// only for as long as the store stays wedged — once the stall clears, the
+// helper completes and nothing accumulates. Twenty stall/release cycles
+// must land back at the baseline goroutine count.
+func TestRedTimeoutNoGoroutineLeak(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/leak.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	u, err := store.CreateUser(d, "bob", "", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, err := store.UserByID(d, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oldTO := redStoreTimeout
+	redStoreTimeout = 30 * time.Millisecond
+	defer func() { redStoreTimeout = oldTO }()
+	oldCool := redTimeoutCooldown
+	redTimeoutCooldown = time.Nanosecond // cooldown irrelevant here
+	defer func() { redTimeoutCooldown = oldCool }()
+
+	g := newRedGate(d)
+	cfg := store.FedRedLimitConfig{Limit: 0, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}
+	runtime.GC()
+	base := runtime.NumGoroutine()
+	for i := 0; i < 20; i++ {
+		release := make(chan struct{})
+		entered := make(chan struct{})
+		redCheckProbe = func() { <-release; close(entered) }
+		g.verdict(user, cfg) // times out; helper parks on release
+		close(release)       // store "unblocks": the abandoned helper finishes
+		<-entered            // helper left the probe: no read of the global races the next write
+	}
+	redCheckProbe = nil
+	time.Sleep(200 * time.Millisecond) // let released helpers drain
+	runtime.GC()
+	if n := runtime.NumGoroutine(); n > base+5 {
+		t.Errorf("goroutines after 20 stall/release cycles = %d, baseline %d — helpers leaked", n, base)
 	}
 }

@@ -5,6 +5,7 @@ package store_test
 import (
 	"context"
 	"database/sql"
+	"math"
 	"testing"
 	"time"
 
@@ -258,7 +259,7 @@ func TestSummarizeUsageModelGroupRollup(t *testing.T) {
 
 	// The detail rows keep the per-request identity: the group name as
 	// requested, the member's upstream id for distinguishing members.
-	total, rows, err := store.UsageDetail(d, &store.UsageFilter{AllUsers: true}, 1, 10)
+	total, rows, err := store.UsageDetail(context.Background(), d, &store.UsageFilter{AllUsers: true}, 1, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -516,7 +517,7 @@ func TestUsageDetailKeyOriginSignals(t *testing.T) {
 	defer d.Close()
 	peerName := fedSeed(t, d)
 
-	total, rows, err := store.UsageDetail(d, &store.UsageFilter{AllUsers: true}, 1, 10)
+	total, rows, err := store.UsageDetail(context.Background(), d, &store.UsageFilter{AllUsers: true}, 1, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -635,5 +636,84 @@ func TestSummarizeUsageAliasFold(t *testing.T) {
 	}
 	if groups[0].Key != "pool" || groups[1].Key != "ranta/alice/llama" {
 		t.Errorf("group bucket renamed by the fold: %+v", groups)
+	}
+}
+
+// #40: one crafted row must not poison the SUM(cost_total) aggregates.
+// Insert clamps every stored cost column into [0, 1e12 micro]: absurd
+// values saturate, negatives (corruption) floor to 0, honest rows pass
+// through untouched — and a SUM over max-clamped rows stays in int64.
+func TestInsertUsageCostClamp(t *testing.T) {
+	d := migratedDB(t)
+	u, err := store.CreateUser(d, "alice", "", "h", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mk := func(cost int64) *store.UsageEvent {
+		return &store.UsageEvent{TS: "2026-11-27T10:00:00Z", UserID: u.ID, KeyID: 1,
+			Endpoint: "chat", ModelRequ: "m", CostTotal: cost, Status: 200}
+	}
+	if err := store.InsertUsage(d, mk(math.MaxInt64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InsertUsage(d, mk(-5)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InsertUsage(d, mk(1234)); err != nil {
+		t.Fatal(err)
+	}
+	var total int64
+	if err := d.QueryRow(`SELECT COALESCE(SUM(cost_total),0) FROM usage_log`).Scan(&total); err != nil {
+		t.Fatalf("SUM over clamped rows must stay a plain int64: %v", err)
+	}
+	want := int64(1_000_000_000_000) + 0 + 1234
+	if total != want {
+		t.Errorf("SUM(cost_total) = %d, want %d (clamp at 1e12, negative floored)", total, want)
+	}
+	var neg int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM usage_log WHERE cost_total < 0`).Scan(&neg); err != nil {
+		t.Fatal(err)
+	}
+	if neg != 0 {
+		t.Errorf("negative stored costs = %d, want 0", neg)
+	}
+}
+
+// #40 (ocr round): the token columns feed the same SUM aggregates as the
+// costs and must be clamped at the same choke point — one poisoned row
+// (hostile/compromised engine reporting absurd counts) may not poison
+// SUM(prompt_tokens) & friends. Absurd values saturate at 1e9, negatives
+// floor to 0, honest rows pass through.
+func TestInsertUsageTokenClamp(t *testing.T) {
+	d := migratedDB(t)
+	u, err := store.CreateUser(d, "alice", "", "h", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InsertUsage(d, &store.UsageEvent{
+		TS: "2026-11-27T10:00:00Z", UserID: u.ID, Endpoint: "chat", ModelRequ: "m",
+		Prompt: math.MaxInt64, Completion: -7, Cached: 1 << 40, CacheWrite: 5, Status: 200,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InsertUsage(d, &store.UsageEvent{
+		TS: "2026-11-27T10:00:00Z", UserID: u.ID, Endpoint: "chat", ModelRequ: "m",
+		Prompt: 1234, Status: 200,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var p, c, ca, cw, sum int64
+	if err := d.QueryRow(`SELECT prompt_tokens, completion_tokens, cached_tokens, cache_write_tokens FROM usage_log WHERE prompt_tokens != 1234`).
+		Scan(&p, &c, &ca, &cw); err != nil {
+		t.Fatal(err)
+	}
+	if p != 1_000_000_000 || c != 0 || ca != 1_000_000_000 || cw != 5 {
+		t.Errorf("stored tokens = %d/%d/%d/%d, want 1e9/0/1e9/5 (clamp at 1e9, negatives floored)", p, c, ca, cw)
+	}
+	if err := d.QueryRow(`SELECT COALESCE(SUM(prompt_tokens),0) FROM usage_log`).Scan(&sum); err != nil {
+		t.Fatalf("SUM over clamped rows must stay a plain int64: %v", err)
+	}
+	if sum != 1_000_000_000+1234 {
+		t.Errorf("SUM(prompt_tokens) = %d, want %d", sum, 1_000_000_000+1234)
 	}
 }

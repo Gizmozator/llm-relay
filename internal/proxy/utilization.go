@@ -7,7 +7,6 @@ package proxy
 
 import (
 	"context"
-	"errors"
 	"log"
 	"math"
 	"net/http"
@@ -109,7 +108,10 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 	// exceed 100 % (parallel streams stack); that is the intended
 	// semantics, so no clamp. Mirrors BusyByModel's window-start math.
 	now := time.Now()
-	busy, err := store.BusyByModel(h.DB, &store.UsageFilter{AllUsers: true}, now, utilWindowMinutes)
+	// ONE window query for both views (#40 ocr round): the name-keyed
+	// series feeds the pool synthesis, the row-keyed map the per-row
+	// verdict — BusyWindows folds both from a single scan.
+	busy, rowBusy, err := store.BusyWindows(h.DB, &store.UsageFilter{AllUsers: true}, now, utilWindowMinutes)
 	if err != nil {
 		return nil, err
 	}
@@ -137,6 +139,33 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 			total += ms
 		}
 		busyPct[model] = float64(total) / elapsedMS * 100
+	}
+	// Row-keyed twin of the same math (#40): the per-row verdict reads
+	// busyPct[m.Name], which every same-name row shares — an idle twin of a
+	// busy row inherited its busy % and deriveStatus fired "busy" on it.
+	// Busy is attributed to the PHYSICAL row that served (usage_log.model_id
+	// for completed work, Stream.ModelID for in-flight), matching how
+	// Active is already row-keyed. The name-keyed view above stays the pool
+	// synthesis's input (group-name busy has no single serving row).
+	rowSeries := map[int64][]int64{}
+	for id, vals := range rowBusy {
+		rowSeries[id] = vals
+	}
+	for id, since := range h.Flight.BusySinceByRow(0) {
+		vals, ok := rowSeries[id]
+		if !ok {
+			vals = make([]int64, utilWindowMinutes)
+			rowSeries[id] = vals
+		}
+		FoldBusyWindows(vals, start, since, now)
+	}
+	rowPct := map[int64]float64{}
+	for id, vals := range rowSeries {
+		var total int64
+		for _, ms := range vals {
+			total += ms
+		}
+		rowPct[id] = float64(total) / elapsedMS * 100
 	}
 
 	status := h.Health.Status(ctx, backends)
@@ -171,7 +200,7 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 				Active:           active[m.ID],
 				ConcurrencyLimit: m.ConcurrencyLimit,
 				MaxTokensCap:     m.MaxTokensCap,
-				UtilizationPct:   math.Round(busyPct[m.Name]*10) / 10,
+				UtilizationPct:   math.Round(rowPct[m.ID]*10) / 10,
 			}
 			ms.Queued, ms.FastpassArmed = snaps[m.ID].Queued, snaps[m.ID].Armed
 			ms.Online = status[m.BackendID].Online
@@ -200,18 +229,26 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 		if err != nil {
 			return nil, err
 		}
+		// ONE members query for every enabled group (ticket #40, same N+1
+		// as the live poll): a group deleted between the two reads simply
+		// has no member rows and renders nothing, as the old ErrNotFound
+		// skip did.
+		groupIDs := make([]int64, 0, len(groups))
+		for _, g := range groups {
+			if g.Enabled {
+				groupIDs = append(groupIDs, g.ID)
+			}
+		}
+		membersByGroup, err := store.GroupMembersByIDs(h.DB, groupIDs)
+		if err != nil {
+			return nil, err
+		}
 		poolNames := map[string]bool{}
 		for _, g := range groups {
 			if !g.Enabled {
 				continue // a disabled group is not advertised
 			}
-			_, members, err := store.GetGroup(h.DB, g.ID)
-			if errors.Is(err, store.ErrNotFound) {
-				continue // deleted between ListGroups and GetGroup
-			}
-			if err != nil {
-				return nil, err
-			}
+			members := membersByGroup[g.ID]
 			var limit int64
 			unknown := false
 			// Pool output cap (#37): min over ACCEPTING members' stated caps,
@@ -380,7 +417,7 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 				Active:           active[m.ID],
 				ConcurrencyLimit: m.ConcurrencyLimit,
 				MaxTokensCap:     m.MaxTokensCap,
-				UtilizationPct:   math.Round(busyPct[m.Name]*10) / 10,
+				UtilizationPct:   math.Round(rowPct[m.ID]*10) / 10,
 			}
 			ms.Queued, ms.FastpassArmed = snaps[m.ID].Queued, snaps[m.ID].Armed
 			ms.Online = status[m.BackendID].Online

@@ -602,6 +602,12 @@ func TestFedLocalOnlyUsers(t *testing.T) {
 	insertFed(t, d, &store.UsageEvent{UserID: mixed, Prompt: 8})
 	insertFed(t, d, &store.UsageEvent{UserID: mixed, FedDirection: "consumed",
 		FedPeerID: &peerID, Prompt: 4})
+	// An anonymous local row (user_id NULL — out-of-band write or legacy):
+	// belongs to no account, excluded from the list entirely (#40).
+	if _, err := d.Exec(`INSERT INTO usage_log(ts, user_id, endpoint, prompt_tokens, completion_tokens, cost_total, fed_direction)
+		VALUES('2026-11-27T10:00:00Z', NULL, 'chat', 7, 1, 99, '')`); err != nil {
+		t.Fatal(err)
+	}
 	// "quiet" is created but gets no rows at all: no data, not no-activity.
 	fedUser(t, d, "quiet")
 	// An old local row (outside the window) must not resurrect an entry.
@@ -614,7 +620,12 @@ func TestFedLocalOnlyUsers(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(got) != 1 {
-		t.Fatalf("entries = %d, want 1 (only local-only; mixed has a fed row, quiet has no usage, stale is out of window): %+v", len(got), got)
+		t.Fatalf("entries = %d, want 1 (only local-only; mixed has a fed row, quiet has no usage, stale is out of window, the anonymous bucket is excluded): %+v", len(got), got)
+	}
+	for _, e := range got {
+		if e.UserID == 0 {
+			t.Errorf("anonymous (user_id 0) bucket leaked into the list: %+v", e)
+		}
 	}
 	byName := map[string]store.FedLocalOnlyEntry{}
 	for _, e := range got {

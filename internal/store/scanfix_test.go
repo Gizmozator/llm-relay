@@ -294,3 +294,32 @@ func TestSpokePublishSetContextMerge(t *testing.T) {
 		}
 	}
 }
+
+// #40 (finding 18): setModelFedVisibilityTx must refuse a fed_visibility
+// the sharing logic has no case for, no matter which caller reached it —
+// UpdateModelPatch passes the admin string straight through today.
+func TestUpdateModelPatchRejectsBadFedVisibility(t *testing.T) {
+	d := migratedDB(t)
+	b, err := store.CreateBackend(d, "vis-backend", "http://127.0.0.1:1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.CreateModel(d, b.ID, "vis-model", "vis-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateModelPatch(d, m.ID, store.ModelPatch{FedVisibility: "sideways"}); !errors.Is(err, store.ErrFedConfig) {
+		t.Errorf("bad fed_visibility = %v, want ErrFedConfig", err)
+	}
+	got, err := store.ModelByID(d, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.FedVisibility != "off" {
+		t.Errorf("fed_visibility = %q after refused patch, want unchanged (off)", got.FedVisibility)
+	}
+	// The valid values still pass (the guard is not a block).
+	if _, err := store.UpdateModelPatch(d, m.ID, store.ModelPatch{FedVisibility: "owner"}); err != nil {
+		t.Errorf("valid fed_visibility rejected: %v", err)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -351,4 +352,55 @@ func TestMigrate0022AbsorbsLegacyHub(t *testing.T) {
 		}
 		legacyKeysGone(t, d2)
 	})
+}
+
+// #40: the applied-check must run inside the migration tx. Two processes
+// booting at once used to both read exists==0 outside the tx and both
+// apply — the loser died on "table already exists" / the schema_version
+// PK even though the migration had succeeded. With the check inside the
+// immediate-lock tx, a second Migrate over the same file is a clean no-op
+// even when the first holds the write lock mid-run.
+func TestMigrateConcurrentIsNoOp(t *testing.T) {
+	path := t.TempDir() + "/race.db"
+	d1, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d1.Close()
+	d2, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d2.Close()
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i, d := range []*sql.DB{d1, d2} {
+		wg.Add(1)
+		go func(i int, d *sql.DB) {
+			defer wg.Done()
+			errs[i] = Migrate(d)
+		}(i, d)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("migrate %d = %v, want nil (double-apply must not happen)", i, err)
+		}
+	}
+	// Exactly one row per migration file, and the schema is usable.
+	var n int
+	if err := d1.QueryRow(`SELECT COUNT(*) FROM schema_version`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	files, err := migrations.ReadDir("migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != len(files) {
+		t.Errorf("schema_version rows = %d, want %d (one per file)", n, len(files))
+	}
+	if _, err := d1.Exec(`INSERT INTO users(username, pass_hash, role, created_at) VALUES('u','h','user','now')`); err != nil {
+		t.Errorf("schema unusable after concurrent migrate: %v", err)
+	}
 }

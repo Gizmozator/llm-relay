@@ -6,6 +6,7 @@ package proxy_test
 
 import (
 	"encoding/json"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -48,6 +49,54 @@ func utilNames(t *testing.T, h *harness, key string) map[string][]proxy.ModelSta
 		out[m.Name] = append(out[m.Name], m)
 	}
 	return out
+}
+
+// #40: UtilizationPct must be row-keyed like Active. Two same-name rows
+// (the canonical group-member setup: distinct backends, one public name):
+// a full-window busy stream on row A must NOT make idle row B read busy —
+// the old name-keyed pct was shared and deriveStatus fired on both.
+func TestUtilizationSameNameRowsIndependent(t *testing.T) {
+	h := newHarness(t, agentUpstream())
+	// A second backend + a same-name model on it. The backend must read
+	// online (the verdict needs an accepting row), so give it its own live
+	// upstream.
+	up2 := httptest.NewServer(agentUpstream())
+	t.Cleanup(up2.Close)
+	b2, err := store.CreateBackend(h.db, "fake2", up2.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := store.CreateModel(h.db, 1, "up-twin-a", "twin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := store.CreateModel(h.db, b2.ID, "up-twin-b", "twin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Row A served a request busy for the whole window; row B served none.
+	if err := store.InsertUsage(h.db, &store.UsageEvent{
+		TS: time.Now().UTC().Format(time.RFC3339), UserID: 1,
+		Endpoint: "chat", ModelID: a.ID, ModelRequ: "twin",
+		LatencyMS: 5 * 60 * 1000, Status: 200,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := utilNames(t, h, adminKey(t, h))["twin"]
+	if len(got) != 2 {
+		t.Fatalf("twin rows = %d, want 2 (one per backend)", len(got))
+	}
+	byID := map[int64]proxy.ModelStatus{}
+	for _, m := range got {
+		byID[m.ID] = m
+	}
+	if ra := byID[a.ID]; ra.UtilizationPct < 79.0 || ra.Status != "busy" {
+		t.Errorf("busy twin: pct=%.1f status=%s, want >=80 busy", ra.UtilizationPct, ra.Status)
+	}
+	if rb := byID[b.ID]; rb.UtilizationPct > 1.0 || rb.Status != "free" {
+		t.Errorf("idle twin inherited the busy verdict: pct=%.1f status=%s, want ~0 free",
+			rb.UtilizationPct, rb.Status)
+	}
 }
 
 func TestUtilizationInternalRowsAdminOnly(t *testing.T) {

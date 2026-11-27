@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -15,6 +16,27 @@ import (
 // healthTimeout bounds one reachability check; the dashboard polls often, so
 // a dead backend must fail fast.
 var healthTimeout = 2 * time.Second
+
+// healthClient mirrors the FORWARDING transport's network policy (#40):
+// no env-proxy (the forwarding http.Transport sets no Proxy field, so a
+// probe routed through HTTP(S)_PROXY could call a backend "up" that
+// forwarding cannot reach — or vice versa), and redirects are refused, not
+// followed (forwarding refuses them to keep backend keys off unconfigured
+// hosts; a probe that followed a 3xx to a live host would call a
+// misconfigured backend up while every forwarded request dies on the 3xx).
+// A 3xx from the backend itself still counts as "server alive" via the
+// non-5xx rule below — same as forwarding treats it as an answer, not an
+// outage.
+var healthClient = &http.Client{
+	Transport: &http.Transport{
+		DialContext:         (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout: 10 * time.Second,
+		MaxIdleConnsPerHost: 2,
+	},
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
 
 // Reachable GETs {base}/health and reports whether the backend is up. Any
 // non-5xx HTTP answer counts as online — a 401 means the server is alive
@@ -30,7 +52,7 @@ func Reachable(ctx context.Context, baseURL string) error {
 	if err != nil {
 		return err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := healthClient.Do(req)
 	if err != nil {
 		return err
 	}

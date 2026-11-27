@@ -343,7 +343,7 @@ func TestEdgeAuthAndMetering(t *testing.T) {
 	}
 	deadline := time.Now().Add(remoteWaitTimeout)
 	for {
-		_, rows, err := store.UsageDetail(env.db, &store.UsageFilter{AllUsers: true}, 1, 10)
+		_, rows, err := store.UsageDetail(context.Background(), env.db, &store.UsageFilter{AllUsers: true}, 1, 10)
 		if err != nil {
 			t.Fatal(err)
 		}

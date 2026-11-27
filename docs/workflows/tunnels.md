@@ -55,7 +55,7 @@ Connector-side LAN `/v1` gateway (`remote/edge.go`): forwards client requests as
 
 ## TLS (`internal/tlscert`, `api/tls.go`)
 
-Self-signed ECDSA P-256 leaf, EKU server_auth, 10 y, SANs 1..10 (DNS/IP), single row `remote_tls(id=1)`, fingerprint `sha256:<hex(sha256(DER))>`. TLS listener `GetCertificate` reads row per handshake → generate/rotate/delete live, no restart; missing row = handshake fails (no fallback). `TLS_PORT=0` disables listener (reverse-proxy case). Pinning: `hub_pin`/`RELAY_PIN` accepts `sha256:<hex>`/bare hex; `DialConfig(pin)` = InsecureSkipVerify + leaf-only VerifyPeerCertificate; empty pin = normal CA verify (real-cert proxy case). `RequireTLS` passes if `r.TLS!=nil` or `TrustProxy && !SelfTLS && X-Forwarded-Proto==https`; else 403. Gated: `/federation/v1/*`, `/remote/v1/connect`.
+Self-signed ECDSA P-256 leaf, EKU server_auth, 10 y, SANs 1..10 (DNS/IP), single row `remote_tls(id=1)`, fingerprint `sha256:<hex(sha256(DER))>`. TLS listener `GetCertificate` serves the row through a 5 s TTL cache (failures cached too; #40) → generate/rotate/delete apply within 5 s, no restart; missing row = handshake fails (no fallback). `TLS_PORT=0` disables listener (reverse-proxy case). Pinning: `hub_pin`/`RELAY_PIN` accepts `sha256:<hex>`/bare hex; `DialConfig(pin)` = InsecureSkipVerify + leaf-only VerifyPeerCertificate; empty pin = normal CA verify (real-cert proxy case). `RequireTLS` passes if `r.TLS!=nil` or `TrustProxy && !SelfTLS && X-Forwarded-Proto==https`; else 403. Gated: `/federation/v1/*`, `/remote/v1/connect`.
 
 ## Failure quick-ref
 

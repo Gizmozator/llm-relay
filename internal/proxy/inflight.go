@@ -219,6 +219,28 @@ func (f *InFlight) BusySince(userID int64) map[string][]time.Time {
 	return out
 }
 
+// BusySinceByRow is BusySince keyed by the physical model row id (#40) —
+// the per-row utilization verdict's in-flight credit. Streams that have
+// not resolved a row yet (ModelID 0) are skipped: they belong to no row.
+func (f *InFlight) BusySinceByRow(userID int64) map[int64][]time.Time {
+	if f == nil {
+		return map[int64][]time.Time{}
+	}
+	f.mu.Lock()
+	out := map[int64][]time.Time{}
+	for _, s := range f.streams {
+		if userID != 0 && s.UserID != userID {
+			continue
+		}
+		if s.ModelID == 0 {
+			continue
+		}
+		out[s.ModelID] = append(out[s.ModelID], s.Start)
+	}
+	f.mu.Unlock()
+	return out
+}
+
 // List returns copies of the active streams, oldest first. userID 0 means
 // "all users".
 func (f *InFlight) List(userID int64) []Stream {

@@ -102,7 +102,10 @@ func CreateInvite(db *sql.DB, label string, createdBy int64, expiresAt *string) 
 	if err != nil {
 		return nil, "", err
 	}
-	id, _ := res.LastInsertId()
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, "", err
+	}
 	inv := &Invite{ID: id, Label: label, CreatedBy: createdBy, CreatedAt: ts, Status: InviteUnused}
 	if expiresAt != nil {
 		inv.ExpiresAt = *expiresAt
@@ -161,7 +164,8 @@ func InviteByCode(db *sql.DB, code string) (*Invite, error) {
 // serialized SQLite writes and exactly one sees 1. A zero-row update is
 // re-read to tell the caller WHY (invalid/used/expired/revoked), so the
 // signup handler can answer with a clear message without trusting the
-// pre-check.
+// pre-check. Signup itself uses CreateUserWithInvite (one tx); this stays
+// the standalone consume for tests and any future non-signup caller.
 func UseInvite(db *sql.DB, code string, userID int64) error {
 	ts := now()
 	res, err := db.Exec(`UPDATE invite_codes SET used_by=?, used_at=?
@@ -181,12 +185,53 @@ func UseInvite(db *sql.DB, code string, userID int64) error {
 	return classifyInvite(db, code)
 }
 
+// CreateUserWithInvite atomically creates the signup account and consumes
+// the invite code for it (ticket #40). The two writes used to be separate:
+// a lost race (or any failure between them) left an account standing on a
+// code that was not spent for it, and the handler's undo compensation can
+// itself fail under exactly the write contention that triggered it — an
+// invite could buy two accounts. One tx closes that window: either the
+// account and the spent code commit together, or neither exists and no
+// compensation is needed. The UPDATE keeps UseInvite's whole-validity
+// WHERE clause, so the race-safe verdict is still RowsAffected; a zero-row
+// update rolls the insert back and reports WHY via the same sentinels.
+func CreateUserWithInvite(db *sql.DB, username, passHash, code string) (*User, error) {
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	user, err := createUser(tx, username, "", passHash, "user")
+	if err != nil {
+		return nil, err
+	}
+	ts := now()
+	res, err := tx.Exec(`UPDATE invite_codes SET used_by=?, used_at=?
+		WHERE code_hash=? AND used_by IS NULL AND revoked_at IS NULL
+			AND (expires_at IS NULL OR expires_at > ?)`,
+		user.ID, ts, auth.HashKey(code), ts)
+	if err != nil {
+		return nil, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n != 1 {
+		return nil, classifyInvite(tx, code)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return user, nil
+}
+
 // classifyInvite names the reason a consume failed, from the row's current
 // state. A vanished row (deleted between UPDATE and read) is invalid.
-func classifyInvite(db *sql.DB, code string) error {
+func classifyInvite(q rowQuerier, code string) error {
 	var expiresAt, revokedAt sql.NullString
 	var usedBy sql.NullInt64
-	err := db.QueryRow(`SELECT expires_at, used_by, revoked_at FROM invite_codes WHERE code_hash=?`,
+	err := q.QueryRow(`SELECT expires_at, used_by, revoked_at FROM invite_codes WHERE code_hash=?`,
 		auth.HashKey(code)).Scan(&expiresAt, &usedBy, &revokedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrInviteInvalid

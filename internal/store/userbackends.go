@@ -156,7 +156,11 @@ func DeleteBackendOwned(db *sql.DB, id, owner int64) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows == 0 {
 		return ErrNotFound
 	}
 	return nil

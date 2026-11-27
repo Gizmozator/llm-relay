@@ -17,6 +17,13 @@ import (
 // even though the dashboard polls every few seconds (owner decision).
 var HealthTTL = 60 * time.Second
 
+// probeConcurrency bounds how many backends one Status call probes at
+// once (#40). Dead backends each cost the full 2 s timeout, so the bound
+// only shapes the worst-case fan-out of a mass TTL expiry — 8 parallel
+// dials finish a dead fleet in one 2 s round instead of N of them, while
+// never holding hundreds of sockets and dialers open.
+const probeConcurrency = 8
+
 // HealthEntry is one cached probe result.
 type HealthEntry struct {
 	Online bool
@@ -100,8 +107,33 @@ func (hc *HealthCache) Status(ctx context.Context, backends []store.Backend) map
 	}
 	hc.mu.Unlock()
 
-	for _, b := range stale {
-		out[b.ID] = hc.probe(ctx, b)
+	// Stale backends are probed CONCURRENTLY (#40): the old sequential loop
+	// cost N×2 s on the routing path when a TTL expiry caught N backends
+	// dead-at-once (engine restart, network blip) — every request waiting
+	// on the whole walk. One goroutine per stale backend, bounded by
+	// probeConcurrency so a huge fleet cannot open hundreds of sockets at
+	// once; the inflight dedupe inside probe still collapses concurrent
+	// Status calls into one probe per backend. Each goroutine owns its
+	// result slot, so no mutex is needed on the write.
+	if len(stale) == 1 {
+		out[stale[0].ID] = hc.probe(ctx, stale[0])
+		return out
+	}
+	results := make([]HealthEntry, len(stale))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, probeConcurrency)
+	for i, b := range stale {
+		wg.Add(1)
+		go func(i int, b store.Backend) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			results[i] = hc.probe(ctx, b)
+		}(i, b)
+	}
+	wg.Wait()
+	for i, b := range stale {
+		out[b.ID] = results[i]
 	}
 	return out
 }
@@ -169,9 +201,29 @@ func (hc *HealthCache) probe(ctx context.Context, b store.Backend) HealthEntry {
 		hc.mu.Unlock()
 		return e
 	}
+	// Re-check staleness under the same lock that claims the slot (#40):
+	// between the caller's fast pass and this claim another caller's probe
+	// may have completed and stamped a fresh entry — claiming now would
+	// fire the duplicate probe the inflight map exists to prevent.
+	if e := hc.entries[b.ID]; e.At.After(time.Now().Add(-HealthTTL)) {
+		hc.mu.Unlock()
+		return e
+	}
 	ch := make(chan struct{})
 	hc.inflight[b.ID] = ch
 	hc.mu.Unlock()
+
+	// The defer is the invariant (#40, same class as the redlimit gate):
+	// the inflight slot is cleared and the waiters' channel closed on EVERY
+	// exit — a panic inside the probe must not leave the slot registered
+	// with an unclosed channel, or every later caller for this backend
+	// parks on it forever.
+	defer func() {
+		hc.mu.Lock()
+		delete(hc.inflight, b.ID)
+		close(ch)
+		hc.mu.Unlock()
+	}()
 
 	// The probe result is cached and shared for the whole TTL, so it
 	// must not inherit this one caller's request context: a client
@@ -185,8 +237,6 @@ func (hc *HealthCache) probe(ctx context.Context, b store.Backend) HealthEntry {
 		e.Err = err.Error()
 	}
 	hc.entries[b.ID] = e
-	delete(hc.inflight, b.ID)
-	close(ch)
 	hc.mu.Unlock()
 	return e
 }

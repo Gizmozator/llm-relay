@@ -374,10 +374,12 @@ func TestInviteAdminLifecycle(t *testing.T) {
 
 // TestSignupStorageFailureIs500 pins the error taxonomy (ocr finding): a
 // raw storage failure during the invite consume is a logged 500, never a
-// fake "code is not valid" 403 — and the half-created account must not
-// stand usable. Triggers block the invite UPDATE (raw error, not a
-// sentinel) AND the compensating user DELETE, forcing the disable
-// fallback: the fresh account ends disabled.
+// fake "code is not valid" 403 — and no account may stand. Since #40 the
+// create+consume is ONE tx, so a blocked invite UPDATE rolls the insert
+// back too: the old compensation path (failed delete → disable fallback)
+// is gone, the honest outcome is that the account never existed. Triggers
+// block the invite UPDATE (raw error, not a sentinel) and the user DELETE
+// (proving no compensation is attempted or needed).
 func TestSignupStorageFailureIs500(t *testing.T) {
 	e := newTestEnv(t, http.NotFoundHandler())
 	tok := login(t, e)
@@ -402,12 +404,11 @@ func TestSignupStorageFailureIs500(t *testing.T) {
 	if status != http.StatusInternalServerError {
 		t.Errorf("storage failure = %d %v, want 500", status, out)
 	}
-	var disabled bool
-	var role string
-	if err := e.db.QueryRow(`SELECT disabled, role FROM users WHERE username='victim'`).Scan(&disabled, &role); err != nil {
-		t.Fatalf("victim account missing — delete was blocked, the disable fallback must stand: %v", err)
+	var n int
+	if err := e.db.QueryRow(`SELECT COUNT(*) FROM users WHERE username='victim'`).Scan(&n); err != nil {
+		t.Fatalf("count victim: %v", err)
 	}
-	if !disabled || role != "user" {
-		t.Errorf("victim disabled=%v role=%s, want disabled=true role=user", disabled, role)
+	if n != 0 {
+		t.Errorf("victim accounts = %d, want 0 — the create must roll back with the failed consume", n)
 	}
 }

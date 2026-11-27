@@ -75,9 +75,15 @@ func TestUtilizationREST(t *testing.T) {
 	}
 
 	// A request that was busy for the whole 5-min window → 100 % → busy.
-	err := store.InsertUsage(h.db, &store.UsageEvent{
+	// ModelID names the serving row: the per-row verdict is row-keyed
+	// (#40), so the row must be attributed, not just the requested name.
+	pubRow, _, err := store.ModelByName(h.db, "pub-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = store.InsertUsage(h.db, &store.UsageEvent{
 		TS: time.Now().UTC().Format(time.RFC3339), UserID: 1,
-		Endpoint: "chat", ModelRequ: "pub-model", LatencyMS: 5 * 60 * 1000, Status: 200,
+		Endpoint: "chat", ModelID: pubRow.ID, ModelRequ: "pub-model", LatencyMS: 5 * 60 * 1000, Status: 200,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -324,6 +330,24 @@ func TestMCPEndpoint(t *testing.T) {
 		"params":{"name":"check_utilization","arguments":{"model":42}}}`, "")
 	if e, ok := out["error"].(map[string]any); !ok || e["code"].(float64) != -32602 {
 		t.Errorf("non-string filter: %v, want -32602", out)
+	}
+
+	// #40: the schema declares additionalProperties:false — a typo'd or
+	// invented key must be REJECTED, not ignored. Silently dropping it
+	// answers with the whole fleet while the agent believes it filtered.
+	_, out = mcpCall(t, h, `{"jsonrpc":"2.0","id":4.3,"method":"tools/call",
+		"params":{"name":"check_utilization","arguments":{"modele":"pub-model"}}}`, "")
+	e, ok := out["error"].(map[string]any)
+	if !ok || e["code"].(float64) != -32602 {
+		t.Errorf("unknown argument: %v, want -32602", out)
+	} else if msg, _ := e["message"].(string); !strings.Contains(msg, "modele") {
+		t.Errorf("error message %q should name the offending key", msg)
+	}
+	// Even alongside a valid key: the unknown one still kills the call.
+	_, out = mcpCall(t, h, `{"jsonrpc":"2.0","id":4.4,"method":"tools/call",
+		"params":{"name":"check_utilization","arguments":{"model":"pub-model","verbose":true}}}`, "")
+	if e, ok := out["error"].(map[string]any); !ok || e["code"].(float64) != -32602 {
+		t.Errorf("mixed known+unknown arguments: %v, want -32602", out)
 	}
 
 	// Unknown tool → protocol error -32602 (spec); unknown method → -32601.

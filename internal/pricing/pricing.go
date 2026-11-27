@@ -31,7 +31,9 @@ const million = 1_000_000
 
 // maxComponent bounds one cost line item: four of them still sum into
 // Costs.Total without overflowing int64. Reaching it means the input was
-// absurd (hostile or corrupt token counts), not a billable request.
+// absurd (hostile or corrupt token counts), not a billable request. The
+// stored row is bounded further at insert (store.maxRowCostMicro) so one
+// saturated row cannot poison SUM(cost_total) aggregates.
 const maxComponent = math.MaxInt64 / 4
 
 // mulDiv computes tokens*price/million with round-half-up. A hostile or

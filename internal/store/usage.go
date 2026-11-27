@@ -49,6 +49,58 @@ type UsageEvent struct {
 	FedConnID *int64
 }
 
+// maxRowCostMicro bounds one stored cost column (#40). pricing.mulDiv
+// saturates each line item at MaxInt64/4 so Costs.Total cannot overflow
+// within one row — but a single crafted row (hostile upstream reporting
+// near-int64-max token counts, or an absurd admin price) can still carry
+// a cost_total near MaxInt64, and ONE such row poisons every
+// SUM(cost_total) aggregate and budget view downstream (the fairness
+// ledger, usage summaries). The aggregate queries are many and scattered;
+// the insert point is one, so the bound lives here: no stored cost exceeds
+// 1e12 micro-units (1M EUR — orders of magnitude above the most extreme
+// conceivable single request, so honest rows never touch it). Overflowing
+// a SUM then needs ~9 million max-clamped rows, each one a full proxied
+// request through a hostile engine: bounded in practice, and every such
+// row is visible on the Usage page. Negative costs (corruption — prices
+// are never negative) clamp to 0 for the same reason.
+const maxRowCostMicro int64 = 1_000_000_000_000
+
+// maxRowTokens bounds one stored token column (#40 ocr round). The token
+// columns feed the same SUM aggregates as the cost columns (usage
+// summaries, fedstats, budget views) and were originally stored raw: a
+// hostile or compromised engine — including a user-registered remote
+// backend — can report near-int64-max token counts in one row and poison
+// every token SUM with it. Same choke point, same reasoning as
+// maxRowCostMicro: 1e9 tokens per row sits two-plus orders of magnitude
+// above the largest conceivable single honest request (a million-token
+// context with generous completion), so honest rows never touch it, and
+// overflowing a SUM then needs ~9 billion max-clamped rows — each one a
+// full proxied request through a hostile engine. Negative token counts
+// (corruption) floor to 0.
+const maxRowTokens int64 = 1_000_000_000
+
+func clampCost(v int64) int64 {
+	switch {
+	case v < 0:
+		return 0
+	case v > maxRowCostMicro:
+		return maxRowCostMicro
+	default:
+		return v
+	}
+}
+
+func clampTokens(v int64) int64 {
+	switch {
+	case v < 0:
+		return 0
+	case v > maxRowTokens:
+		return maxRowTokens
+	default:
+		return v
+	}
+}
+
 func InsertUsage(db *sql.DB, e *UsageEvent) error {
 	_, err := db.Exec(`INSERT INTO usage_log(ts, user_id, api_key_id, client_ip, session_id, endpoint,
 			model_id, model_requested, model_upstream,
@@ -59,8 +111,8 @@ func InsertUsage(db *sql.DB, e *UsageEvent) error {
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		e.TS, e.UserID, e.KeyID, e.ClientIP, nullable(e.SessionID), e.Endpoint,
 		e.ModelID, e.ModelRequ, e.ModelUpstream,
-		e.Prompt, e.Completion, e.Cached, e.CacheWrite,
-		e.CostIn, e.CostOut, e.CostCache, e.CostWrite, e.CostTotal,
+		clampTokens(e.Prompt), clampTokens(e.Completion), clampTokens(e.Cached), clampTokens(e.CacheWrite),
+		clampCost(e.CostIn), clampCost(e.CostOut), clampCost(e.CostCache), clampCost(e.CostWrite), clampCost(e.CostTotal),
 		b2i(e.Streamed), b2i(e.Estimated), e.Status, e.LatencyMS, nullable(e.Error),
 		e.FedDirection, e.FedPeerID, e.FedUser, e.FedConnID)
 	return err
@@ -388,8 +440,65 @@ type ModelBusy struct {
 // the window if it completed inside it, so the Since bound is sufficient.
 // Values align with the same window as LiveBuckets.
 func BusyByModel(db *sql.DB, f *UsageFilter, now time.Time, minutes int) ([]ModelBusy, error) {
-	if err := f.scopedErr(); err != nil {
+	byModel, _, err := busyBuckets(db, f, now, minutes)
+	if err != nil {
 		return nil, err
+	}
+	return modelBusySeries(byModel), nil
+}
+
+// modelBusySeries turns the name-keyed buckets into the sorted []ModelBusy
+// view (zero-busy models dropped, aligned by name).
+func modelBusySeries(byModel map[string][]int64) []ModelBusy {
+	out := []ModelBusy{}
+	for model, vals := range byModel {
+		var total int64
+		for _, v := range vals {
+			total += v
+		}
+		if total == 0 {
+			continue
+		}
+		out = append(out, ModelBusy{Model: model, Values: vals})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Model < out[j].Model })
+	return out
+}
+
+// BusyWindows computes BOTH busy views of the window in ONE pass over
+// usage_log: the name-keyed []ModelBusy (dashboard/pool synthesis) and the
+// row-keyed per-minute map (the per-row verdict, #40). Callers that need
+// both MUST use this instead of calling BusyByModel and BusyByModelRows
+// back-to-back — each of those runs the full window query, and the
+// utilization poll (every few seconds, the most expensive aggregate on the
+// hot path) was paying the scan twice (#40 ocr round).
+func BusyWindows(db *sql.DB, f *UsageFilter, now time.Time, minutes int) ([]ModelBusy, map[int64][]int64, error) {
+	byModel, byRow, err := busyBuckets(db, f, now, minutes)
+	if err != nil {
+		return nil, nil, err
+	}
+	return modelBusySeries(byModel), byRow, nil
+}
+
+// BusyByModelRows is the per-serving-row view of the same window: busy ms
+// per minute keyed by usage_log.model_id (the physical row that served)
+// instead of the folded requested name (#40). The per-row utilization
+// verdict must not read a name-keyed bucket: same-name rows would each
+// show the combined busy of every row sharing the name — a false busy on
+// the idle twin. Rows with no model_id (or a deleted one) are absent: they
+// belong to no live row.
+func BusyByModelRows(db *sql.DB, f *UsageFilter, now time.Time, minutes int) (map[int64][]int64, error) {
+	_, byRow, err := busyBuckets(db, f, now, minutes)
+	return byRow, err
+}
+
+// busyBuckets runs the one window query and folds each row's busy span
+// into minute series twice: keyed by the folded requested name (the
+// dashboard/pool view) and keyed by the serving model row id (the per-row
+// verdict). Shared so both views come from one pass over usage_log.
+func busyBuckets(db *sql.DB, f *UsageFilter, now time.Time, minutes int) (map[string][]int64, map[int64][]int64, error) {
+	if err := f.scopedErr(); err != nil {
+		return nil, nil, err
 	}
 	start := now.UTC().Truncate(time.Minute).Add(time.Duration(-minutes+1) * time.Minute)
 	// Local copy (see LiveBuckets): the caller's filter keeps its fields.
@@ -397,19 +506,21 @@ func BusyByModel(db *sql.DB, f *UsageFilter, now time.Time, minutes int) ([]Mode
 	f2.Since = start.Format(time.RFC3339)
 	where, args := f2.where()
 
-	rows, err := db.Query(`SELECT u.ts, u.latency_ms, `+modelFoldExpr+`
+	rows, err := db.Query(`SELECT u.ts, u.latency_ms, `+modelFoldExpr+`, u.model_id
 		FROM usage_log u
 		LEFT JOIN models m ON m.id = u.model_id`+where, args...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	byModel := map[string][]int64{}
+	byRow := map[int64][]int64{}
 	for rows.Next() {
 		var tsStr, model string
+		var modelID sql.NullInt64
 		var latency int64
-		if err := rows.Scan(&tsStr, &latency, &model); err != nil {
-			return nil, err
+		if err := rows.Scan(&tsStr, &latency, &model, &modelID); err != nil {
+			return nil, nil, err
 		}
 		if latency <= 0 {
 			continue
@@ -437,6 +548,14 @@ func BusyByModel(db *sql.DB, f *UsageFilter, now time.Time, minutes int) ([]Mode
 			vals = make([]int64, minutes)
 			byModel[model] = vals
 		}
+		var rowVals []int64
+		if modelID.Valid && modelID.Int64 > 0 {
+			rowVals, ok = byRow[modelID.Int64]
+			if !ok {
+				rowVals = make([]int64, minutes)
+				byRow[modelID.Int64] = rowVals
+			}
+		}
 		for i := i0; i <= i1; i++ {
 			mStart := start.Add(time.Duration(i) * time.Minute)
 			mEnd := mStart.Add(time.Minute)
@@ -449,26 +568,16 @@ func BusyByModel(db *sql.DB, f *UsageFilter, now time.Time, minutes int) ([]Mode
 			}
 			if d := ovEnd.Sub(ovStart); d > 0 {
 				vals[i] += d.Milliseconds()
+				if rowVals != nil {
+					rowVals[i] += d.Milliseconds()
+				}
 			}
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-
-	out := []ModelBusy{}
-	for model, vals := range byModel {
-		var total int64
-		for _, v := range vals {
-			total += v
-		}
-		if total == 0 {
-			continue
-		}
-		out = append(out, ModelBusy{Model: model, Values: vals})
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Model < out[j].Model })
-	return out, nil
+	return byModel, byRow, nil
 }
 
 // UsageRow is one detailed usage record for the detail table.
@@ -537,13 +646,13 @@ func scanUsageRow(rows *sql.Rows, r *UsageRow) error {
 }
 
 // UsageDetail returns one page of per-request rows, newest first.
-func UsageDetail(db *sql.DB, f *UsageFilter, page, pageSize int) (int64, []UsageRow, error) {
+func UsageDetail(ctx context.Context, db *sql.DB, f *UsageFilter, page, pageSize int) (int64, []UsageRow, error) {
 	if err := f.scopedErr(); err != nil {
 		return 0, nil, err
 	}
 	where, args := f.where()
 	var total int64
-	if err := db.QueryRow(`SELECT COUNT(*) FROM usage_log u`+where, args...).Scan(&total); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM usage_log u`+where, args...).Scan(&total); err != nil {
 		return 0, nil, err
 	}
 	if page < 1 {
@@ -552,7 +661,7 @@ func UsageDetail(db *sql.DB, f *UsageFilter, page, pageSize int) (int64, []Usage
 	if pageSize < 1 || pageSize > 500 {
 		pageSize = 50
 	}
-	rows, err := db.Query(usageRowSelect+where+
+	rows, err := db.QueryContext(ctx, usageRowSelect+where+
 		` ORDER BY u.id DESC LIMIT ? OFFSET ?`, append(args, pageSize, (page-1)*pageSize)...)
 	if err != nil {
 		return total, nil, err

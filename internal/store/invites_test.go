@@ -156,6 +156,61 @@ func TestInviteConcurrentDoubleUse(t *testing.T) {
 	}
 }
 
+// #40: CreateUserWithInvite makes the signup insert and the consume one
+// tx. The loser of a race must leave NO account behind (the old shape
+// created the user first and needed a best-effort undo that could itself
+// fail); a taken username must not burn the code.
+func TestCreateUserWithInviteAtomic(t *testing.T) {
+	d := migratedDB(t)
+	plain := mkInvite(t, d, "atomic", nil)
+
+	u, err := store.CreateUserWithInvite(d, "first", "hash", plain)
+	if err != nil {
+		t.Fatalf("first signup = %v", err)
+	}
+	if u.ID == 0 || u.Role != "user" {
+		t.Errorf("signup user = %+v", u)
+	}
+	inv, err := store.InviteByCode(d, plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inv.Status != store.InviteUsed || inv.UsedBy == nil || *inv.UsedBy != u.ID {
+		t.Errorf("code after signup = %+v, want used by the new account", inv)
+	}
+
+	// Second attempt with the spent code: sentinel, and no account created.
+	if _, err := store.CreateUserWithInvite(d, "second", "hash", plain); !errors.Is(err, store.ErrInviteUsed) {
+		t.Errorf("second signup = %v, want ErrInviteUsed", err)
+	}
+	var n int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM users WHERE username='second'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("loser accounts = %d, want 0 — the insert must roll back with the failed consume", n)
+	}
+
+	// Username collision: ErrExists, and the code stays LIVE (the tx rolls
+	// back before the consume commits).
+	if _, err := store.CreateUserWithInvite(d, "first", "hash2", plain); !errors.Is(err, store.ErrExists) {
+		t.Errorf("duplicate username = %v, want ErrExists", err)
+	}
+	inv, _ = store.InviteByCode(d, plain)
+	if inv.Status != store.InviteUsed {
+		t.Errorf("code status = %s, the first (successful) consume must stand", inv.Status)
+	}
+	// A fresh code + taken name: no account, code still unused.
+	plain2 := mkInvite(t, d, "keep", nil)
+	if _, err := store.CreateUserWithInvite(d, "first", "hash3", plain2); !errors.Is(err, store.ErrExists) {
+		t.Errorf("duplicate username (fresh code) = %v, want ErrExists", err)
+	}
+	inv2, _ := store.InviteByCode(d, plain2)
+	if inv2.Status != store.InviteUnused {
+		t.Errorf("code after rolled-back insert = %s, want unused", inv2.Status)
+	}
+}
+
 func TestInviteExpiry(t *testing.T) {
 	d := migratedDB(t)
 	u := mkInviteUser(t, d, "late")

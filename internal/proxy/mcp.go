@@ -143,6 +143,19 @@ func (h *Handler) mcpToolCall(w http.ResponseWriter, ctx context.Context, req js
 		writeJSON(w, http.StatusOK, mcpError(req.ID, -32602, "Unknown tool: "+params.Name))
 		return
 	}
+	// Validate arguments against the declared inputSchema (#40): the tool
+	// advertises additionalProperties:false, so a key other than "model"
+	// is a client bug — and silently ignoring it is the dangerous reading:
+	// an agent that typos {"modele": "llama"} gets the FULL fleet back and
+	// believes it was filtered. Reject unknown keys with the offending name
+	// so the agent can fix its call instead of acting on a wrong answer.
+	for k := range params.Arguments {
+		if k != "model" {
+			writeJSON(w, http.StatusOK, mcpError(req.ID, -32602,
+				"unknown argument: "+k+" (check_utilization accepts only \"model\")"))
+			return
+		}
+	}
 	filter := ""
 	if v, ok := params.Arguments["model"]; ok {
 		s, ok := v.(string)

@@ -367,6 +367,23 @@ func countRows(db *sql.DB, q string, args ...any) int {
 	return n
 }
 
+// countRowsEventually polls countRows until it reaches want or the deadline
+// passes. Usage rows land via the async recorder goroutine, so counting
+// right after a response races the insert — a latent flake that #40
+// surfaced when store changes invalidated the package's test cache and it
+// ran under full CI load.
+func countRowsEventually(t *testing.T, db *sql.DB, want int, q string, args ...any) int {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		n := countRows(db, q, args...)
+		if n >= want || time.Now().After(deadline) {
+			return n
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // tunnelReq injects one raw Req frame from the hub straight to peer peerID
 // and returns the served status + body. This is the shape of a malicious or
 // compromised hub naming whatever it likes at a spoke — no hub-side catalog

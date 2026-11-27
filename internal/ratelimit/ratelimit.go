@@ -303,11 +303,26 @@ func (f *FailureTracker) evictLocked(now time.Time) {
 			delete(f.m, k)
 		}
 	}
-	if over := len(f.m) - f.cfg.MaxEntries + 1; over > 0 {
-		// Still over cap: evict least-recently-seen regardless of lock
-		// state — the cap is the hard bound. A flood fast enough to evict
-		// live lockouts is itself throttled by the per-IP tier long before
-		// it reaches this many entries.
+	// Evict down to a ~90% low-water mark, not one slot below the cap
+	// (#40, the Store.evictLocked idiom): at the cap, evicting a single
+	// slot makes EVERY subsequent new-pair failure re-enter this sweep —
+	// an O(N) map scan plus an O(N log N) sort of ~MaxEntries keys under
+	// f.mu per failed login. A username-spray flood (one failure per fresh
+	// name) is exactly the traffic that pins the tracker at the cap, so
+	// the per-entry cost would collapse login latency box-wide even though
+	// memory stays bounded. Dropping ~10% amortizes one sweep across the
+	// next ~cap/10 inserts. The target is capped at cap-1 so the hard
+	// bound still holds for small caps (where cap/10 rounds to 0).
+	target := f.cfg.MaxEntries - f.cfg.MaxEntries/10
+	if target >= f.cfg.MaxEntries {
+		target = f.cfg.MaxEntries - 1
+	}
+	if over := len(f.m) - target; over > 0 {
+		// Still over the low-water mark after the TTL sweep: evict
+		// least-recently-seen regardless of lock state — the cap is the
+		// hard bound. A flood fast enough to evict live lockouts is itself
+		// throttled by the per-IP tier long before it reaches this many
+		// entries.
 		all := make([]string, 0, len(f.m))
 		for k := range f.m {
 			all = append(all, k)

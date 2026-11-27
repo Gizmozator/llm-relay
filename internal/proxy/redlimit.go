@@ -16,6 +16,7 @@ package proxy
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"log"
 	"sync"
 	"time"
@@ -28,6 +29,48 @@ import (
 // truth; 30 s bounds both the ledger load and the staleness an operator
 // sees after saving a change.
 var RedTTL = 30 * time.Second
+
+// redStoreTimeout bounds one store call on the red path (#40). Both calls
+// take a bare *sql.DB with no context, so under pool exhaustion (all four
+// SQLite conns busy) database/sql waits for a connection indefinitely: the
+// runner hangs, every waiter parks on its channel, and the documented
+// fail-open degrades into a hang. The call therefore runs in a helper
+// goroutine with a deadline — on expiry the runner fails open on schedule
+// and the waiters go free. The abandoned call keeps waiting for a
+// connection (the store API cannot cancel it) but holds no slot itself and
+// completes once the pool frees. 10 s sits above the 5 s SQLite busy
+// timeout so a merely-contended (not stalled) read still answers normally.
+// A var so tests can shrink the deadline.
+var redStoreTimeout = 10 * time.Second
+
+// callBounded runs fn on a helper goroutine and returns its result, or a
+// timeout error after redStoreTimeout. A panic inside fn is contained
+// (converted to an error) so the caller's singleflight cleanup still runs
+// — same wedge class the direct recover() guarded before the call moved
+// off the runner's frame.
+func callBounded[T any](name string, fn func() (T, error)) (T, error) {
+	type box struct {
+		v   T
+		err error
+	}
+	done := make(chan box, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				done <- box{err: fmt.Errorf("%s panicked: %v", name, r)}
+			}
+		}()
+		v, err := fn()
+		done <- box{v, err}
+	}()
+	select {
+	case b := <-done:
+		return b.v, b.err
+	case <-time.After(redStoreTimeout):
+		var zero T
+		return zero, fmt.Errorf("%w: %s timed out after %v (store pool stalled?)", errBoundedTimeout, name, redStoreTimeout)
+	}
+}
 
 // redCheckProbe, when set (tests only), is called once per REAL
 // store.FedRedCheck run — the singleflight test counts it to prove N
@@ -43,6 +86,11 @@ type redVerdict struct {
 	retry   time.Duration
 	at      time.Time
 }
+
+// errBoundedTimeout marks a callBounded deadline hit (vs. an ordinary
+// store error) so the caller can apply the timeout cooldown (#40 ocr
+// round) instead of treating a stall like a transient query failure.
+var errBoundedTimeout = errors.New("bounded store call timed out")
 
 type redCfgEntry struct {
 	cfg store.FedRedLimitConfig
@@ -66,13 +114,27 @@ type redGate struct {
 	cfgCall  chan struct{}           // non-nil while a settings refresh is in flight
 	verdicts map[int64]redVerdict    // finished verdicts, keyed by user id
 	inflight map[int64]chan struct{} // per-user singleflight (mu)
+	// cool records per-user timeouts (mu): after a bounded-call timeout,
+	// the user's runner does not re-arm for redTimeoutCooldown (below).
+	cool map[int64]time.Time
 }
+
+// redTimeoutCooldown is how long a user's check stays failed-open after
+// its bounded store call timed out (#40 ocr round). Without it, a
+// sustained pool stall clears the singleflight slot on every timeout and
+// EVERY request spawns a fresh runner plus an abandoned goroutine — the
+// stall turns into an unbounded goroutine/query generator. With it, each
+// user pays at most one doomed runner per cooldown and the rest fail open
+// for free (a stale-negative: fail-open is the honest answer while the
+// store is wedged anyway). A var so tests can shrink it.
+var redTimeoutCooldown = 5 * time.Second
 
 func newRedGate(db *sql.DB) *redGate {
 	return &redGate{
 		db:       db,
 		verdicts: map[int64]redVerdict{},
 		inflight: map[int64]chan struct{}{},
+		cool:     map[int64]time.Time{},
 	}
 }
 
@@ -169,10 +231,14 @@ func (g *redGate) refreshConfig(ch chan struct{}) (cfg store.FedRedLimitConfig, 
 		close(ch)
 		g.mu.Unlock()
 	}()
-	if redConfigProbe != nil {
-		redConfigProbe()
-	}
-	cfg, err = store.GetFedRedLimitConfig(g.db)
+	// The probe runs INSIDE the bounded call so a test stall lands where a
+	// real stalled query lands (off the runner's frame, under the deadline).
+	cfg, err = callBounded("red limit settings read", func() (store.FedRedLimitConfig, error) {
+		if redConfigProbe != nil {
+			redConfigProbe()
+		}
+		return store.GetFedRedLimitConfig(g.db)
+	})
 	ok = err == nil
 	return cfg, ok
 }
@@ -189,6 +255,13 @@ func (g *redGate) verdict(u *store.User, cfg store.FedRedLimitConfig) (time.Dura
 		if v, ok := g.verdicts[u.ID]; ok && now.Sub(v.at) < RedTTL {
 			g.mu.Unlock()
 			return v.retry, v.blocked
+		}
+		if t, ok := g.cool[u.ID]; ok && now.Sub(t) < redTimeoutCooldown {
+			// The last check for this user timed out; the store is
+			// wedged — fail open without arming another doomed runner
+			// (#40 ocr round).
+			g.mu.Unlock()
+			return 0, false
 		}
 		if ch, ok := g.inflight[u.ID]; ok {
 			g.mu.Unlock()
@@ -208,6 +281,22 @@ func (g *redGate) verdict(u *store.User, cfg store.FedRedLimitConfig) (time.Dura
 // panic inside the store call must not leave the slot registered with an
 // unclosed channel, or every later request for this user parks forever.
 // A panic is a failed check: not cached, logged, fail open.
+//
+// The verdict is published ONLY while the settings block it was computed
+// under is still current (#40): config() can refresh (and the refresh drops
+// the verdict map) while this walk runs, and stamping a stale-cfg verdict
+// with at=now would stand for a full RedTTL after an admin's change — the
+// wrong limit, unit or window enforced for that whole window. A moved cfg
+// means: answer this request with what was computed (it is at most one
+// request late), but do not cache it; the next request recomputes under
+// the new block.
+// verdictRes packs FedRedCheck's two answers for the bounded call
+// (callBounded speaks (T, error)).
+type verdictRes struct {
+	blocked bool
+	retry   time.Duration
+}
+
 func (g *redGate) runCheck(u *store.User, cfg store.FedRedLimitConfig, ch chan struct{}) (retry time.Duration, blocked bool) {
 	var err error
 	defer func() {
@@ -218,25 +307,36 @@ func (g *redGate) runCheck(u *store.User, cfg store.FedRedLimitConfig, ch chan s
 			retry, blocked = 0, false
 		}
 		g.mu.Lock()
-		if !failed {
+		if failed {
+			if errors.Is(err, errBoundedTimeout) {
+				// A stall, not a transient query error: hold this user's
+				// runner off for the cooldown so a sustained wedge cannot
+				// spawn a runner+goroutine per request (#40 ocr round).
+				g.cool[u.ID] = time.Now()
+			}
+			if err != nil {
+				// Fail open: a broken check is not evidence the user is in the red.
+				log.Printf("relay: red limit check user %d failed: %v", u.ID, err)
+			}
+		} else if g.cfg != nil && g.cfg.cfg == cfg {
 			g.pruneLocked(time.Now())
 			g.verdicts[u.ID] = redVerdict{blocked: blocked, retry: retry, at: time.Now()}
-		} else if err != nil {
-			// Fail open: a broken check is not evidence the user is in the red.
-			log.Printf("relay: red limit check user %d failed: %v", u.ID, err)
 		}
 		close(ch)
 		delete(g.inflight, u.ID)
 		g.mu.Unlock()
 	}()
-	if redCheckProbe != nil {
-		redCheckProbe()
-	}
-	blocked, retry, err = store.FedRedCheck(g.db, cfg, u.ID, time.Now())
+	v, err := callBounded("red limit check", func() (verdictRes, error) {
+		if redCheckProbe != nil {
+			redCheckProbe()
+		}
+		b, rt, e := store.FedRedCheck(g.db, cfg, u.ID, time.Now())
+		return verdictRes{blocked: b, retry: rt}, e
+	})
 	if err != nil {
 		return 0, false
 	}
-	return retry, blocked
+	return v.retry, v.blocked
 }
 
 // pruneLocked drops verdicts whose TTL expired. Called on every fresh
@@ -247,6 +347,11 @@ func (g *redGate) pruneLocked(now time.Time) {
 	for id, v := range g.verdicts {
 		if now.Sub(v.at) >= RedTTL {
 			delete(g.verdicts, id)
+		}
+	}
+	for id, t := range g.cool {
+		if now.Sub(t) >= redTimeoutCooldown {
+			delete(g.cool, id)
 		}
 	}
 }

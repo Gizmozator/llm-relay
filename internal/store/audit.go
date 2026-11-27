@@ -6,6 +6,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"strings"
 	"time"
@@ -44,28 +45,46 @@ type AuditFilter struct {
 	Offset   int
 }
 
+// likeEscaper escapes the LIKE wildcards (and the escape char itself) in a
+// user-supplied substring so it matches literally: a category filter of "%"
+// must match the action prefix "%." — not every action — and a q of "%"
+// must search for a percent sign, not select everything. The ESCAPE '\'
+// clause on each LIKE makes the backslash-introduced characters literal.
+// (The value is already a bound parameter — this is pattern semantics, not
+// SQL injection.) The Replacer is immutable and built once (#40 ocr round:
+// it was rebuilt on every filtered query for nothing).
+var likeReplacer = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+func likeEscaper(s string) string {
+	return likeReplacer.Replace(s)
+}
+
 // QueryAudit returns the newest-first page plus the total row count behind
-// the filter (for paging). Limit defaults to 50, capped at 500.
-func QueryAudit(db *sql.DB, f AuditFilter) ([]AuditEntry, int, error) {
+// the filter (for paging). Limit defaults to 50, capped at 500. A negative
+// Offset is clamped to 0, and an offset at or past the filtered total
+// short-circuits to an empty page: SQLite's OFFSET walks the skipped rows,
+// so without the short-circuit an absurd page would turn into a full
+// second scan for nothing (the COUNT already bounds the work).
+func QueryAudit(ctx context.Context, db *sql.DB, f AuditFilter) ([]AuditEntry, int, error) {
 	where := []string{"1=1"}
 	args := []any{}
 	if f.Category != "" {
-		where = append(where, "action LIKE ?")
-		args = append(args, f.Category+".%")
+		where = append(where, `action LIKE ? ESCAPE '\'`)
+		args = append(args, likeEscaper(f.Category)+".%")
 	}
 	if f.Actor != "" {
 		where = append(where, "actor = ?")
 		args = append(args, f.Actor)
 	}
 	if f.Q != "" {
-		where = append(where, `(actor LIKE ? OR action LIKE ? OR target LIKE ? OR detail LIKE ?)`)
-		q := "%" + f.Q + "%"
+		where = append(where, `(actor LIKE ? ESCAPE '\' OR action LIKE ? ESCAPE '\' OR target LIKE ? ESCAPE '\' OR detail LIKE ? ESCAPE '\')`)
+		q := "%" + likeEscaper(f.Q) + "%"
 		args = append(args, q, q, q, q)
 	}
 	cond := strings.Join(where, " AND ")
 
 	var total int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM audit_log WHERE `+cond, args...).Scan(&total); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_log WHERE `+cond, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	limit := f.Limit
@@ -75,7 +94,14 @@ func QueryAudit(db *sql.DB, f AuditFilter) ([]AuditEntry, int, error) {
 	if limit > 500 {
 		limit = 500
 	}
-	rows, err := db.Query(`SELECT id, ts, actor, action, target, detail FROM audit_log
+	if f.Offset <= 0 {
+		f.Offset = 0
+	}
+	if f.Offset >= total {
+		// Nothing left to page: skip the OFFSET walk entirely.
+		return []AuditEntry{}, total, nil
+	}
+	rows, err := db.QueryContext(ctx, `SELECT id, ts, actor, action, target, detail FROM audit_log
 		WHERE `+cond+` ORDER BY id DESC LIMIT ? OFFSET ?`,
 		append(args, limit, f.Offset)...)
 	if err != nil {

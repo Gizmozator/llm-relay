@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -115,6 +116,32 @@ func TestLoginLockoutWindow(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("good password after lockout window = %d, want 200", resp.StatusCode)
+	}
+}
+
+// T2 hardening (#40): the username half of the pair key is attacker-
+// controlled and only bounded by the body cap; the tracker caps entries,
+// not key bytes. A megabyte username must still lock its pair (the hashed
+// key form is a deterministic identity), and short names must keep their
+// raw form.
+func TestLoginLockoutKeyBounded(t *testing.T) {
+	// End-to-end: threshold failures with a huge username still trip the
+	// lockout (the hashed key is what Locked/Record share). The key-shape
+	// unit assertions live in lockout_internal_test.go.
+	_, srv := loginEnv(t, fastLock(), false)
+	name := strings.Repeat("u", 200000)
+	for i := 0; i < 3; i++ {
+		resp := tryLogin(t, srv, name, "wrongpass", "")
+		if resp.StatusCode != http.StatusUnauthorized {
+			resp.Body.Close()
+			t.Fatalf("failure %d with huge username = %d, want 401", i+1, resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
+	resp := tryLogin(t, srv, name, "wrongpass", "")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("post-threshold huge-username attempt = %d, want 429", resp.StatusCode)
 	}
 }
 

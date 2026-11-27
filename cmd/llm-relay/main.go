@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -375,10 +376,12 @@ func run() error {
 	// Abuse-protection wrapping (ticket #18), applied in every mode —
 	// standalone, hub and spoke all serve these muxes:
 	//
-	//   • Tier 3a: per-source-IP bucket on the public /v1 surface,
-	//     pre-auth, so a bad-key flood (each attempt costs a hash + DB
-	//     lookup before the 401) is bounded per client. Path-scoped so
-	//     /healthz stays free and the machine channels keep their own
+	//   • Tier 3a: per-source-IP bucket on the public /v1 surface AND the
+	//     MCP endpoint (both pre-auth), so a bad-key flood (each attempt
+	//     costs a hash + DB lookup before the 401) is bounded per client —
+	//     /mcp's authKey pays the same hash + KeyByHash lookup per request
+	//     and must not sit outside the tier (#40). Path-scoped so /healthz
+	//     stays free and the machine channels keep their own
 	//     stricter buckets; tunneled federation traffic is served through
 	//     relayMux directly (the frame server calls the mux, not this
 	//     wrapper), so it skips the per-IP tier and hits tier 3b on the
@@ -395,7 +398,7 @@ func run() error {
 	v1IPMW := ratelimit.Middleware(ratelimit.NewStore(lim.V1IP, ratelimit.StoreMax),
 		func(r *http.Request) string { return ratelimit.SourceIP(r, cfg.TrustProxyHeaders) },
 		"too many requests from this client, slow down")
-	relayHandler := ratelimit.PathPrefix([]string{"/v1/"}, v1IPMW)(relayMux)
+	relayHandler := ratelimit.PathPrefix([]string{"/v1/", "/mcp"}, v1IPMW)(relayMux)
 	shed := ratelimit.NewShed(lim.GlobalMax)
 	relayHandler = shed.Middleware(relayHandler)
 	adminHandler := shed.Middleware(adminMux)
@@ -432,10 +435,11 @@ func run() error {
 
 	// TLS listener for machine channels (plan 2026-11-24-remote-tls-v1):
 	// the same relay mux over TLS with the dashboard-generated cert.
-	// GetCertificate reads the row per handshake — generate, rotate or
-	// delete apply without restart, and a missing row fails handshakes
-	// (deliberately: no silent fallback). TLS_PORT=0 skips the listener
-	// entirely (the reverse-proxy deployment).
+	// GetCertificate serves the row through a short-TTL cache — generate,
+	// rotate or delete apply within the TTL without a restart, and a
+	// missing row fails handshakes (deliberately: no silent fallback).
+	// TLS_PORT=0 skips the listener entirely (the reverse-proxy
+	// deployment).
 	if cfg.TLSPort != "0" {
 		tlsSrv := &http.Server{
 			Addr:              cfg.TLSListenAddr,
@@ -443,21 +447,8 @@ func run() error {
 			ReadHeaderTimeout: 30 * time.Second,
 			IdleTimeout:       120 * time.Second,
 			TLSConfig: &tls.Config{
-				MinVersion: tls.VersionTLS12,
-				GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-					t, err := store.RemoteTLSGet(d)
-					if errors.Is(err, store.ErrNotFound) {
-						return nil, fmt.Errorf("no TLS certificate configured (generate one on the Settings page)")
-					}
-					if err != nil {
-						return nil, fmt.Errorf("TLS certificate lookup failed: %w", err)
-					}
-					cert, err := tls.X509KeyPair([]byte(t.CertPEM), []byte(t.KeyPEM))
-					if err != nil {
-						return nil, fmt.Errorf("stored TLS certificate unusable: %w", err)
-					}
-					return &cert, nil
-				},
+				MinVersion:     tls.VersionTLS12,
+				GetCertificate: (&certCache{db: d}).get,
 			},
 		}
 		servers = append(servers, tlsSrv)
@@ -497,6 +488,101 @@ func run() error {
 	rec.Close(5 * time.Second)
 	log.Println("bye")
 	return fatal
+}
+
+// certCache serves the TLS listener's certificate (#40). The old closure
+// ran RemoteTLSGet — a DB read on the 4-conn SQLite pool — on EVERY TLS
+// handshake: a connection storm (each new client TCP connection handshakes)
+// turned into a DB stampede, and a stalled pool stalled every handshake on
+// it. One row is read per certCacheTTL and shared; failures are cached too
+// (a missing or broken row must not re-hit the DB per handshake either).
+// Generate/rotate/delete on the Settings page therefore apply within the
+// TTL — 5 s is invisible to machine channels and keeps the old no-restart
+// behavior.
+type certCache struct {
+	db   *sql.DB
+	mu   sync.Mutex
+	cert *tls.Certificate
+	err  error
+	at   time.Time
+	have bool
+	// loading is non-nil while a store read is in flight (single-flight):
+	// concurrent TTL expiries share ONE load instead of stampeding the
+	// pool, and the load runs OUTSIDE mu (#40 ocr round) so a stalled
+	// read parks the waiters on the channel instead of behind a mutex
+	// held across an unbounded DB call.
+	loading chan struct{}
+}
+
+// certCacheTTL bounds how stale a served (or failed) lookup may get. A var
+// so tests can shrink it.
+var certCacheTTL = 5 * time.Second
+
+// certLoadProbe, when set (tests only), runs inside the leader of each
+// real store load — call-counting / stall / panic injection.
+var certLoadProbe func()
+
+func (c *certCache) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	c.mu.Lock()
+	if c.have && time.Since(c.at) < certCacheTTL {
+		cert, err := c.cert, c.err
+		c.mu.Unlock()
+		return cert, err
+	}
+	if c.loading != nil {
+		ch := c.loading
+		c.mu.Unlock()
+		<-ch
+		c.mu.Lock()
+		cert, err := c.cert, c.err
+		c.mu.Unlock()
+		return cert, err
+	}
+	ch := make(chan struct{})
+	c.loading = ch
+	c.mu.Unlock()
+
+	// The defer is the invariant (same wedge class as the redlimit gate):
+	// whatever happens to the load, the slot clears and the waiters are
+	// released — never a mutex or slot left held. If the load never
+	// published (a panic), waiters get an honest error instead of a
+	// (nil, nil) handshake, and have stays false so the next call retries.
+	published := false
+	defer func() {
+		c.mu.Lock()
+		if !published {
+			c.err = errors.New("TLS certificate load aborted before completion")
+		}
+		c.loading = nil
+		close(ch)
+		c.mu.Unlock()
+	}()
+	if certLoadProbe != nil {
+		certLoadProbe()
+	}
+	cert, err := loadStoredCert(c.db)
+	c.mu.Lock()
+	c.cert, c.err, c.have, c.at = cert, err, true, time.Now()
+	published = true
+	c.mu.Unlock()
+	return cert, err
+}
+
+// loadStoredCert reads and parses the stored TLS row once. Errors are
+// pre-wrapped so the cache can store and re-serve them verbatim.
+func loadStoredCert(d *sql.DB) (*tls.Certificate, error) {
+	t, err := store.RemoteTLSGet(d)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, fmt.Errorf("no TLS certificate configured (generate one on the Settings page)")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("TLS certificate lookup failed: %w", err)
+	}
+	cert, err := tls.X509KeyPair([]byte(t.CertPEM), []byte(t.KeyPEM))
+	if err != nil {
+		return nil, fmt.Errorf("stored TLS certificate unusable: %w", err)
+	}
+	return &cert, nil
 }
 
 // retentionLoop enforces the usage retention setting (plan

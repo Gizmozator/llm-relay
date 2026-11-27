@@ -63,7 +63,10 @@ func CreateRemoteBackend(db *sql.DB, name string) (*Backend, string, error) {
 		}
 		return nil, "", err
 	}
-	id, _ := res.LastInsertId()
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, "", err
+	}
 	if _, err := tx.Exec(`UPDATE backends SET base_url=? WHERE id=?`, RemoteBaseURL(id), id); err != nil {
 		return nil, "", err
 	}
@@ -96,7 +99,11 @@ func RotateRemoteToken(db *sql.DB, id int64) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return "", err
+	}
+	if n == 0 {
 		return "", ErrNotFound
 	}
 	return plain, nil

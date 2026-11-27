@@ -8,6 +8,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/csv"
 	"errors"
 	"fmt"
@@ -141,13 +142,26 @@ func csvRow(r *store.UsageRow) []string {
 }
 
 // UsageRequestsExport serves the CSV export of the same query: every
-// matching row (newest first) streamed as text/csv, capped at
-// store.RequestsExportCap rows. When the cap bites, the response carries
-// X-Export-Truncated (plus X-Total-Count) and the file itself ends with a
-// "# truncated: ..." note line — the honest signal survives a download.
-// The whole read runs on the request context: a client that disconnects
-// mid-stream cancels the count and the scan instead of holding one of the
-// four pooled SQLite connections.
+// matching row (newest first) as text/csv, capped at store.RequestsExportCap
+// rows. When the cap bites, the response carries X-Export-Truncated (plus
+// X-Total-Count) and the file itself ends with a "# truncated: ..." note
+// line — the honest signal survives a download.
+//
+// The CSV is built in memory first, then written (ticket #40): the old
+// shape ran the CSV callback with the SQLite cursor open, so a slow
+// download held one of the four pooled connections for its whole duration
+// and a couple of concurrent exports starved every other reader. The
+// cursor now lives only for the (fast) row read — bounded by the cap — and
+// the network write happens after it closes. A read failure therefore
+// surfaces as a clean 500 (nothing was on the wire yet); only a client
+// dying during the final write still gets the "# incomplete:" note.
+// Worst-case memory is honest: the cap (50k rows) times one formatted
+// row — 17 columns, ~200–400 B with model/error text ⇒ ~10–20 MB per
+// concurrent export, plus the bytes.Buffer doubling transient (up to ~2×
+// headroom while it grows). The cap stays: the export is admin-authenticated
+// and the truncation header tells the consumer when it bit; lowering it
+// would silently cut honest exports to shrink a bound that is already
+// bounded (#40 ocr round).
 func (s *Server) UsageRequestsExport(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	f, _, err := requestsFilter(r, c)
 	if err != nil {
@@ -160,15 +174,12 @@ func (s *Server) UsageRequestsExport(w http.ResponseWriter, r *http.Request, c *
 		return
 	}
 	truncated := total > store.RequestsExportCap
-	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-	w.Header().Set("Content-Disposition",
-		fmt.Sprintf(`attachment; filename="usage-requests-%s_%s.csv"`, f.From, f.To))
-	w.Header().Set("X-Total-Count", strconv.FormatInt(total, 10))
-	w.Header().Set("X-Export-Truncated", strconv.FormatBool(truncated))
 
-	cw := csv.NewWriter(w)
+	var buf bytes.Buffer
+	cw := csv.NewWriter(&buf)
 	if err := cw.Write(csvHeader); err != nil {
 		log.Printf("api: usage export header write failed: %v", err)
+		writeErr(w, http.StatusInternalServerError, "export failed")
 		return
 	}
 	streamed, err := store.StreamUsageRequests(r.Context(), s.DB, f, store.RequestsExportCap, func(row *store.UsageRow) error {
@@ -179,13 +190,27 @@ func (s *Server) UsageRequestsExport(w http.ResponseWriter, r *http.Request, c *
 		err = cw.Error()
 	}
 	if err != nil {
-		// Headers (and maybe rows) are already on the wire: the status
-		// cannot change, so the file itself carries the honest note —
-		// same comment-line style as the truncation note — and the log
-		// carries the real cause for the operator. (On a client
+		// Nothing has reached the client yet: answer honestly with a 500
+		// (the old partial-file-plus-note shape existed because rows were
+		// already on the wire; that is no longer the case here).
+		log.Printf("api: usage export build failed after %d rows: %v", streamed, err)
+		writeErr(w, http.StatusInternalServerError, "export failed")
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition",
+		fmt.Sprintf(`attachment; filename="usage-requests-%s_%s.csv"`, f.From, f.To))
+	w.Header().Set("X-Total-Count", strconv.FormatInt(total, 10))
+	w.Header().Set("X-Export-Truncated", strconv.FormatBool(truncated))
+	if _, werr := w.Write(buf.Bytes()); werr != nil {
+		// Headers (and maybe part of the body) are already on the wire:
+		// the status cannot change, so the file itself carries the honest
+		// note — same comment-line style as the truncation note — and the
+		// log carries the real cause for the operator. (On a client
 		// disconnect this write goes nowhere; the log is what remains.)
-		log.Printf("api: usage export stream failed after %d rows: %v", streamed, err)
-		fmt.Fprintf(w, "# incomplete: export stopped after %d rows (%v)\n", streamed, err)
+		log.Printf("api: usage export stream failed after %d rows: %v", streamed, werr)
+		fmt.Fprintf(w, "# incomplete: export stopped after %d rows (%v)\n", streamed, werr)
 		return
 	}
 	if truncated {

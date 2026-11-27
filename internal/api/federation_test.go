@@ -6,6 +6,7 @@
 package api_test
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -825,7 +826,7 @@ func TestHubConnectionTokenDiscipline(t *testing.T) {
 	}
 
 	// Audit: create + update recorded, neither detail carrying the secret.
-	entries, n, err := store.QueryAudit(e.db, store.AuditFilter{Q: "hubconn"})
+	entries, n, err := store.QueryAudit(context.Background(), e.db, store.AuditFilter{Q: "hubconn"})
 	if err != nil {
 		t.Fatal(err)
 	}
