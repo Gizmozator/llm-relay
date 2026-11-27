@@ -284,8 +284,65 @@ var frameFactories = map[string]func() Frame{
 	TPong:     func() Frame { return &Pong{} },
 }
 
-// Encode marshals a frame to its wire bytes.
-func Encode(f Frame) ([]byte, error) { return json.Marshal(f) }
+// Encode marshals a frame to its wire bytes. It REFUSES a frame whose t
+// tag is missing or wrong for its Go type (ticket #39): such a frame would
+// make the PEER's Peek fail and tear down the whole channel with a 1008 —
+// a local bug must not be able to poison a healthy channel, so it fails
+// at the call site instead, where the bug actually is.
+func Encode(f Frame) ([]byte, error) {
+	if t := frameTField(f); t != f.FrameType() {
+		return nil, fmt.Errorf("fed: refusing to encode %T with t=%q (want %q)", f, t, f.FrameType())
+	}
+	return json.Marshal(f)
+}
+
+// frameTField reads the wire t field off a decoded frame (the structs all
+// declare T first; a type switch keeps this allocation-free on the hot
+// decode path). "" for an unregistered type.
+func frameTField(f Frame) string {
+	switch x := f.(type) {
+	case *Hello:
+		return x.T
+	case *HelloAck:
+		return x.T
+	case *Catalog:
+		return x.T
+	case *Status:
+		return x.T
+	case *Req:
+		return x.T
+	case *Res:
+		return x.T
+	case *ResBody:
+		return x.T
+	case *ResEnd:
+		return x.T
+	case *Cancel:
+		return x.T
+	case *Ping:
+		return x.T
+	case *Pong:
+		return x.T
+	}
+	return ""
+}
+
+// frameIDField reads the request id off a frame ("" for id-less types).
+func frameIDField(f Frame) string {
+	switch x := f.(type) {
+	case *Req:
+		return x.ID
+	case *Res:
+		return x.ID
+	case *ResBody:
+		return x.ID
+	case *ResEnd:
+		return x.ID
+	case *Cancel:
+		return x.ID
+	}
+	return ""
+}
 
 // envelope peeks the routing fields without committing to a frame type.
 type envelope struct {
@@ -294,7 +351,19 @@ type envelope struct {
 }
 
 // Peek reads the type tag and request id of a raw frame.
+//
+// Hot path first (ticket #39): our own Encode emits {"t":"…","id":"…",…}
+// with t (and id, when present) as the leading fields, so a canonical
+// prefix scan reads both without touching the (up to ~4 MiB base64) body
+// — the read pump then does exactly ONE full parse (decodeWith) per
+// streamed chunk instead of two. Any deviation — different field order,
+// escapes, spacing, duplicate keys riding later — falls back to the full
+// envelope unmarshal, which keeps last-duplicate-key semantics identical
+// to decodeWith's parse.
 func Peek(data []byte) (typ, id string, err error) {
+	if t, i, ok := fastPeek(data); ok {
+		return t, i, nil
+	}
 	var e envelope
 	if err = json.Unmarshal(data, &e); err != nil {
 		return "", "", fmt.Errorf("fed frame envelope: %w", err)
@@ -303,6 +372,60 @@ func Peek(data []byte) (typ, id string, err error) {
 		return "", "", fmt.Errorf("fed frame missing t field")
 	}
 	return e.T, e.ID, nil
+}
+
+// fastPeek extracts t (and id when it follows in canonical encoder order)
+// from the canonical prefix. ok=false means "use the full parse" — it is
+// NOT an error verdict. A value containing a backslash escape bails to the
+// slow path so escape semantics stay identical to encoding/json's.
+func fastPeek(data []byte) (typ, id string, ok bool) {
+	const tag = `{"t":"`
+	if len(data) < len(tag)+1 || string(data[:len(tag)]) != tag {
+		return "", "", false
+	}
+	t, n, ok := scanJSONString(data[len(tag):])
+	if !ok || t == "" {
+		return "", "", false
+	}
+	rest := data[len(tag)+n:]
+	if len(rest) == 0 {
+		return "", "", false
+	}
+	if rest[0] == '}' {
+		return t, "", true // tag-only frame (ping/pong): no id follows
+	}
+	if rest[0] != ',' {
+		return "", "", false
+	}
+	const idTag = `,"id":"`
+	if len(rest) < len(idTag) || string(rest[:len(idTag)]) != idTag {
+		return "", "", false // some other field first: full parse decides
+	}
+	id, n2, ok := scanJSONString(rest[len(idTag):])
+	if !ok {
+		return "", "", false
+	}
+	end := rest[len(idTag)+n2:]
+	if len(end) == 0 || (end[0] != ',' && end[0] != '}') {
+		return "", "", false
+	}
+	return t, id, true
+}
+
+// scanJSONString reads a plain JSON string body (the opening quote is
+// already consumed) and returns the raw value plus the bytes consumed
+// INCLUDING the closing quote. Any backslash or premature end bails with
+// ok=false (the slow path handles escapes exactly).
+func scanJSONString(b []byte) (string, int, bool) {
+	for i := 0; i < len(b); i++ {
+		switch b[i] {
+		case '"':
+			return string(b[:i]), i + 1, true
+		case '\\':
+			return "", 0, false
+		}
+	}
+	return "", 0, false
 }
 
 // Decode unmarshals a raw frame into its registered Go type. Unknown type
@@ -320,6 +443,14 @@ func Decode(data []byte) (Frame, error) {
 // decodeWith unmarshals a frame whose type was already peeked: the hot
 // path (read pump, id routing) peeks once and parses once instead of
 // re-running the envelope unmarshal inside Decode.
+//
+// The t-consistency check (ticket #39): the peek fast path reads the FIRST
+// "t" in canonical position, while encoding/json's unmarshal lets the LAST
+// duplicate key win. A hostile frame like {"t":"res_body","t":"req",…}
+// would otherwise be routed and dispatched as one type while its payload
+// was built for another; a decoded frame whose own t disagrees with the
+// type it was parsed as is refused here (per-frame drop, never channel
+// death). Honest frames always agree, so this costs one type switch.
 func decodeWith(typ string, data []byte) (Frame, error) {
 	factory, ok := frameFactories[typ]
 	if !ok {
@@ -328,6 +459,9 @@ func decodeWith(typ string, data []byte) (Frame, error) {
 	f := factory()
 	if err := json.Unmarshal(data, f); err != nil {
 		return nil, fmt.Errorf("fed frame %s: %w", typ, err)
+	}
+	if got := frameTField(f); got != typ {
+		return nil, fmt.Errorf("fed frame %s: payload carries t=%q", typ, got)
 	}
 	return f, nil
 }

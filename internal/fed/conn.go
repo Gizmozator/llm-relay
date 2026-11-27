@@ -435,6 +435,14 @@ func (c *Conn) routeInflight(id, typ string, data []byte) bool {
 		c.opts.Log.Printf("fed: dropping routed frame: %v", err)
 		return true
 	}
+	// The peek fast path reads the FIRST "id" in canonical position while
+	// encoding/json lets a duplicate key win; a frame routed to request A
+	// but carrying a different id after the full parse is a hostile
+	// cross-stream injection attempt — refuse it (ticket #39).
+	if got := frameIDField(f); got != id {
+		c.opts.Log.Printf("fed: dropping routed frame: routed to %q but carries id %q", id, got)
+		return true
+	}
 	select {
 	case ch <- f:
 		return true

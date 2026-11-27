@@ -256,8 +256,17 @@ func (m *Manager) RoundTripFed(req *http.Request) (*http.Response, error) {
 					return nil, fmt.Errorf("federation: %s", t.Error)
 				}
 				return nil, errors.New("federation: response ended before headers")
+			case *ResBody:
+				// A body chunk before the response head is a protocol
+				// violation (ticket #39): the old silent drop lost the
+				// first chunk of a buggy peer's stream without a trace.
+				// Surface it as a dial-class error — the group walk fails
+				// over and the operator sees why.
+				release()
+				return nil, fmt.Errorf("federation: body chunk before response head")
 			}
-			// Anything else before the head is protocol noise: ignore.
+			// Anything else before the head is forward-compat noise from a
+			// newer peer: ignore (a ResBody is NOT — see above).
 		case <-tun.done:
 			release()
 			return nil, ErrClosed
