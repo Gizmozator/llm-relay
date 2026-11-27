@@ -5,12 +5,18 @@ package usage
 
 import (
 	"database/sql"
+	"fmt"
 	"log"
 	"sync"
 	"time"
 
 	"llm-relay/internal/store"
 )
+
+// abandonGrace bounds the FINAL wait in Close after the drain was abandoned
+// (ticket #39): run() exits within busy_timeout of its current insert, but a
+// wedged driver must not hang process shutdown forever. Tests shrink it.
+var abandonGrace = 10 * time.Second
 
 type Recorder struct {
 	db      *sql.DB
@@ -21,6 +27,9 @@ type Recorder struct {
 	closed  bool
 	started bool // Start ran: a writer goroutine exists and will close done
 	drops   int64
+	// closedDrops counts post-Close Submit drops (throttled logging,
+	// ticket #39).
+	closedDrops int64
 }
 
 func NewRecorder(db *sql.DB) *Recorder {
@@ -44,22 +53,40 @@ func (r *Recorder) Start() {
 // dropped with a log line rather than stalling a live request. After Close it
 // drops instead of panicking — a stream finishing past the shutdown deadline
 // may still call it.
+//
+// The log line is emitted AFTER releasing mu (ticket #39): a saturated buffer
+// is exactly the moment every in-flight request is submitting at once, and
+// holding the mutex across a log write serializes all of them behind one
+// disk line — backpressure turning into a convoy. Post-Close drops are now
+// throttled the same way (the old code logged every single one, an unbounded
+// flood for a long-lived stream finishing past shutdown).
 func (r *Recorder) Submit(e *store.UsageEvent) {
+	var flood string
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.closed {
-		log.Printf("usage recorder closed, dropping event (user=%d key=%d)", e.UserID, e.KeyID)
-		return
-	}
-	select {
-	case r.events <- e:
-	default:
-		// A saturated buffer is a sustained condition; logging every drop
-		// would be an unbounded log flood exactly when the box is loaded.
-		r.drops++
-		if r.drops == 1 || r.drops%100 == 0 {
-			log.Printf("usage recorder full, dropped %d events (latest user=%d key=%d)", r.drops, e.UserID, e.KeyID)
+		r.closedDrops++
+		if r.closedDrops == 1 || r.closedDrops%100 == 0 {
+			flood = fmt.Sprintf("usage recorder closed, dropped %d events (latest user=%d key=%d)",
+				r.closedDrops, e.UserID, e.KeyID)
 		}
+		r.mu.Unlock()
+	} else {
+		select {
+		case r.events <- e:
+			r.mu.Unlock()
+		default:
+			// A saturated buffer is a sustained condition; logging every drop
+			// would be an unbounded log flood exactly when the box is loaded.
+			r.drops++
+			if r.drops == 1 || r.drops%100 == 0 {
+				flood = fmt.Sprintf("usage recorder full, dropped %d events (latest user=%d key=%d)",
+					r.drops, e.UserID, e.KeyID)
+			}
+			r.mu.Unlock()
+		}
+	}
+	if flood != "" {
+		log.Print(flood)
 	}
 }
 
@@ -87,7 +114,17 @@ func (r *Recorder) Close(timeout time.Duration) {
 		}
 		log.Printf("usage recorder: drain exceeded %v, abandoning queued events", timeout)
 		close(r.stop)
-		<-r.done
+		// The final wait is bounded too (ticket #39): normally run() lands
+		// its in-flight insert within busy_timeout and exits, but a wedged
+		// driver (a connection wait with no deadline) must not hang process
+		// shutdown forever. Giving up here trades a possible race with
+		// db.Close for a guaranteed return — the honest failure is a loud
+		// log, not a dead process.
+		select {
+		case <-r.done:
+		case <-time.After(abandonGrace):
+			log.Printf("usage recorder: writer goroutine stuck after abandon signal; proceeding with shutdown")
+		}
 	}
 }
 
