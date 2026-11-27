@@ -95,12 +95,13 @@ func TestSpokeGroupOneRow(t *testing.T) {
 	}
 
 	// Per-member stats stay spoke-local: the served rows carry the member
-	// model ids, not the group.
-	if n := countRows(spoke.db, `SELECT COUNT(*) FROM usage_log
+	// model ids, not the group. Usage rows arrive via the async recorder,
+	// so the counts poll (countRowsEventually).
+	if n := countRowsEventually(t, spoke.db, 2, `SELECT COUNT(*) FROM usage_log
 		WHERE fed_direction='served' AND model_id IN (?,?)`, m1.ID, m2.ID); n < 2 {
 		t.Errorf("spoke served rows per member = %d, want >= 2", n)
 	}
-	if n := countRows(hub.db, `SELECT COUNT(*) FROM usage_log WHERE fed_direction='consumed'`); n < 2 {
+	if n := countRowsEventually(t, hub.db, 2, `SELECT COUNT(*) FROM usage_log WHERE fed_direction='consumed'`); n < 2 {
 		t.Errorf("hub consumed rows = %d, want >= 2", n)
 	}
 }
