@@ -90,12 +90,16 @@ func (r *Recorder) Submit(e *store.UsageEvent) {
 	}
 }
 
-// Close drains the queue, waiting up to timeout for pending writes. It
-// always returns with the writer goroutine finished: if the drain overruns
-// the timeout the queue is abandoned (counted in the log) and Close still
-// waits for run() to exit — returning while an insert is in flight would
-// let the caller close the DB underneath it. The extra wait is bounded:
-// one insert is at most busy_timeout long.
+// Close drains the queue, waiting up to timeout for pending writes. In the
+// normal case it returns with the writer goroutine finished: if the drain
+// overruns the timeout the queue is abandoned (counted in the log) and Close
+// waits a further bounded grace for run() to land its in-flight insert
+// (writer-side stop priority means at most one more insert, and one insert
+// is at most busy_timeout long). If even that grace expires — a wedged
+// driver — Close logs loudly and returns anyway: a guaranteed return beats
+// an unbounded hang, at the cost of a possible race with the caller's
+// db.Close (ticket #39 review: the old contract "always returns with the
+// writer finished" was only true under that grace).
 func (r *Recorder) Close(timeout time.Duration) {
 	r.mu.Lock()
 	if r.closed {
@@ -131,6 +135,18 @@ func (r *Recorder) Close(timeout time.Duration) {
 func (r *Recorder) run() {
 	defer close(r.done)
 	for {
+		// The abandon signal takes priority (ticket #39 review): after
+		// Close closes events the events arm stays ready for every buffered
+		// slot, and select picks uniformly at random — without this
+		// pre-check the writer keeps inserting next to the closed stop
+		// channel (~50% of iterations), so the grace window Close grants
+		// after close(r.stop) can be exceeded by far.
+		select {
+		case <-r.stop:
+			r.abandon()
+			return
+		default:
+		}
 		select {
 		case e, ok := <-r.events:
 			if !ok {
@@ -146,22 +162,26 @@ func (r *Recorder) run() {
 				}
 			}
 		case <-r.stop:
-			// Close gave up on the drain: count what is still queued and
-			// exit promptly so the process can close the DB safely.
-			n := 0
-			for {
-				select {
-				case _, ok := <-r.events:
-					if !ok {
-						log.Printf("usage recorder: shutdown abandoned queue, %d events dropped", n)
-						return
-					}
-					n++
-				default:
-					log.Printf("usage recorder: shutdown abandoned queue, %d events dropped", n)
-					return
-				}
+			r.abandon()
+			return
+		}
+	}
+}
+
+// abandon counts and logs what the abandoned drain left queued.
+func (r *Recorder) abandon() {
+	n := 0
+	for {
+		select {
+		case _, ok := <-r.events:
+			if !ok {
+				log.Printf("usage recorder: shutdown abandoned queue, %d events dropped", n)
+				return
 			}
+			n++
+		default:
+			log.Printf("usage recorder: shutdown abandoned queue, %d events dropped", n)
+			return
 		}
 	}
 }

@@ -300,10 +300,9 @@ func pumpEdgeResponse(w http.ResponseWriter, e *Edge, conn *fed.Conn, id string,
 	// it to net/http (ticket #39): WriteHeader(0) trips checkWriteHeaderCode
 	// and a hostile or buggy relay would abort this connection with a
 	// recovered panic per response instead of an honest 502.
-	status := head.Status
-	if status < 100 || status > 599 {
-		e.logf("remote: edge: relay sent invalid status %d — answering 502", status)
-		status = http.StatusBadGateway
+	status := fed.ResponseStatus(head.Status)
+	if status != head.Status {
+		e.logf("remote: edge: relay sent invalid status %d — answering 502", head.Status)
 	}
 	w.WriteHeader(status)
 	fl, _ := w.(http.Flusher)

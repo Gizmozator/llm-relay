@@ -22,6 +22,7 @@ import (
 )
 
 func TestRoundTripRejectsBodyBeforeHead(t *testing.T) {
+	cancelSeen := make(chan string, 4) // ids the far side was told to abort
 	stub := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
 		if err != nil {
@@ -51,10 +52,20 @@ func TestRoundTripRejectsBodyBeforeHead(t *testing.T) {
 					Data: []byte("chunk-before-head")})
 				_ = c.Write(ctx, websocket.MessageText, bad)
 				// Hold the channel: the OLD code would sit in the head-wait
-				// loop forever, silently discarding the chunk.
+				// loop forever, silently discarding the chunk. Record any
+				// Cancel the requester sends for the dead id (review).
 				for {
-					if _, _, err := c.Read(ctx); err != nil {
+					_, data, err := c.Read(ctx)
+					if err != nil {
 						return
+					}
+					if cf, err := fed.Decode(data); err == nil {
+						if ca, ok := cf.(*fed.Cancel); ok {
+							select {
+							case cancelSeen <- ca.ID:
+							default:
+							}
+						}
 					}
 				}
 			}
@@ -109,5 +120,15 @@ func TestRoundTripRejectsBodyBeforeHead(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("RoundTripFed hung on the pre-head chunk (old silent-drop path)")
+	}
+	// The abort must tell the far side (review): without the Cancel the
+	// peer streams the whole response into a routing id nobody reads.
+	select {
+	case id := <-cancelSeen:
+		if id == "" {
+			t.Fatal("Cancel arrived with an empty id")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no Cancel sent for the aborted request id")
 	}
 }

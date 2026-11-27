@@ -273,7 +273,10 @@ func (m *Manager) RoundTripFed(req *http.Request) (*http.Response, error) {
 				// violation (ticket #39): the old silent drop lost the
 				// first chunk of a buggy peer's stream without a trace.
 				// Surface it as a dial-class error — the group walk fails
-				// over and the operator sees why.
+				// over and the operator sees why. Tell the far side first
+				// (review): without the Cancel it would stream the whole
+				// response into a routing id nobody reads.
+				_ = tun.send(&Cancel{T: TCancel, ID: id})
 				release()
 				return nil, fmt.Errorf("federation: body chunk before response head")
 			}

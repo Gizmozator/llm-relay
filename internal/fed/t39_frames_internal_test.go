@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -127,5 +128,44 @@ func TestEncodeRejectsBadTypeTag(t *testing.T) {
 	}
 	if _, err := Encode(&Ping{T: TPing}); err != nil {
 		t.Errorf("Encode rejected an honest ping: %v", err)
+	}
+}
+
+// frameTField (Encode's validator) and frameFactories (Decode's dispatch
+// table) are parallel registries (review): a frame type added to one but not
+// the other silently breaks the protocol in both directions. Pin that they
+// agree — every factory's product reports the type it is registered under,
+// and every type constant has a factory.
+func TestFrameRegistriesAgree(t *testing.T) {
+	for typ, factory := range frameFactories {
+		f := factory()
+		if f.FrameType() != typ {
+			t.Errorf("frameFactories[%q] builds %T whose FrameType is %q", typ, f, f.FrameType())
+		}
+		// frameTField reads the wire t field, so it can only be checked
+		// once T is populated: stamp it via reflection (the field every
+		// frame struct declares first) and require the switch to read it
+		// back — a type missing from frameTField's switch returns "".
+		tv := reflect.ValueOf(f).Elem().FieldByName("T")
+		if !tv.IsValid() || tv.Kind() != reflect.String {
+			t.Errorf("%T has no string T field — frameTField cannot validate it", f)
+			continue
+		}
+		tv.SetString(typ)
+		if got := frameTField(f); got != typ {
+			t.Errorf("frameTField(%T) = %q after stamping t=%q "+
+				"(frameTField's switch is missing this type?)", f, got, typ)
+		}
+	}
+	constants := []string{THello, THelloAck, TCatalog, TStatus, TReq, TRes,
+		TResBody, TResEnd, TCancel, TPing, TPong}
+	if len(constants) != len(frameFactories) {
+		t.Errorf("%d type constants vs %d factories — a new frame type must be "+
+			"registered in frameFactories AND covered by frameTField", len(constants), len(frameFactories))
+	}
+	for _, typ := range constants {
+		if _, ok := frameFactories[typ]; !ok {
+			t.Errorf("frame type constant %q has no factory", typ)
+		}
 	}
 }

@@ -86,6 +86,17 @@ func main() {
 	}
 }
 
+// startupFail logs a fatal startup error and returns it (ticket #39 review):
+// the old log.Fatalf on these paths skipped the very teardown the run()/main
+// split guarantees (d.Close, fedMgr.Close, remoteReg.CloseAll). Same loud
+// log, same exit code — main still exits 1 — but the deferred teardown runs
+// first. Only paths reached AFTER the first defer may use this; earlier
+// failures (nothing open yet) keep log.Fatalf.
+func startupFail(err error) error {
+	log.Print(err)
+	return err
+}
+
 func run() error {
 	log.SetFlags(log.LstdFlags | log.LUTC)
 	cfg, err := config.Load()
@@ -117,9 +128,11 @@ func run() error {
 	}
 	defer d.Close()
 	if err := db.Migrate(d); err != nil {
-		log.Fatalf("startup: %v", err)
+		return startupFail(fmt.Errorf("startup: %w", err))
 	}
-	bootstrapAdmin(d, cfg)
+	if err := bootstrapAdmin(d, cfg); err != nil {
+		return startupFail(err)
+	}
 
 	rec := usage.NewRecorder(d)
 	rec.Start()
@@ -355,7 +368,7 @@ func run() error {
 	// Embedded SPA with index.html fallback for client-side routes.
 	spa, err := fs.Sub(assets.Web, "web/dist")
 	if err != nil {
-		log.Fatalf("startup: embedded web assets missing: %v", err)
+		return startupFail(fmt.Errorf("startup: embedded web assets missing: %w", err))
 	}
 	adminMux.Handle("/", spaHandler(spa))
 
@@ -579,20 +592,22 @@ func spaHandler(root fs.FS) http.Handler {
 }
 
 // bootstrapAdmin creates the first admin account from env on an empty DB.
-func bootstrapAdmin(d *sql.DB, cfg *config.Config) {
+// Errors return (ticket #39 review): the old log.Fatalf skipped d.Close.
+func bootstrapAdmin(d *sql.DB, cfg *config.Config) error {
 	n, err := store.UserCount(d)
 	if err != nil {
-		log.Fatalf("startup: user count: %v", err)
+		return fmt.Errorf("startup: user count: %w", err)
 	}
 	if n > 0 || cfg.AdminUsername == "" || cfg.AdminPassword == "" {
-		return
+		return nil
 	}
 	hash, err := auth.HashPassword(cfg.AdminPassword)
 	if err != nil {
-		log.Fatalf("startup: admin hash: %v", err)
+		return fmt.Errorf("startup: admin hash: %w", err)
 	}
 	if _, err := store.CreateUser(d, cfg.AdminUsername, "", hash, "admin"); err != nil {
-		log.Fatalf("startup: admin create: %v", err)
+		return fmt.Errorf("startup: admin create: %w", err)
 	}
 	log.Printf("bootstrap admin account created: %s", cfg.AdminUsername)
+	return nil
 }

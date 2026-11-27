@@ -162,6 +162,27 @@ func (cc *catalogCtl) hubPushData() hubPushData {
 	return pre
 }
 
+// fillOrigin computes one snapshot entry lazily for an origin that landed
+// mid-push (see pushHubCatalog). The maps are shared across the whole push
+// (hubPushData is passed by value but holds references), so one fill serves
+// every remaining destination. Same failure conventions as hubPushData:
+// a lookup error relays ownerless/without-globals with a loud log, and the
+// next push corrects.
+func (cc *catalogCtl) fillOrigin(pre *hubPushData, origin int64) string {
+	owner, oerr := cc.mgr.peerOwnerName(origin)
+	if oerr != nil {
+		cc.mgr.opts.Log.Printf("fed: owner name for origin %d: %v (relaying ownerless)", origin, oerr)
+	}
+	pre.owners[origin] = owner
+	globals, gerr := store.PeerGlobalNames(cc.db, origin)
+	if gerr != nil {
+		cc.mgr.opts.Log.Printf("fed: relay global names for origin %d: %v (relaying without)", origin, gerr)
+		globals = nil
+	}
+	pre.globals[origin] = globals
+	return owner
+}
+
 // pushHubCatalog sends peer peerID its merged catalog: every other spoke's
 // relayed entries (Origin=their id) first, then the hub's own frame with
 // the groups last (see the file comment for the ordering rationale).
@@ -188,7 +209,16 @@ func (cc *catalogCtl) pushHubCatalog(peerID int64, pre hubPushData) {
 		// the naming authority); a frame that raced materialization relays
 		// without it and the next push corrects.
 		relayed := make([]CatalogModel, 0, len(models))
-		owner := pre.owners[origin]
+		owner, ok := pre.owners[origin]
+		if !ok {
+			// The origin landed AFTER the snapshot (a catalog frame from a
+			// peer that connected mid-push — cc.others is re-read per
+			// destination, the snapshot is not): lazy-fill its entry with
+			// the same reads so this frame carries proper attribution
+			// instead of relaying the new spoke ownerless until the next
+			// push (ticket #39 review).
+			owner = cc.fillOrigin(&pre, origin)
+		}
 		globals := pre.globals[origin]
 		for _, mdl := range models {
 			mdl.Owner = owner
