@@ -81,20 +81,48 @@ func TestRemoteBackendLifecycle(t *testing.T) {
 
 	// The live-channel revalidation sweep sees the same lifecycle: old
 	// hash dead, new hash live, disabled row dead.
-	if store.RemoteTokenLive(d, b.ID, auth.HashKey(token)) {
-		t.Error("old hash must not revalidate after rotate")
+	if live, err := store.RemoteTokenLive(d, b.ID, auth.HashKey(token)); err != nil || live {
+		t.Errorf("old hash must not revalidate after rotate: live=%v err=%v", live, err)
 	}
-	if !store.RemoteTokenLive(d, b.ID, auth.HashKey(newToken)) {
-		t.Error("new hash must revalidate")
+	if live, err := store.RemoteTokenLive(d, b.ID, auth.HashKey(newToken)); err != nil || !live {
+		t.Errorf("new hash must revalidate: live=%v err=%v", live, err)
 	}
 	if _, err := store.UpdateBackend(d, b.ID, nil, nil, nil, &off, nil); err != nil {
 		t.Fatal(err)
 	}
-	if store.RemoteTokenLive(d, b.ID, auth.HashKey(newToken)) {
-		t.Error("disabled backend must not revalidate")
+	if live, err := store.RemoteTokenLive(d, b.ID, auth.HashKey(newToken)); err != nil || live {
+		t.Errorf("disabled backend must not revalidate: live=%v err=%v", live, err)
 	}
 	if _, err := store.UpdateBackend(d, b.ID, nil, nil, nil, &on, nil); err != nil {
 		t.Fatal(err)
+	}
+	// Ticket #39: a deleted row is a genuine revocation (false, nil), and
+	// a query failure is an ERROR, not a silent false — the registry keeps
+	// the channel on error and only closes on a true revocation.
+	tmp, tmpTok, err := store.CreateRemoteBackend(d, "t39-tmp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteBackend(d, tmp.ID); err != nil {
+		t.Fatal(err)
+	}
+	if live, err := store.RemoteTokenLive(d, tmp.ID, auth.HashKey(tmpTok)); err != nil || live {
+		t.Errorf("deleted backend must read as revoked (false,nil): live=%v err=%v", live, err)
+	}
+	// A query failure surfaces as an ERROR (not a silent false): the
+	// registry keeps the channel and retries the next sweep.
+	blip, err := db.Open(t.TempDir() + "/blip.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(blip); err != nil {
+		t.Fatal(err)
+	}
+	if err := blip.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if live, err := store.RemoteTokenLive(blip, b.ID, auth.HashKey(newToken)); err == nil {
+		t.Errorf("closed DB must report an error, not live=%v nil", live)
 	}
 
 	// Non-remote backends refuse rotation.

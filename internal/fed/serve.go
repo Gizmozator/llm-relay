@@ -297,6 +297,10 @@ func (m *Manager) serveFrame(c *Conn, peer *store.Peer, origin int64, connID int
 			_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: fmt.Sprintf("internal error: %v", r)})
 			return
 		}
+		// Handler returned without a head: mirror net/http's 204 rule so the
+		// requester sees a real response instead of a bare ResEnd (ticket
+		// #39; once-guarded, no-op when the handler wrote anything).
+		w.WriteHeader(http.StatusNoContent)
 		_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID})
 	}()
 	handler.ServeHTTP(w, httpReq)

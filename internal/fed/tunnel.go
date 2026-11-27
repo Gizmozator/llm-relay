@@ -195,6 +195,17 @@ func (m *Manager) tunnelRoute(u *url.URL) (*tunnel, error) {
 	return nil, fmt.Errorf("not a federation scheme: %q", u.Scheme)
 }
 
+// ResponseStatus validates a wire-carried HTTP status before it reaches
+// net/http (ticket #39): a hostile or buggy far side sending status 0 (or
+// > 599) would otherwise trip checkWriteHeaderCode downstream — a panic
+// recovered per connection, noisy abort. Invalid values answer 502.
+func ResponseStatus(code int) int {
+	if code < 100 || code > 599 {
+		return http.StatusBadGateway
+	}
+	return code
+}
+
 // RoundTripFed answers one peer:// or hub:// request (proxy.FedTransport).
 // Errors here are dial-class: the proxy's group walk retries the next
 // member on them (plan: the in-flight cap surfaces as a failover signal).
@@ -240,9 +251,10 @@ func (m *Manager) RoundTripFed(req *http.Request) (*http.Response, error) {
 			case *Res:
 				pr, pw := io.Pipe()
 				go m.pumpTunnel(tun, id, ch, release, pw, req.Context())
+				code := ResponseStatus(t.Status)
 				return &http.Response{
-					Status:     http.StatusText(t.Status),
-					StatusCode: t.Status,
+					Status:     http.StatusText(code),
+					StatusCode: code,
 					Proto:      "HTTP/1.1",
 					ProtoMajor: 1, ProtoMinor: 1,
 					Header:        WireResponseHeader(t.Headers),

@@ -214,7 +214,17 @@ func (r *Registry) ServeConn(w http.ResponseWriter, req *http.Request, b *store.
 	opts := r.opts
 	var conn *fed.Conn
 	opts.Touch = func() {
-		if !store.RemoteTokenLive(r.db, b.ID, tokenHash) {
+		live, err := store.RemoteTokenLive(r.db, b.ID, tokenHash)
+		if err != nil {
+			// Transient DB error: keep the channel and retry next sweep —
+			// same contract as the fed hub's Touch revalidation. Folding a
+			// query blip into "revoked" would kick every live connector at
+			// once and stamp a false revocation into the audit trail
+			// (ticket #39).
+			log.Printf("remote: revalidate backend %d: %v (keeping channel, retry next sweep)", b.ID, err)
+			return
+		}
+		if !live {
 			conn.Close(websocket.StatusPolicyViolation, "revoked")
 			return
 		}
@@ -413,9 +423,10 @@ func (r *Registry) RoundTrip(req *http.Request) (*http.Response, error) {
 				pr, pw := io.Pipe()
 				hung := make(chan struct{})
 				go pump(conn, id, ch, release, pw, req.Context(), hung)
+				code := fed.ResponseStatus(t.Status)
 				return &http.Response{
-					Status:        http.StatusText(t.Status),
-					StatusCode:    t.Status,
+					Status:        http.StatusText(code),
+					StatusCode:    code,
 					Proto:         "HTTP/1.1",
 					ProtoMajor:    1,
 					ProtoMinor:    1,
