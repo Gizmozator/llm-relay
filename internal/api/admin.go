@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"llm-relay/internal/admission"
 	"llm-relay/internal/auth"
 	"llm-relay/internal/proxy"
 	"llm-relay/internal/store"
@@ -669,6 +670,16 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 		// fed_visibility="allowlist".
 		FedVisibility *string  `json:"fed_visibility"`
 		FedUserIDs    *[]int64 `json:"fed_user_ids"`
+		// Admission fast-pass (ticket #33): concurrency_limit above is the
+		// permanent gate; these configure the priority side.
+		// fastpass_user_ids replaces the allowlist wholesale and is only
+		// accepted together with fastpass_mode="allowlist" (same pairing
+		// rule as fed_user_ids ↔ fed_visibility).
+		FastpassMode     *string  `json:"fastpass_mode"`
+		FastpassUserIDs  *[]int64 `json:"fastpass_user_ids"`
+		FastpassSchedule *string  `json:"fastpass_schedule"`
+		FastpassLimit    *int64   `json:"fastpass_limit"`
+		FastpassSlots    *int64   `json:"fastpass_slots"`
 	}
 	if err := decode(r, &in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
@@ -705,7 +716,7 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 			return
 		}
 	}
-	for _, v := range []*int64{in.ContextLength, in.ConcurrencyLimit} {
+	for _, v := range []*int64{in.ContextLength, in.ConcurrencyLimit, in.FastpassLimit, in.FastpassSlots} {
 		if v != nil && *v < 0 {
 			writeErr(w, http.StatusBadRequest, "values cannot be negative")
 			return
@@ -762,6 +773,91 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 			}
 		}
 	}
+	// Admission fast-pass fields (ticket #33) validate with every other
+	// field — validate-then-mutate — and the cross-field invariants are
+	// checked against the EFFECTIVE post-PATCH values (current row + this
+	// body), so the admin gets a precise message for the state the write
+	// would produce ("zeroing both gates while fast-pass is on" is a PATCH
+	// that only mentions concurrency_limit). The store re-validates the
+	// same rules inside the tx (defense in depth for non-API callers).
+	if in.FastpassMode != nil {
+		switch *in.FastpassMode {
+		case admission.ModeOff, admission.ModeOwner, admission.ModeAllowlist:
+		default:
+			writeErr(w, http.StatusBadRequest, "fastpass_mode must be off, owner or allowlist")
+			return
+		}
+	}
+	if in.FastpassSchedule != nil && *in.FastpassSchedule != "" {
+		if _, _, serr := admission.ParseSchedule(*in.FastpassSchedule); serr != nil {
+			writeErr(w, http.StatusBadRequest, "fastpass_schedule must be HH:MM-HH:MM (end before start wraps past midnight)")
+			return
+		}
+	}
+	if in.FastpassUserIDs != nil {
+		// The allowlist only means something together with the allowlist
+		// mode — same pairing rule as the fed list.
+		if in.FastpassMode == nil || *in.FastpassMode != admission.ModeAllowlist {
+			writeErr(w, http.StatusBadRequest, "fastpass_user_ids requires fastpass_mode=allowlist")
+			return
+		}
+		for _, uid := range *in.FastpassUserIDs {
+			if _, uerr := store.UserByID(s.DB, uid); errors.Is(uerr, store.ErrNotFound) {
+				writeErr(w, http.StatusBadRequest, "fastpass_user_ids contains an unknown user")
+				return
+			} else if uerr != nil {
+				writeErr(w, http.StatusInternalServerError, "internal error")
+				return
+			}
+		}
+	}
+	if in.FastpassMode != nil || in.FastpassLimit != nil || in.FastpassSlots != nil || in.ConcurrencyLimit != nil {
+		cur, cerr := store.ModelByID(s.DB, id)
+		if errors.Is(cerr, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "model not found")
+			return
+		} else if cerr != nil {
+			writeErr(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		conc, fpLimit, slots, mode := cur.ConcurrencyLimit, cur.FastpassLimit, cur.FastpassSlots, cur.FastpassMode
+		if in.ConcurrencyLimit != nil {
+			conc = *in.ConcurrencyLimit
+		}
+		if in.FastpassMode != nil {
+			mode = *in.FastpassMode
+		}
+		if in.FastpassLimit != nil {
+			fpLimit = *in.FastpassLimit
+		}
+		if in.FastpassSlots != nil {
+			slots = *in.FastpassSlots
+		}
+		// A fast-pass with no queue in either state does nothing; the armed
+		// limit may not exceed the permanent one; P is bounded by the gate
+		// (with only the dynamic gate, by X — the runtime clamps to
+		// min(P, fastpass_limit) while armed). With the EFFECTIVE mode off
+		// the satellite columns are inert (the store clears them), so they
+		// must not refuse an unrelated edit — only the gate rule applies.
+		if mode != admission.ModeOff && conc <= 0 && fpLimit <= 0 {
+			writeErr(w, http.StatusBadRequest, "fastpass needs a gate: set concurrency_limit or fastpass_limit above 0")
+			return
+		}
+		if mode != admission.ModeOff {
+			if conc > 0 && fpLimit > conc {
+				writeErr(w, http.StatusBadRequest, "fastpass_limit must not exceed concurrency_limit")
+				return
+			}
+			gate := conc
+			if gate == 0 {
+				gate = fpLimit
+			}
+			if slots != 0 && gate > 0 && slots > gate {
+				writeErr(w, http.StatusBadRequest, "fastpass_slots must not exceed the model's limit")
+				return
+			}
+		}
+	}
 	// One store transaction for the whole PATCH: the four independent calls
 	// this replaces could commit the early fields and fail on a later one,
 	// leaving a half-applied edit behind a "failed" response.
@@ -784,6 +880,13 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 		// clears it on purpose.
 		FedVisibility: fedVis,
 		FedUserIDs:    in.FedUserIDs,
+		// Fast-pass fields were validated up front (enum, schedule shape,
+		// pairing, cross-field invariants); the store re-checks and writes.
+		FastpassMode:     in.FastpassMode,
+		FastpassUserIDs:  in.FastpassUserIDs,
+		FastpassSchedule: in.FastpassSchedule,
+		FastpassLimit:    in.FastpassLimit,
+		FastpassSlots:    in.FastpassSlots,
 	})
 	switch {
 	case errors.Is(err, store.ErrNotFound):
@@ -796,6 +899,12 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 		writeErr(w, http.StatusConflict, "model name already in use")
 	case errors.Is(err, store.ErrFedConfig):
 		writeErr(w, http.StatusBadRequest, "fed_visibility must be off, all, allowlist or owner")
+	case errors.Is(err, store.ErrInvalid):
+		// Backstop for the store-side re-validation (visibility, alias,
+		// fast-pass invariants): the handler already checked the same rules
+		// with precise messages, so this only catches non-API-shaped input
+		// reaching the store. Fixed phrase — store error text is internal.
+		writeErr(w, http.StatusBadRequest, "invalid model configuration")
 	case err != nil:
 		writeErr(w, http.StatusInternalServerError, "model update failed")
 	default:
@@ -823,6 +932,24 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 		}
 		if in.ConcurrencyLimit != nil {
 			changed = append(changed, fmt.Sprintf("concurrency_limit=%d", *in.ConcurrencyLimit))
+		}
+		if in.FastpassMode != nil {
+			changed = append(changed, "fastpass_mode="+*in.FastpassMode)
+		}
+		if in.FastpassUserIDs != nil {
+			// Count only: the ids are user references, the audit trail says
+			// how the allowlist moved, not who is on it (same rule as
+			// fed_user_ids).
+			changed = append(changed, fmt.Sprintf("fastpass_user_ids=%d", len(*in.FastpassUserIDs)))
+		}
+		if in.FastpassSchedule != nil {
+			changed = append(changed, "fastpass_schedule="+*in.FastpassSchedule)
+		}
+		if in.FastpassLimit != nil {
+			changed = append(changed, fmt.Sprintf("fastpass_limit=%d", *in.FastpassLimit))
+		}
+		if in.FastpassSlots != nil {
+			changed = append(changed, fmt.Sprintf("fastpass_slots=%d", *in.FastpassSlots))
 		}
 		if in.BusyThresholdPct != nil {
 			changed = append(changed, fmt.Sprintf("busy_threshold_pct=%d", *in.BusyThresholdPct))

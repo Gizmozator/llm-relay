@@ -283,6 +283,11 @@ func catalogModels(rows []store.CatalogShareableModel) []CatalogModel {
 			PriceCacheRead: r.PriceCacheRead, PriceCacheWrite: r.PriceCacheWrite,
 			ContextLength: r.ContextLength, BenchTokPerS: r.BenchTokPerS,
 			ConcurrencyLimit: r.ConcurrencyLimit, BusyThresholdPct: r.BusyThresholdPct,
+			// Fast-pass meta rides the wire (ticket #33) so the receiver
+			// gates the borrowed row at the provider's own limits. The
+			// allowlist side never crosses (local ids only).
+			FastpassMode: r.FastpassMode, FastpassSchedule: r.FastpassSchedule,
+			FastpassLimit: r.FastpassLimit, FastpassSlots: r.FastpassSlots,
 			// Owner rides the wire (ticket #24): the spoke builds hub-local
 			// rows as <slug>/<owner>/<model> AND resolves group members
 			// with the same formula — dropping it here made the model land

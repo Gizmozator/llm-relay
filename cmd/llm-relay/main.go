@@ -20,6 +20,7 @@ import (
 	"time"
 
 	assets "llm-relay"
+	"llm-relay/internal/admission"
 	"llm-relay/internal/api"
 	"llm-relay/internal/auth"
 	"llm-relay/internal/config"
@@ -119,11 +120,18 @@ func main() {
 	apiSrv.Fed = fedMgr
 	apiSrv.Remote = remoteReg
 	ph := proxy.New(d, rec, cfg.TrustProxyHeaders)
+	// Per-model admission gate (ticket #33): rows with a concurrency limit
+	// queue the excess instead of piling onto the engine; the queue state is
+	// in-memory (a restart clears it, like InFlight).
+	ph.Admission = admission.New(cfg.AdmissionKnobs())
 	// Hub transit frames bypass the proxy pipeline but are consumption for
 	// the origin peer's hub-side owner (ticket #26): the manager consults
 	// the proxy's cached red verdict before forwarding them.
 	fedMgr.SetRedGate(ph.RedCheckUser)
 	apiSrv.Flight = ph.Flight
+	// Admission queue view for the live dashboard (ticket #33). The Manager
+	// methods are nil-safe, so a nil gate wires through as "nothing queues".
+	apiSrv.Queue = ph.Admission
 	ph.RelayURL = cfg.PublicRelayURL
 	ph.DashboardURL = cfg.PublicDashboardURL
 	// Tier 3b: per-resolved-key bucket inside the proxy, after auth and

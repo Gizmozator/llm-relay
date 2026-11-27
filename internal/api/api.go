@@ -31,6 +31,9 @@ type Server struct {
 	Version string
 	// Flight sees the proxy's in-flight request counts (nil = no live data).
 	Flight FlightSource
+	// Queue sees the proxy's admission gate (ticket #33): waiting depth and
+	// armed state per model row (nil = no gate: nothing queues).
+	Queue QueueSource
 	// Fed drives the federation channel (nil = federation endpoints 404).
 	Fed FedController
 	// Remote drives remote-backend connections (nil = connect 404s and

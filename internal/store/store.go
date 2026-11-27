@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"modernc.org/sqlite"
+
+	"llm-relay/internal/admission"
 )
 
 var (
@@ -675,6 +677,19 @@ type Model struct {
 	// row's old name here so old clients keep resolving; admins may set it on
 	// local models to rename without breaking callers. "" = none.
 	Alias string `json:"alias"`
+	// Admission fast-pass config (ticket #33) — concurrency_limit above is
+	// the permanent gate; these knobs shape the priority side. Mode:
+	// 'off' | 'owner' | 'allowlist' (who jumps the batch queue).
+	// FastpassUserIDs is the allowlist side (local ids; empty unless mode
+	// is allowlist). FastpassSchedule is "HH:MM-HH:MM" server-local, "" =
+	// all day. FastpassLimit is the dynamic limit while the priority
+	// window is armed (0 = dynamic limit off). FastpassSlots is P, the max
+	// concurrent priority streams (0 = unlimited).
+	FastpassMode     string  `json:"fastpass_mode"`
+	FastpassUserIDs  []int64 `json:"fastpass_user_ids"`
+	FastpassSchedule string  `json:"fastpass_schedule"`
+	FastpassLimit    int64   `json:"fastpass_limit"`
+	FastpassSlots    int64   `json:"fastpass_slots"`
 }
 
 const modelCols = `m.id, m.backend_id, b.name, m.name, m.upstream_model, m.visibility, m.enabled,
@@ -682,7 +697,8 @@ const modelCols = `m.id, m.backend_id, b.name, m.name, m.upstream_model, m.visib
 	m.context_length, m.concurrency_limit, m.busy_threshold_pct, m.bench_tok_per_s,
 	m.bench_pp_tok_per_s, COALESCE(m.bench_at,''), m.fed_visibility,
 	COALESCE((SELECT GROUP_CONCAT(fa.user_id) FROM fed_allowlist fa WHERE fa.model_id=m.id), ''),
-	COALESCE(m.alias,'')`
+	COALESCE(m.alias,''), m.fastpass_mode, m.fastpass_user_ids,
+	m.fastpass_schedule, m.fastpass_limit, m.fastpass_slots`
 
 // backendJoinCols is backendCols qualified for joins where backends is b.
 const backendJoinCols = `b.id, b.name, b.base_url, COALESCE(b.api_key,''), b.enabled, b.draining,
@@ -704,16 +720,18 @@ func scanModel(row interface{ Scan(...any) error }) (*Model, error) {
 // other. finalize applies the int→bool conversions after a successful Scan.
 func modelScanTargets(m *Model) (targets []any, finalize func()) {
 	var en int
-	var fedUsers string
+	var fedUsers, fpUsers string
 	targets = []any{
 		&m.ID, &m.BackendID, &m.BackendName, &m.Name, &m.UpstreamModel, &m.Visibility, &en,
 		&m.PriceIn, &m.PriceOut, &m.PriceCacheRead, &m.PriceCacheWrite,
 		&m.ContextLength, &m.ConcurrencyLimit, &m.BusyThresholdPct, &m.BenchTokPerS,
 		&m.BenchPPTokPerS, &m.BenchAt, &m.FedVisibility, &fedUsers, &m.Alias,
+		&m.FastpassMode, &fpUsers, &m.FastpassSchedule, &m.FastpassLimit, &m.FastpassSlots,
 	}
 	finalize = func() {
 		m.Enabled = en != 0
 		m.FedUserIDs = parseIDList(fedUsers)
+		m.FastpassUserIDs = parseIDList(fpUsers)
 	}
 	return targets, finalize
 }
@@ -1136,6 +1154,174 @@ func updateModelVisibilityTx(tx *sql.Tx, id int64, visibility string) error {
 	return nil
 }
 
+// updateModelFastpassTx applies and validates the admission fast-pass
+// fields (ticket #33) inside the PATCH transaction. Validation runs against
+// the EFFECTIVE post-PATCH values — current row plus this patch — so every
+// invariant holds for the state the write produces, in both directions.
+//
+// THE MASTER-SWITCH RULE: fastpass_mode is the switch, the other four
+// columns are its satellites. When the effective mode is "off" the
+// satellites are inert at runtime, so the write CLEARS them to defaults
+// (user ids, schedule, limit, slots) instead of validating them — a stale
+// satellite would be a lie the UI could later re-apply (same rule as
+// fed_visibility clearing fed_user_ids), and validating inert columns would
+// let a long-dead limit block an unrelated edit (e.g. lowering
+// concurrency_limit under mode=off). Values SENT together with mode=off are
+// dropped, not rejected: off wins, and the atomic "turn everything off"
+// PATCH must never 400.
+//
+// With the mode on (owner|allowlist):
+//   - fastpass_mode ∈ {off, owner, allowlist}; a non-empty schedule must
+//     parse as HH:MM-HH:MM (server-local; end < start wraps midnight).
+//   - at least one gate: concurrency_limit > 0 OR fastpass_limit > 0 (a
+//     fast-pass with no queue in either state does nothing). Zeroing both
+//     gates while fast-pass is on is refused the same way.
+//   - a non-zero fastpass_limit must be ≥ 1 and ≤ concurrency_limit when
+//     that is set (the armed limit may not exceed the permanent one).
+//   - a non-zero fastpass_slots must be ≥ 1 and ≤ the model's gate
+//     (concurrency_limit, else fastpass_limit when that is the only gate —
+//     the runtime clamps P to min(P, fastpass_limit) while armed).
+//   - fastpass_user_ids may only be SENT together with mode = allowlist
+//     (same pairing rule as fed_user_ids ↔ fed_visibility); moving the mode
+//     away from allowlist CLEARS the stored list (mirrors the fed pair).
+//
+// The concurrency_limit column was already written by updateModelMetaTx in
+// this tx, so the read below sees the effective value.
+func updateModelFastpassTx(tx *sql.Tx, id int64, p ModelPatch) error {
+	touched := p.FastpassMode != nil || p.FastpassUserIDs != nil || p.FastpassSchedule != nil ||
+		p.FastpassLimit != nil || p.FastpassSlots != nil || p.ConcurrencyLimit != nil
+	if !touched {
+		return nil
+	}
+	var conc, limit, slots int64
+	var mode, schedule, idsRaw string
+	err := tx.QueryRow(`SELECT concurrency_limit, fastpass_mode, fastpass_limit,
+		fastpass_slots, fastpass_schedule, fastpass_user_ids FROM models WHERE id=?`, id).
+		Scan(&conc, &mode, &limit, &slots, &schedule, &idsRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if p.FastpassMode != nil {
+		mode = *p.FastpassMode
+	}
+	if p.FastpassLimit != nil {
+		limit = *p.FastpassLimit
+	}
+	if p.FastpassSlots != nil {
+		slots = *p.FastpassSlots
+	}
+	if p.FastpassSchedule != nil {
+		schedule = *p.FastpassSchedule
+	}
+	if mode != admission.ModeOff && mode != admission.ModeOwner && mode != admission.ModeAllowlist {
+		return fmt.Errorf("%w: fastpass_mode must be off, owner or allowlist", ErrInvalid)
+	}
+	if schedule != "" {
+		if _, _, serr := admission.ParseSchedule(schedule); serr != nil {
+			return fmt.Errorf("%w: %s", ErrInvalid, serr)
+		}
+	}
+
+	cols := []string{}
+	args := []any{}
+	set := func(col string, v any) {
+		cols = append(cols, col+"=?")
+		args = append(args, v)
+	}
+	write := func() error {
+		if len(cols) == 0 {
+			return nil // only concurrency_limit was mentioned: nothing to write
+		}
+		args = append(args, id)
+		_, err := tx.Exec(`UPDATE models SET `+strings.Join(cols, ", ")+` WHERE id=?`, args...)
+		return err
+	}
+
+	if mode == admission.ModeOff {
+		// Master switch off: reset every satellite that is not already at
+		// its default. No cross-field validation — inert columns must not
+		// refuse an edit (see the rule above).
+		if p.FastpassMode != nil {
+			set("fastpass_mode", admission.ModeOff)
+		}
+		if idsRaw != "" {
+			set("fastpass_user_ids", "")
+		}
+		if schedule != "" {
+			set("fastpass_schedule", "")
+		}
+		if limit != 0 {
+			set("fastpass_limit", 0)
+		}
+		if slots != 0 {
+			set("fastpass_slots", 0)
+		}
+		return write()
+	}
+
+	// Mode on: full invariant set against the effective values.
+	if conc <= 0 && limit <= 0 {
+		return fmt.Errorf("%w: fastpass_mode=%s needs concurrency_limit or fastpass_limit above 0", ErrInvalid, mode)
+	}
+	if limit != 0 {
+		if limit < 1 {
+			return fmt.Errorf("%w: fastpass_limit must be 0 (dynamic limit off) or ≥ 1", ErrInvalid)
+		}
+		if conc > 0 && limit > conc {
+			return fmt.Errorf("%w: fastpass_limit must not exceed concurrency_limit", ErrInvalid)
+		}
+	}
+	if slots != 0 {
+		if slots < 1 {
+			return fmt.Errorf("%w: fastpass_slots must be 0 (unlimited) or ≥ 1", ErrInvalid)
+		}
+		gate := conc
+		if gate == 0 {
+			gate = limit
+		}
+		if gate > 0 && slots > gate {
+			return fmt.Errorf("%w: fastpass_slots must not exceed the model's limit", ErrInvalid)
+		}
+	}
+	if p.FastpassUserIDs != nil && mode != admission.ModeAllowlist {
+		return fmt.Errorf("%w: fastpass_user_ids requires fastpass_mode=allowlist", ErrInvalid)
+	}
+	if p.FastpassMode != nil {
+		set("fastpass_mode", mode)
+	}
+	if p.FastpassSchedule != nil {
+		set("fastpass_schedule", schedule)
+	}
+	if p.FastpassLimit != nil {
+		set("fastpass_limit", limit)
+	}
+	if p.FastpassSlots != nil {
+		set("fastpass_slots", slots)
+	}
+	switch {
+	case p.FastpassUserIDs != nil:
+		set("fastpass_user_ids", joinIDList(*p.FastpassUserIDs))
+	case mode != admission.ModeAllowlist && idsRaw != "":
+		// The mode moved allowlist → owner: the stored list is now a lie
+		// (the fed pair clears on the same transition).
+		set("fastpass_user_ids", "")
+	}
+	return write()
+}
+
+// joinIDList is parseIDList's inverse: the TEXT id-list column shape
+// ("1,7"), empty list = "".
+func joinIDList(ids []int64) string {
+	parts := make([]string, 0, len(ids))
+	for _, id := range ids {
+		parts = append(parts, strconv.FormatInt(id, 10))
+	}
+	return strings.Join(parts, ",")
+}
+
 // ModelPatch carries every field the admin model PATCH can touch. Nil
 // pointers (and FedVisibility == "") leave the field unchanged.
 type ModelPatch struct {
@@ -1152,6 +1338,16 @@ type ModelPatch struct {
 	FedUserIDs       *[]int64
 	// Alias replaces the compat name (nil = leave alone, "" = clear).
 	Alias *string
+	// Admission fast-pass (ticket #33), nil = leave alone. The cross-field
+	// invariants are validated against the EFFECTIVE post-PATCH values
+	// (current row + this patch) inside the transaction — see
+	// updateModelFastpassTx — so "zeroing both gates while fast-pass is on"
+	// is caught even though the patch only mentions concurrency_limit.
+	FastpassMode     *string
+	FastpassUserIDs  *[]int64
+	FastpassSchedule *string
+	FastpassLimit    *int64
+	FastpassSlots    *int64
 }
 
 // UpdateModelPatch applies a whole admin PATCH in ONE transaction: the
@@ -1215,6 +1411,9 @@ func UpdateModelPatch(db *sql.DB, id int64, p ModelPatch) (*Model, error) {
 	}
 	if err := updateModelMetaTx(tx, id, p.ContextLength, p.ConcurrencyLimit,
 		p.BusyThresholdPct, p.BenchTokPerS, p.BenchPPTokPerS); err != nil {
+		return nil, err
+	}
+	if err := updateModelFastpassTx(tx, id, p); err != nil {
 		return nil, err
 	}
 	if p.FedVisibility != "" {

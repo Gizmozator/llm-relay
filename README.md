@@ -496,6 +496,15 @@ Behaviour notes:
   bespoke `fed.MaxInflight` cap; it moves over when the channel rework
   (#17) lands. Per-socket IP is the wrong key there — one spoke box is one
   shared source for all its channels.
+- **Per-model admission queue (ticket #33)**: distinct from every tier above —
+  it is capacity management, not abuse control. A model's
+  `concurrency_limit` is enforced: the N+1th request on that row waits in a
+  short FIFO instead of piling onto the engine; the backend owner (and an
+  optional allowlist) can fast-pass the queue inside an optional daily
+  window, optionally squeezing the limit to `fastpass_limit` while the owner
+  is active. Queue overflow answers `429` + `Retry-After` ("model is at
+  capacity"). Tuning: `FASTPASS_*` / `QUEUE_*` below; per-model switches in
+  the admin Models page. Details: `docs/workflows/fairness.md`.
 
 **Source IP and `TRUST_PROXY_HEADERS`**: every per-IP tier keys on the peer
 address, and consults `X-Forwarded-For` (rightmost entry — the one appended
@@ -641,6 +650,11 @@ Environment (or `.env`, see `.env.example`):
 | `RATELIMIT_ADMIN_RATE` / `_BURST` | `100` / `200` | per-user bucket on the authenticated dashboard API. `0` disables |
 | `RATELIMIT_GLOBAL_MAX_INFLIGHT` | `1024` | server-wide in-flight cap; at saturation new requests get 503 + `Retry-After`. `0` disables the shed |
 | `USER_BACKENDS_MAX` | `5` | how many backends one user may own through the self-service **My servers** page (the `user_backends` Settings toggle gates the surface itself). Negative = unlimited. See **Self-service backends** |
+| `FASTPASS_IDLE_WINDOW` | `300` | seconds a model's priority window stays armed after its last fast-pass stream ends (the reduced `fastpass_limit` stands between the owner's consecutive requests) |
+| `FASTPASS_HOLD_SECONDS` | `5` | after a fast-pass stream ends, seconds a freed slot is reserved for the next priority request before batch resumes (prevents interleaving from stealing the gap) |
+| `QUEUE_MAX_WAITING` | `0` | max queued requests per model row; `0` = default to the row's gate limit (queue depth ≈ one service time) |
+| `QUEUE_MAX_WAIT_SECONDS` | `300` | how long a queued request waits before `429` ("queue wait expired") |
+| `QUEUE_RETRY_AFTER_SECONDS` | `10` | the `Retry-After` value stamped on admission `429`s |
 | `PUBLIC_RELAY_URL` / `PUBLIC_DASHBOARD_URL` | — | URLs shown in the dashboard copy buttons and interpolated into the agent guide; **include the scheme**, and a hostname or a plain IP:port both work (LAN hosting: `http://192.0.2.10:8080`); relay is the **root** (no `/v1` — the dashboard appends `/v1` for the OpenAI base) |
 | `HEADLESS` (+ `RELAY_URL`/`RELAY_TOKEN`/`ENGINE_URL`/`ENGINE_TOKEN`, opt `PROXY_LISTEN`) | `false` | remote-backend connector: dial in to a relay and expose a local engine — see **Remote backends** |
 | `TZ` | `Europe/Helsinki` | timezone |

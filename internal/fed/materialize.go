@@ -267,6 +267,8 @@ func (m *materializer) applyModels(backendID int64, models []CatalogModel, slug 
 			ContextLength: cm.ContextLength, BenchTokPerS: cm.BenchTokPerS,
 			ConcurrencyLimit: cm.ConcurrencyLimit, BusyThresholdPct: cm.BusyThresholdPct,
 			Alias: alias, LegacyName: legacy, Owner: cm.Owner,
+			FastpassMode: cm.FastpassMode, FastpassSchedule: cm.FastpassSchedule,
+			FastpassLimit: cm.FastpassLimit, FastpassSlots: cm.FastpassSlots,
 		}
 		if err := store.UpsertFedModel(m.db, backendID, in); err != nil {
 			// Transient failure: keep the existing row (add to keep) —

@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"llm-relay/internal/admission"
 	"llm-relay/internal/auth"
 	"llm-relay/internal/pricing"
 	"llm-relay/internal/store"
@@ -71,6 +72,11 @@ type Handler struct {
 	// user's verdict, reused for RedTTL so a steady-state request never
 	// touches the ledger. No DB work runs under its lock (see redlimit.go).
 	red *redGate
+	// Admission is the per-model concurrency gate (ticket #33): rows with
+	// concurrency_limit (or an armed fastpass_limit) admit at most that many
+	// requests at once, the rest wait in a per-row FIFO queue with an owner
+	// fast-pass. nil = gate off entirely (pass-through, unchanged).
+	Admission *admission.Manager
 }
 
 func New(db *sql.DB, rec *usage.Recorder, trustProxyHeaders bool) *Handler {
@@ -441,7 +447,33 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	// fan out the same way: one broken member must not abort the rest or
 	// skip metering. A plain model has one candidate: today's single-shot
 	// behavior.
+	//
+	// The admission gate (ticket #33) sits at the top of each attempt: the
+	// slot is held for the WHOLE request (streams included) and released on
+	// every exit path by the defer below — upstream error, client
+	// disconnect, normal completion. Queued requests keep their shed slot
+	// and their InFlight entry (so session-less ranking already counts
+	// queued + running: the InFlight Enter above happened before the wait).
+	// A full queue or an expired wait is a pre-first-byte rejection: the
+	// walk moves to the next ranked candidate like a dial failure; when the
+	// last candidate refuses, the answer is 429 + Retry-After.
+	//
+	// The WAIT BUDGET is shared across the whole walk, not per candidate:
+	// the walk starts one MaxWait clock and each candidate gets what is
+	// left (≤0 → admit-now-or-timeout). Without this a group of N gated
+	// members could hold the connection N×MaxWait, and failover would only
+	// begin after the first member had already consumed the full budget.
+	var releaseSlot func()
+	defer func() {
+		if releaseSlot != nil {
+			releaseSlot()
+		}
+	}()
 	var resp *http.Response
+	var admissionDeadline time.Time // zero = no gate; else the shared walk budget end
+	if h.Admission != nil {
+		admissionDeadline = time.Now().Add(h.Admission.MaxWait())
+	}
 	for i, cand := range candidates {
 		if cerr := r.Context().Err(); cerr != nil {
 			// Client is gone: stop the walk WITHOUT metering — no upstream
@@ -449,6 +481,33 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 			// record (mid-stream disconnects are the ones that earn a row).
 			log.Printf("relay: client gone before upstream attempt: %v", cerr)
 			return
+		}
+		if h.Admission != nil {
+			budget := time.Until(admissionDeadline)
+			if budget < 0 {
+				budget = 0 // shared budget spent: admit-now-or-timeout for this candidate
+			}
+			rel, aerr := h.Admission.AcquireWait(r.Context(), admissionSpec(cand), user.ID, budget)
+			if aerr != nil {
+				if errors.Is(aerr, admission.ErrQueueFull) || errors.Is(aerr, admission.ErrQueueTimeout) {
+					if i == len(candidates)-1 {
+						w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(h.Admission.RetryAfter().Seconds()))))
+						if errors.Is(aerr, admission.ErrQueueTimeout) {
+							writeError(w, http.StatusTooManyRequests, "model is at capacity: queue wait expired, retry shortly")
+						} else {
+							writeError(w, http.StatusTooManyRequests, "model is at capacity: admission queue full, retry shortly")
+						}
+						return
+					}
+					continue
+				}
+				// Canceled while queued: the waiter removed itself in O(1),
+				// consumed no slot and writes no metering row (same rule as
+				// the walk-top guard).
+				log.Printf("relay: client gone while queued: %v", aerr)
+				return
+			}
+			releaseSlot = rel
 		}
 		fwdBody := rewriteBody(body, upstreamFor(cand), endpoint, peek.Stream)
 		url := joinBackendURL(cand.Backend.BaseURL, r.URL.Path, r.URL.RawQuery)
@@ -491,6 +550,12 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 				pricing.Tokens{}, pricing.Costs{}, false, false, http.StatusBadGateway, "upstream request failed", fedOf())
 			writeError(w, http.StatusBadGateway, "upstream unavailable")
 			return
+		}
+		// This candidate's admission slot is not needed after all: hand it
+		// back before waiting on the next member's queue.
+		if releaseSlot != nil {
+			releaseSlot()
+			releaseSlot = nil
 		}
 	}
 	defer resp.Body.Close()

@@ -9,6 +9,7 @@ import (
 
 	"github.com/caarlos0/env/v11"
 
+	"llm-relay/internal/admission"
 	"llm-relay/internal/ratelimit"
 	"llm-relay/internal/tlscert"
 )
@@ -95,6 +96,28 @@ type Config struct {
 	// The toggle's own state lives in the settings table (admin Settings
 	// page), not here — it is runtime config, not deployment config.
 	UserBackendsMax int `env:"USER_BACKENDS_MAX" envDefault:"5"`
+
+	// Per-model admission queue (ticket #33): the gate lives on model rows
+	// that set concurrency_limit / fastpass_limit; these knobs size the
+	// waiting behavior and the fast-pass windows for every gated row. The
+	// envDefault strings must match admission.DefaultKnobs (a test guards
+	// the pairing, same idiom as the rate-limit tiers).
+	FastpassIdleWindowSec int   `env:"FASTPASS_IDLE_WINDOW" envDefault:"300"`
+	FastpassHoldSec       int   `env:"FASTPASS_HOLD_SECONDS" envDefault:"5"`
+	QueueMaxWaiting       int64 `env:"QUEUE_MAX_WAITING" envDefault:"0"`
+	QueueMaxWaitSec       int   `env:"QUEUE_MAX_WAIT_SECONDS" envDefault:"300"`
+	QueueRetryAfterSec    int   `env:"QUEUE_RETRY_AFTER_SECONDS" envDefault:"10"`
+}
+
+// AdmissionKnobs assembles the resolved queue sizing (ticket #33).
+func (c *Config) AdmissionKnobs() admission.Knobs {
+	return admission.Knobs{
+		IdleWindow: time.Duration(c.FastpassIdleWindowSec) * time.Second,
+		Holdback:   time.Duration(c.FastpassHoldSec) * time.Second,
+		MaxWaiting: c.QueueMaxWaiting,
+		MaxWait:    time.Duration(c.QueueMaxWaitSec) * time.Second,
+		RetryAfter: time.Duration(c.QueueRetryAfterSec) * time.Second,
+	}
 }
 
 // RateLimits assembles the resolved tier configuration from the environment.

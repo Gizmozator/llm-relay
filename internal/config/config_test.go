@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"llm-relay/internal/admission"
 	"llm-relay/internal/ratelimit"
 )
 
@@ -265,6 +266,31 @@ func TestRateLimitDefaultsMatchesPackage(t *testing.T) {
 	}
 	if got, want := c.RateLimits(), ratelimit.DefaultConfig(); got != want {
 		t.Errorf("env defaults drifted from ratelimit.DefaultConfig:\n got %+v\nwant %+v", got, want)
+	}
+}
+
+// The admission env defaults must equal the package defaults (ticket #33):
+// the queue behaves identically whether tuned by env or by the built-in
+// defaults, so the two sources may never drift apart silently.
+func TestAdmissionDefaultsMatchesPackage(t *testing.T) {
+	for _, key := range []string{
+		"FASTPASS_IDLE_WINDOW", "FASTPASS_HOLD_SECONDS",
+		"QUEUE_MAX_WAITING", "QUEUE_MAX_WAIT_SECONDS", "QUEUE_RETRY_AFTER_SECONDS",
+	} {
+		if old, ok := os.LookupEnv(key); ok {
+			t.Cleanup(func() { os.Setenv(key, old) })
+		}
+		os.Unsetenv(key)
+	}
+	t.Setenv("JWT_SECRET", "0123456789abcdef0123456789abcdef")
+	t.Setenv("PORT", "8080")
+	t.Setenv("ADMIN_PORT", "8081")
+	c, err := Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if got, want := c.AdmissionKnobs(), admission.DefaultKnobs(); got != want {
+		t.Errorf("admission env defaults drifted from admission.DefaultKnobs:\n got %+v\nwant %+v", got, want)
 	}
 }
 

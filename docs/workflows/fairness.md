@@ -1,6 +1,6 @@
 # Fairness & rate limiting — concepts + tuning
 
-Gate layers on `/v1` + admin surface: abuse tiers, login lockout, in-flight shed, red limit (fairness ledger enforcement), session affinity, backend selection. Code: `internal/ratelimit`, `internal/proxy/{redlimit,inflight,sessions,groups,utilization}.go`, `internal/store/{fedredlimit,fedstats}.go`.
+Gate layers on `/v1` + admin surface: abuse tiers, login lockout, in-flight shed, red limit (fairness ledger enforcement), per-model admission queue, session affinity, backend selection. Code: `internal/ratelimit`, `internal/admission`, `internal/proxy/{redlimit,inflight,sessions,groups,utilization,admission}.go`, `internal/store/{fedredlimit,fedstats}.go`.
 
 ## Abuse tiers (ticket #18)
 
@@ -58,13 +58,29 @@ Group pick (`proxy/groups.go`): `eligibleMembers` hard-excludes model/backend di
 
 `InFlight` (inflight.go): memory map of active streams (user/key/model/endpoint/session/IP/start). Feeds `/api/live`, `/api/admin/live`, utilization, session-less ranking. `Recent` = finished ≤60 s, cap 200. `FoldBusyWindows` folds in-flight into busy-ms series.
 
+## Per-model admission queue (ticket #33)
+
+`internal/admission` (pure stdlib leaf): `models.concurrency_limit` is now ENFORCED — the N+1th request on a row waits in a per-row FIFO instead of piling onto the engine. Code: `internal/admission/{admission,schedule}.go`, wired in `proxy.go handle()` (per candidate, after InFlight Enter, before dial; release deferred for the whole stream). Group ranking unchanged: queued requests already count in `InFlight` ⇒ `rankMembers` sees queued+running.
+
+**Classes.** Batch = everyone; priority = backend owner (`fastpass_mode=owner`) or owner+allowlist (`allowlist`, `fastpass_user_ids` — local ids only, never cross the federation wire). Priority only inside `fastpass_schedule` (`HH:MM-HH:MM` server-local, end<start wraps midnight, `""`=all-day; unparseable = fail-closed). Two FIFO lists; priority class drains first, per-class arrival order never reverses. Priority is exempt from the depth cap; batch over depth → 429 + Retry-After ("admission queue full"); wait > `QUEUE_MAX_WAIT_SECONDS` (300) → 429 ("queue wait expired"). Client abort while queued = O(1) list removal, no slot, no metering row. **Walk budget:** the wait is ONE `QUEUE_MAX_WAIT_SECONDS` clock per request, shared across the whole group retry-walk — each candidate gets what is left (`AcquireWait`; ≤0 → admit-now-or-timeout), so N gated members cannot hold the connection N× the wait and failover starts as soon as the shared budget is spent, not after the first member consumed a full one.
+
+**Dynamic limit.** Window = armed while a priority stream runs OR one ended ≤ `FASTPASS_IDLE_WINDOW` (300 s) ago, inside the schedule. Armed + `fastpass_limit=X>0` → effective limit = X (squeeze applies to NEW admissions only — no preemption; batch drains toward X as streams finish). `concurrency_limit=0` + X: unlimited while unarmed, gate X while armed; window close releases ALL queued at once (gate off). `fastpass_limit=0` = dynamic off (arming never opens a gate).
+
+**Priority cap P.** `fastpass_slots=P` (clamped to min(P,X) while armed): at the cap priority waits ONLY while batch demand queues (batch keeps limit−P slots under a priority flood); batch queue empty → priority head spills into free slots (no preemption of spilled streams). P=0 = unlimited.
+
+**Holdback.** After every priority release, `FASTPASS_HOLD_SECONDS` (5) where freed slots go only to priority — while armed and batch waits; no priority arrives → normal FIFO resumes. Gates queue RELEASE, not arrival into free capacity.
+
+**Timers.** One one-shot per queue (no tickers): earliest of {any waiter deadline (walk budgets vary, so all waiters are scanned — queues are depth-bounded), holdback expiry, window/schedule end}; re-armed on every state change; a fire that races a Reset is harmless (pure re-evaluation). Queue state is memory-only — a restart clears it (like InFlight).
+
+**Env** (`FASTPASS_*`, `QUEUE_*`, guard-tested against `admission.DefaultKnobs`): `FASTPASS_IDLE_WINDOW=300`, `FASTPASS_HOLD_SECONDS=5`, `QUEUE_MAX_WAITING=0` (0 = depth defaults to the gate limit), `QUEUE_MAX_WAIT_SECONDS=300`, `QUEUE_RETRY_AFTER_SECONDS=10`. Model fields + PATCH validation rules: `docs/api-contract.md`; fed propagation (spoke group fold, honesty rule = advertise only what EVERY member honors): mode survives only a uniform `owner` fold; ANY schedule difference (incl. `""` vs a window — `""` means ALL DAY, so intersecting to `""` would over-claim) drops the whole fast-pass claim; `fastpass_limit` folds 0-wins (a member that never squeezes cannot honor a squeeze claim), else min-of-stated; `fastpass_slots` folds min-over-stated (0 = unlimited imposes no cap, never wins); a folded combination violating the local invariants (limit > conc, slots > gate, no gate) is dropped, not published. Peer frames are sanitized on materialization (`sanitizeFedFastpass`): mode via the shared normalizer, unparseable schedule blanked, negatives clamped, gate-rule violations drop the claim whole.
+
 ## Utilization API
 
-`GET /v1/utilization` (sk-key) + MCP `check_utilization` (`POST /mcp`, `{"model"?}`) + public `GET /v1/agent-guide` (markdown, `{{RELAY_URL}}`/`{{DASHBOARD_URL}}` from `PUBLIC_RELAY_URL`/`PUBLIC_DASHBOARD_URL`). Payload `{window_minutes:5, models:[{id,name,online,draining,active,concurrency_limit,utilization_pct,status}]}`; `status` precedence offline > draining > busy (`active≥concurrency_limit`) > busy (`pct≥busy_threshold_pct` override, else default 80) > free. Busy % = busy-ms/elapsed incl. in-flight, may exceed 100. Global (no per-user scope). Non-admin keys see advertised catalog: pool rows (id `-groupID`) busy = EVERY accepting member over threshold, pct = MAX member load.
+`GET /v1/utilization` (sk-key) + MCP `check_utilization` (`POST /mcp`, `{"model"?}`) + public `GET /v1/agent-guide` (markdown, `{{RELAY_URL}}`/`{{DASHBOARD_URL}}` from `PUBLIC_RELAY_URL`/`PUBLIC_DASHBOARD_URL`). Payload `{window_minutes:5, models:[{id,name,online,draining,active,concurrency_limit,utilization_pct,status,queued,fastpass_armed}]}`; `status` precedence offline > draining > busy (`active≥concurrency_limit`) > busy (`pct≥busy_threshold_pct` override, else default 80) > free. Busy % = busy-ms/elapsed incl. in-flight, may exceed 100. `queued` = admission waiting depth (#33; `active` counts running AND queued → honest running = active−queued); `fastpass_armed` omits when false; pool rows sum members. Global (no per-user scope). Non-admin keys see advertised catalog: pool rows (id `-groupID`) busy = EVERY accepting member over threshold, pct = MAX member load.
 
 ## Operator quick-ref
 
-- 429 = behavior (tier or red limit; Retry-After tells when). 503 = capacity (shed `RA:1`, no eligible group member `RA:60`, drain refusal `RA:60`). 502 = all upstream candidates failed.
+- 429 = behavior (tier, red limit, or admission queue full/expired; Retry-After tells when). 503 = capacity (shed `RA:1`, no eligible group member `RA:60`, drain refusal `RA:60`). 502 = all upstream candidates failed.
 - Tune: one env pair per tier, 0 = off. Defaults sized so honest traffic never sees 429.
 - Red trips: user 429s on consumption; hub refuses their spoke's transit. Climb out by hosting or window reset.
-- Env/settings/constants: all `RATELIMIT_*` above; settings `fed_red_limit/-unit/-window`; `StoreMax=65536`, `RedTTL=30s`, `fedRedAllRetry=3600s`, `drainSessionWindow=15min`, `busyPctThreshold=80.0`, util window 5 min.
+- Env/settings/constants: all `RATELIMIT_*` above; settings `fed_red_limit/-unit/-window`; `StoreMax=65536`, `RedTTL=30s`, `fedRedAllRetry=3600s`, `drainSessionWindow=15min`, `busyPctThreshold=80.0`, util window 5 min; admission `FASTPASS_IDLE_WINDOW=300`, `FASTPASS_HOLD_SECONDS=5`, `QUEUE_MAX_WAITING=0`, `QUEUE_MAX_WAIT_SECONDS=300`, `QUEUE_RETRY_AFTER_SECONDS=10`.
