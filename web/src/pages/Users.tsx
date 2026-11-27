@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, errMsg, MIN_PASSWORD_LEN, passwordTooShort } from '../api';
 import type { Role, User } from '../api';
@@ -345,23 +345,36 @@ function ResetPasswordModal({
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // A settlement that lands after this dialog unmounted must stay silent:
+  // the parent reuses this component for whichever user is selected, so a
+  // PATCH closed mid-flight (for user A) resolving after the admin reopened
+  // the dialog for user B must not close B's dialog with A's success toast.
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (passwordTooShort(password)) return;
+    if (busy || passwordTooShort(password)) return;
     setBusy(true);
     setError(null);
     try {
       await api.patchUser(userId, { password });
+      if (!mounted.current) return; // dialog closed mid-flight: stay silent
       onDone();
     } catch (err: unknown) {
+      if (!mounted.current) return;
       setError(errMsg(err));
       setBusy(false);
     }
   };
 
   return (
-    <Modal title="Reset password" onClose={onClose}>
+    <Modal title="Reset password" onClose={onClose} dismissable={!busy}>
       <form onSubmit={submit} className="form-stack">
         {error && <Banner>{error}</Banner>}
         <Field label="New password">
@@ -378,7 +391,7 @@ function ResetPasswordModal({
           <p className="dim">Password must be at least {MIN_PASSWORD_LEN} characters.</p>
         )}
         <div className="modal-actions">
-          <button type="button" className="btn" onClick={onClose}>
+          <button type="button" className="btn" onClick={onClose} disabled={busy}>
             Cancel
           </button>
           <button

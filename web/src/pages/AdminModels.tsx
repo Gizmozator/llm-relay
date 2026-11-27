@@ -3,6 +3,8 @@ import type { FormEvent } from 'react';
 import { api, errMsg, FED_VISIBILITIES, isSyntheticBackendUrl, VISIBILITIES } from '../api';
 import type { CatalogModel, FedVisibility, GroupPatch, ModelGroup, ModelPatch, Visibility } from '../api';
 import { fmtDateTime, microToPerM } from '../format';
+import { groupPatchToast } from '../groupPatch';
+import { parseNumInput, parsePriceFields, posNumInput } from '../numinput';
 import { useLoad } from '../useLoad';
 import { useToast } from '../components/Toast';
 import {
@@ -14,7 +16,6 @@ import {
   Field,
   Loading,
   Modal,
-  parseNumInput,
   Toggle,
 } from '../components/ui';
 
@@ -191,19 +192,21 @@ export default function AdminModelsPage() {
   const patchGroup = async (g: ModelGroup, p: GroupPatch): Promise<boolean> => {
     try {
       await api.patchGroup(g.id, p);
-      // Flat message choice (no nested ternary): the toast must be honest
-      // about whichever part of the GroupPatch was actually sent.
-      let msg: string;
-      if (p.name !== undefined) msg = `Group renamed to “${p.name}”.`;
-      else if (p.members !== undefined) msg = `Group “${g.name}” members updated.`;
-      else msg = `Group “${g.name}” ${p.enabled ? 'enabled' : 'disabled'}.`;
-      toast.push('success', msg);
+      toast.push('success', groupPatchToast(g.name, p));
+      // Membership writes and bare expose flips re-apply the visibility rule
+      // server-side (join → internal, leave → public; exposed pool → public
+      // members), so the model table must follow — otherwise its Visibility
+      // column keeps showing the pre-patch values until some unrelated
+      // reload. Success only: a failed PATCH changed nothing server-side.
+      if (p.members !== undefined || p.expose_members !== undefined) models.reload();
       return true;
     } catch (e: unknown) {
       // e.g. enabling an empty group → 409; the reload reverts the toggle.
       toast.push('error', errMsg(e));
       return false;
     } finally {
+      // groups reloads even on failure: the optimistic toggle must revert to
+      // what the server actually holds.
       groups.reload();
     }
   };
@@ -646,12 +649,11 @@ export default function AdminModelsPage() {
           taken={takenModelIds}
           synthetic={syntheticBackendNames}
           onClose={() => setEditGroupId(null)}
+          onPatch={(p) => patchGroup(editGroup, p)}
           onSaved={() => {
-            toast.push('success', `Members updated for “${editGroup.name}”.`);
+            // patchGroup already toasted and reloaded both tables (members
+            // re-apply visibility), so the modal only needs to close.
             setEditGroupId(null);
-            // Membership flips member visibility, so both tables follow.
-            groups.reload();
-            models.reload();
           }}
         />
       )}
@@ -709,10 +711,9 @@ function loadCalcInputs(): CalcInputs {
   }
 }
 
-const posNum = (s: string): number | null => {
-  const v = parseFloat(s);
-  return Number.isFinite(v) && v > 0 ? v : null;
-};
+// Calculator inputs are strict (posNumInput): "12abc" or "1e3" are invalid,
+// not silently read as 12 or 1000 — a truncated power/speed would skew the
+// derived price without any visible error.
 
 // Round a micro-unit price up to whole cents per 1M (1 cent = 10 000 µ).
 const ceilCent = (micro: number) => Math.ceil(micro / 10_000) * 10_000;
@@ -740,11 +741,11 @@ function PriceCalcModal({
 
   // Derived prices in micro/1M; null until every input is a positive number.
   const calc = useMemo(() => {
-    const tgW = posNum(inp.tgW);
-    const tgTps = posNum(inp.tgTps);
-    const ppW = posNum(inp.ppW);
-    const ppTps = posNum(inp.ppTps);
-    const elec = posNum(inp.elec);
+    const tgW = posNumInput(inp.tgW);
+    const tgTps = posNumInput(inp.tgTps);
+    const ppW = posNumInput(inp.ppW);
+    const ppTps = posNumInput(inp.ppTps);
+    const elec = posNumInput(inp.elec);
     if (!tgW || !tgTps || !ppW || !ppTps || !elec) return null;
     const pp = ceilCent(microPerM(ppW, ppTps, elec));
     return {
@@ -773,12 +774,16 @@ function PriceCalcModal({
     });
   }, [calc]);
 
-  const parsed = PRICE_KEYS.map((k) => parseFloat(prices[k]));
-  const pricesValid = parsed.every((v) => Number.isFinite(v) && v >= 0);
+  // Strict parse of the editable price fields: "1,5" is 1.5 (EU comma) and
+  // "12abc" is invalid — never the truncated 1 / 12 parseFloat would have
+  // committed silently through pricesValid.
+  const parsed = parsePriceFields(PRICE_KEYS.map((k) => prices[k]));
+  const pricesValid = parsed !== null;
   const [busy, setBusy] = useState(false);
   const toast = useToast();
 
   const apply = async () => {
+    if (parsed === null) return; // gated by pricesValid at both call sites; keeps the narrowing honest
     setBusy(true);
     try {
       try {
@@ -999,6 +1004,7 @@ function GroupMembersModal({
   synthetic,
   onClose,
   onSaved,
+  onPatch,
 }: {
   group: ModelGroup;
   models: CatalogModel[];
@@ -1008,6 +1014,9 @@ function GroupMembersModal({
   synthetic: Set<string>;
   onClose: () => void;
   onSaved: () => void;
+  /** The page's single group-PATCH path (patchGroup): owns the toast and the
+   *  reloads, never throws — false means the failure was already surfaced. */
+  onPatch: (p: GroupPatch) => Promise<boolean>;
 }) {
   // Lazy initializer: seedMembers builds the whole draft array; evaluating
   // it on every render (plain argument) allocates work React discards
@@ -1128,24 +1137,26 @@ function GroupMembersModal({
     }
     setBusy(true);
     setError(null);
-    try {
-      await api.patchGroup(group.id, {
-        members: members.map((m, i) => ({
-          model_id: m.model_id,
-          // Parsed with the strict rule (a comma decimal would be NaN via
-          // bare Number()); validation above guarantees non-null.
-          ...(m.weight.trim() === '' ? {} : { weight: parseNumInput(m.weight.trim()) as number }),
-          position: i,
-        })),
-      });
+    // One PATCH path for every group write: onPatch (patchGroup) owns the
+    // toast and the reloads — groups always, models because membership
+    // re-applies visibility. It never throws; false = already surfaced.
+    const ok = await onPatch({
+      members: members.map((m, i) => ({
+        model_id: m.model_id,
+        // Parsed with the strict rule (a comma decimal would be NaN via
+        // bare Number()); validation above guarantees non-null.
+        ...(m.weight.trim() === '' ? {} : { weight: parseNumInput(m.weight.trim()) as number }),
+        position: i,
+      })),
+    });
+    if (ok) {
       onSaved();
-    } catch (err: unknown) {
-      setError(errMsg(err));
-      setBusy(false);
-      // A failed destructive save must not leave the confirmation armed:
-      // the next click would then commit without the second click.
-      setArmedEmpty(false);
+      return;
     }
+    setBusy(false);
+    // A failed destructive save must not leave the confirmation armed:
+    // the next click would then commit without the second click.
+    setArmedEmpty(false);
   };
 
   // Flat label computation (no nested ternary): the destructive-action

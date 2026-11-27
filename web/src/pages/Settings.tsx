@@ -3,6 +3,7 @@ import type { FormEvent } from 'react';
 import { api, errMsg } from '../api';
 import type { TlsView } from '../api';
 import { useLoad } from '../useLoad';
+import { retentionOptions } from '../retention';
 import { useToast } from '../components/Toast';
 import { Banner, ConfirmButton, CopyField, Field, Loading } from '../components/ui';
 
@@ -72,12 +73,14 @@ export default function SettingsPage() {
                 value={currentRetention}
                 onChange={(e) => setRetention(Number(e.target.value))}
               >
-                <option value={0}>Keep forever (default)</option>
-                <option value={30}>30 days</option>
-                <option value={90}>90 days</option>
-                <option value={180}>180 days</option>
-                <option value={365}>365 days</option>
-                <option value={730}>730 days</option>
+                {/* The server may hold a window outside the presets (the API
+                    accepts any 30..3650); retentionOptions keeps it visible
+                    instead of rendering the select blank. */}
+                {retentionOptions(currentRetention).map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
               </select>
             </Field>
             <p className="dim">
