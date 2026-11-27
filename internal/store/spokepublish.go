@@ -36,6 +36,7 @@ package store
 import (
 	"database/sql"
 	"fmt"
+	"llm-relay/internal/admission"
 	"sort"
 )
 
@@ -80,6 +81,8 @@ func SpokePublishSet(db *sql.DB) (models []CatalogShareableModel, problems []str
 				PriceCacheRead: g.priceCacheRe, PriceCacheWrite: g.priceCacheWr,
 				ContextLength: g.minContext, BenchTokPerS: g.minBench,
 				ConcurrencyLimit: g.minConc, BusyThresholdPct: g.minBusy,
+				FastpassMode: g.mode, FastpassSchedule: g.schedule,
+				FastpassLimit: g.minLimit, FastpassSlots: g.minSlots,
 			},
 		})
 	}
@@ -145,6 +148,34 @@ type spokeShareableGroup struct {
 	minBench     float64
 	minConc      int64
 	minBusy      int64
+	// Fast-pass fold (ticket #33, reviewer round 1): the merged entry may
+	// only advertise what EVERY shareable member actually honors — any
+	// disagreement drops the fast-pass claim entirely (post-fold zeroing:
+	// mode off + zeroed satellites), because every "compromise" would be
+	// MORE permissive than some member:
+	//   - mode: only a uniform "owner" survives (allowlist ids never cross
+	//     the wire, so an allowlist member's claim cannot be honored);
+	//   - schedule: "" means armed ALL DAY, so intersecting different
+	//     windows to "" would claim more than any member offers — ANY
+	//     difference (including "" vs a window) drops the claim
+	//     (scheduleOK=false);
+	//   - fastpass_limit: 0 = "never squeeze" — a member with 0 cannot
+	//     honor a squeeze claim, so a single 0 folds the merged limit to 0
+	//     (off is the conservative claim); otherwise min over stated;
+	//   - fastpass_slots: 0 = unlimited = imposes NO cap, so it cannot
+	//     invalidate a stated cap: the receiver gates the merged row at the
+	//     stated P before routing, and every member honors any P ≥ its own
+	//     stated cap — min over stated, 0 only when nobody states a cap.
+	//   - after folding, the published combination must satisfy the local
+	//     PATCH invariants (limit ≤ conc, slots ≤ gate): independent
+	//     minima can violate them (A conc=10 limit=8 + B conc=4 limit=6 →
+	//     conc 4, limit 6), and a violating combination is dropped rather
+	//     than published (the receiver's own validation would refuse it).
+	mode       string
+	schedule   string
+	scheduleOK bool // every member stated the same schedule
+	minLimit   int64
+	minSlots   int64
 }
 
 // spokeShareableGroups lists the spoke's groups that have at least one
@@ -155,7 +186,8 @@ type spokeShareableGroup struct {
 func spokeShareableGroups(db *sql.DB) ([]spokeShareableGroup, error) {
 	rows, err := db.Query(`SELECT g.id, g.name, m.price_in, m.price_out,
 		m.price_cache_read, m.price_cache_write, m.context_length, m.bench_tok_per_s,
-		m.concurrency_limit, m.busy_threshold_pct
+		m.concurrency_limit, m.busy_threshold_pct,
+		m.fastpass_mode, m.fastpass_schedule, m.fastpass_limit, m.fastpass_slots
 		FROM model_groups g
 		JOIN model_group_members gm ON gm.group_id=g.id
 		JOIN models m ON m.id=gm.model_id
@@ -174,8 +206,11 @@ func spokeShareableGroups(db *sql.DB) ([]spokeShareableGroup, error) {
 		var name string
 		var priceIn, priceOut, cacheRe, cacheWr, ctx, conc, busy int64
 		var bench float64
+		var fpMode, fpSchedule string
+		var fpLimit, fpSlots int64
 		if err := rows.Scan(&id, &name, &priceIn, &priceOut, &cacheRe, &cacheWr,
-			&ctx, &bench, &conc, &busy); err != nil {
+			&ctx, &bench, &conc, &busy,
+			&fpMode, &fpSchedule, &fpLimit, &fpSlots); err != nil {
 			return nil, err
 		}
 		if busy == 0 {
@@ -191,6 +226,9 @@ func spokeShareableGroups(db *sql.DB) ([]spokeShareableGroup, error) {
 				priceCacheRe: cacheRe, priceCacheWr: cacheWr,
 				minContext: ctx, minBench: bench,
 				minConc: conc, minBusy: busy,
+				mode: representableMode(fpMode), schedule: fpSchedule,
+				scheduleOK: true,
+				minLimit:   fpLimit, minSlots: fpSlots,
 			})
 			continue
 		}
@@ -215,6 +253,56 @@ func spokeShareableGroups(db *sql.DB) ([]spokeShareableGroup, error) {
 		if busy < e.minBusy {
 			e.minBusy = busy
 		}
+		// Fast-pass fold: a mixed claim collapses to nothing (the merged
+		// entry may only advertise what every member actually honors —
+		// see the field docs on spokeShareableGroup).
+		if representableMode(fpMode) != e.mode {
+			e.mode = admission.ModeOff
+		}
+		if fpSchedule != e.schedule {
+			e.scheduleOK = false // intersecting windows would over-claim
+		}
+		// limit: 0 (dynamic off) is the conservative claim and wins.
+		if fpLimit == 0 || e.minLimit == 0 {
+			e.minLimit = 0
+		} else if fpLimit < e.minLimit {
+			e.minLimit = fpLimit
+		}
+		// slots: 0 = unlimited imposes no cap; min over STATED caps is the
+		// tightest claim every member honors (0 never wins).
+		if fpSlots > 0 && (e.minSlots == 0 || fpSlots < e.minSlots) {
+			e.minSlots = fpSlots
+		}
+	}
+	// Post-fold honesty pass: drop the fast-pass claim (mode off + zeroed
+	// satellites) when the members disagreed or the folded combination
+	// violates the local PATCH invariants — never publish a claim a member
+	// cannot honor or a combination the receiver would refuse.
+	for i := range out {
+		e := &out[i]
+		gate := e.minConc
+		if gate == 0 {
+			gate = e.minLimit
+		}
+		switch {
+		case e.mode != admission.ModeOwner, !e.scheduleOK,
+			gate <= 0, // fast-pass with no gate in any state: unsendable
+			e.minLimit > 0 && e.minConc > 0 && e.minLimit > e.minConc,
+			e.minSlots > 0 && gate > 0 && e.minSlots > gate:
+			e.mode, e.schedule, e.minLimit, e.minSlots = admission.ModeOff, "", 0, 0
+		}
 	}
 	return out, rows.Err()
+}
+
+// representableMode is the fast-pass fold's honesty filter: only "owner"
+// survives the wire meaningfully (the allowlist side is local ids that never
+// cross, so an allowlist member's claim cannot be honored by the receiver
+// and the merged entry claims nothing). Unknown values fail closed via the
+// shared admission normalizer.
+func representableMode(mode string) string {
+	if admission.NormalizeMode(mode) == admission.ModeOwner {
+		return admission.ModeOwner
+	}
+	return admission.ModeOff
 }

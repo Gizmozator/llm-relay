@@ -38,6 +38,16 @@ type ModelStatus struct {
 	Active           int     `json:"active"`
 	ConcurrencyLimit int64   `json:"concurrency_limit"`
 	UtilizationPct   float64 `json:"utilization_pct"`
+	// Queued is how many requests wait for a slot on this row's admission
+	// gate right now (ticket #33; 0 when no gate or nothing waiting). Active
+	// counts requests in the system — running AND queued — so the honest
+	// running count is active − queued.
+	Queued int `json:"queued"`
+	// FastpassArmed marks the priority window open on this row (a priority
+	// stream running or one ending within the idle window): while armed the
+	// effective limit is fastpass_limit (when set). Omitted when false to
+	// keep the payload shape stable for consumers that predate #33.
+	FastpassArmed bool `json:"fastpass_armed,omitempty"`
 	// Status is the derived verdict: "offline" (backend unreachable),
 	// "draining" (admin is shutting the backend down: finish existing
 	// sessions, start none), "busy" (all slots in use or mean busy at or
@@ -133,6 +143,14 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 	// per-row busy check below (Active >= ConcurrencyLimit) would fire
 	// spuriously.
 	active := h.Flight.SnapshotByModel(0)
+	// One batch queue read for the whole poll (ticket #33 reviewer round,
+	// finding 10): a single lock acquisition for every row instead of one
+	// per row. Rows that never queued are simply absent from the map.
+	gateIDs := make([]int64, 0, len(models))
+	for _, m := range models {
+		gateIDs = append(gateIDs, m.ID)
+	}
+	snaps := h.queueSnapshots(gateIDs, 0)
 
 	out := []ModelStatus{}
 	if adminView {
@@ -148,6 +166,7 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 				ConcurrencyLimit: m.ConcurrencyLimit,
 				UtilizationPct:   math.Round(busyPct[m.Name]*10) / 10,
 			}
+			ms.Queued, ms.FastpassArmed = snaps[m.ID].Queued, snaps[m.ID].Armed
 			ms.Online = status[m.BackendID].Online
 			ms.Draining = draining[m.BackendID]
 			// Mean-busy threshold: per-model admin setting, 0 = default.
@@ -192,6 +211,8 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 			online := false
 			accepting := false // a servable member actually taking new sessions
 			poolActive := 0
+			poolQueued := 0
+			poolArmed := false
 			// Per-servable-member load. Group sessions log
 			// model_requested = the group name and are spread across the
 			// servable members by HRW, so each member carries an equal
@@ -238,6 +259,8 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 					continue // cannot take work: not in the verdict or slot math
 				}
 				poolActive += active[mem.Model.ID]
+				poolQueued += snaps[mem.Model.ID].Queued
+				poolArmed = poolArmed || snaps[mem.Model.ID].Armed
 				limit += mem.Model.ConcurrencyLimit
 				if mem.Model.ConcurrencyLimit == 0 {
 					unknown = true
@@ -297,6 +320,8 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 				Active:           poolActive,
 				ConcurrencyLimit: limit,
 				UtilizationPct:   pct,
+				Queued:           poolQueued,
+				FastpassArmed:    poolArmed,
 			}
 			switch {
 			case !ms.Online:
@@ -340,6 +365,7 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 				ConcurrencyLimit: m.ConcurrencyLimit,
 				UtilizationPct:   math.Round(busyPct[m.Name]*10) / 10,
 			}
+			ms.Queued, ms.FastpassArmed = snaps[m.ID].Queued, snaps[m.ID].Armed
 			ms.Online = status[m.BackendID].Online
 			ms.Draining = draining[m.BackendID]
 			thr := m.BusyThresholdPct

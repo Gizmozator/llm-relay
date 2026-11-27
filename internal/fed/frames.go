@@ -116,6 +116,20 @@ type CatalogModel struct {
 	// backward-compatible: an old spoke ignores it, and a spoke receiving it
 	// from an old hub (absent) falls back to local construction from Owner.
 	GlobalName string `json:"global_name,omitempty"`
+	// Fast-pass admission meta (ticket #33) travels with the catalog like
+	// the other meta: a receiving relay gates the borrowed row at the
+	// provider's own limits. The allowlist side (fastpass_user_ids) NEVER
+	// crosses — user ids never cross the wire (same rule as the sharing
+	// allowlist), and the fast-pass only ever favours LOCAL priority users:
+	// a materialized row's synthetic backend has no local owner, so an
+	// allowlist-mode row degrades to plain gated service on the receiving
+	// side, which is exactly the intended semantics. Optional and
+	// backward-compatible: an old receiver ignores the unknown fields and
+	// the row keeps its defaults (mode off = today's behaviour).
+	FastpassMode     string `json:"fastpass_mode,omitempty"`
+	FastpassSchedule string `json:"fastpass_schedule,omitempty"`
+	FastpassLimit    int64  `json:"fastpass_limit,omitempty"`
+	FastpassSlots    int64  `json:"fastpass_slots,omitempty"`
 }
 
 // CatalogGroupMember is one group member by MODEL NAME (ids are local to

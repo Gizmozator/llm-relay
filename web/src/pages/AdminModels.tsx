@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { api, errMsg, FED_VISIBILITIES, isSyntheticBackendUrl, VISIBILITIES } from '../api';
-import type { CatalogModel, FedVisibility, GroupPatch, ModelGroup, ModelPatch, Visibility } from '../api';
+import { api, errMsg, FASTPASS_MODES, FED_VISIBILITIES, isSyntheticBackendUrl, VISIBILITIES } from '../api';
+import type { CatalogModel, FastpassMode, FedVisibility, GroupPatch, ModelGroup, ModelPatch, Visibility } from '../api';
 import { fmtDateTime, microToPerM } from '../format';
 import { groupPatchToast } from '../groupPatch';
 import { parseNumInput, parsePriceFields, posNumInput } from '../numinput';
@@ -469,6 +469,67 @@ export default function AdminModelsPage() {
                                   onCommit={(n) => patch(m.id, { bench_pp_tok_per_s: n })}
                                 />
                               </span>
+                              {/* Admission fast-pass (ticket #33): the
+                                  concurrency_limit column is the gate;
+                                  these configure who jumps its queue. */}
+                              <span
+                                className="metric"
+                                title="Admission fast-pass: who jumps the per-model request queue when concurrency_limit is reached — off: nobody (plain FIFO); owner: the backend owner's requests go first; allowlist: the owner plus the selected users. Needs concurrency_limit or fastpass_limit above 0."
+                              >
+                                <span className="metric-label">Fast-pass</span>
+                                <select
+                                  className="input input-inline"
+                                  value={m.fastpass_mode}
+                                  aria-label={`Fast-pass mode of ${m.name}`}
+                                  onChange={(e) => patch(m.id, { fastpass_mode: e.target.value as FastpassMode })}
+                                >
+                                  {FASTPASS_MODES.map((v) => (
+                                    <option key={v} value={v}>
+                                      {v}
+                                    </option>
+                                  ))}
+                                </select>
+                              </span>
+                              {m.fastpass_mode !== 'off' && (
+                                <>
+                                  <span
+                                    className="metric"
+                                    title="Daily window HH:MM-HH:MM in server time (end before start wraps past midnight); empty = all day"
+                                  >
+                                    <span className="metric-label">FP window</span>
+                                    <EditableText
+                                      value={m.fastpass_schedule}
+                                      allowEmpty
+                                      mono
+                                      placeholder="all day"
+                                      ariaLabel={`Fast-pass schedule of ${m.name}`}
+                                      onCommit={(v) => patch(m.id, { fastpass_schedule: v })}
+                                    />
+                                  </span>
+                                  <span
+                                    className="metric"
+                                    title="Dynamic limit while the owner is active (a priority stream running or one ending within the idle window); 0 = keep concurrency_limit"
+                                  >
+                                    <span className="metric-label">FP limit</span>
+                                    <EditableNumber
+                                      display={String(m.fastpass_limit)}
+                                      ariaLabel={`Fast-pass limit of ${m.name}`}
+                                      onCommit={(n) => patch(m.id, { fastpass_limit: Math.round(n) })}
+                                    />
+                                  </span>
+                                  <span
+                                    className="metric"
+                                    title="Max concurrent priority streams — batch keeps (limit − P) slots under a priority flood; 0 = unlimited"
+                                  >
+                                    <span className="metric-label">FP slots</span>
+                                    <EditableNumber
+                                      display={String(m.fastpass_slots)}
+                                      ariaLabel={`Fast-pass slots of ${m.name}`}
+                                      onCommit={(n) => patch(m.id, { fastpass_slots: Math.round(n) })}
+                                    />
+                                  </span>
+                                </>
+                              )}
                             </>
                           )}
                           {/* Share controls: hidden on synthetic rows (the
@@ -493,32 +554,26 @@ export default function AdminModelsPage() {
                             </span>
                           )}
                           {openRows.has(m.id) && !isSynthetic(m) && m.fed_visibility === 'allowlist' && (
-                            <span className="metric" title="Ctrl/⌘-click to select the users whose relays may use this model">
-                              <span className="metric-label">Users</span>
-                              {users.error ? (
-                                <span className="tag err" title={users.error}>users unavailable</span>
-                              ) : (users.data ?? []).length === 0 ? (
-                                <span className="dim">no users</span>
-                              ) : (
-                                <select
-                                  className="input fed-user-select"
-                                  multiple
-                                  size={3}
-                                  aria-label={`User allowlist of ${m.name}`}
-                                  value={m.fed_user_ids.map(String)}
-                                  onChange={(e) => {
-                                    const ids = Array.from(e.target.selectedOptions).map((o) => Number(o.value));
-                                    void patch(m.id, { fed_visibility: 'allowlist', fed_user_ids: ids });
-                                  }}
-                                >
-                                  {(users.data ?? []).map((u) => (
-                                    <option key={u.id} value={String(u.id)}>
-                                      {u.display_name || u.username}
-                                    </option>
-                                  ))}
-                                </select>
-                              )}
-                            </span>
+                            <UserAllowlistPicker
+                              label="Users"
+                              title="Ctrl/⌘-click to select the users whose relays may use this model"
+                              ariaLabel={`User allowlist of ${m.name}`}
+                              ids={m.fed_user_ids}
+                              users={users.data}
+                              error={users.error}
+                              onCommit={(ids) => void patch(m.id, { fed_visibility: 'allowlist', fed_user_ids: ids })}
+                            />
+                          )}
+                          {openRows.has(m.id) && !isSynthetic(m) && m.fastpass_mode === 'allowlist' && (
+                            <UserAllowlistPicker
+                              label="FP users"
+                              title="Ctrl/⌘-click to select the users whose requests jump this model's queue (the backend owner is always first)"
+                              ariaLabel={`Fast-pass user allowlist of ${m.name}`}
+                              ids={m.fastpass_user_ids}
+                              users={users.data}
+                              error={users.error}
+                              onCommit={(ids) => void patch(m.id, { fastpass_mode: 'allowlist', fastpass_user_ids: ids })}
+                            />
                           )}
                         </div>
                       </td>
@@ -702,6 +757,47 @@ interface CalcInputs {
 const CALC_LS_KEY = 'llmrel…calc';
 const CALC_DEFAULTS: CalcInputs = { tgW: '', tgTps: '', ppW: '', ppTps: '', elec: '' };
 const PRICE_KEYS = ['price_in', 'price_out', 'price_cache_read', 'price_cache_write'] as const;
+
+// UserAllowlistPicker: the user-id multi-select shared by BOTH allowlist
+// pairs (fed_user_ids ↔ fed_visibility and fastpass_user_ids ↔ fastpass_mode):
+// same states (error / empty / picker), same commit shape — only the label,
+// tooltip and the fields the caller's onCommit writes differ.
+function UserAllowlistPicker(props: {
+  label: string;
+  title: string;
+  ariaLabel: string;
+  ids: number[];
+  users?: { id: number; username: string; display_name?: string }[] | null;
+  error?: string | null;
+  onCommit: (ids: number[]) => void;
+}) {
+  const { label, title, ariaLabel, ids, users, error, onCommit } = props;
+  return (
+    <span className="metric" title={title}>
+      <span className="metric-label">{label}</span>
+      {error ? (
+        <span className="tag err" title={error}>users unavailable</span>
+      ) : (users ?? []).length === 0 ? (
+        <span className="dim">no users</span>
+      ) : (
+        <select
+          className="input fed-user-select"
+          multiple
+          size={3}
+          aria-label={ariaLabel}
+          value={ids.map(String)}
+          onChange={(e) => onCommit(Array.from(e.target.selectedOptions).map((o) => Number(o.value)))}
+        >
+          {(users ?? []).map((u) => (
+            <option key={u.id} value={String(u.id)}>
+              {u.display_name || u.username}
+            </option>
+          ))}
+        </select>
+      )}
+    </span>
+  );
+}
 
 function loadCalcInputs(): CalcInputs {
   try {

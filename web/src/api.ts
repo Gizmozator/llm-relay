@@ -193,6 +193,18 @@ export type ModelPatch = Partial<{
   /** Replaces the allowlist wholesale; only accepted together with
    *  fed_visibility 'allowlist' (server rule). */
   fed_user_ids: number[];
+  /** Admission fast-pass (ticket #33): 'off' | 'owner' | 'allowlist'. */
+  fastpass_mode: FastpassMode;
+  /** Replaces the fast-pass user allowlist wholesale; only accepted
+   *  together with fastpass_mode 'allowlist' (server rule). */
+  fastpass_user_ids: number[];
+  /** Daily window 'HH:MM-HH:MM' server-local (end < start wraps midnight),
+   *  '' = all day. */
+  fastpass_schedule: string;
+  /** Dynamic limit while the priority window is armed; 0 = dynamic off. */
+  fastpass_limit: number;
+  /** Max concurrent priority streams; 0 = unlimited. */
+  fastpass_slots: number;
 }>;
 
 export interface CatalogModel {
@@ -220,6 +232,14 @@ export interface CatalogModel {
    *  fed_visibility is 'allowlist'). */
   fed_visibility: FedVisibility;
   fed_user_ids: number[];
+  /** Admission fast-pass (ticket #33): mode + allowlist + daily schedule +
+   *  armed dynamic limit + priority slot cap. concurrency_limit (above) is
+   *  the permanent gate these configure the priority side of. */
+  fastpass_mode: FastpassMode;
+  fastpass_user_ids: number[];
+  fastpass_schedule: string;
+  fastpass_limit: number;
+  fastpass_slots: number;
 }
 
 /** Result of POST /api/admin/models/{id}/benchmark. The prefill pass can
@@ -589,6 +609,11 @@ export type FedMyStats =
 export const FED_VISIBILITIES = ['off', 'all', 'allowlist', 'owner'] as const;
 export type FedVisibility = (typeof FED_VISIBILITIES)[number];
 
+/** Admission fast-pass mode (ticket #33): who jumps the batch queue —
+ *  nobody, the backend owner, or the owner plus a user allowlist. */
+export const FASTPASS_MODES = ['off', 'owner', 'allowlist'] as const;
+export type FastpassMode = (typeof FASTPASS_MODES)[number];
+
 /** Canonical synthetic-backend predicate: mirrors the store's SQL rule
  *  (`syntheticWhere` in internal/store/fedmaterialize.go) — the spoke's
  *  hub:// backends, or a peer://<id> backend on the hub. The SQL is the
@@ -636,6 +661,11 @@ export interface LiveModel {
    *  (0 = unknown/auto-scale). Mirrors the wire — the dashboard axis
    *  scales off LiveUtil.concurrency_limit, not this field. */
   concurrency_limit: number;
+  /** Admission waiting depth right now (ticket #33); active counts
+   *  requests in the system (running AND queued). Omitted when zero. */
+  queued?: number;
+  /** Priority window open on this row (or any member, for pool rows). */
+  fastpass_armed?: boolean;
 }
 
 export interface LiveUtil {

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"llm-relay/internal/admission"
 	"llm-relay/internal/auth"
 	"llm-relay/internal/proxy"
 	"llm-relay/internal/store"
@@ -32,6 +33,16 @@ type FlightSource interface {
 	BusySince(userID int64) map[string][]time.Time
 	List(userID int64) []proxy.Stream
 	Recent(userID int64) []proxy.Stream
+}
+
+// QueueSource exposes the proxy's admission gate (ticket #33): Snapshots
+// returns each model row's waiting depth and whether its fast-pass window
+// is armed right now — ONE call per poll (finding 10), with userID = 0
+// counting every waiter and a non-zero id counting only that user's, so a
+// user_id drill-down never mixes a user-scoped `active` with a row-total
+// `queued` (finding 9).
+type QueueSource interface {
+	Snapshots(ids []int64, userID int64) map[int64]admission.QueueState
 }
 
 // healthStatus returns the lazily created shared health cache (the probe
@@ -73,6 +84,14 @@ type LiveModel struct {
 	Draining         bool   `json:"draining"`
 	Active           int    `json:"active"`
 	ConcurrencyLimit int64  `json:"concurrency_limit"`
+	// Queued is the row's admission waiting depth right now (ticket #33);
+	// Active counts requests in the system (running AND queued), so the
+	// honest running count is active − queued. Both fields are omitted when
+	// zero so pre-#33 consumers see the old shape.
+	Queued int `json:"queued,omitempty"`
+	// FastpassArmed marks the priority window open on this row (or, for a
+	// pool row, on any member).
+	FastpassArmed bool `json:"fastpass_armed,omitempty"`
 	// Pool marks the synthetic personal-route group row (one row per
 	// enabled group; member wiring is admin-only). The explicit marker
 	// exists so consumers do not re-derive "is this a pool row" from
@@ -180,6 +199,15 @@ func (s *Server) Live(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	// double-display it.
 	active := s.activeByModel(f.UserID)
 	activeByID := s.activeByModelRow(f.UserID)
+	// One batch queue read per poll (ticket #33 reviewer round, finding 10),
+	// scoped to the same user filter as `active` so the documented
+	// `active − queued` never subtracts a row-total from a user-scoped
+	// count (finding 9).
+	gateIDs := make([]int64, 0, len(models))
+	for _, m := range models {
+		gateIDs = append(gateIDs, m.ID)
+	}
+	snaps := s.queueSnapshots(gateIDs, f.UserID)
 
 	draining := map[int64]bool{}
 	backendOn := map[int64]bool{}
@@ -238,6 +266,8 @@ func (s *Server) Live(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		id          int64
 		active      int
 		limit       int64
+		queued      int
+		armed       bool
 		memberNames map[string]bool
 	}
 	var pools []livePool
@@ -279,6 +309,8 @@ func (s *Server) Live(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 				}
 				servable = true
 				p.limit += mem.Model.ConcurrencyLimit
+				p.queued += snaps[mem.Model.ID].Queued
+				p.armed = p.armed || snaps[mem.Model.ID].Armed
 				if mem.Model.ConcurrencyLimit == 0 {
 					unknown = true
 				}
@@ -323,6 +355,7 @@ func (s *Server) Live(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		lm := LiveModel{ID: m.ID, Name: m.Name, Backend: m.BackendName,
 			Active: activeByID[m.ID], Draining: draining[m.BackendID],
 			ConcurrencyLimit: m.ConcurrencyLimit}
+		lm.Queued, lm.FastpassArmed = snaps[m.ID].Queued, snaps[m.ID].Armed
 		if isAdmin {
 			lm.Upstream = m.UpstreamModel
 		}
@@ -336,7 +369,8 @@ func (s *Server) Live(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	if !isAdmin {
 		for _, p := range pools {
 			liveModels = append(liveModels, LiveModel{ID: p.id, Name: p.name,
-				Active: p.active, ConcurrencyLimit: p.limit, Pool: true})
+				Active: p.active, ConcurrencyLimit: p.limit, Pool: true,
+				Queued: p.queued, FastpassArmed: p.armed})
 		}
 	}
 	// Name order with an explicit id tie-break: ListModels only guarantees
@@ -560,6 +594,16 @@ type LiveConnection struct {
 	StartedAt string `json:"started_at"`
 	EndedAt   string `json:"ended_at,omitempty"`
 	Seconds   int64  `json:"seconds"`
+}
+
+// queueSnapshots is the nil-safe batch admission view for one poll pass
+// (ticket #33). Manager.Snapshots is nil-safe on the Manager itself; this
+// guards the unset interface.
+func (s *Server) queueSnapshots(ids []int64, userID int64) map[int64]admission.QueueState {
+	if s.Queue == nil {
+		return map[int64]admission.QueueState{}
+	}
+	return s.Queue.Snapshots(ids, userID)
 }
 
 func (s *Server) activeStreams(userID int64) []proxy.Stream {

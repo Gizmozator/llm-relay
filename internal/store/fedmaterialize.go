@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"llm-relay/internal/admission"
 )
 
 // Synthetic backend schemes. A peer's advertised models are ordinary model
@@ -386,6 +388,14 @@ type FedModelInput struct {
 	// to the SAME owner (see aliasArmMayRename). "" = the frame carries no
 	// owner claim (hub-side unstamped frames, which never set Alias).
 	Owner string
+	// Fast-pass admission meta (ticket #33): written verbatim onto the
+	// materialized row so the receiving relay gates the borrowed row at the
+	// provider's own limits. FastpassMode "" lands as 'off' (a frame from a
+	// pre-#33 peer keeps today's behaviour).
+	FastpassMode     string
+	FastpassSchedule string
+	FastpassLimit    int64
+	FastpassSlots    int64
 }
 
 // UpsertFedModel inserts or updates one materialized model row. With no
@@ -452,13 +462,17 @@ func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
 	// its namespaced canonical name. The index is unique per backend, which
 	// the upsert-by-name-or-alias above already guarantees.
 	wantAlias := in.Alias
+	fpMode, fpSchedule, fpLimit, fpSlots := sanitizeFedFastpass(
+		in.FastpassMode, in.FastpassSchedule, in.FastpassLimit, in.FastpassSlots,
+		in.ConcurrencyLimit)
 	if err == nil { // existing row: update in place, keep its id
 		if _, err := tx.Exec(`UPDATE models SET name=?, upstream_model=?, price_in=?, price_out=?,
 			price_cache_read=?, price_cache_write=?, context_length=?, bench_tok_per_s=?,
-			concurrency_limit=?, busy_threshold_pct=?, enabled=1, alias=? WHERE id=?`,
+			concurrency_limit=?, busy_threshold_pct=?, enabled=1, alias=?,
+			fastpass_mode=?, fastpass_schedule=?, fastpass_limit=?, fastpass_slots=? WHERE id=?`,
 			in.Name, in.UpstreamModel, in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite,
 			in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit, in.BusyThresholdPct,
-			nullable(wantAlias), rowID); err != nil {
+			nullable(wantAlias), fpMode, fpSchedule, fpLimit, fpSlots, rowID); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -466,15 +480,58 @@ func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
 	// busy_threshold_pct explicit (column default is 0, cf. AddModels).
 	_, err = tx.Exec(`INSERT INTO models(backend_id, upstream_model, name, visibility,
 		enabled, price_in, price_out, price_cache_read, price_cache_write, context_length,
-		bench_tok_per_s, concurrency_limit, busy_threshold_pct, alias)
-		VALUES(?,?,?,'public',1,?,?,?,?,?,?,?,?,?)`,
+		bench_tok_per_s, concurrency_limit, busy_threshold_pct, alias,
+		fastpass_mode, fastpass_schedule, fastpass_limit, fastpass_slots)
+		VALUES(?,?,?,'public',1,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		backendID, in.UpstreamModel, in.Name, in.PriceIn, in.PriceOut, in.PriceCacheRead,
 		in.PriceCacheWrite, in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit,
-		orDefault(in.BusyThresholdPct, 80), nullable(wantAlias))
+		orDefault(in.BusyThresholdPct, 80), nullable(wantAlias),
+		fpMode, fpSchedule, fpLimit, fpSlots)
 	if err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// sanitizeFedFastpass normalizes a peer frame's fast-pass claim before it
+// touches the models columns (ticket #33 reviewer round, finding 8): a
+// frame must never put a materialized row into a state the local admin
+// PATCH would refuse. Per field: the mode goes through the shared admission
+// normalizer (unknown values fail closed to off — one enum, one
+// normalizer), an unparseable schedule is blanked, negative numbers clamp
+// to 0. Then the cross-field invariants: mode off zeroes the inert
+// satellites (the master-switch rule), and a claim that still violates the
+// gate rules (no gate at all, limit above the permanent gate, slots above
+// the gate) is dropped whole — the row materializes with NO fast-pass
+// rather than a combination this relay's own validation would refuse.
+// There is no partial adoption: a peer that disagrees with itself about its
+// gate is not trusted about any of it.
+func sanitizeFedFastpass(mode, schedule string, limit, slots, conc int64) (string, string, int64, int64) {
+	mode = admission.NormalizeMode(mode)
+	if schedule != "" {
+		if _, _, err := admission.ParseSchedule(schedule); err != nil {
+			schedule = ""
+		}
+	}
+	if limit < 0 {
+		limit = 0
+	}
+	if slots < 0 {
+		slots = 0
+	}
+	if mode == admission.ModeOff {
+		return admission.ModeOff, "", 0, 0
+	}
+	gate := conc
+	if gate == 0 {
+		gate = limit
+	}
+	if gate <= 0 ||
+		(limit > 0 && conc > 0 && limit > conc) ||
+		(slots > 0 && gate > 0 && slots > gate) {
+		return admission.ModeOff, "", 0, 0
+	}
+	return mode, schedule, limit, slots
 }
 
 // aliasArmMayRename reports whether the alias-arm match may be renamed to
@@ -930,6 +987,13 @@ type CatalogShareableModel struct {
 	ConcurrencyLimit int64   `json:"concurrency_limit"`
 	BusyThresholdPct int64   `json:"busy_threshold_pct"`
 	BackendID        int64   `json:"backend_id"`
+	// Fast-pass admission meta (ticket #33): travels with the catalog like
+	// the other meta; the allowlist side (fastpass_user_ids) is local-only
+	// (ids never cross the wire).
+	FastpassMode     string `json:"fastpass_mode"`
+	FastpassSchedule string `json:"fastpass_schedule"`
+	FastpassLimit    int64  `json:"fastpass_limit"`
+	FastpassSlots    int64  `json:"fastpass_slots"`
 	// Owner is the provider username behind the model (ticket #24): the
 	// backend's fairness owner, empty when the backend is unowned. The hub
 	// forwards it on the catalog frame so a spoke can build the namespaced
@@ -940,13 +1004,15 @@ type CatalogShareableModel struct {
 
 const catalogModelCols = `m.name, m.upstream_model, m.price_in, m.price_out,
 	m.price_cache_read, m.price_cache_write, m.context_length, m.bench_tok_per_s,
-	m.concurrency_limit, m.busy_threshold_pct, m.backend_id, COALESCE(o.username,'')`
+	m.concurrency_limit, m.busy_threshold_pct, m.backend_id, COALESCE(o.username,''),
+	m.fastpass_mode, m.fastpass_schedule, m.fastpass_limit, m.fastpass_slots`
 
 func scanCatalogModel(row interface{ Scan(...any) error }) (CatalogShareableModel, error) {
 	var c CatalogShareableModel
 	err := row.Scan(&c.Name, &c.UpstreamModel, &c.PriceIn, &c.PriceOut, &c.PriceCacheRead,
 		&c.PriceCacheWrite, &c.ContextLength, &c.BenchTokPerS, &c.ConcurrencyLimit,
-		&c.BusyThresholdPct, &c.BackendID, &c.Owner)
+		&c.BusyThresholdPct, &c.BackendID, &c.Owner,
+		&c.FastpassMode, &c.FastpassSchedule, &c.FastpassLimit, &c.FastpassSlots)
 	return c, err
 }
 
