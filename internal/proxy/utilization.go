@@ -108,11 +108,10 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 	// exceed 100 % (parallel streams stack); that is the intended
 	// semantics, so no clamp. Mirrors BusyByModel's window-start math.
 	now := time.Now()
-	busy, err := store.BusyByModel(h.DB, &store.UsageFilter{AllUsers: true}, now, utilWindowMinutes)
-	if err != nil {
-		return nil, err
-	}
-	rowBusy, err := store.BusyByModelRows(h.DB, &store.UsageFilter{AllUsers: true}, now, utilWindowMinutes)
+	// ONE window query for both views (#40 ocr round): the name-keyed
+	// series feeds the pool synthesis, the row-keyed map the per-row
+	// verdict — BusyWindows folds both from a single scan.
+	busy, rowBusy, err := store.BusyWindows(h.DB, &store.UsageFilter{AllUsers: true}, now, utilWindowMinutes)
 	if err != nil {
 		return nil, err
 	}

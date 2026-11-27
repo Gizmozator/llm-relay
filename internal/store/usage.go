@@ -65,12 +65,37 @@ type UsageEvent struct {
 // are never negative) clamp to 0 for the same reason.
 const maxRowCostMicro int64 = 1_000_000_000_000
 
+// maxRowTokens bounds one stored token column (#40 ocr round). The token
+// columns feed the same SUM aggregates as the cost columns (usage
+// summaries, fedstats, budget views) and were originally stored raw: a
+// hostile or compromised engine — including a user-registered remote
+// backend — can report near-int64-max token counts in one row and poison
+// every token SUM with it. Same choke point, same reasoning as
+// maxRowCostMicro: 1e9 tokens per row sits two-plus orders of magnitude
+// above the largest conceivable single honest request (a million-token
+// context with generous completion), so honest rows never touch it, and
+// overflowing a SUM then needs ~9 billion max-clamped rows — each one a
+// full proxied request through a hostile engine. Negative token counts
+// (corruption) floor to 0.
+const maxRowTokens int64 = 1_000_000_000
+
 func clampCost(v int64) int64 {
 	switch {
 	case v < 0:
 		return 0
 	case v > maxRowCostMicro:
 		return maxRowCostMicro
+	default:
+		return v
+	}
+}
+
+func clampTokens(v int64) int64 {
+	switch {
+	case v < 0:
+		return 0
+	case v > maxRowTokens:
+		return maxRowTokens
 	default:
 		return v
 	}
@@ -86,7 +111,7 @@ func InsertUsage(db *sql.DB, e *UsageEvent) error {
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		e.TS, e.UserID, e.KeyID, e.ClientIP, nullable(e.SessionID), e.Endpoint,
 		e.ModelID, e.ModelRequ, e.ModelUpstream,
-		e.Prompt, e.Completion, e.Cached, e.CacheWrite,
+		clampTokens(e.Prompt), clampTokens(e.Completion), clampTokens(e.Cached), clampTokens(e.CacheWrite),
 		clampCost(e.CostIn), clampCost(e.CostOut), clampCost(e.CostCache), clampCost(e.CostWrite), clampCost(e.CostTotal),
 		b2i(e.Streamed), b2i(e.Estimated), e.Status, e.LatencyMS, nullable(e.Error),
 		e.FedDirection, e.FedPeerID, e.FedUser, e.FedConnID)
@@ -419,6 +444,12 @@ func BusyByModel(db *sql.DB, f *UsageFilter, now time.Time, minutes int) ([]Mode
 	if err != nil {
 		return nil, err
 	}
+	return modelBusySeries(byModel), nil
+}
+
+// modelBusySeries turns the name-keyed buckets into the sorted []ModelBusy
+// view (zero-busy models dropped, aligned by name).
+func modelBusySeries(byModel map[string][]int64) []ModelBusy {
 	out := []ModelBusy{}
 	for model, vals := range byModel {
 		var total int64
@@ -431,7 +462,22 @@ func BusyByModel(db *sql.DB, f *UsageFilter, now time.Time, minutes int) ([]Mode
 		out = append(out, ModelBusy{Model: model, Values: vals})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Model < out[j].Model })
-	return out, nil
+	return out
+}
+
+// BusyWindows computes BOTH busy views of the window in ONE pass over
+// usage_log: the name-keyed []ModelBusy (dashboard/pool synthesis) and the
+// row-keyed per-minute map (the per-row verdict, #40). Callers that need
+// both MUST use this instead of calling BusyByModel and BusyByModelRows
+// back-to-back — each of those runs the full window query, and the
+// utilization poll (every few seconds, the most expensive aggregate on the
+// hot path) was paying the scan twice (#40 ocr round).
+func BusyWindows(db *sql.DB, f *UsageFilter, now time.Time, minutes int) ([]ModelBusy, map[int64][]int64, error) {
+	byModel, byRow, err := busyBuckets(db, f, now, minutes)
+	if err != nil {
+		return nil, nil, err
+	}
+	return modelBusySeries(byModel), byRow, nil
 }
 
 // BusyByModelRows is the per-serving-row view of the same window: busy ms
