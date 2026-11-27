@@ -220,11 +220,15 @@ func TestRedStoreCallTimeoutFailsOpen(t *testing.T) {
 	defer func() { redStoreTimeout = old }()
 
 	g := newRedGate(d)
-	// The probe stands in for a query wedged on conn acquisition: it never
-	// returns (the abandoned goroutine leaks until the test process ends —
-	// exactly what production does until the pool frees; the GATE must not
-	// wait for it).
-	redCheckProbe = func() { select {} }
+	// The probe stands in for a query wedged on conn acquisition: it parks
+	// until the test releases it (production would keep waiting for the
+	// pool; the GATE must not). The entered handshake is also the test's
+	// happens-before edge with the helper goroutine's read of the probe
+	// hook — without it the deferred hook reset below races the parked
+	// goroutine under -race.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	redCheckProbe = func() { close(entered); <-release }
 	defer func() { redCheckProbe = nil }()
 
 	cfg := store.FedRedLimitConfig{Limit: 0, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}
@@ -233,13 +237,17 @@ func TestRedStoreCallTimeoutFailsOpen(t *testing.T) {
 		retry, blocked := g.verdict(user, cfg)
 		done <- [2]any{retry, blocked}
 	}()
+	<-entered // the walk is now wedged inside the store call
+	var res [2]any
 	select {
-	case res := <-done:
-		if res[1].(bool) || res[0].(time.Duration) != 0 {
-			t.Errorf("stalled check = %v, want fail-open (0,false)", res)
-		}
+	case res = <-done:
 	case <-time.After(5 * time.Second):
+		close(release)
 		t.Fatal("verdict() hung on a stalled store call — the timeout bound is not working")
+	}
+	close(release) // let the abandoned helper finish (it lands nowhere: done is buffered)
+	if res[1].(bool) || res[0].(time.Duration) != 0 {
+		t.Errorf("stalled check = %v, want fail-open (0,false)", res)
 	}
 	g.mu.Lock()
 	inflight := len(g.inflight)
