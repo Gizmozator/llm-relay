@@ -1,6 +1,27 @@
 package main
 
-import "testing"
+import (
+	"testing"
+
+	"golang.org/x/crypto/bcrypt"
+
+	"llm-relay/internal/auth"
+)
+
+// The startup assertion (ticket #43 review): the server must refuse to boot
+// unless auth.BcryptCost is the production default — this is the runtime
+// guard against a future config option or handler lowering it.
+func TestAssertProductionBcryptCost(t *testing.T) {
+	if err := assertProductionBcryptCost(); err != nil {
+		t.Fatalf("production default must pass the startup assertion: %v", err)
+	}
+	old := auth.BcryptCost
+	defer func() { auth.BcryptCost = old }()
+	auth.BcryptCost = bcrypt.MinCost
+	if err := assertProductionBcryptCost(); err == nil {
+		t.Fatal("a lowered bcrypt cost must fail the startup assertion")
+	}
+}
 
 // The ldflags stamp (-X main.version=…) must win over every fallback: that
 // is the value the federation hello/hello_ack carries to both sides.

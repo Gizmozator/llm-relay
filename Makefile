@@ -72,15 +72,76 @@ web: css ## build the web dashboard -> web/dist (Docker build does this automati
 # to the root package ("no test files", exit 0) — a green CI with zero tests.
 FED_PKG := ./internal/fed
 
+# Ticket #43 (+ review): selective -race. A cold `make ci` was ~8 min on a
+# 32-core box; test-time bcrypt and -race instrumentation were the two
+# multipliers. RACE_PKGS is every package whose tests exercise SHARED
+# MUTABLE STATE from goroutines — tunnels and goroutine-per-connection hubs
+# (fed), the admission queue, proxy streaming/utilization, the remote
+# connector channels, the concurrent invite consume (store,
+# TestInviteConcurrentDoubleUse) and the Shed in-flight counter
+# (ratelimit, TestShed) — those keep -race on every commit. Everything else
+# (api and the leaf packages) still RUNS in every `make ci`, just without
+# instrumentation; a regression anywhere is caught raced at most one nightly
+# later. The full sweep — every package under -race, fed still alone first —
+# is `make test-full-race` / `make ci-full-race`: run nightly and before
+# releases (see README; this repo has no CI workflow file, so the schedule is
+# an operator habit). RACE_PKGS references FED_PKG so the fed-alone rule
+# cannot drift from the race list.
+RACE_PKGS := $(FED_PKG) ./internal/admission ./internal/proxy ./internal/remote ./internal/store ./internal/ratelimit
+
+# Shared package-set preamble for BOTH test targets — ONE normalization for
+# one contract (review #43): go list prints MODULE paths
+# (llm-relay/internal/…), so the ./-style FED_PKG/RACE_PKGS become module
+# paths here and only here; both targets then exclude with the same
+# grep -vFx "$$fed" exact-line match.
+PKGSETS_SH := mod="$$(go list -m)"; fed="$$mod/$(patsubst ./%,%,$(FED_PKG))"; all="$$(go list ./...)"
+
+# The #32 contract holds in BOTH test targets: fed runs alone, first, under
+# -race; .NOTPARALLEL stays. The guards go beyond non-emptiness (review #43):
+# every declared FED_PKG/RACE_PKGS entry must EXIST in the module (a
+# renamed/mistyped path fails LOUD instead of silently shrinking the raced
+# set), and fed+raced+plain must PARTITION the package list (nothing lost,
+# nothing double-counted).
+test: ## run unit tests (selective -race; test-full-race for the full sweep)
+	set -eu; \
+	$(PKGSETS_SH); \
+	printf '%s\n' "$$all" | grep -qxF "$$fed" || { echo "make test: FED_PKG '$(FED_PKG)' is not a package of this module — fix the Makefile"; exit 1; }; \
+	race_pkgs=""; for r in $(patsubst ./%,%,$(RACE_PKGS)); do race_pkgs="$$race_pkgs $$mod/$$r"; done; \
+	for r in $$race_pkgs; do \
+	  printf '%s\n' "$$all" | grep -qxF "$$r" || { echo "make test: RACE_PKGS entry '$$r' is not a package of this module — a renamed/mistyped path would silently shrink the raced set; fix the Makefile"; exit 1; }; \
+	done; \
+	go test -race $$fed; \
+	race_rest=""; plain=""; \
+	for p in $$(printf '%s\n' "$$all" | grep -vFx "$$fed"); do \
+	  case " $$race_pkgs " in \
+	    *" $$p "*) race_rest="$$race_rest $$p" ;; \
+	    *) plain="$$plain $$p" ;; \
+	  esac; \
+	done; \
+	[ -n "$$race_rest" ] || { echo "make test: RACE_PKGS derivation left NO race packages — refusing to pass CI with zero raced tests"; exit 1; }; \
+	[ -n "$$plain" ] || { echo "make test: plain derivation left NO packages — refusing to pass CI with zero tests"; exit 1; }; \
+	n_all=$$(printf '%s\n' "$$all" | wc -l); \
+	set -- $$race_rest; n_race=$$#; \
+	set -- $$plain; n_plain=$$#; \
+	set -- $$race_pkgs; n_declared=$$#; \
+	[ $$((n_race + n_plain + 1)) -eq $$n_all ] || { echo "make test: fed+raced+plain do not partition the package list (all=$$n_all fed=1 raced=$$n_race plain=$$n_plain) — a package was lost or double-counted; refusing a partial run"; exit 1; }; \
+	[ $$n_race -eq $$((n_declared - 1)) ] || { echo "make test: raced set lost a declared package (declared=$$n_declared incl. fed, found=$$n_race besides fed)"; exit 1; }; \
+	go test -race $$race_rest && go test $$plain
+
+# test-full-race is the pre-#43 contract — every package under -race, fed
+# alone first — on the SAME package-set machinery as `test`. Nightly gate.
+test-full-race: ## run ALL unit tests with -race (nightly / pre-release sweep)
+	set -eu; \
+	$(PKGSETS_SH); \
+	printf '%s\n' "$$all" | grep -qxF "$$fed" || { echo "make test-full-race: FED_PKG '$(FED_PKG)' is not a package of this module — fix the Makefile"; exit 1; }; \
+	rest="$$(printf '%s\n' "$$all" | grep -vFx "$$fed")"; \
+	[ -n "$$rest" ] || { echo "make test-full-race: excluding $$fed left NO packages — refusing to pass CI with zero tests"; exit 1; }; \
+	go test -race $$fed && go test -race $$rest
+
 # Ticket #32 review: `make -j ci` must not overlap steps — vet compiling the
 # whole tree (or the second test step) next to the isolated fed run
 # reintroduces exactly the CPU starvation this split exists to remove.
 .NOTPARALLEL:
-
-test: ## run unit tests
-	rest="$$(go list ./... | grep -v '$(FED_PKG)$$')"; \
-	[ -n "$$rest" ] || { echo "make test: excluding $(FED_PKG) left NO packages — exclusion pattern broken; refusing to pass CI with zero tests"; exit 1; }; \
-	go test -race $(FED_PKG) && go test -race $$rest
 
 test-js: ## run web unit tests (node --test on *.test.ts)
 	@find web/src -name '*.test.ts' | grep -q . || { echo "test-js: no web tests"; exit 0; }
@@ -103,7 +164,8 @@ run: build ## run locally: relay on :$(PORT), dashboard on :$(ADMIN_PORT)
 watch: build ## rebuild+restart on change (needs air: go install github.com/air-verse/air@latest)
 	air
 
-ci: fmt-check vet test test-js ## everything a commit must pass
+ci: fmt-check vet test test-js ## everything a commit must pass (selective -race)
+ci-full-race: fmt-check vet test-full-race test-js ## full -race sweep of every package (nightly / pre-release)
 
 clean: ## remove build artifacts
 	rm -f $(BIN)
