@@ -384,13 +384,17 @@ function BackendFormModal({
 // TokenReveal shows a connect token exactly once: the server stores only the
 // hash, so whatever is not copied here is gone. Copy button + explicit
 // warning; the modal cannot be dismissed by an outside click (the default
-// Modal has none — closing is the button).
-function TokenReveal({ token, label }: { token: string; label: string }) {
+// Modal has none — closing is the button). With onAck set (the rotate flow),
+// a successful copy — or the explicit acknowledgement button — reports that
+// the user has secured the token, which is what releases the modal's
+// dismissal lock.
+function TokenReveal({ token, label, onAck }: { token: string; label: string; onAck?: () => void }) {
   const [copied, setCopied] = useState(false);
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(token);
       setCopied(true);
+      onAck?.();
     } catch {
       /* clipboard unavailable (http origin): the field is selectable anyway */
     }
@@ -402,9 +406,19 @@ function TokenReveal({ token, label }: { token: string; label: string }) {
       </Banner>
       <div className="token-row">
         <input className="input mono" readOnly value={token} onFocus={(e) => e.currentTarget.select()} />
-        <button className="btn" onClick={copy}>
+        {/* type="button" is load-bearing: TokenReveal renders inside the
+            edit modal's <form>, and a type-less button is an IMPLICIT
+            SUBMIT — clicking Copy would also fire rename (PATCHing
+            half-typed edits) and onRenamed() would unmount the modal,
+            destroying the one-time token mid-copy. */}
+        <button type="button" className="btn" onClick={copy}>
           {copied ? 'Copied' : 'Copy'}
         </button>
+        {onAck && (
+          <button type="button" className="btn" onClick={onAck}>
+            I copied the token
+          </button>
+        )}
       </div>
     </>
   );
@@ -501,8 +515,20 @@ function RemoteEditModal({
   // owner_user_id on remote rows; only base_url edits are refused there.
   const [owner, setOwner] = useState<string>(backend.owner_user_id != null ? String(backend.owner_user_id) : '');
   const [token, setToken] = useState<string | null>(null);
+  // A rotated token kills the old one server-side and is shown exactly once.
+  // Until the user copies it (or acknowledges they have), every path that
+  // closes this modal — × , overlay click, Close, and a successful rename,
+  // which closes via onRenamed — would destroy the only copy and lock the
+  // remote box out until another rotation. So dismissal stays locked.
+  const [tokenAck, setTokenAck] = useState(false);
+  const tokenPending = token !== null && !tokenAck;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The rotation REQUEST in flight counts too: rotate() has already killed
+  // the old token server-side, but setToken has not landed yet — closing
+  // during that window loses the new token before it was ever shown.
+  // Same idiom as ResetPasswordModal: busy also holds the dialog shut.
+  const locked = busy || tokenPending;
 
   const rename = async (e: FormEvent) => {
     e.preventDefault();
@@ -530,6 +556,7 @@ function RemoteEditModal({
     try {
       const res = await api.rotateRemoteToken(backend.id);
       setToken(res.token);
+      setTokenAck(false); // a fresh rotation re-locks the modal until acknowledged
     } catch (err: unknown) {
       setError(errMsg(err));
     } finally {
@@ -538,10 +565,24 @@ function RemoteEditModal({
   };
 
   return (
-    <Modal title={`Edit remote backend — ${backend.name}`} onClose={onClose}>
+    <Modal
+      title={`Edit remote backend — ${backend.name}`}
+      onClose={onClose}
+      dismissable={!locked}
+    >
       <form onSubmit={rename} className="form-stack">
         {error && <Banner>{error}</Banner>}
-        {token && <TokenReveal token={token} label="New connect token (the old one is dead)" />}
+        {token && (
+          <TokenReveal
+            // Keyed on the token value: a second rotation must remount the
+            // reveal, or its internal "Copied" state survives reconciliation
+            // and the fresh, never-copied token reads as already secured.
+            key={token}
+            token={token}
+            label="New connect token (the old one is dead)"
+            onAck={() => setTokenAck(true)}
+          />
+        )}
         <Field label="Name">
           <input className="input" value={name} onChange={(e) => setName(e.target.value)} />
         </Field>
@@ -570,10 +611,21 @@ function RemoteEditModal({
           >
             Rotate token
           </button>
-          <button type="button" className="btn" onClick={onClose}>
+          <button
+            type="button"
+            className="btn"
+            onClick={onClose}
+            disabled={locked}
+            title={locked ? 'The connect token is being rotated or still needs copying — it is gone once this dialog closes' : undefined}
+          >
             Close
           </button>
-          <button type="submit" className="btn primary" disabled={busy || !name.trim()}>
+          <button
+            type="submit"
+            className="btn primary"
+            disabled={busy || !name.trim() || tokenPending}
+            title={tokenPending ? 'Saving closes this dialog — copy the new connect token first' : undefined}
+          >
             {busy ? 'Saving…' : 'Save'}
           </button>
         </div>

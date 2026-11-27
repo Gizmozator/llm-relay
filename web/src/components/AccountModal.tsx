@@ -7,7 +7,7 @@ import { Banner, Field, Modal } from './ui';
 
 /** Account modal: display name + change password. */
 export default function AccountModal({ onClose }: { onClose: () => void }) {
-  const { user, refreshUser } = useAuth();
+  const { user, refreshUser, logout } = useAuth();
   const toast = useToast();
 
   // --- display name ---
@@ -55,11 +55,17 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
     }
     setPwBusy(true);
     try {
+      // The server revokes every earlier JWT on a password change
+      // (pass_changed_at), so this session is already dead — the call is
+      // made with noSessionClear to keep api from hijacking the logout,
+      // and we sign out explicitly here instead of letting the next poll
+      // 401 into a misleading "Session expired" on /login.
       await api.changePassword(oldPw, newPw);
       setOldPw('');
       setNewPw('');
       setConfirmPw('');
-      toast.push('success', 'Password changed.');
+      toast.push('success', 'Password changed — sign in again.');
+      logout();
     } catch (err: unknown) {
       setPwError(errMsg(err));
     } finally {
