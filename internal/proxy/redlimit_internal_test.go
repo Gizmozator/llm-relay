@@ -6,6 +6,7 @@
 package proxy
 
 import (
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -385,5 +386,54 @@ func TestRedTimeoutCooldownSuppressesRunners(t *testing.T) {
 	}
 	if cached != 0 {
 		t.Errorf("timed-out check cached a verdict (%d)", cached)
+	}
+}
+
+// Leak scan (#40 ocr round): the timeout path abandons the helper goroutine
+// only for as long as the store stays wedged — once the stall clears, the
+// helper completes and nothing accumulates. Twenty stall/release cycles
+// must land back at the baseline goroutine count.
+func TestRedTimeoutNoGoroutineLeak(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/leak.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	u, err := store.CreateUser(d, "bob", "", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, err := store.UserByID(d, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oldTO := redStoreTimeout
+	redStoreTimeout = 30 * time.Millisecond
+	defer func() { redStoreTimeout = oldTO }()
+	oldCool := redTimeoutCooldown
+	redTimeoutCooldown = time.Nanosecond // cooldown irrelevant here
+	defer func() { redTimeoutCooldown = oldCool }()
+
+	g := newRedGate(d)
+	cfg := store.FedRedLimitConfig{Limit: 0, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}
+	runtime.GC()
+	base := runtime.NumGoroutine()
+	for i := 0; i < 20; i++ {
+		release := make(chan struct{})
+		entered := make(chan struct{})
+		redCheckProbe = func() { <-release; close(entered) }
+		g.verdict(user, cfg) // times out; helper parks on release
+		close(release)       // store "unblocks": the abandoned helper finishes
+		<-entered            // helper left the probe: no read of the global races the next write
+	}
+	redCheckProbe = nil
+	time.Sleep(200 * time.Millisecond) // let released helpers drain
+	runtime.GC()
+	if n := runtime.NumGoroutine(); n > base+5 {
+		t.Errorf("goroutines after 20 stall/release cycles = %d, baseline %d — helpers leaked", n, base)
 	}
 }
