@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { api, errMsg, FASTPASS_MODES, FED_VISIBILITIES, isSyntheticBackendUrl, VISIBILITIES } from '../api';
-import type { CatalogModel, FastpassMode, FedVisibility, GroupPatch, ModelGroup, ModelPatch, Visibility } from '../api';
+import { api, errMsg, isSyntheticBackendUrl, VISIBILITIES } from '../api';
+import type { CatalogModel, GroupPatch, ModelGroup, ModelPatch, Visibility } from '../api';
 import { fmtDateTime, microToPerM } from '../format';
 import { groupPatchToast } from '../groupPatch';
 import { parseNumInput, parsePriceFields, posNumInput } from '../numinput';
@@ -18,25 +18,8 @@ import {
   Modal,
   Toggle,
 } from '../components/ui';
-
-const PRICE_FIELDS = [
-  { key: 'price_in', label: 'Input' },
-  { key: 'price_out', label: 'Output' },
-  { key: 'price_cache_read', label: 'Cache read' },
-  { key: 'price_cache_write', label: 'Cache write' },
-] as const;
-
-// Display labels for the Share dropdown. The stored/wire value stays 'off'
-// (the store CHECK-constrains fed_visibility to off|all|allowlist|owner),
-// but the UI shows 'local' so the option reads as a sharing scope (local /
-// allowlist / owner only / all) instead of an on/off toggle. Display only —
-// the <option value> and every PATCH payload still carry the raw enum.
-const FED_VISIBILITY_LABELS: Record<FedVisibility, string> = {
-  off: 'local',
-  all: 'all',
-  allowlist: 'allowlist',
-  owner: 'owner only',
-};
+import { UserAllowlistPicker } from '../components/UserAllowlistPicker';
+import { FastpassCells, PriceContextCells, ShareCell, fedShareTitle } from '../components/ModelCells';
 
 export default function AdminModelsPage() {
   const toast = useToast();
@@ -98,15 +81,6 @@ export default function AdminModelsPage() {
   // row is treated as synthetic-locked — rendering editable controls on a
   // possibly-materialized row is worse than locking a local one for a beat.
   const isSynthetic = (m: CatalogModel) => backends.data === null || syntheticBackendIds.has(m.backend_id);
-  // On a spoke an allowlist or owner-only share sends nothing (a spoke has
-  // no peer table of its own — the catalog rule), so the option needs an
-  // honest tooltip there. Framed as “who can use it in the federation” to
-  // contrast with the Visibility column (“who can see it on this relay”) —
-  // the two dropdowns must not read as duplicates.
-  const fedShareTitle =
-    fedRole.data?.role === 'spoke'
-      ? 'Who can use it in the federation — local: not shared; all: shared with the hub; allowlist / owner only: effectively local on a spoke (only “all” is pushed)'
-      : 'Who can use it in the federation — local: not shared; all: every peer; allowlist: the selected users’ relays; owner only: the backend owner’s relays';
   const [showGroupAdd, setShowGroupAdd] = useState(false);
   // Id of the group whose member editor is open; the group itself is looked
   // up from the fresh list so a reload never edits a stale copy.
@@ -427,26 +401,7 @@ export default function AdminModelsPage() {
                             </span>
                           ) : (
                             <>
-                              {PRICE_FIELDS.map((p) => (
-                                <span className="metric" key={p.key}>
-                                  <span className="metric-label">
-                                    {p.label} <span className="dim">{currency ? `${currency}/1M` : 'per 1M'}</span>
-                                  </span>
-                                  <EditableNumber
-                                    display={microToPerM(m[p.key])}
-                                    ariaLabel={`${p.label} price of ${m.name}`}
-                                    onCommit={(n) => patch(m.id, { [p.key]: Math.round(n * 1e6) } as ModelPatch)}
-                                  />
-                                </span>
-                              ))}
-                              <span className="metric">
-                                <span className="metric-label">Context</span>
-                                <EditableNumber
-                                  display={String(m.context_length)}
-                                  ariaLabel={`Context length of ${m.name}`}
-                                  onCommit={(n) => patch(m.id, { context_length: Math.round(n) })}
-                                />
-                              </span>
+                              <PriceContextCells m={m} currency={currency} patch={patch} />
                               <span
                                 className="metric"
                                 title={m.bench_at ? `Benchmarked ${fmtDateTime(m.bench_at)}` : 'Manual value'}
@@ -469,67 +424,7 @@ export default function AdminModelsPage() {
                                   onCommit={(n) => patch(m.id, { bench_pp_tok_per_s: n })}
                                 />
                               </span>
-                              {/* Admission fast-pass (ticket #33): the
-                                  concurrency_limit column is the gate;
-                                  these configure who jumps its queue. */}
-                              <span
-                                className="metric"
-                                title="Admission fast-pass: who jumps the per-model request queue when concurrency_limit is reached — off: nobody (plain FIFO); owner: the backend owner's requests go first; allowlist: the owner plus the selected users. Needs concurrency_limit or fastpass_limit above 0."
-                              >
-                                <span className="metric-label">Fast-pass</span>
-                                <select
-                                  className="input input-inline"
-                                  value={m.fastpass_mode}
-                                  aria-label={`Fast-pass mode of ${m.name}`}
-                                  onChange={(e) => patch(m.id, { fastpass_mode: e.target.value as FastpassMode })}
-                                >
-                                  {FASTPASS_MODES.map((v) => (
-                                    <option key={v} value={v}>
-                                      {v}
-                                    </option>
-                                  ))}
-                                </select>
-                              </span>
-                              {m.fastpass_mode !== 'off' && (
-                                <>
-                                  <span
-                                    className="metric"
-                                    title="Daily window HH:MM-HH:MM in server time (end before start wraps past midnight); empty = all day"
-                                  >
-                                    <span className="metric-label">FP window</span>
-                                    <EditableText
-                                      value={m.fastpass_schedule}
-                                      allowEmpty
-                                      mono
-                                      placeholder="all day"
-                                      ariaLabel={`Fast-pass schedule of ${m.name}`}
-                                      onCommit={(v) => patch(m.id, { fastpass_schedule: v })}
-                                    />
-                                  </span>
-                                  <span
-                                    className="metric"
-                                    title="Dynamic limit while the owner is active (a priority stream running or one ending within the idle window); 0 = keep concurrency_limit"
-                                  >
-                                    <span className="metric-label">FP limit</span>
-                                    <EditableNumber
-                                      display={String(m.fastpass_limit)}
-                                      ariaLabel={`Fast-pass limit of ${m.name}`}
-                                      onCommit={(n) => patch(m.id, { fastpass_limit: Math.round(n) })}
-                                    />
-                                  </span>
-                                  <span
-                                    className="metric"
-                                    title="Max concurrent priority streams — batch keeps (limit − P) slots under a priority flood; 0 = unlimited"
-                                  >
-                                    <span className="metric-label">FP slots</span>
-                                    <EditableNumber
-                                      display={String(m.fastpass_slots)}
-                                      ariaLabel={`Fast-pass slots of ${m.name}`}
-                                      onCommit={(n) => patch(m.id, { fastpass_slots: Math.round(n) })}
-                                    />
-                                  </span>
-                                </>
-                              )}
+                              <FastpassCells m={m} patch={patch} />
                             </>
                           )}
                           {/* Share controls: hidden on synthetic rows (the
@@ -537,21 +432,7 @@ export default function AdminModelsPage() {
                               materialization scheme decides sharing) and
                               while the role is unknown (degrade quietly). */}
                           {fedRole.data && !isSynthetic(m) && (
-                            <span className="metric" title={fedShareTitle}>
-                              <span className="metric-label">Share</span>
-                              <select
-                                className="input input-inline"
-                                value={m.fed_visibility}
-                                aria-label={`Federation sharing of ${m.name}`}
-                                onChange={(e) => patch(m.id, { fed_visibility: e.target.value as FedVisibility })}
-                              >
-                                {FED_VISIBILITIES.map((v) => (
-                                  <option key={v} value={v}>
-                                    {FED_VISIBILITY_LABELS[v]}
-                                  </option>
-                                ))}
-                              </select>
-                            </span>
+                            <ShareCell m={m} patch={patch} shareTitle={fedShareTitle(fedRole.data?.role)} />
                           )}
                           {openRows.has(m.id) && !isSynthetic(m) && m.fed_visibility === 'allowlist' && (
                             <UserAllowlistPicker
@@ -560,6 +441,7 @@ export default function AdminModelsPage() {
                               ariaLabel={`User allowlist of ${m.name}`}
                               ids={m.fed_user_ids}
                               users={users.data}
+                              loading={users.loading}
                               error={users.error}
                               onCommit={(ids) => void patch(m.id, { fed_visibility: 'allowlist', fed_user_ids: ids })}
                             />
@@ -571,6 +453,7 @@ export default function AdminModelsPage() {
                               ariaLabel={`Fast-pass user allowlist of ${m.name}`}
                               ids={m.fastpass_user_ids}
                               users={users.data}
+                              loading={users.loading}
                               error={users.error}
                               onCommit={(ids) => void patch(m.id, { fastpass_mode: 'allowlist', fastpass_user_ids: ids })}
                             />
@@ -757,47 +640,6 @@ interface CalcInputs {
 const CALC_LS_KEY = 'llmrel…calc';
 const CALC_DEFAULTS: CalcInputs = { tgW: '', tgTps: '', ppW: '', ppTps: '', elec: '' };
 const PRICE_KEYS = ['price_in', 'price_out', 'price_cache_read', 'price_cache_write'] as const;
-
-// UserAllowlistPicker: the user-id multi-select shared by BOTH allowlist
-// pairs (fed_user_ids ↔ fed_visibility and fastpass_user_ids ↔ fastpass_mode):
-// same states (error / empty / picker), same commit shape — only the label,
-// tooltip and the fields the caller's onCommit writes differ.
-function UserAllowlistPicker(props: {
-  label: string;
-  title: string;
-  ariaLabel: string;
-  ids: number[];
-  users?: { id: number; username: string; display_name?: string }[] | null;
-  error?: string | null;
-  onCommit: (ids: number[]) => void;
-}) {
-  const { label, title, ariaLabel, ids, users, error, onCommit } = props;
-  return (
-    <span className="metric" title={title}>
-      <span className="metric-label">{label}</span>
-      {error ? (
-        <span className="tag err" title={error}>users unavailable</span>
-      ) : (users ?? []).length === 0 ? (
-        <span className="dim">no users</span>
-      ) : (
-        <select
-          className="input fed-user-select"
-          multiple
-          size={3}
-          aria-label={ariaLabel}
-          value={ids.map(String)}
-          onChange={(e) => onCommit(Array.from(e.target.selectedOptions).map((o) => Number(o.value)))}
-        >
-          {(users ?? []).map((u) => (
-            <option key={u.id} value={String(u.id)}>
-              {u.display_name || u.username}
-            </option>
-          ))}
-        </select>
-      )}
-    </span>
-  );
-}
 
 function loadCalcInputs(): CalcInputs {
   try {

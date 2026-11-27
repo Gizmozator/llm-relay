@@ -1,0 +1,172 @@
+// Per-backend model table for My servers (ticket #36): the owner's own models
+// with inline editing mirroring the Admin Models cells. The shared cells
+// (prices + context, fast-pass block, share select) live in components/
+// ModelCells so admin and user pages render one implementation — this file
+// keeps only what genuinely differs: no name editing, no bench speeds, no
+// price calculator, no group section (renames, grouping, benchmarks and
+// removal stay admin-only). The PATCH goes through the caller's patch fn so
+// the parent owns the merge + toasts, typed UserModelPatch so an admin-only
+// field cannot be passed even at compile time.
+import { Fragment, useState } from 'react';
+import { VISIBILITIES } from '../api';
+import type { CatalogModel, PublicUser, UserModelPatch, Visibility } from '../api';
+import { microToPerM } from '../format';
+import { EditableNumber, Toggle } from './ui';
+import { UserAllowlistPicker } from './UserAllowlistPicker';
+import { FastpassCells, PriceContextCells, ShareCell } from './ModelCells';
+
+export function OwnedModelTable({
+  models,
+  users,
+  usersLoading,
+  usersError,
+  currency,
+  shareTitle,
+  patch,
+}: {
+  models: CatalogModel[];
+  users: PublicUser[] | null;
+  usersLoading: boolean;
+  usersError: string | null;
+  currency: string;
+  /** Tooltip for the Share cell (fedShareTitle(role)); null while the role is
+   *  unknown — the cell hides until it is known, exactly like the admin page
+   *  (a spoke must not be promised allowlist behavior that never publishes). */
+  shareTitle: string | null;
+  /** PATCHes one row; resolves true on success (the Editable* revert-on-
+   *  rejection contract), false/reject after surfacing the error itself. */
+  patch: (id: number, p: UserModelPatch) => Promise<boolean>;
+}) {
+  // Details expander per row (same shape as the admin table): collapsed rows
+  // show a compact read-only summary, expanded rows get the editable inputs.
+  const [openRows, setOpenRows] = useState<Set<number>>(new Set());
+  const toggleRow = (id: number) =>
+    setOpenRows((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+
+  return (
+    <div className="table-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Model</th>
+            <th>Enabled</th>
+            <th title="Who can see it on this relay — public: listed on /v1/models and the dashboard; internal: hidden from the catalog but still directly requestable">
+              Visibility
+            </th>
+            <th className="num" title="Parallel streams the engine serves at once; the N+1th request queues (0 = unlimited)">
+              Parallel
+            </th>
+            <th className="num" title="Mean busy % at which agents see “busy” (0 = default 80; over 100 = several parallel streams)">
+              Busy ≥ %
+            </th>
+            <th className="actions">Details</th>
+          </tr>
+        </thead>
+        <tbody>
+          {models.map((m) => (
+            <Fragment key={m.id}>
+              <tr className="model-main">
+                <td>
+                  <span className="mono">{m.name}</span>{' '}
+                  <span className="dim mono">{m.upstream_model}</span>
+                </td>
+                <td>
+                  <Toggle checked={m.enabled} ariaLabel={`Enable ${m.name}`} onChange={(v) => void patch(m.id, { enabled: v })} />
+                </td>
+                <td>
+                  <select
+                    className="input input-inline"
+                    value={m.visibility}
+                    aria-label={`Visibility of ${m.name}`}
+                    onChange={(e) => void patch(m.id, { visibility: e.target.value as Visibility })}
+                  >
+                    {VISIBILITIES.map((v) => (
+                      <option key={v} value={v}>
+                        {v}
+                      </option>
+                    ))}
+                  </select>
+                </td>
+                <td className="num">
+                  <EditableNumber
+                    display={String(m.concurrency_limit)}
+                    ariaLabel={`Concurrency limit of ${m.name}`}
+                    onCommit={(n) => patch(m.id, { concurrency_limit: Math.round(n) })}
+                  />
+                </td>
+                <td className="num">
+                  <EditableNumber
+                    display={String(m.busy_threshold_pct)}
+                    ariaLabel={`Busy threshold (percent) of ${m.name}`}
+                    max={10000}
+                    onCommit={(n) => patch(m.id, { busy_threshold_pct: Math.round(n) })}
+                  />
+                </td>
+                <td className="actions">
+                  <button
+                    className="btn small metrics-toggle"
+                    aria-expanded={openRows.has(m.id)}
+                    title={openRows.has(m.id) ? 'Hide the editable values' : 'Edit prices, context and fast-pass'}
+                    onClick={() => toggleRow(m.id)}
+                  >
+                    {openRows.has(m.id) ? '▾' : '▸'} details
+                  </button>
+                </td>
+              </tr>
+              <tr className="sub-row">
+                <td colSpan={6}>
+                  <div className="model-metrics">
+                    {!openRows.has(m.id) ? (
+                      <span
+                        className="model-summary"
+                        title={`${currency ? `${currency}/1M` : 'Prices per 1M'} · context in tokens`}
+                      >
+                        in {microToPerM(m.price_in)} · out {microToPerM(m.price_out)} · cache{' '}
+                        {microToPerM(m.price_cache_read)}/{microToPerM(m.price_cache_write)} · ctx {m.context_length}
+                      </span>
+                    ) : (
+                      <>
+                        <PriceContextCells m={m} currency={currency} patch={patch} />
+                        <FastpassCells m={m} patch={patch} />
+                      </>
+                    )}
+                    {shareTitle && <ShareCell m={m} patch={patch} shareTitle={shareTitle} />}
+                    {openRows.has(m.id) && m.fed_visibility === 'allowlist' && (
+                      <UserAllowlistPicker
+                        label="Users"
+                        title="Ctrl/⌘-click to select the users whose relays may use this model"
+                        ariaLabel={`User allowlist of ${m.name}`}
+                        ids={m.fed_user_ids}
+                        users={users}
+                        loading={usersLoading}
+                        error={usersError}
+                        onCommit={(ids) => void patch(m.id, { fed_visibility: 'allowlist', fed_user_ids: ids })}
+                      />
+                    )}
+                    {openRows.has(m.id) && m.fastpass_mode === 'allowlist' && (
+                      <UserAllowlistPicker
+                        label="FP users"
+                        title="Ctrl/⌘-click to select the users whose requests jump this model's queue (you, the backend owner, are always first)"
+                        ariaLabel={`Fast-pass user allowlist of ${m.name}`}
+                        ids={m.fastpass_user_ids}
+                        users={users}
+                        loading={usersLoading}
+                        error={usersError}
+                        onCommit={(ids) => void patch(m.id, { fastpass_mode: 'allowlist', fastpass_user_ids: ids })}
+                      />
+                    )}
+                  </div>
+                </td>
+              </tr>
+            </Fragment>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}

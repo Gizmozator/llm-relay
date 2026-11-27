@@ -142,6 +142,10 @@ func newTestEnv(t *testing.T, upstream http.Handler) *testEnv {
 	mux.Handle("DELETE /api/backends/{id}", s.UserBackends(s.UserDeleteBackend))
 	mux.Handle("POST /api/backends/{id}/probe", s.UserBackends(s.UserProbeBackend))
 	mux.Handle("POST /api/backends/{id}/models", s.UserBackends(s.UserAddBackendModels))
+	// User model settings (ticket #36): same gated wiring main.go uses.
+	mux.Handle("GET /api/models/mine", s.UserBackends(s.UserListMyModels))
+	mux.Handle("PATCH /api/models/{id}", s.UserBackends(s.UserUpdateMyModel))
+	mux.Handle("GET /api/users", s.UserBackends(s.UserListUsers))
 	srv := httptest.NewTLSServer(mux)
 	t.Cleanup(srv.Close)
 	return &testEnv{db: d, srv: srv, api: s}

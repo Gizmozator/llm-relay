@@ -32,4 +32,18 @@ test('the user surface never sends admin-only fields', () => {
   // owner_user_id / draining are admin-only (the API refuses them): the page
   // must never grow a control that writes them.
   assert.doesNotMatch(src, /owner_user_id|draining/);
+  // #36 review: the model PATCH bodies are assembled in OwnedModelTable and
+  // the shared ModelCells it renders — the admin-only model fields the user
+  // API refuses with 400 must not appear as patch keys there either (reads
+  // like m.name for a label are fine; a `name:`/`alias:`/`group:`/
+  // `backend_id:` key or a bench field in a file that renders on the user
+  // surface is the leak this pins out).
+  for (const file of ['../components/OwnedModelTable.tsx', '../components/ModelCells.tsx']) {
+    const patchSrc = readFileSync(new URL(file, import.meta.url), 'utf8');
+    assert.doesNotMatch(
+      patchSrc,
+      /\b(name|alias|group|backend_id|bench_tok_per_s|bench_pp_tok_per_s):/,
+      `${file} must not build a patch with admin-only model fields`,
+    );
+  }
 });

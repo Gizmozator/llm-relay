@@ -1,19 +1,25 @@
-// My servers (ticket #35): self-service backend registration for ordinary
-// users — own backends only, CRUD + probe/sync. The whole page is gated on
-// the user_backends admin toggle (the nav entry only appears when it is on;
-// the API itself 404s when off). Fairness note: a backend you register is
-// owned by you, so what its hardware serves credits your fairness ledger.
-// The modals are the shared pair from components/BackendModals — same
-// implementation the admin Backends page runs, minus the admin-only props
-// (owner selector, vanished block, token rotate).
-import { useEffect, useState } from 'react';
+// My servers (tickets #35 + #36): self-service backend registration for
+// ordinary users — own backends only, CRUD + probe/sync, and the model
+// settings for the models on them (per-backend Models panel with inline
+// editing: prices, context, concurrency, fast-pass, sharing). The whole page
+// is gated on the user_backends admin toggle (the nav entry only appears when
+// it is on; the API itself 404s when off). Fairness note: a backend you
+// register is owned by you, so what its hardware serves credits your
+// fairness ledger — and the prices you set on its models are what consumers
+// pay and what you earn. The modals are the shared pair from
+// components/BackendModals — same implementation the admin Backends page
+// runs, minus the admin-only props (owner selector, vanished block, token
+// rotate).
+import { Fragment, useEffect, useState } from 'react';
 import { api, ApiError, errMsg, isRemoteBackendUrl } from '../api';
-import type { Backend } from '../api';
+import type { Backend, CatalogModel, UserModelPatch } from '../api';
 import { fmtDateTime } from '../format';
 import { useLoad } from '../useLoad';
 import { useToast } from '../components/Toast';
 import { Banner, ConfirmButton, Empty, Loading, Toggle } from '../components/ui';
 import { BackendFormModal, BackendSyncModal, RemoteRenameModal } from '../components/BackendModals';
+import { OwnedModelTable } from '../components/OwnedModelTable';
+import { fedShareTitle } from '../components/ModelCells';
 
 export default function MyServersPage() {
   const toast = useToast();
@@ -57,6 +63,50 @@ export default function MyServersPage() {
   const [remoteEditTarget, setRemoteEditTarget] = useState<Backend | null>(null);
   const [syncTarget, setSyncTarget] = useState<Backend | null>(null);
 
+  // Models on the caller's own backends (#36): one list, grouped per backend
+  // at render. The rows copy mirrors the Admin Models pattern: a field commit
+  // merges the PATCH response in place instead of a reload clobbering mid-edit
+  // values in the other inputs of the table.
+  const models = useLoad(() => api.myModels().then((r) => r.models), []);
+  const [rows, setRows] = useState<CatalogModel[] | null>(null);
+  const [rowsBase, setRowsBase] = useState<CatalogModel[] | null>(null);
+  if (models.data !== rowsBase) {
+    setRowsBase(models.data);
+    setRows(models.data);
+  }
+  // Identity list for the share / fast-pass allowlist pickers (id + names
+  // only — the minimal shape the user surface exposes).
+  const users = useLoad(() => api.publicUsers().then((r) => r.users), []);
+  // Currency for the price column labels (public-safe info endpoint).
+  const info = useLoad(() => api.info(), []);
+  const currency = info.data?.currency ?? '';
+  // Federation role for the Share tooltip (the endpoint is auth-gated, not
+  // admin-gated): on a spoke an allowlist / owner-only share never publishes,
+  // and the tooltip must say so — same helper the admin page uses.
+  const fedRole = useLoad(() => api.fedRole(), []);
+
+  // Which backends' Models panels are expanded.
+  const [modelsOpen, setModelsOpen] = useState<Set<number>>(new Set());
+  const toggleModels = (id: number) =>
+    setModelsOpen((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+
+  const patchModel = async (id: number, p: UserModelPatch): Promise<boolean> => {
+    try {
+      const updated = await api.patchMyModel(id, p);
+      setRows((prev) => (prev ?? []).map((m) => (m.id === id ? updated : m)));
+      return true;
+    } catch (e: unknown) {
+      toast.push('error', errMsg(e));
+      models.reload();
+      return false;
+    }
+  };
+
   const patch = async (id: number, p: { enabled?: boolean }) => {
     try {
       await api.patchMyBackend(id, p);
@@ -74,12 +124,12 @@ export default function MyServersPage() {
       backends.reload();
     } catch (e: unknown) {
       // The 409 is the dead end the row's Models count already warns about:
-      // user-side model management is a companion ticket, so the honest
-      // advice is "an admin has to remove its models first".
+      // owners manage their models' settings (#36) but removal stays
+      // admin-only, so the honest advice is "an admin has to remove them".
       if (e instanceof ApiError && e.status === 409) {
         toast.push(
           'error',
-          'This server still has catalog models — remove its models first (ask an admin: user-side model management is not open yet).',
+          'This server still has catalog models — model removal stays admin-only; ask an admin to remove them first.',
         );
       } else {
         toast.push('error', errMsg(e));
@@ -118,8 +168,10 @@ export default function MyServersPage() {
       <Banner kind="info">
         A server you register here is yours: its uptime and what its hardware
         serves count as your contribution in the fairness ledger. Models you
-        sync in enter the shared catalog — ask an admin if you want them priced
-        or grouped.
+        sync in enter the shared catalog — open a server’s <b>Models</b> panel
+        to price, tune and share them: the prices you set are what consumers
+        pay and what your hardware earns. Renames, grouping, benchmarks and
+        model removal stay with admins.
       </Banner>
 
       {backends.loading && !backends.data ? (
@@ -147,7 +199,8 @@ export default function MyServersPage() {
                 </thead>
                 <tbody>
                   {list.map((b) => (
-                    <tr key={b.id}>
+                    <Fragment key={b.id}>
+                    <tr>
                       <td>
                         {b.name}
                         {isRemoteBackendUrl(b.base_url) && (
@@ -178,6 +231,15 @@ export default function MyServersPage() {
                       </td>
                       <td className="num">{b.model_count}</td>
                       <td className="actions">
+                        {/* Per-backend model settings (#36): prices, context,
+                            concurrency, fast-pass, sharing — own models only. */}
+                        <button
+                          className="btn small"
+                          aria-expanded={modelsOpen.has(b.id)}
+                          onClick={() => toggleModels(b.id)}
+                        >
+                          {modelsOpen.has(b.id) ? '▾' : '▸'} Models
+                        </button>
                         <button className="btn small" onClick={() => setSyncTarget(b)}>
                           Sync models
                         </button>
@@ -202,6 +264,33 @@ export default function MyServersPage() {
                         </span>
                       </td>
                     </tr>
+                    {modelsOpen.has(b.id) && (
+                      <tr className="sub-row">
+                        <td colSpan={8}>
+                          {models.loading && !models.data ? (
+                            // In flight: the empty branch below would lie
+                            // ("No models yet") while the list is still
+                            // arriving (#36 review).
+                            <Loading />
+                          ) : models.error ? (
+                            <Banner>Model list unavailable: {models.error}</Banner>
+                          ) : (rows ?? []).filter((m) => m.backend_id === b.id).length === 0 ? (
+                            <Empty label="No models on this server yet — use Sync models to add some." />
+                          ) : (
+                            <OwnedModelTable
+                              models={(rows ?? []).filter((m) => m.backend_id === b.id)}
+                              users={users.data}
+                              usersLoading={users.loading}
+                              usersError={users.error}
+                              currency={currency}
+                              shareTitle={fedRole.data ? fedShareTitle(fedRole.data.role) : null}
+                              patch={patchModel}
+                            />
+                          )}
+                        </td>
+                      </tr>
+                    )}
+                    </Fragment>
                   ))}
                 </tbody>
               </table>
@@ -273,6 +362,7 @@ export default function MyServersPage() {
             );
             setSyncTarget(null);
             backends.reload();
+            models.reload();
           }}
         />
       )}
