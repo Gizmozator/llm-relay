@@ -334,6 +334,13 @@ export interface Settings {
   /** Gate for the red "update this relay" dashboard banner
    *  (plan 2026-11-25-version-awareness); default on. */
   version_warn: boolean;
+  /** Self-service backends (ticket #35): gates the /api/backends surface
+   *  and the "My servers" nav entry; default off (spoke/standalone feature,
+   *  hubs keep it off — user capacity arrives through federation). */
+  user_backends: boolean;
+  /** Relax the link-local / cloud-metadata block on user-supplied
+   *  base_urls; default off. Only meaningful with user_backends on. */
+  user_backends_allow_private: boolean;
 }
 
 /** One connected instance running a different version than this server
@@ -679,6 +686,11 @@ export interface Info {
   /** Present only when the instance has a self-signed TLS cert (plan
    *  2026-11-24-remote-tls-v1): the fingerprint spokes/connectors pin. */
   tls_fingerprint?: string;
+  /** Present only when the self-service backends toggle is ON (ticket #35):
+   *  the flag the "My servers" nav entry gates on (the settings pair itself
+   *  is admin-only). Absent = off, so an off deployment's payload is exactly
+   *  the pre-feature one. */
+  user_backends?: boolean;
 }
 
 export class ApiError extends Error {
@@ -855,6 +867,25 @@ export const api = {
   createKey: (name: string) => request<CreatedKey>('POST', '/api/keys', { body: { name } }),
   deleteKey: (id: number) => request<void>('DELETE', `/api/keys/${id}`),
 
+  // self-service backends (own, ticket #35 — the My servers page; the whole
+  // surface 404s unless an admin turned the user_backends toggle on)
+  myBackends: () => request<{ backends: Backend[] }>('GET', '/api/backends'),
+  createMyBackend: (name: string, base_url: string, api_key?: string) =>
+    request<Backend>('POST', '/api/backends', {
+      body: { name, base_url, ...(api_key ? { api_key } : {}) },
+    }),
+  patchMyBackend: (
+    id: number,
+    patch: { name?: string; base_url?: string; api_key?: string; enabled?: boolean },
+  ) => request<Backend>('PATCH', `/api/backends/${id}`, { body: patch }),
+  deleteMyBackend: (id: number) => request<void>('DELETE', `/api/backends/${id}`),
+  probeMyBackend: (id: number) => request<ProbeResult>('POST', `/api/backends/${id}/probe`),
+  addMyBackendModels: (id: number, model_ids: string[]) =>
+    request<{
+      created: { id: number; name: string; upstream_model: string }[];
+      skipped: string[];
+    }>('POST', `/api/backends/${id}/models`, { body: { model_ids } }),
+
   // public model catalog (any user)
   getModels: () => request<{ models: PublicModel[] }>('GET', '/api/models'),
 
@@ -962,9 +993,27 @@ export const api = {
 
   // admin — settings
   settings: () => request<Settings>('GET', '/api/admin/settings'),
-  putSettings: (currency: string, retentionDays?: number, versionWarn?: boolean) =>
+  /** Options object (not positional args): five positional params — three
+   *  of them optional booleans — were unreadable at every call site and made
+   *  an argument-order bug silent. Undefined fields are dropped from the
+   *  JSON body, and the server treats an absent field as "leave alone" —
+   *  that tri-state is what lets the page send only what changed (see
+   *  settingsPut.ts). */
+  putSettings: (opts: {
+    currency: string;
+    retentionDays?: number;
+    versionWarn?: boolean;
+    userBackends?: boolean;
+    userBackendsAllowPrivate?: boolean;
+  }) =>
     request<Settings>('PUT', '/api/admin/settings', {
-      body: { currency, retention_days: retentionDays, version_warn: versionWarn },
+      body: {
+        currency: opts.currency,
+        retention_days: opts.retentionDays,
+        version_warn: opts.versionWarn,
+        user_backends: opts.userBackends,
+        user_backends_allow_private: opts.userBackendsAllowPrivate,
+      },
     }),
 
   // build version (session auth, any user) — topbar chip + red banner

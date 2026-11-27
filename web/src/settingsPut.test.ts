@@ -1,0 +1,100 @@
+// Unit tests for the Settings PUT builder (ticket #35 review, findings #4
+// and #5): unchanged fields must not ride the request (stale-false overwrite
+// race against a second admin), and user_backends_allow_private must never
+// be armable while the user_backends master toggle is off.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { buildSettingsPut } from './settingsPut.ts';
+import type { Settings } from './api';
+
+function loaded(over: Partial<Settings> = {}): Settings {
+  return {
+    currency: 'EUR',
+    retention_days: 0,
+    version_warn: true,
+    user_backends: false,
+    user_backends_allow_private: false,
+    ...over,
+  };
+}
+
+test('no edits: only the required currency rides, plus the forced allow-private=false', () => {
+  const body = buildSettingsPut(loaded(), { currency: 'EUR' });
+  assert.deepEqual(body, { currency: 'EUR', user_backends_allow_private: false });
+});
+
+test('unchanged optional fields are omitted (second-admin overwrite race)', () => {
+  // The admin only moves version_warn; retention and the user_backends pair
+  // may have changed under them on another tab — none of those may ride.
+  const body = buildSettingsPut(loaded({ retention_days: 90, user_backends: true }), {
+    currency: 'EUR',
+    retentionDays: 90, // select re-set to the same value → not a change
+    versionWarn: false,
+    userBackends: true,
+    userBackendsAllowPrivate: false,
+  });
+  assert.deepEqual(body, { currency: 'EUR', version_warn: false });
+  assert.equal('retention_days' in body, false);
+  assert.equal('user_backends' in body, false);
+  assert.equal('user_backends_allow_private' in body, false);
+});
+
+test('changed fields ride with their new values', () => {
+  const body = buildSettingsPut(loaded(), {
+    currency: 'USD',
+    retentionDays: 365,
+    versionWarn: false,
+  });
+  assert.deepEqual(body, {
+    currency: 'USD',
+    retention_days: 365,
+    version_warn: false,
+    user_backends_allow_private: false,
+  });
+});
+
+test('allow-private cannot be armed while the master is off (the pre-disable race)', () => {
+  // A client that somehow submits allow_private=true with the master off
+  // gets it forced false — the SSRF guard cannot be pre-disabled.
+  const body = buildSettingsPut(loaded(), {
+    currency: 'EUR',
+    userBackends: false,
+    userBackendsAllowPrivate: true,
+  });
+  assert.equal(body.user_backends_allow_private, false);
+});
+
+test('master off with allow_private already stored true: every save re-pins it false', () => {
+  // Legacy state (or another client): the relaxation is on but the master is
+  // off. Any save from this page must clear it, even though the admin did
+  // not touch that checkbox.
+  const body = buildSettingsPut(loaded({ user_backends_allow_private: true }), { currency: 'EUR' });
+  assert.equal(body.user_backends_allow_private, false);
+});
+
+test('turning the master off also forces allow_private off in the same save', () => {
+  const body = buildSettingsPut(
+    loaded({ user_backends: true, user_backends_allow_private: true }),
+    { currency: 'EUR', userBackends: false },
+  );
+  assert.equal(body.user_backends, false);
+  assert.equal(body.user_backends_allow_private, false);
+});
+
+test('master on: allow_private rides only when actually changed', () => {
+  const on = loaded({ user_backends: true });
+  const changed = buildSettingsPut(on, { currency: 'EUR', userBackends: true, userBackendsAllowPrivate: true });
+  assert.deepEqual(changed, { currency: 'EUR', user_backends_allow_private: true });
+  const untouched = buildSettingsPut({ ...on, user_backends_allow_private: true }, { currency: 'EUR' });
+  assert.equal('user_backends_allow_private' in untouched, false);
+});
+
+test('master turned on in the same save: allow_private may ride', () => {
+  const body = buildSettingsPut(loaded(), {
+    currency: 'EUR',
+    userBackends: true,
+    userBackendsAllowPrivate: true,
+  });
+  assert.equal(body.user_backends, true);
+  assert.equal(body.user_backends_allow_private, true);
+});

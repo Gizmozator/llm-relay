@@ -27,6 +27,10 @@ type testEnv struct {
 	db    *sql.DB
 	srv   *httptest.Server
 	token string // admin JWT
+	// api is the live Server behind the mux — tests that must tune a
+	// struct-literal field (UserBackendsMax, Limits) reach it here before
+	// the first request (lazy limiters init on first use).
+	api *api.Server
 }
 
 func newTestEnv(t *testing.T, upstream http.Handler) *testEnv {
@@ -130,9 +134,17 @@ func newTestEnv(t *testing.T, upstream http.Handler) *testEnv {
 	mux.Handle("GET /api/admin/tls", s.Admin(s.AdminGetTLS))
 	mux.Handle("POST /api/admin/tls", s.Admin(s.AdminGenerateTLS))
 	mux.Handle("DELETE /api/admin/tls", s.Admin(s.AdminDeleteTLS))
+	// Self-service backends (ticket #35): same gated wiring main.go uses.
+	mux.Handle("GET /api/backends", s.UserBackends(s.UserListBackends))
+	mux.Handle("POST /api/backends", s.UserBackends(s.UserCreateBackend))
+	mux.Handle("GET /api/backends/{id}", s.UserBackends(s.UserGetBackend))
+	mux.Handle("PATCH /api/backends/{id}", s.UserBackends(s.UserUpdateBackend))
+	mux.Handle("DELETE /api/backends/{id}", s.UserBackends(s.UserDeleteBackend))
+	mux.Handle("POST /api/backends/{id}/probe", s.UserBackends(s.UserProbeBackend))
+	mux.Handle("POST /api/backends/{id}/models", s.UserBackends(s.UserAddBackendModels))
 	srv := httptest.NewTLSServer(mux)
 	t.Cleanup(srv.Close)
-	return &testEnv{db: d, srv: srv}
+	return &testEnv{db: d, srv: srv, api: s}
 }
 
 func (e *testEnv) do(t *testing.T, method, path, body string, token string) *http.Response {

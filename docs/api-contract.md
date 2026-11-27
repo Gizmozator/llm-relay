@@ -15,7 +15,7 @@ All `/api/*` except login require `Authorization: Bearer <jwt>`. The embedded SP
 - `GET /api/me` → `{"id":1,"username":"a","display_name":"Ada","role":"admin"|"user","disabled":false,"created_at":"..."}`
 - `PATCH /api/me` — `{"display_name":"..."}` (≤64 chars) → updated user object
 - `POST /api/auth/change_password` — `{"old_password","new_password"}` (new ≥8, ≤72 bytes) → `204`; `401` when the old password is wrong, `400` on validation. Changing a password revokes every JWT issued earlier for that user (they must sign in again).
-- `GET /api/info` → `{"relay_url":"https://relay.example.fi","dashboard_url":"https://llm-relay.example.fi","currency":"EUR"}` (`currency` defaults to `EUR` when unset; empty `relay_url`/`dashboard_url` = not configured; `relay_url` is the configured `PUBLIC_RELAY_URL` root **verbatim** — the dashboard appends `/v1` for the copy field users paste into their apps. The values are not validated: include the scheme, and a hostname or a plain IP:port origin both work (LAN hosting: `http://192.0.2.10:8080`). When the instance has a self-signed TLS cert, `tls_fingerprint` (`sha256:…`) is added — public-safe (a hash of a public cert), shown so a spoke can pin it; absent when no cert is configured)
+- `GET /api/info` → `{"relay_url":"https://relay.example.fi","dashboard_url":"https://llm-relay.example.fi","currency":"EUR"}` (`currency` defaults to `EUR` when unset; empty `relay_url`/`dashboard_url` = not configured; `relay_url` is the configured `PUBLIC_RELAY_URL` root **verbatim** — the dashboard appends `/v1` for the copy field users paste into their apps. The values are not validated: include the scheme, and a hostname or a plain IP:port origin both work (LAN hosting: `http://192.0.2.10:8080`). When the instance has a self-signed TLS cert, `tls_fingerprint` (`sha256:…`) is added — public-safe (a hash of a public cert), shown so a spoke can pin it; absent when no cert is configured. When the self-service backends toggle is ON, `user_backends: true` is added (ticket #35) — the flag the **My servers** nav entry gates on (the settings pair itself is admin-only); absent = off, so an off deployment's payload is exactly the pre-feature one)
 
 ### Model catalog (all users)
 - `GET /api/models` → `{"models":[{"kind":"model","name":"Qwen3.8-flash-next","price_in":100,"price_out":200,"price_cache_read":10,"price_cache_write":40,"context_length":262144,"concurrency_limit":4,"bench_tok_per_s":41.2,"bench_pp_tok_per_s":1850.4,"bench_at":"2026-11-20T12:00:00Z"}]}` — models usable right now (enabled model on an enabled backend); prices are micro-units per 1M tokens; `context_length`/`concurrency_limit` are admin-set (0 = unset); `bench_tok_per_s` (generation, TG) / `bench_pp_tok_per_s` (prompt processing, PP) / `bench_at` are the last admin benchmark (0/"" = never); either speed may also be set manually by an admin, which leaves `bench_at` empty. Internal wiring (backend, upstream id) is not exposed. `kind` is `"model"` or `"group"`: a group row advertises a pooled public name (several machines behind one name) and carries no single flat price — its numeric fields are zero and it carries `ranges` instead (ticket #31): per-column `{"min":…,"max":…}` spans over `price_in`/`price_out`/`price_cache_read`/`price_cache_write`/`bench_tok_per_s`/`bench_pp_tok_per_s`, plus `count` — how many members were folded in (`0` = nothing counted, render a dash; `count > 0` with zero prices is a genuinely **free** pool and renders 0.00). The span covers the members routing can bill **right now** (healthy = member model and backend enabled, backend not draining, backend health-online; when no member is healthy the range falls back to ALL members — the pool is still advertised and bills at these prices when it recovers). This listing reads **last-known** health and never probes (a page load must not become a dial storm; the live dashboard keeps the cache warm). Render min–max, one number when they agree; cost and speed still follow the member that actually serves each request. A group with `expose_members` (a **provider pool**) also lists its member rows beside the pool as ordinary `"model"` rows, each with its own flat prices.
@@ -24,6 +24,32 @@ All `/api/*` except login require `Authorization: Bearer <jwt>`. The embedded SP
 - `GET /api/keys` → `{"keys":[{"id":1,"name":"laptop","prefix":"sk-abcd1234","created_at":"...","last_used_at":"...|null","revoked_at":"...|null"}]}`
 - `POST /api/keys` — body `{"name"}` → `201 {"id":2,"name":"phone","key":"sk-<40hex>","prefix":"sk-abcd1234"}` (full key shown ONLY here)
 - `DELETE /api/keys/{id}` → `204` (revokes; own keys only)
+
+### Self-service backends (JWT, any user — the **My servers** page, ticket #35)
+Gated by the `user_backends` admin setting (see **Admin — settings**; default **off**).
+Off, every route below answers exactly like a route that does not exist (the
+plain `404` the SPA fallback returns for unknown `/api/` paths — no auth is
+even consulted). On, they serve the caller's **own** backends: rows whose
+`owner_user_id` is the caller. Materialized `peer://`/`hub://` rows are never
+user-owned or listable here; a `remote://` row can only appear when an admin
+assigned it (#19). A created backend's owner is auto-set to the caller, so
+its serving credits the caller's fairness ledger (ledger rule 2). Another
+user's id answers `404` on every verb (no existence leak). Creation is
+rate-limited per user (login-tier sizing: burst 10, one sustained per 5 s →
+`429` + `Retry-After`) and capped per user by `USER_BACKENDS_MAX` (default 5,
+negative = unlimited → `400` naming the env when reached). `base_url` is
+fetched server-side, so unless `user_backends_allow_private` is on it must
+resolve (at write time) outside link-local / cloud-metadata ranges
+(`169.254.0.0/16`, `fe80::/10`) — private LAN ranges and localhost are
+allowed; an unresolvable host is refused (`400`). All mutations are audited
+under the same `backend.*` actions with the acting user as actor.
+- `GET /api/backends` → `{"backends":[ …same row shape as GET /api/admin/backends… ]}` (own rows only, live `online` verdict included)
+- `GET /api/backends/{id}` → one backend object (own only) · `404`
+- `POST /api/backends` — `{"name","base_url","api_key"?}` → `201` backend object (owner auto-set; `api_key` never echoed, `has_key` marks its presence). `400` blank name / bad URL / blocked address / cap reached · `409` name taken (one namespace with admin backends) · `429` creation rate limit
+- `PATCH /api/backends/{id}` — any of `{"name","base_url","api_key","enabled"}` (`api_key:""` clears) → backend object. `owner_user_id` and `draining` are admin-only: **mentioning either is `400`**, not silently ignored. On an admin-assigned `remote://` row a real `base_url` change is `400` (the URL is the registry key; an identical echo passes). `404` not yours · `409` name taken
+- `DELETE /api/backends/{id}` → `204` · `409` catalog models still reference the backend (the user-model surface is a companion ticket; until then an admin removes them)
+- `POST /api/backends/{id}/probe` → same shape as the admin probe — discovery **proposes**, nothing is auto-added
+- `POST /api/backends/{id}/models` — `{"model_ids":[…]}` → `201 {"created":[…],"skipped":[…]}` (same batch rules as the admin route)
 
 ### Usage (personal endpoints always scope to the caller — admins included; the `/api/admin/usage/*` variants are unscoped and accept `user_id` & `key_id` filters)
 Proxy requests may carry `X-Session-Id: <string>`; without it the relay derives a stable session id (hash of key+model+first user message) for conversation-shaped endpoints. Session ids appear on usage rows and as a `group_by` value.
@@ -111,11 +137,17 @@ from the catalog — a group that cannot serve is not advertised, the same rule
 `/v1/models` applies locally.
 
 ### Admin — settings
-- `GET /api/admin/settings` → `{"currency":"EUR","retention_days":0,"version_warn":true}` —
+- `GET /api/admin/settings` → `{"currency":"EUR","retention_days":0,"version_warn":true,"user_backends":false,"user_backends_allow_private":false}` —
   `retention_days` is the `usage_log` retention window in days, `0` = keep
   forever (plan 2026-11-25-usage-retention-v1; the default). `version_warn`
   gates the red "this relay is out of date" dashboard banner
   (plan 2026-11-25-version-awareness); absent setting = `true`.
+  `user_backends` (ticket #35) gates the self-service backend surface
+  (`/api/backends` + the **My servers** nav entry); absent = `false` (off).
+  Meant for spoke / standalone deployments — hubs keep it off (user capacity
+  arrives through federation). `user_backends_allow_private` relaxes the
+  link-local / cloud-metadata block on user-supplied `base_url`s (see
+  **Self-service backends**); absent = `false`.
 - `PUT /api/admin/settings` — `{"currency":"USD"}` → same shape.
   `retention_days` is optional (absent = unchanged; `0` or `30..3650`,
   anything else → `400`). When present it is stored and a bounded purge runs
@@ -124,7 +156,9 @@ from the catalog — a group that cannot serve is not advertised, the same rule
   setting with batched short-transaction deletes). `version_warn` is
   optional too (absent = unchanged): `false` mutes the outdated-version
   banner for all users; the log lines and Federation-page notes are never
-  gated.
+  gated. `user_backends` and `user_backends_allow_private` are optional
+  booleans (absent = unchanged, ticket #35); the `settings.update` audit line
+  carries all five values.
 
 ### Federation (plan 2026-11-22-relay-federation, task 1)
 Instance role + spoke config, and the peer registry (server tokens a spoke
@@ -161,7 +195,7 @@ Federation settings (JWT, admin):
 - `GET /api/version` (JWT, any user) → `{"version":"v0.1.0","outdated":false,"newer_than":[],"warn_enabled":true}` — this build's stamp (topbar chip) plus the outdated verdict: `outdated` is true when a connected instance (spoke, hub or remote backend) reports a **newer** version — this server is the old one — and `newer_than` names them (`{name,kind,version,state}`, plan 2026-11-25-version-awareness). `warn_enabled` carries the `version_warn` setting so the UI can hide the red all-user banner without a second round-trip.
 
 ### Audit log (JWT, admin — the **Audit log** page)
-- `GET /api/admin/audit?category=&actor=&q=&page=&page_size=` → `{"entries":[{"id":1,"ts":"…","actor":"admin","action":"backend.create","target":"halogen","detail":"http://…"}],"total":1,"page":1,"page_size":50}` — the append-only trail (plan 2026-11-25-audit-log-v1), newest first. `actor` is a **username snapshot** taken at write time (`system` for machine-channel events), so renames/deletions cannot rewrite history. Filters: `category` = action prefix (`user`, `settings`, `federation`, `backend`, `model`, `group`, `peer`, `tls`, `fed`, `remote`), `actor` exact, `q` substring of actor/action/target/detail; `page` 1-based, `page_size` 1..500 (default 50). Actions are `<category>.<verb>`: `user.create/update/self.update/self.password/delete`, `settings.update`, `federation.update` (role + hub_url + fed_name — never the token), `federation.redlimit` (ticket #26: limit + unit + window), `tls.generate/delete`, `backend.create/update/delete/models.add/remote.create/remote.rotate`, `model.update/benchmark/delete`, `group.create/update/delete`, `peer.create/rotate/update/delete`, and system events `fed.peer.connect/disconnect`, `fed.hub.connect/disconnect`, `remote.backend.connect/disconnect`. **There is no write, modify or delete endpoint** — insert happens only inside the mutation handlers, and nothing in the codebase updates or deletes these rows.
+- `GET /api/admin/audit?category=&actor=&q=&page=&page_size=` → `{"entries":[{"id":1,"ts":"…","actor":"admin","action":"backend.create","target":"halogen","detail":"http://…"}],"total":1,"page":1,"page_size":50}` — the append-only trail (plan 2026-11-25-audit-log-v1), newest first. `actor` is a **username snapshot** taken at write time (`system` for machine-channel events), so renames/deletions cannot rewrite history. Filters: `category` = action prefix (`user`, `settings`, `federation`, `backend`, `model`, `group`, `peer`, `tls`, `fed`, `remote`), `actor` exact, `q` substring of actor/action/target/detail; `page` 1-based, `page_size` 1..500 (default 50). Actions are `<category>.<verb>`: `user.create/update/self.update/self.password/delete`, `settings.update`, `federation.update` (role + hub_url + fed_name — never the token), `federation.redlimit` (ticket #26: limit + unit + window), `tls.generate/delete`, `backend.create/update/delete/models.add/remote.create/remote.rotate`, `model.update/benchmark/delete`, `group.create/update/delete`, `peer.create/rotate/update/delete`, and system events `fed.peer.connect/disconnect`, `fed.hub.connect/disconnect`, `remote.backend.connect/disconnect`. Self-service backend mutations (ticket #35) land under the same `backend.*` actions with the acting user as the actor. **There is no write, modify or delete endpoint** — insert happens only inside the mutation handlers, and nothing in the codebase updates or deletes these rows.
 
 Federation stats (plan task 4; fairness scope per plan
 2026-11-25-fairness-ledger). Window: `?days=N` (default 30, `1..365` else

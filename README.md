@@ -73,6 +73,43 @@ guessing costs the same budget as password guessing. The
 `ADMIN_USERNAME`/`ADMIN_PASSWORD` bootstrap is untouched by all this: it
 still only applies on the very first run against an empty database.
 
+## Self-service backends
+
+By default only admins can add backends. The **Settings** toggle
+`user_backends` (off by default) opens a **My servers** page to ordinary
+users: they register their own machines (name + base URL + optional key),
+sync models from them with the usual probe-and-propose flow, rename them,
+toggle them, and delete them. Every registered backend is automatically
+owned by its creator (`backends.owner_user_id`), so what the hardware serves
+credits that user in the fairness ledger — self-service capacity earns
+red-limit quota with no extra setup. Owner reassignment and draining stay
+admin-only; another user's backend answers `404` everywhere, and materialized
+federation rows never appear on the user surface.
+
+**Trust model.** The toggle is meant for **spoke / standalone** deployments —
+one person's home box or a small group of colleagues the operator already
+trusts; self-service is the whole point there. On a **hub** leave it off:
+user capacity arrives through federation (spokes connect as peer backends,
+already owned via `peers.owner_user_id`), so hub users never need to register
+backends directly. There is no role-based enforcement — it is a plain
+operator choice, and this is the guidance.
+
+**Defence-in-depth.** A user-supplied `base_url` is fetched server-side
+(probe, health, proxy), so it is an SSRF vector. By default the relay refuses
+user URLs that resolve to **link-local or cloud-metadata** addresses
+(`169.254.0.0/16` — which contains `169.254.169.254` — and `fe80::/10`);
+private LAN ranges and localhost stay allowed (the user's engine usually
+*is* on the local network). `user_backends_allow_private` (Settings, off by
+default) drops that block entirely. The check runs at write time against the
+resolved addresses — a guard rail for trusted deployments, not a hard
+boundary. Creation is additionally rate-limited per user (the login tier's
+sizing: burst 10, one sustained per 5 s) and capped by
+`USER_BACKENDS_MAX` (default 5 per user; negative = unlimited). Upstream keys
+are stored exactly like admin-created backends and never echoed back.
+Remote backends (`/api/admin/backends/remote`) stay admin-only — but an admin
+can *assign* one to a user (`owner_user_id`), and it then earns fairness
+credit for that user like any owned backend.
+
 ## Model groups
 
 A **model group** is one public name (e.g. `qwen3-coder`) backed by several
@@ -603,6 +640,7 @@ Environment (or `.env`, see `.env.example`):
 | `RATELIMIT_REMOTE_CHANNEL_RATE` / `_BURST` | `100` / `200` | per-remote-backend bucket on edge-proxy traffic forwarded over a backend's channel (tier 5). `0` disables |
 | `RATELIMIT_ADMIN_RATE` / `_BURST` | `100` / `200` | per-user bucket on the authenticated dashboard API. `0` disables |
 | `RATELIMIT_GLOBAL_MAX_INFLIGHT` | `1024` | server-wide in-flight cap; at saturation new requests get 503 + `Retry-After`. `0` disables the shed |
+| `USER_BACKENDS_MAX` | `5` | how many backends one user may own through the self-service **My servers** page (the `user_backends` Settings toggle gates the surface itself). Negative = unlimited. See **Self-service backends** |
 | `PUBLIC_RELAY_URL` / `PUBLIC_DASHBOARD_URL` | — | URLs shown in the dashboard copy buttons and interpolated into the agent guide; **include the scheme**, and a hostname or a plain IP:port both work (LAN hosting: `http://192.0.2.10:8080`); relay is the **root** (no `/v1` — the dashboard appends `/v1` for the OpenAI base) |
 | `HEADLESS` (+ `RELAY_URL`/`RELAY_TOKEN`/`ENGINE_URL`/`ENGINE_TOKEN`, opt `PROXY_LISTEN`) | `false` | remote-backend connector: dial in to a relay and expose a local engine — see **Remote backends** |
 | `TZ` | `Europe/Helsinki` | timezone |

@@ -5,6 +5,7 @@ import { api, errMsg } from './api';
 import type { VersionInfo } from './api';
 import { brandName } from './brand';
 import { useFedRole } from './fedrole';
+import { useUserBackends } from './userbackends';
 import { Loading } from './components/ui';
 import AccountModal from './components/AccountModal';
 import type { ReactNode } from 'react';
@@ -47,6 +48,12 @@ export default function Layout() {
       cancelled = true;
     };
   }, []);
+  // Self-service backends (ticket #35): the "My servers" nav entry appears
+  // only when the admin toggle is on. The flag is shared state (fedrole
+  // pattern): /api/info carries it to any user (the settings pair itself is
+  // admin-only), and the Settings page's save updates it in place — so an
+  // admin who flips the toggle sees the entry without a reload.
+  const ub = useUserBackends();
   // The setup guide only makes sense while this instance is a hub, so the nav
   // entry follows the shared federation role — the same state the Federation
   // page updates when an admin saves a new one, which is what makes the menu
@@ -90,6 +97,11 @@ export default function Layout() {
           <NavLink to="/keys" className={navClass}>
             My keys
           </NavLink>
+          {ub.enabled && (
+            <NavLink to="/servers" className={navClass}>
+              My servers
+            </NavLink>
+          )}
           <NavLink to="/agents" className={navClass}>
             Agent API
           </NavLink>
