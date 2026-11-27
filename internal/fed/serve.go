@@ -488,20 +488,69 @@ type transitMeter struct {
 	reqBody []byte
 	status  int
 	stream  bool
-	tail    []byte
+	tail    tailWindow
 }
 
 const transitMeterCap = 512 << 10
 
-func (mt *transitMeter) feed(p []byte) {
-	// The window SLIDES: usage payloads ride the END of the body, so the
-	// last cap bytes are what matters. (An early return once the window
-	// was full would freeze it at the FIRST cap bytes — responses over the
-	// cap then never carry their usage tail and go unmetered.)
-	mt.tail = append(mt.tail, p...)
-	if len(mt.tail) > transitMeterCap {
-		mt.tail = append(mt.tail[:0:0], mt.tail[len(mt.tail)-transitMeterCap:]...)
+func (mt *transitMeter) feed(p []byte) { mt.tail.feed(p) }
+
+// tailWindow keeps the last transitMeterCap bytes of a stream. The window
+// SLIDES: usage payloads ride the END of the body, so the last cap bytes
+// are what matters. (An early return once the window was full would freeze
+// it at the FIRST cap bytes — responses over the cap then never carry their
+// usage tail and go unmetered.)
+//
+// Growth is amortized O(1) per byte: the buffer fills linearly to the cap,
+// then writes into a fixed ring — every chunk byte is copied exactly once
+// and only the final read linearizes. The previous shape (append, then
+// re-slice the window into a fresh cap-sized array on every overflow)
+// reallocated and re-copied the whole 512 KiB window for every chunk past
+// the cap: O(chunks×cap) churn on every spoke→spoke stream.
+type tailWindow struct {
+	buf  []byte // grows to cap, then stays exactly cap bytes (the ring)
+	pos  int    // next ring write offset (meaningful once full)
+	full bool
+}
+
+func (w *tailWindow) feed(p []byte) {
+	for len(p) > 0 {
+		if !w.full {
+			if len(w.buf) < transitMeterCap {
+				n := min(len(p), transitMeterCap-len(w.buf))
+				w.buf = append(w.buf, p[:n]...)
+				p = p[n:]
+				continue
+			}
+			w.buf = w.buf[:transitMeterCap]
+			w.full = true
+			w.pos = 0
+		}
+		if len(p) >= transitMeterCap {
+			// A chunk bigger than the window: only its tail matters.
+			copy(w.buf, p[len(p)-transitMeterCap:])
+			w.pos = 0
+			return
+		}
+		n := copy(w.buf[w.pos:], p)
+		if n < len(p) {
+			copy(w.buf, p[n:])
+		}
+		w.pos = (w.pos + len(p)) % transitMeterCap
+		return
 	}
+}
+
+// bytes linearizes the window into a fresh slice (the one full copy per
+// request, done once at metering time).
+func (w *tailWindow) bytes() []byte {
+	if !w.full {
+		return w.buf
+	}
+	out := make([]byte, transitMeterCap)
+	n := copy(out, w.buf[w.pos:])
+	copy(out[n:], w.buf[:w.pos])
+	return out
 }
 
 // meterTransit writes the hub's double-entry pair for one completed
@@ -519,9 +568,9 @@ func (m *Manager) meterTransit(fromPeer, targetPeer int64, mt *transitMeter) {
 	var tok pricing.Tokens
 	var ok bool
 	if mt.stream {
-		tok, ok = proxy.StreamUsage(endpoint, mt.tail)
+		tok, ok = proxy.StreamUsage(endpoint, mt.tail.bytes())
 	} else {
-		tok, ok = proxy.ExtractUsage(endpoint, mt.tail)
+		tok, ok = proxy.ExtractUsage(endpoint, mt.tail.bytes())
 	}
 	if !ok {
 		m.opts.Log.Printf("fed: transit %s: no usage in response, no ledger rows", mt.path)
