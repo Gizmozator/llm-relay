@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Navigate } from 'react-router-dom';
 import { useAuth } from '../auth';
@@ -23,6 +23,10 @@ export default function LoginPage() {
   const [code, setCode] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // Re-entrancy guard (ticket #41): the button's disabled state only lands
+  // on the NEXT render, so a same-frame double click (or Enter held down)
+  // would fire two logins before it applies. The ref flips synchronously.
+  const busyRef = useRef(false);
 
   // Wait until the stored token is revalidated, otherwise a hard load with a
   // stale token flashes /login → / → /login.
@@ -36,6 +40,8 @@ export default function LoginPage() {
       setError(`password must be at least ${MIN_PASSWORD_LEN} characters`);
       return;
     }
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -49,6 +55,7 @@ export default function LoginPage() {
     } catch (err: unknown) {
       setError(errMsg(err));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };

@@ -483,6 +483,10 @@ export interface FedSettings {
   /** Live-channel version mismatches, both directions and remote
    *  backends included; drives the Federation-page notes. */
   version_warnings?: VersionWarn[];
+  /** PUT only (ticket #41): present when the write committed but the live
+   *  reload failed — the save is real, the running dialer is not yet in
+   *  step. The UI must surface it instead of toasting plain success. */
+  warning?: string;
 }
 
 /** One spoke→hub connection (ticket #24): a spoke dials a LIST of hubs, each
@@ -816,13 +820,46 @@ let onUnauthorized: () => void = () => {
   window.location.replace('/login');
 };
 
-export function setUnauthorizedHandler(fn: () => void): void {
+/** Installs the 401 handler and returns the previous one, so the auth
+ *  provider can restore it on unmount instead of leaving a stale closure
+ *  wired to the global path (ticket #41). */
+export function setUnauthorizedHandler(fn: () => void): () => void {
+  const prev = onUnauthorized;
   onUnauthorized = fn;
+  return prev;
 }
 
 // ---------- fetch core ----------
 
 type Query = Record<string, string | number | undefined | null>;
+
+/** Default fetch deadline (ticket #41). A never-settling fetch would wedge a
+ *  polling page forever — the caller's inflight flag is only cleared when the
+ *  request settles. Sized above every ordinary endpoint (probes ride the
+ *  server's own 8–10 s budgets) while still bounding a wedged connection far
+ *  under a human's patience. Endpoints whose SERVER budget is longer declare
+ *  their own via timeoutMs — benchmark and the CSV export do (#41 ocr round). */
+export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+
+/** Benchmark budget: the server handler allows 10 min (admin.go
+ *  context.WithTimeout — a 700-token decode pass plus a ~10k-token prefill),
+ *  so the client must outlast it: aborting at 30 s would kill slow models
+ *  client-side while the server still holds benchMu (next attempt 409s). */
+export const BENCHMARK_TIMEOUT_MS = 11 * 60_000;
+
+/** CSV export budget: the export streams up to 50 000 rows; generous, but
+ *  the raw-fetch path must not hang the Export button forever either. */
+export const EXPORT_TIMEOUT_MS = 5 * 60_000;
+
+/** The abort shapes AbortSignal.timeout produces (TimeoutError in browsers,
+ *  AbortError on some engines/paths). */
+function isAbortLike(e: unknown): boolean {
+  return e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError');
+}
+
+function timeoutMessage(timeoutMs: number): string {
+  return `Request timed out after ${Math.round(timeoutMs / 1000)} s — the server did not answer.`;
+}
 
 interface RequestOptions {
   body?: unknown;
@@ -833,6 +870,8 @@ interface RequestOptions {
    * error surface to the caller instead.
    */
   noSessionClear?: boolean;
+  /** Per-call override of {@link DEFAULT_REQUEST_TIMEOUT_MS}. */
+  timeoutMs?: number;
 }
 
 /** Build `path?k=v&…` from a query object, dropping empty values. The one
@@ -848,7 +887,9 @@ function withQuery(path: string, query?: Query): string {
   return s ? path + '?' + s : path;
 }
 
-async function request<T>(method: string, path: string, opts: RequestOptions = {}): Promise<T> {
+// Exported for the timeout test (api.test.ts); pages use the typed
+// endpoints below, never this directly.
+export async function request<T>(method: string, path: string, opts: RequestOptions = {}): Promise<T> {
   const url = withQuery(path, opts.query);
 
   const headers: Record<string, string> = {};
@@ -856,14 +897,24 @@ async function request<T>(method: string, path: string, opts: RequestOptions = {
   if (token) headers['Authorization'] = 'Bearer ' + token;
   if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
 
+  // AbortSignal.timeout (ticket #41): without a deadline a hung socket
+  // leaves every await on it pending forever — the Dashboard poll would
+  // silently stop refreshing with no error anywhere. The signal stays
+  // attached to the response BODY too, so the body read below must treat
+  // its expiry as a timeout, not a parse failure.
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  const signal = AbortSignal.timeout(timeoutMs);
+
   let res: Response;
   try {
     res = await fetch(url, {
       method,
       headers,
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      signal,
     });
-  } catch {
+  } catch (e: unknown) {
+    if (isAbortLike(e)) throw new ApiError(timeoutMessage(timeoutMs), 0);
     throw new ApiError('Network error — the server is not reachable.', 0);
   }
 
@@ -878,7 +929,13 @@ async function request<T>(method: string, path: string, opts: RequestOptions = {
   let data: unknown = null;
   try {
     data = await res.json();
-  } catch {
+  } catch (e: unknown) {
+    // The deadline covers body streaming too (ocr #41): headers arrived but
+    // the body stalled and the signal fired — swallowing that as a "non-JSON
+    // body" would resolve null as T, a silent empty success (pages render
+    // "no rows" instead of the banner). Only a genuine parse miss falls
+    // through to the null body.
+    if (signal.aborted || isAbortLike(e)) throw new ApiError(timeoutMessage(timeoutMs), 0);
     // body-less or non-JSON response
   }
 
@@ -1057,9 +1114,13 @@ export const api = {
   patchModel: (id: number, patch: ModelPatch) =>
     request<CatalogModel>('PATCH', `/api/admin/models/${id}`, { body: patch }),
   deleteModel: (id: number) => request<void>('DELETE', `/api/admin/models/${id}`),
-  /** Runs a timed generation upstream; can take minutes (409 if one is running). */
+  /** Runs a timed generation upstream; can take minutes (409 if one is running).
+   *  The client budget must exceed the server's 10 min (#41 ocr round) or slow
+   *  models die client-side while the server still holds the bench lock. */
   benchmarkModel: (id: number) =>
-    request<BenchmarkResult>('POST', `/api/admin/models/${id}/benchmark`),
+    request<BenchmarkResult>('POST', `/api/admin/models/${id}/benchmark`, {
+      timeoutMs: BENCHMARK_TIMEOUT_MS,
+    }),
 
   // admin — model groups
   groups: () => request<{ groups: ModelGroup[] }>('GET', '/api/admin/groups'),
@@ -1139,7 +1200,9 @@ export const api = {
     hub_pin?: string;
     enabled?: boolean;
   }) =>
-    request<{ connection: HubConnection; fed_token: string }>(
+    request<{ connection: HubConnection; fed_token: string; warning?: string }>(
+      // `warning` (ticket #41): the create committed but the dialer
+      // reconcile failed — the token is still valid, the dial is late.
       'POST',
       '/api/admin/federation/connections',
       { body },
@@ -1188,10 +1251,16 @@ export async function downloadUsageRequestsCsv(
   const headers: Record<string, string> = {};
   const token = getToken();
   if (token) headers['Authorization'] = 'Bearer ' + token;
+  // The export streams up to 50 000 rows, so it gets its own generous
+  // budget — but not no budget: a hung fetch used to wedge the Export
+  // button's busy state forever (#41 ocr round).
+  const signal = AbortSignal.timeout(EXPORT_TIMEOUT_MS);
   let res: Response;
   try {
-    res = await fetch(url, { headers });
-  } catch {
+    res = await fetch(url, { headers, signal });
+  } catch (e: unknown) {
+    if (isAbortLike(e) || signal.aborted)
+      throw new ApiError(`Export timed out after ${Math.round(EXPORT_TIMEOUT_MS / 1000)} s.`, 0);
     throw new ApiError('Network error — the server is not reachable.', 0);
   }
   if (res.status === 401) {
@@ -1213,7 +1282,15 @@ export async function downloadUsageRequestsCsv(
     throw new ApiError(msg, res.status);
   }
   const name = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') ?? '')?.[1] ?? 'usage-requests.csv';
-  const blob = await res.blob();
+  let blob: Blob;
+  try {
+    blob = await res.blob();
+  } catch (e: unknown) {
+    // Deadline expiring mid-stream: same abort-vs-failure split as request().
+    if (signal.aborted || isAbortLike(e))
+      throw new ApiError(`Export timed out after ${Math.round(EXPORT_TIMEOUT_MS / 1000)} s.`, 0);
+    throw new ApiError('Export failed — the download could not be read.', 0);
+  }
   // Mid-stream server failures cannot change the status (200 was already
   // sent), so the file's last line is the only signal: check its tail
   // before handing the file over, so the page can warn instead of

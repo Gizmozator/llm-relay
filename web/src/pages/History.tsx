@@ -8,6 +8,7 @@ import { api, downloadUsageRequestsCsv, errMsg } from '../api';
 import type { AdminUser, ApiKey, UsageDetail, UsageRequestQuery } from '../api';
 import { daysAgoISO, fmtDateTime, fmtInt, fmtMoney, inNewTokens } from '../format';
 import { useLoad } from '../useLoad';
+import { clampPage, pageCount } from '../pagination';
 import { keyOrigin } from './usageKey';
 import { useToast } from '../components/Toast';
 import { Banner, Empty, Loading } from '../components/ui';
@@ -65,16 +66,6 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
     else if (/^[1-9]\d*$/.test(t)) setKeyId(t);
   }
 
-  const query: UsageRequestQuery = {
-    from,
-    to,
-    user_id: admin && userId !== '' ? userId : undefined,
-    key_id: keyId === '' ? undefined : Number(keyId),
-    model: modelFilter || undefined,
-    session: sessionFilter || undefined,
-    tz_offset: tzOffset,
-  };
-
   // Model dropdown: exactly the models used in range (fetched WITHOUT the
   // model filter so the list stays switchable, same as the Usage page).
   // The same response carries the configured currency for the Cost column.
@@ -97,13 +88,30 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
     return list;
   }, [modelSummary.data, modelFilter]);
 
+  // The request query is memoised on the primitives it is built from —
+  // tzOffset included (#41: an eslint-disable had been hiding its absence
+  // from the loader deps, so a DST/midnight offset change kept serving
+  // windows cut at the old offset). The memo gives the loader a dep that
+  // IS the query, so no disable comment is needed.
+  const query = useMemo<UsageRequestQuery>(
+    () => ({
+      from,
+      to,
+      user_id: admin && userId !== '' ? userId : undefined,
+      key_id: keyId === '' ? undefined : Number(keyId),
+      model: modelFilter || undefined,
+      session: sessionFilter || undefined,
+      tz_offset: tzOffset,
+    }),
+    [from, to, admin, userId, keyId, modelFilter, sessionFilter, tzOffset],
+  );
+
   const rows = useLoad(
     () =>
       rangeInvalid
         ? Promise.resolve(null as UsageDetail | null)
         : api.usageRequests(admin, { ...query, page, page_size: PAGE_SIZE }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [admin, from, to, userId, keyId, modelFilter, sessionFilter, page, rangeInvalid],
+    [admin, query, page, rangeInvalid],
   );
 
   const currency = modelSummary.data?.currency ?? '';
@@ -119,10 +127,13 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
     push('error', auxError);
   }, [auxError, push]);
 
-  const totalPages = rows.data ? Math.max(1, Math.ceil(rows.data.total / PAGE_SIZE)) : 1;
+  const totalPages = rows.data ? pageCount(rows.data.total, PAGE_SIZE) : 1;
+  // Shared clamp rule (../pagination, #41 ocr round): no per-page drift.
   useEffect(() => {
-    if (rows.data && page > totalPages) setPage(totalPages);
-  }, [rows.data, page, totalPages]);
+    if (!rows.data) return;
+    const clamped = clampPage(page, rows.data.total, PAGE_SIZE);
+    if (clamped !== page) setPage(clamped);
+  }, [rows.data, page]);
 
   async function onExport() {
     if (exporting || rangeInvalid) return;

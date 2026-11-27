@@ -1,11 +1,17 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api';
 import type { AuditEntry } from '../api';
 import { fmtDateTime } from '../format';
 import { useLoad } from '../useLoad';
+import { debounce } from '../debounce';
+import { clampPage, pageCount } from '../pagination';
 import { Banner, Empty, Loading } from '../components/ui';
 
 const PAGE_SIZE = 50;
+
+// Text filters fire on a typing pause, not per keystroke (ticket #41):
+// every keystroke used to be a server query.
+const FILTER_DEBOUNCE_MS = 300;
 
 // Category filters mirror the action prefixes the server writes
 // (plan 2026-11-25-audit-log-v1): "<category>.<verb>".
@@ -31,12 +37,33 @@ const CATEGORIES = [
  */
 export default function AdminAuditPage() {
   const [category, setCategory] = useState('');
+  // Raw box text is input state; only the debounced value enters the query
+  // (ticket #41: one request per keystroke was hammering the endpoint).
+  const [actorInput, setActorInput] = useState('');
   const [actor, setActor] = useState('');
+  const [qInput, setQInput] = useState('');
   const [q, setQ] = useState('');
   const [page, setPage] = useState(1);
-  // Any filter change resets to the first page (a deep page of a new
-  // filter result would open on nothing).
-  useEffect(() => setPage(1), [category, actor, q]);
+
+  // A filter change resets to the first page in the SAME batched update
+  // (ticket #41): the old setPage(1) effect ran after the render, so a
+  // filter change at page>1 first fired one throwaway request for the new
+  // filter at the old page.
+  const commitActor = useMemo(
+    () => debounce((v: string) => { setActor(v); setPage(1); }, FILTER_DEBOUNCE_MS),
+    [],
+  );
+  const commitQ = useMemo(
+    () => debounce((v: string) => { setQ(v); setPage(1); }, FILTER_DEBOUNCE_MS),
+    [],
+  );
+  useEffect(
+    () => () => {
+      commitActor.cancel();
+      commitQ.cancel();
+    },
+    [commitActor, commitQ],
+  );
 
   const data = useLoad(
     () =>
@@ -49,10 +76,14 @@ export default function AdminAuditPage() {
       }),
     [category, actor, q, page],
   );
-  const totalPages = data.data ? Math.max(1, Math.ceil(data.data.total / PAGE_SIZE)) : 1;
+  const totalPages = data.data ? pageCount(data.data.total, PAGE_SIZE) : 1;
+  // Data-driven clamp: a page beyond the (possibly shrunk) result set snaps
+  // back into range; the pure rule lives in pagination.ts (#41).
   useEffect(() => {
-    if (data.data && page > totalPages) setPage(totalPages);
-  }, [data.data, page, totalPages]);
+    if (!data.data) return;
+    const clamped = clampPage(page, data.data.total, PAGE_SIZE);
+    if (clamped !== page) setPage(clamped);
+  }, [data.data, page]);
 
   return (
     <div className="page">
@@ -65,8 +96,16 @@ export default function AdminAuditPage() {
 
       <section className="panel">
         <div className="form-row">
-          <select className="input" value={category} onChange={(e) => setCategory(e.target.value)}
-            aria-label="Category">
+          <select
+            className="input"
+            value={category}
+            onChange={(e) => {
+              // Batched with the filter change: one render, one request (#41).
+              setCategory(e.target.value);
+              setPage(1);
+            }}
+            aria-label="Category"
+          >
             {CATEGORIES.map((c) => (
               <option key={c.value} value={c.value}>
                 {c.label}
@@ -76,14 +115,20 @@ export default function AdminAuditPage() {
           <input
             className="input"
             placeholder="Actor (username)"
-            value={actor}
-            onChange={(e) => setActor(e.target.value)}
+            value={actorInput}
+            onChange={(e) => {
+              setActorInput(e.target.value);
+              commitActor(e.target.value);
+            }}
           />
           <input
             className="input"
             placeholder="Search target / detail…"
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
+            value={qInput}
+            onChange={(e) => {
+              setQInput(e.target.value);
+              commitQ(e.target.value);
+            }}
           />
         </div>
 

@@ -7,7 +7,18 @@ import { retentionOptions } from '../retention';
 import { buildSettingsPut } from '../settingsPut';
 import { useUserBackends } from '../userbackends';
 import { useToast } from '../components/Toast';
-import { Banner, ConfirmButton, CopyField, Field, Loading } from '../components/ui';
+import { Banner, CheckboxField, ConfirmButton, CopyField, Field, Loading } from '../components/ui';
+
+/**
+ * One helper for every "the write landed but the re-read failed" path
+ * (#41 ocr round): the console keeps the real error (401 vs timeout vs
+ * 500) for diagnosis, the toast stays one shared sentence that cannot
+ * drift across its three call sites.
+ */
+function staleRefresh(toast: ReturnType<typeof useToast>, what: string, err: unknown): void {
+  console.error(`${what} refresh failed:`, err);
+  toast.push('error', `${what}, but the view could not refresh — the values shown may be stale.`);
+}
 
 export default function SettingsPage() {
   const toast = useToast();
@@ -73,7 +84,15 @@ export default function SettingsPage() {
       setVersionWarn(null);
       setUserBackends(null);
       setUbAllowPrivate(null);
-      settings.reload();
+      // Await the refresh (#41, the #6 pattern): the PUT landed, so the
+      // success toast is true — but if the re-read fails the form keeps
+      // showing the last loaded values under an inline banner (below), so
+      // say so instead of pretending the view is current.
+      try {
+        await settings.reloadAsync();
+      } catch (err: unknown) {
+        staleRefresh(toast, 'Saved', err);
+      }
     } catch (err: unknown) {
       toast.push('error', errMsg(err));
     } finally {
@@ -89,10 +108,21 @@ export default function SettingsPage() {
 
       {settings.loading && !settings.data ? (
         <Loading />
-      ) : settings.error ? (
-        <Banner>{settings.error}</Banner>
+      ) : !settings.data ? (
+        <Banner>{settings.error ?? 'Could not load settings.'}</Banner>
       ) : (
         <>
+          {/* A failed re-read must not swap the form for a bare banner
+              (#41 ocr round): keep the last loaded values with an inline
+              warning + retry, the Backends pattern. */}
+          {settings.error && (
+            <Banner>
+              Refresh failed — showing the last loaded settings: {settings.error}{' '}
+              <button className="btn small" onClick={() => settings.reload()}>
+                Retry
+              </button>
+            </Banner>
+          )}
           <form className="panel form-stack settings-form" onSubmit={save}>
             <Field label="Currency code (ISO 4217, shown with every cost)">
               <input
@@ -123,7 +153,11 @@ export default function SettingsPage() {
               right after you lower it here). Keep forever never deletes anything; the
               database file keeps the space freed by purged rows for reuse.
             </p>
-            <Field label="Warn when this relay is out of date">
+            {/* CheckboxField, not Field: Field renders a <label>, and a
+                checkbox-line <label> nested inside it is invalid HTML with
+                double activation — clicking the caption toggles twice
+                (ticket #41). */}
+            <CheckboxField label="Warn when this relay is out of date">
               <label className="checkbox-line">
                 <input
                   type="checkbox"
@@ -135,8 +169,8 @@ export default function SettingsPage() {
                   version than this relay
                 </span>
               </label>
-            </Field>
-            <Field label="Let users register their own servers">
+            </CheckboxField>
+            <CheckboxField label="Let users register their own servers">
               <label className="checkbox-line">
                 <input
                   type="checkbox"
@@ -150,8 +184,8 @@ export default function SettingsPage() {
                   user capacity arrives through federation instead.
                 </span>
               </label>
-            </Field>
-            <Field label="Allow private targets for user servers">
+            </CheckboxField>
+            <CheckboxField label="Allow private targets for user servers">
               <label className="checkbox-line">
                 <input
                   type="checkbox"
@@ -177,7 +211,7 @@ export default function SettingsPage() {
                   meaningful while user registration is on.
                 </span>
               </label>
-            </Field>
+            </CheckboxField>
             <div>
               <button className="btn primary" type="submit" disabled={busy || !dirty}>
                 {busy ? 'Saving…' : 'Save'}
@@ -245,7 +279,14 @@ function TlsPanel() {
       );
       setCertPem(res.cert_pem);
       setHosts('');
-      tls.reload();
+      // Await the refresh (#41, the #6 pattern): a failed re-read would
+      // leave the OLD fingerprint on screen beside the success toast —
+      // exactly the value peers pin, so staleness must be loud.
+      try {
+        await tls.reloadAsync();
+      } catch (err: unknown) {
+        staleRefresh(toast, 'Generated', err);
+      }
     } catch (err: unknown) {
       toast.push('error', errMsg(err));
     } finally {
@@ -259,7 +300,11 @@ function TlsPanel() {
       await api.tlsDelete();
       toast.push('success', 'Certificate deleted.');
       setCertPem('');
-      tls.reload();
+      try {
+        await tls.reloadAsync();
+      } catch (err: unknown) {
+        staleRefresh(toast, 'Deleted', err);
+      }
     } catch (err: unknown) {
       toast.push('error', errMsg(err));
     } finally {

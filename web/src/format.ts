@@ -50,10 +50,15 @@ export function fmtDateTime(iso: string | null | undefined): string {
  * render UTC hours on a local-time clock. Appending "Z" makes it a real UTC
  * instant; hourCycle h23 keeps midnight at 00:00 (en-GB + hour12:false can
  * print "24:00" on some engines). Locale matches fmtDateTime.
+ * Offset-aware (ticket #41): if an input ever carries its own offset
+ * ("…Z" or "±HH:MM"), appending "Z" would corrupt it into an unparseable
+ * string and the fallback would print the raw digits — offset-local digits
+ * on a browser-local clock. Only append "Z" when no offset is present.
  */
 export function fmtHourMinuteUTC(minute: string | null | undefined): string {
   if (!minute) return '—';
-  const d = new Date(`${minute}Z`);
+  const hasOffset = /(?:Z|[+-]\d{2}:?\d{2})$/.test(minute);
+  const d = new Date(hasOffset ? minute : `${minute}Z`);
   if (isNaN(d.getTime())) return minute.slice(11, 16);
   return d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 }

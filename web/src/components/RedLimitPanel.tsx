@@ -3,7 +3,7 @@
 // before their /v1 consumption is cut off with 429 + Retry-After. Public
 // config — GET echoes it, PUT replaces + audits it. Per-user overrides are
 // edited on the Users page; admins are always exempt.
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, errMsg } from '../api';
 import type { FedRedLimit } from '../api';
@@ -26,6 +26,11 @@ export function RedLimitPanel({ currency }: { currency: string }) {
   const [unit, setUnit] = useState<FedRedLimit['unit']>('eur');
   const [window_, setWindow] = useState<FedRedLimit['window']>('30d');
   const [busy, setBusy] = useState(false);
+  // Local-edit counter (ticket #41): every keystroke/select on the form
+  // bumps it. A PUT response may only overwrite the inputs when nothing was
+  // edited after the request left — a slow response must not silently undo
+  // a newer edit the admin typed while it was in flight.
+  const edits = useRef(0);
 
   // Adopt the server block whenever it (re)loads; edits stay until saved.
   useEffect(() => {
@@ -53,12 +58,24 @@ export function RedLimitPanel({ currency }: { currency: string }) {
       return;
     }
     setBusy(true);
+    const editMark = edits.current;
     try {
       const res = await api.putFedRedLimit({ limit: parsed, unit, window: window_ });
-      setLimit(String(res.limit));
-      setUnit(res.unit);
-      setWindow(res.window);
-      toast.push('success', 'Red limit saved. It takes effect within 30 seconds.');
+      // Only adopt the response if no newer local edit happened meanwhile.
+      if (edits.current === editMark) {
+        setLimit(String(res.limit));
+        setUnit(res.unit);
+        setWindow(res.window);
+        toast.push('success', 'Red limit saved. It takes effect within 30 seconds.');
+      } else {
+        // The admin typed a newer value while the PUT was in flight: the
+        // server saved what was SENT, not what the boxes now show — the
+        // toast must not claim the on-screen value was saved (#41 ocr).
+        toast.push(
+          'success',
+          `Saved as ${res.limit} — your newer edit is still unsaved, save again to apply it.`,
+        );
+      }
     } catch (err: unknown) {
       toast.push('error', errMsg(err));
     } finally {
@@ -84,13 +101,16 @@ export function RedLimitPanel({ currency }: { currency: string }) {
         <input
           className="input"
           value={limit}
-          onChange={(e) => setLimit(e.target.value)}
+          onChange={(e) => {
+            edits.current++;
+            setLimit(e.target.value);
+          }}
           placeholder="-1"
           inputMode="decimal"
         />
       </Field>
       <Field label="Unit">
-        <select className="input" value={unit} onChange={(e) => setUnit(e.target.value as FedRedLimit['unit'])}>
+        <select className="input" value={unit} onChange={(e) => { edits.current++; setUnit(e.target.value as FedRedLimit['unit']); }}>
           <option value="eur">cost ({cur})</option>
           <option value="tokens">total tokens</option>
         </select>
@@ -99,7 +119,10 @@ export function RedLimitPanel({ currency }: { currency: string }) {
         <select
           className="input"
           value={window_}
-          onChange={(e) => setWindow(e.target.value as FedRedLimit['window'])}
+          onChange={(e) => {
+            edits.current++;
+            setWindow(e.target.value as FedRedLimit['window']);
+          }}
         >
           {WINDOWS.map((w) => (
             <option key={w.value} value={w.value}>

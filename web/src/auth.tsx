@@ -29,19 +29,44 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [ready, setReady] = useState(false);
 
   useEffect(() => {
-    setUnauthorizedHandler(() => setUser(null));
+    // Restore the previous handler on unmount (ticket #41): without the
+    // cleanup, HMR or a test teardown leaves the global 401 path wired to
+    // this dead provider's setUser.
+    const restoreHandler = setUnauthorizedHandler(() => setUser(null));
+    let cancelled = false;
     if (!getToken()) {
+      // A stored user without a token is the ''-token half-session older
+      // builds could write (saveSession persisting an empty-token fallback).
+      // Booting it would render the app logged-in with an empty bearer until
+      // the first 401 — erase the record instead of re-booting it (#41 ocr
+      // round), in storage AND in the seeded state.
+      clearSession();
+      setUser(null);
       setReady(true);
-      return;
+      return () => {
+        cancelled = true;
+        restoreHandler();
+      };
     }
     // Revalidate the stored token and refresh the role.
     api
       .me()
       .then((u) => {
-        saveSession({ token: getToken() ?? '', user: u });
+        if (cancelled) return;
+        // Never persist an empty token (ticket #41): if the session was
+        // cleared mid-flight (logout elsewhere, a 401 on another call),
+        // getToken() is null and `?? ''` would write back an empty token
+        // plus a user — a half-session that survives reloads.
+        const token = getToken();
+        if (!token) {
+          setUser(null);
+          return;
+        }
+        saveSession({ token, user: u });
         setUser(u);
       })
       .catch((e: unknown) => {
+        if (cancelled) return;
         // Only an auth rejection means the token is dead. A network blip
         // or a 5xx must NOT wipe a valid session — the user would be
         // logged out by a server hiccup.
@@ -52,7 +77,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           console.error('session revalidation failed (keeping session):', e);
         }
       })
-      .finally(() => setReady(true));
+      .finally(() => {
+        if (!cancelled) setReady(true);
+      });
+    return () => {
+      cancelled = true;
+      restoreHandler();
+    };
   }, []);
 
   const login = async (username: string, password: string) => {

@@ -1,21 +1,22 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-
-type ToastKind = 'success' | 'error';
-
-interface ToastItem {
-  id: number;
-  kind: ToastKind;
-  text: string;
-}
+import { dropItem, pushCapped, TOAST_TTL_MS } from '../toastStack';
+import type { ToastItem, ToastKind } from '../toastStack';
 
 interface ToastContextValue {
   push: (kind: ToastKind, text: string) => void;
+  dismiss: (id: number) => void;
 }
 
 const ToastContext = createContext<ToastContextValue | null>(null);
 
 export function ToastProvider({ children }: { children: ReactNode }) {
+  // Single source of truth (#41 ocr round): the state is the stack, every
+  // transition is a pure functional update. The old ref mirror of the stack
+  // was written inside updaters (impure under StrictMode double-invoke) and
+  // mixed direct/functional commits — a dismiss batched with a push could
+  // resurrect the dropped toast. Evicted/expired timers are pruned by the
+  // effect below instead of inline.
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const seq = useRef(0);
   const timers = useRef(new Map<number, number>());
@@ -30,23 +31,70 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     [],
   );
 
-  const push = useCallback((kind: ToastKind, text: string) => {
-    const id = ++seq.current;
-    setToasts((t) => [...t, { id, kind, text }]);
-    const timer = window.setTimeout(() => {
+  const clearTimer = useCallback((id: number) => {
+    const t = timers.current.get(id);
+    if (t !== undefined) {
+      window.clearTimeout(t);
       timers.current.delete(id);
-      setToasts((t) => t.filter((x) => x.id !== id));
-    }, 5000);
-    timers.current.set(id, timer);
+    }
   }, []);
 
+  // One drop routine for both paths (manual dismiss and expiry) so their
+  // bookkeeping cannot drift (#41 ocr round).
+  const drop = useCallback(
+    (id: number) => {
+      clearTimer(id);
+      setToasts((cur) => dropItem(cur, id));
+    },
+    [clearTimer],
+  );
+
+  const dismiss = useCallback((id: number) => drop(id), [drop]);
+
+  const push = useCallback(
+    (kind: ToastKind, text: string) => {
+      const id = ++seq.current;
+      // Capped FIFO (ticket #41): past the cap the oldest toast falls off.
+      // Pure updater; the evicted toast's timer is pruned by the effect
+      // watching the stack, not inline.
+      setToasts((cur) => pushCapped(cur, { id, kind, text }).items);
+      const timer = window.setTimeout(() => drop(id), TOAST_TTL_MS);
+      timers.current.set(id, timer);
+    },
+    [drop],
+  );
+
+  // Prune the expiry timers of toasts that left the stack (expired or
+  // evicted): a timer for a gone toast is dead weight until it fires.
+  useEffect(() => {
+    const live = new Set(toasts.map((t) => t.id));
+    for (const [id, t] of timers.current) {
+      if (!live.has(id)) {
+        window.clearTimeout(t);
+        timers.current.delete(id);
+      }
+    }
+  }, [toasts]);
+
+  // Stable context value (ticket #41): a fresh object literal every render
+  // re-renders every useToast consumer whenever any toast arrives or goes.
+  const value = useMemo(() => ({ push, dismiss }), [push, dismiss]);
+
   return (
-    <ToastContext.Provider value={{ push }}>
+    <ToastContext.Provider value={value}>
       {children}
-      <div className="toast-stack">
+      {/* Live region: toasts appear and vanish on a timer, so assistive tech
+          must hear about the changes (#41 ocr round). */}
+      <div className="toast-stack" role="status" aria-live="polite" aria-atomic="false">
         {toasts.map((t) => (
           <div key={t.id} className={`toast toast-${t.kind}`}>
-            {t.text}
+            <span>{t.text}</span>
+            {/* type="button": the provider can end up inside a <form>
+                subtree's stacking context; an implicit submit there would
+                be a disaster wearing a ×. */}
+            <button type="button" className="toast-x" onClick={() => dismiss(t.id)} aria-label="Dismiss notification">
+              ×
+            </button>
           </div>
         ))}
       </div>

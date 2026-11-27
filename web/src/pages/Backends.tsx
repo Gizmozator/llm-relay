@@ -8,6 +8,29 @@ import { useToast } from '../components/Toast';
 import { Banner, ConfirmButton, Empty, Field, Loading, Modal, Toggle } from '../components/ui';
 import { addModelsToastText, BackendFormModal, BackendSyncModal, RemoteRenameModal, TokenReveal } from '../components/BackendModals';
 
+/** Shared stem for the failed-users-feed message (page banner + modal
+ *  note, #41 ocr round): the failure degrades BOTH the Owner selector and
+ *  the Owner column, and the two hand-written copies would drift. */
+function usersFeedError(error: string): string {
+  return `Could not load the user list (${error}) — the owner selector is empty and the Owner column shows raw user IDs until this succeeds.`;
+}
+
+/** The modal variant of the feed problem (#41): sequential ifs, not a
+ *  ternary chain; the flow word is honest for each modal — Add has no
+ *  stored owner (the backend would land uncredited), Edit keeps the
+ *  current one (the seeded select value rides the PATCH unchanged). */
+function usersFeedNote(
+  error: string | null,
+  loading: boolean,
+  hasData: boolean,
+  flow: 'add' | 'edit',
+): string | undefined {
+  if (error)
+    return `${usersFeedError(error)} Close this dialog and retry; saving now leaves the owner ${flow === 'edit' ? 'unchanged' : 'unset'}.`;
+  if (loading && !hasData) return 'The user list is still loading — the owner selector may be incomplete.';
+  return undefined;
+}
+
 export default function BackendsPage() {
   const toast = useToast();
   const backends = useLoad(() => api.backends().then((r) => r.backends), []);
@@ -59,6 +82,13 @@ export default function BackendsPage() {
 
   const list = backends.data ?? [];
 
+  // One stem for both surfaces (page banner + modal note) so they cannot
+  // drift (#41 ocr round): a failed users load empties the Owner selector
+  // AND degrades the Owner column to raw ids — say both, once.
+  const usersError = users.error ? usersFeedError(users.error) : null;
+  const usersNoteAdd = usersFeedNote(users.error, users.loading, users.data !== null, 'add');
+  const usersNoteEdit = usersFeedNote(users.error, users.loading, users.data !== null, 'edit');
+
   return (
     <div className="page">
       <div className="page-head">
@@ -75,118 +105,144 @@ export default function BackendsPage() {
 
       {backends.loading && !backends.data ? (
         <Loading />
-      ) : backends.error ? (
-        <Banner>{backends.error}</Banner>
+      ) : !backends.data ? (
+        <Banner>{backends.error ?? 'Could not load backends.'}</Banner>
       ) : (
-        <section className="panel">
-          {list.length === 0 ? (
-            <Empty label="No backends configured yet." />
-          ) : (
-            <div className="table-scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Name</th>
-                    <th>Base URL</th>
-                    <th>Enabled</th>
-                    <th>Draining</th>
-                    <th>Status</th>
-                    <th>Server version</th>
-                    <th>Last probe</th>
-                    <th className="num">Models</th>
-                    <th>Owner</th>
-                    <th></th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {list.map((b) => {
-                    // Synthetic (federation-materialized) backends: their
-                    // health IS the channel (no HTTP to probe), and their
-                    // rows are owned by the catalog sync, not by sync/edit.
-                    const fed = isSyntheticBackendUrl(b.base_url);
-                    // Remote backends: health is the live WS channel, the
-                    // probe rides the tunnel, and Edit means rename + token
-                    // rotate (there is no base_url to point anywhere).
-                    const remote = isRemoteBackendUrl(b.base_url);
-                    return (
-                    <tr key={b.id}>
-                      <td>
-                        {b.name}
-                        {fed && (
-                          <span className="badge fed" title="Materialized by federation — health is the peer channel">
-                            federation
-                          </span>
-                        )}
-                        {remote && (
-                          <span className="badge remote" title="Remote backend — dials in over the remote channel; health is the live connection">
-                            remote
-                          </span>
-                        )}
-                      </td>
-                      <td className="mono">{b.base_url}</td>
-                      <td>
-                        <Toggle checked={b.enabled} onChange={(v) => patch(b.id, { enabled: v })} />
-                      </td>
-                      <td>
-                        <span title="Drain: refuse new sessions, let running conversations finish (graceful shutdown)">
-                          <Toggle checked={b.draining} onChange={(v) => patch(b.id, { draining: v })} />
-                        </span>
-                      </td>
-                      <td>
-                        {b.online ? (
-                          <span className="badge ok" title="Live reachability, re-checked at most once a minute">
-                            ok
-                          </span>
-                        ) : (
-                          <span className="badge err" title={b.health_error || 'unreachable'}>
-                            offline
-                          </span>
-                        )}
-                        {b.has_key && <span className="tag" title="API key stored">key</span>}
-                      </td>
-                      <td className="mono">{b.server_version ?? '—'}</td>
-                      <td className="nowrap" title={b.last_probe_error ?? undefined}>
-                        {fmtDateTime(b.last_probe_at)}
-                      </td>
-                      <td className="num">{b.model_count}</td>
-                      <td title="Federation fairness credit: usage this backend's own hardware serves is credited to this user">
-                        {b.owner_user_id != null
-                          ? userNames.get(b.owner_user_id) ?? `user #${b.owner_user_id}`
-                          : '—'}
-                      </td>
-                      <td className="actions">
-                        {/* Synthetic backends expose nothing editable: sync
-                            and probe have nothing to talk to, an Edit would
-                            repoint the base_url the materializer keys on
-                            (validation failure or a detached federation),
-                            and Delete 409s — the rows re-materialize
-                            anyway on the next catalog frame. */}
-                        {!fed && (
-                          <>
-                            <button className="btn small" onClick={() => setSyncTarget(b)}>
-                              Sync models
-                            </button>
-                            <button className="btn small" onClick={() => (remote ? setRemoteEditTarget(b) : setEditTarget(b))}>
-                              Edit
-                            </button>
-                            <ConfirmButton label="Delete" onConfirm={() => remove(b.id)} />
-                          </>
-                        )}
-                      </td>
-                    </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+        <>
+          {/* The owner selector feeds off the users load: when it fails the
+              Owner select is silently empty and the fairness owner becomes
+              unmanageable — surface it above the table with a retry, at the
+              same spot as the refresh banner so failures are never
+              off-screen (#41 ocr round). */}
+          {usersError && (
+            <Banner>
+              {usersError}{' '}
+              <button className="btn small" onClick={() => users.reload()}>
+                Retry
+              </button>
+            </Banner>
           )}
-        </section>
+          {/* The central stale flag in action (#41 ocr round): while the
+              10 s poll is in flight the rows on screen are the last
+              successful load — say so instead of letting them read fresh. */}
+          {backends.stale && !backends.error ? <p className="dim">Refreshing…</p> : null}
+          {/* A failed poll must not replace the table (ticket #41): the
+              rows shown are the last successful load — say so beside them
+              instead of swapping the whole table for a banner for ≤10 s. */}
+          {backends.error && (
+            <Banner>Refresh failed — showing the last loaded list: {backends.error}</Banner>
+          )}
+          <section className="panel">
+            {list.length === 0 ? (
+              <Empty label="No backends configured yet." />
+            ) : (
+              <div className="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Name</th>
+                      <th>Base URL</th>
+                      <th>Enabled</th>
+                      <th>Draining</th>
+                      <th>Status</th>
+                      <th>Server version</th>
+                      <th>Last probe</th>
+                      <th className="num">Models</th>
+                      <th>Owner</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {list.map((b) => {
+                      // Synthetic (federation-materialized) backends: their
+                      // health IS the channel (no HTTP to probe), and their
+                      // rows are owned by the catalog sync, not by sync/edit.
+                      const fed = isSyntheticBackendUrl(b.base_url);
+                      // Remote backends: health is the live WS channel, the
+                      // probe rides the tunnel, and Edit means rename + token
+                      // rotate (there is no base_url to point anywhere).
+                      const remote = isRemoteBackendUrl(b.base_url);
+                      return (
+                      <tr key={b.id}>
+                        <td>
+                          {b.name}
+                          {fed && (
+                            <span className="badge fed" title="Materialized by federation — health is the peer channel">
+                              federation
+                            </span>
+                          )}
+                          {remote && (
+                            <span className="badge remote" title="Remote backend — dials in over the remote channel; health is the live connection">
+                              remote
+                            </span>
+                          )}
+                        </td>
+                        <td className="mono">{b.base_url}</td>
+                        <td>
+                          <Toggle checked={b.enabled} onChange={(v) => patch(b.id, { enabled: v })} />
+                        </td>
+                        <td>
+                          <span title="Drain: refuse new sessions, let running conversations finish (graceful shutdown)">
+                            <Toggle checked={b.draining} onChange={(v) => patch(b.id, { draining: v })} />
+                          </span>
+                        </td>
+                        <td>
+                          {b.online ? (
+                            <span className="badge ok" title="Live reachability, re-checked at most once a minute">
+                              ok
+                            </span>
+                          ) : (
+                            <span className="badge err" title={b.health_error || 'unreachable'}>
+                              offline
+                            </span>
+                          )}
+                          {b.has_key && <span className="tag" title="API key stored">key</span>}
+                        </td>
+                        <td className="mono">{b.server_version ?? '—'}</td>
+                        <td className="nowrap" title={b.last_probe_error ?? undefined}>
+                          {fmtDateTime(b.last_probe_at)}
+                        </td>
+                        <td className="num">{b.model_count}</td>
+                        <td title="Federation fairness credit: usage this backend's own hardware serves is credited to this user">
+                          {b.owner_user_id != null
+                            ? userNames.get(b.owner_user_id) ?? `user #${b.owner_user_id}`
+                            : '—'}
+                        </td>
+                        <td className="actions">
+                          {/* Synthetic backends expose nothing editable: sync
+                              and probe have nothing to talk to, an Edit would
+                              repoint the base_url the materializer keys on
+                              (validation failure or a detached federation),
+                              and Delete 409s — the rows re-materialize
+                              anyway on the next catalog frame. */}
+                          {!fed && (
+                            <>
+                              <button className="btn small" onClick={() => setSyncTarget(b)}>
+                                Sync models
+                              </button>
+                              <button className="btn small" onClick={() => (remote ? setRemoteEditTarget(b) : setEditTarget(b))}>
+                                Edit
+                              </button>
+                              <ConfirmButton label="Delete" onConfirm={() => remove(b.id)} />
+                            </>
+                          )}
+                        </td>
+                      </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        </>
       )}
 
       {showAdd && (
         <BackendFormModal
           title="Add backend"
           users={users.data ?? []}
+          usersNote={usersNoteAdd}
           onClose={() => setShowAdd(false)}
           onSubmit={async (name, base_url, api_key, _clearKey, owner) => {
             await api.createBackend(name, base_url, api_key || undefined, owner ?? undefined);
@@ -211,6 +267,7 @@ export default function BackendsPage() {
         <RemoteRenameModal
           backend={remoteEditTarget}
           users={users.data ?? []}
+          usersNote={usersNoteEdit}
           rotate={() => api.rotateRemoteToken(remoteEditTarget.id).then((r) => r.token)}
           onClose={() => setRemoteEditTarget(null)}
           onSave={async (name, owner) => {
@@ -229,6 +286,7 @@ export default function BackendsPage() {
           title={`Edit backend — ${editTarget.name}`}
           backend={editTarget}
           users={users.data ?? []}
+          usersNote={usersNoteEdit}
           onClose={() => setEditTarget(null)}
           onSubmit={async (name, base_url, api_key, clearKey, owner) => {
             const patchBody: {

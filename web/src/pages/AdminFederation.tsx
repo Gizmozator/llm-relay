@@ -159,7 +159,11 @@ export default function AdminFederationPage() {
       // that no longer applies. The federation name rides along for the same
       // reason (the topbar chip updates live, ticket #22).
       fedRole.saved(res.role, res.fed_name);
-      toast.push('success', 'Federation settings saved.');
+      // The server echoes a `warning` when the write committed but the live
+      // reload failed (#41): the save is real, the dialer is not in step —
+      // say so instead of a plain success toast.
+      if (res.warning) toast.push('error', res.warning);
+      else toast.push('success', 'Federation settings saved.');
       setRole(null);
       setFedName(null);
       settings.reload();
@@ -187,7 +191,11 @@ export default function AdminFederationPage() {
           enabled: connModal.enabled,
         });
         setIssuedToken({ label: connLabel(r.connection), token: r.fed_token });
-        toast.push('success', 'Hub connection added.');
+        // Same contract as the settings PUT (#41): a committed create with a
+        // failed reconcile rides the response as a warning, not a plain
+        // success. The token above is still valid — only the dial is late.
+        if (r.warning) toast.push('error', r.warning);
+        else toast.push('success', 'Hub connection added.');
       } else {
         const body: {
           label: string;
@@ -437,26 +445,11 @@ export default function AdminFederationPage() {
                                 )}
                               </td>
                               <td>
-                                {!c.connected ? (
-                                  <span className="badge na" title="the channel is down — nothing is being published right now">
-                                    n/a (channel down)
-                                  </span>
-                                ) : !publishKnown ? (
-                                  <span className="badge na" title="publish status unavailable — the server could not compute the shared set">
-                                    n/a (unavailable)
-                                  </span>
-                                ) : publishProblems.length === 0 ? (
-                                  <span className="badge ok" title="Everything opted in is being published">
-                                    ok
-                                  </span>
-                                ) : (
-                                  <span
-                                    className="badge err"
-                                    title={`Held back from the shared catalog: ${publishProblems.join('; ')}`}
-                                  >
-                                    {publishProblems.length} problem{publishProblems.length === 1 ? '' : 's'}
-                                  </span>
-                                )}
+                                <PublishBadge
+                                  connected={c.connected}
+                                  publishKnown={publishKnown}
+                                  problems={publishProblems}
+                                />
                               </td>
                               <td>
                                 {c.token_set ? (
@@ -561,43 +554,7 @@ export default function AdminFederationPage() {
           {curRole === 'spoke' && (
             <section className="panel">
               <h3>Shared models</h3>
-              {publishNames !== undefined ? (
-                // The server-computed publish set is authoritative and rides
-                // the SETTINGS payload — independent of the catalog request,
-                // so a transient catalog failure cannot hide it. It shows a
-                // group as its one shared name and never names the members.
-                publishNames.length === 0 ? (
-                  <Empty label="Nothing shared yet — set a model’s Share to “all” on the Models page, or pool same-name rows in a model group." />
-                ) : (
-                  <div>
-                    {publishNames.map((name) => (
-                      <span className="tag" key={name}>
-                        {name}
-                      </span>
-                    ))}
-                  </div>
-                )
-              ) : models.loading && !models.data ? (
-                <Loading />
-              ) : models.error && !models.data ? (
-                <Banner>
-                  Could not load the model catalog: {models.error} — and the server-computed
-                  publish set is unavailable, so the shared list cannot be shown.
-                </Banner>
-              ) : shared.length === 0 ? (
-                <Empty label="Nothing shared yet — set a model’s Share to “all” on the Models page, or pool same-name rows in a model group." />
-              ) : (
-                // Fallback while the settings payload carries no publish view
-                // (unknown): the client-side filter, keyed by id because
-                // model names are only unique per backend.
-                <div>
-                  {shared.map((m) => (
-                    <span className="tag" key={m.id}>
-                      {m.name}
-                    </span>
-                  ))}
-                </div>
-              )}
+              <SharedModelsList publishNames={publishNames} models={models} shared={shared} />
               {models.error && models.data && <Banner>Refresh failed: {models.error}</Banner>}
               <p className="dim">
                 Only <code className="mono">all</code> is shared from a spoke;{' '}
@@ -1023,6 +980,102 @@ function CountsTable<T extends { counts: FedCounts }>({
           ))}
         </tbody>
       </table>
+    </div>
+  );
+}
+
+/**
+ * Publish badge for one hub-connection row: the channel state first, then
+ * the spoke-global publish verdict (ticket #30). Extracted from a
+ * four-deep ternary chain (#41) — each branch is now one early return.
+ */
+function PublishBadge({
+  connected,
+  publishKnown,
+  problems,
+}: {
+  connected: boolean;
+  publishKnown: boolean;
+  problems: string[];
+}) {
+  if (!connected)
+    return (
+      <span className="badge na" title="the channel is down — nothing is being published right now">
+        n/a (channel down)
+      </span>
+    );
+  if (!publishKnown)
+    return (
+      <span className="badge na" title="publish status unavailable — the server could not compute the shared set">
+        n/a (unavailable)
+      </span>
+    );
+  if (problems.length === 0)
+    return (
+      <span className="badge ok" title="Everything opted in is being published">
+        ok
+      </span>
+    );
+  return (
+    <span className="badge err" title={`Held back from the shared catalog: ${problems.join('; ')}`}>
+      {problems.length} problem{problems.length === 1 ? '' : 's'}
+    </span>
+  );
+}
+
+/**
+ * The spoke's "Shared models" list: the server-computed publish set when
+ * known, else the client-side catalog filter. Extracted from a six-deep
+ * ternary chain (#41); the branch order is the old chain's, one early
+ * return each.
+ */
+function SharedModelsList({
+  publishNames,
+  models,
+  shared,
+}: {
+  publishNames: string[] | undefined;
+  models: LoadState<CatalogModel[]>;
+  shared: CatalogModel[];
+}) {
+  const nothingShared = (
+    <Empty label="Nothing shared yet — set a model’s Share to “all” on the Models page, or pool same-name rows in a model group." />
+  );
+  if (publishNames !== undefined) {
+    // The server-computed publish set is authoritative and rides the
+    // SETTINGS payload — independent of the catalog request, so a transient
+    // catalog failure cannot hide it. It shows a group as its one shared
+    // name and never names the members.
+    if (publishNames.length === 0) return nothingShared;
+    return (
+      <div>
+        {publishNames.map((name) => (
+          <span className="tag" key={name}>
+            {name}
+          </span>
+        ))}
+      </div>
+    );
+  }
+  if (models.loading && !models.data) return <Loading />;
+  if (models.error && !models.data)
+    return (
+      <Banner>
+        Could not load the model catalog: {models.error} — and the server-computed publish set is
+        unavailable, so the shared list cannot be shown.
+      </Banner>
+    );
+  if (shared.length === 0) return nothingShared;
+  // Fallback while the settings payload carries no publish view (unknown):
+  // the client-side filter, keyed by id because model names are only unique
+  // per backend.
+  return (
+    <div>
+      {shared.map((m) => (
+        <span className="tag" key={m.id}>
+          {m.name}
+        </span>
+      ))}
     </div>
   );
 }
