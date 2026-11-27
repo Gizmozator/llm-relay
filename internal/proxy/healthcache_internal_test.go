@@ -95,3 +95,27 @@ func TestHealthProbeRechecksFreshness(t *testing.T) {
 		t.Errorf("probe hits after fresh entry = %d, want 1", got)
 	}
 }
+
+// #40 (finding 11): the probe must answer from the backend's OWN response,
+// with the same network policy as forwarding. A backend that 302s to a dead
+// host is alive (forwarding would get the 302 and treat it as an answer);
+// a client that follows the redirect reports a false outage. And the probe
+// transport must never route through an env proxy forwarding cannot use.
+func TestReachableRefusesRedirectsAndEnvProxy(t *testing.T) {
+	// A live backend whose /health redirects into a black hole.
+	dead := "http://127.0.0.1:1/health"
+	back := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, dead, http.StatusFound)
+	}))
+	t.Cleanup(back.Close)
+	if err := Reachable(context.Background(), back.URL); err != nil {
+		t.Errorf("redirecting backend: %v, want online (3xx is an answer, not an outage)", err)
+	}
+	// Structural half: the dedicated transport has no Proxy hook at all, so
+	// HTTP(S)_PROXY can never reroute a probe (forwarding's transport sets
+	// no Proxy field either — the two must agree).
+	tr, ok := healthClient.Transport.(*http.Transport)
+	if !ok || tr.Proxy != nil {
+		t.Error("health probe transport must not consult env proxies (Proxy must be nil)")
+	}
+}
