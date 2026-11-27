@@ -108,7 +108,8 @@ func main() {
 	apiSrv := &api.Server{DB: d, JWTSecret: cfg.JWTSecret, JWTTTL: 12 * time.Hour,
 		RelayURL: cfg.PublicRelayURL, DashboardURL: cfg.PublicDashboardURL,
 		Version:    buildVersion(),
-		TrustProxy: cfg.TrustProxyHeaders, SelfTLS: cfg.TLSPort != "0"}
+		TrustProxy: cfg.TrustProxyHeaders, SelfTLS: cfg.TLSPort != "0",
+		UserBackendsMax: cfg.UserBackendsMax}
 	// Abuse-protection tiers (ticket #18), resolved from env with safe
 	// non-zero defaults (0 per tier = that tier off). The api-side tiers
 	// (login per-IP, login failure lockout, admin per-user) live behind
@@ -214,6 +215,20 @@ func main() {
 	adminMux.Handle("GET /api/usage/requests", apiSrv.Auth(apiSrv.UsageRequests))
 	adminMux.Handle("GET /api/usage/requests/export", apiSrv.Auth(apiSrv.UsageRequestsExport))
 	adminMux.Handle("GET /api/live", apiSrv.Auth(apiSrv.Live))
+
+	// Self-service backends (ticket #35): user-owned registration behind
+	// the user_backends admin setting. Registered always, gated per request
+	// BEFORE auth: off, every route answers exactly like it does not exist
+	// (the SPA fallback's plain 404), so a disabled feature is byte-identical
+	// to the feature not existing. On: JWT user auth, own rows only (the
+	// store guards enforce ownership in SQL).
+	adminMux.Handle("GET /api/backends", apiSrv.UserBackends(apiSrv.UserListBackends))
+	adminMux.Handle("POST /api/backends", apiSrv.UserBackends(apiSrv.UserCreateBackend))
+	adminMux.Handle("GET /api/backends/{id}", apiSrv.UserBackends(apiSrv.UserGetBackend))
+	adminMux.Handle("PATCH /api/backends/{id}", apiSrv.UserBackends(apiSrv.UserUpdateBackend))
+	adminMux.Handle("DELETE /api/backends/{id}", apiSrv.UserBackends(apiSrv.UserDeleteBackend))
+	adminMux.Handle("POST /api/backends/{id}/probe", apiSrv.UserBackends(apiSrv.UserProbeBackend))
+	adminMux.Handle("POST /api/backends/{id}/models", apiSrv.UserBackends(apiSrv.UserAddBackendModels))
 
 	adminMux.Handle("GET /api/admin/users", apiSrv.Admin(apiSrv.AdminListUsers))
 	adminMux.Handle("POST /api/admin/users", apiSrv.Admin(apiSrv.AdminCreateUser))

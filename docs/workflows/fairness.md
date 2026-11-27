@@ -17,6 +17,8 @@ In-process token buckets (`ratelimit.Store`, `StoreMax=65536` buckets, TTL sweep
 | 5 RemoteChannel | edge-proxy requests over remote-backend channel | `rb:<backendID>` (never socket IP) | `REMOTE_CHANNEL_RATE/BURST` 100/200 | |
 | 6 Shed | server-wide in-flight, all listeners | counter | `GLOBAL_MAX_INFLIGHT`=1024 (0=off) | 503 + `Retry-After: 1` |
 
+Sub-limit (ticket #35): self-service backend **creation** (`POST /api/backends`, user_backends on) rides the login tier's sizing (0.2/s, burst 10) in its own store keyed `u:<userID>` — no env of its own; plus the `USER_BACKENDS_MAX` per-user row cap (default 5, negative = unlimited, `400` when reached).
+
 `TRUST_PROXY_HEADERS` (default false): on → `SourceIP` takes **rightmost** XFF entry (own-proxy-appended; left is spoofable); off → RemoteAddr. On without a proxy = attacker mints one bucket per forged XFF. Set it whenever behind a reverse proxy, else all clients share one IP bucket (mass-lockout).
 
 Login lockout: checked before DB/bcrypt. 5 consecutive fails → 30 s, doubles per extra fail, cap 15 min (`Max`, `IdleTTL`=15 min not env-tunable). Idle past IdleTTL or a success clears the streak; unknown user feeds it (dummy bcrypt for timing); DB error does not.
@@ -39,7 +41,7 @@ Reset semantics: rolling 7d/30d → guaranteed release after one full window (bl
 
 No separate structure: double-entry query over `usage_log` (`store.FedUserTotals`/`FedLedger`, `store/fedstats.go`), role-agnostic. Cutoff + stats run the same query ⇒ can't disagree. Passes keyed by `user_id`:
 1. stamped rows `fed_direction∈{served,consumed}` (`fed_peer_id` = hosting peer).
-2. `backends.owner_user_id` credit (rows `fed_peer_id IS NULL` on owned backend → owner served).
+2. `backends.owner_user_id` credit (rows `fed_peer_id IS NULL` on owned backend → owner served). Self-service user backends (ticket #35) are ordinary owned rows — a user's own registered hardware earns quota through this same pass, no special case.
 3. hub-local cross-user: plain rows on owned backend, `user_id≠owner` → owner served / spender consumed.
 4. federation consumption on synthetic `peer://`/`hub://` backends: user consumed, virtual account served — `FedConnVirtualID(connID)=-1-connID` label `Federation - <hub>`; pre-#24 rows → `FedVirtualUserID=-1` "Federation".
 5. spoke incoming: per-connection Federation account consumed.

@@ -52,14 +52,19 @@ type Server struct {
 	// ratelimit.DefaultConfig() — every struct-literal build (main wires
 	// the env-resolved config; tests take the production defaults).
 	Limits *ratelimit.Config
+	// UserBackendsMax caps how many backends one user may own via the
+	// self-service surface (ticket #35, USER_BACKENDS_MAX). 0 takes the
+	// default 5; negative means unlimited.
+	UserBackendsMax int
 
-	limitsOnce   sync.Once
-	loginLimit   *ratelimit.Store
-	connectLimit *ratelimit.Store
-	adminLimit   *ratelimit.Store
-	lockout      *ratelimit.FailureTracker
-	health       *proxy.HealthCache
-	healthOnce   sync.Once
+	limitsOnce        sync.Once
+	loginLimit        *ratelimit.Store
+	connectLimit      *ratelimit.Store
+	adminLimit        *ratelimit.Store
+	userBackendCreate *ratelimit.Store
+	lockout           *ratelimit.FailureTracker
+	health            *proxy.HealthCache
+	healthOnce        sync.Once
 }
 
 // initLimits lazily builds every api-side limiter from the resolved tier
@@ -74,6 +79,12 @@ func (s *Server) initLimits() {
 		s.loginLimit = ratelimit.NewStore(cfg.Login, ratelimit.StoreMax)
 		s.connectLimit = ratelimit.NewStore(cfg.Connect, ratelimit.StoreMax)
 		s.adminLimit = ratelimit.NewStore(cfg.Admin, ratelimit.StoreMax)
+		// Self-service backend creation (ticket #35) rides the login tier's
+		// sizing (0.2/s, burst 10) in its own store keyed per user: backend
+		// registration is a rare human action, so the login bucket's shape
+		// fits without inventing a new env pair. Separate store from login
+		// (different identity class: user id, not source IP).
+		s.userBackendCreate = ratelimit.NewStore(cfg.Login, ratelimit.StoreMax)
 		s.lockout = ratelimit.NewFailureTracker(cfg.Lockout)
 	})
 }
@@ -99,6 +110,14 @@ func (s *Server) connectLimiter() *ratelimit.Store {
 func (s *Server) adminLimiter() *ratelimit.Store {
 	s.initLimits()
 	return s.adminLimit
+}
+
+// userBackendCreateLimiter returns the per-user bucket store guarding
+// self-service backend creation (ticket #35; login-tier sizing, see
+// initLimits).
+func (s *Server) userBackendCreateLimiter() *ratelimit.Store {
+	s.initLimits()
+	return s.userBackendCreate
 }
 
 // lockoutTracker returns the per-(source IP, username) login-failure
@@ -304,10 +323,17 @@ func (s *Server) Info(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	out := map[string]string{
+	out := map[string]any{
 		"relay_url":     s.RelayURL,
 		"dashboard_url": s.DashboardURL,
 		"currency":      currency,
+	}
+	// Self-service backends (ticket #35): the flag the dashboard gates the
+	// "My servers" nav entry on (the settings pair itself is admin-only).
+	// Added only when ON, so an off deployment's /api/info stays byte-for-
+	// byte the pre-feature payload.
+	if s.userBackendsEnabled() {
+		out["user_backends"] = true
 	}
 	// The instance cert fingerprint, when one is configured (plan
 	// 2026-11-24-remote-tls-v1). Public-safe: a fingerprint is a hash of a

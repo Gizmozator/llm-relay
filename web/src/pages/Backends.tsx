@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, errMsg, isRemoteBackendUrl, isSyntheticBackendUrl } from '../api';
-import type { AdminUser, Backend, CatalogModel, ProbeResult } from '../api';
+import type { Backend } from '../api';
 import { fmtDateTime } from '../format';
 import { useLoad } from '../useLoad';
 import { useToast } from '../components/Toast';
 import { Banner, ConfirmButton, Empty, Field, Loading, Modal, Toggle } from '../components/ui';
+import { BackendFormModal, BackendSyncModal, RemoteRenameModal, TokenReveal } from '../components/BackendModals';
 
 export default function BackendsPage() {
   const toast = useToast();
@@ -207,11 +208,16 @@ export default function BackendsPage() {
       )}
 
       {remoteEditTarget && (
-        <RemoteEditModal
+        <RemoteRenameModal
           backend={remoteEditTarget}
           users={users.data ?? []}
+          rotate={() => api.rotateRemoteToken(remoteEditTarget.id).then((r) => r.token)}
           onClose={() => setRemoteEditTarget(null)}
-          onRenamed={() => {
+          onSave={async (name, owner) => {
+            // Always send the owner so the selector is authoritative: a number
+            // sets it, null clears it (0 on the wire) — same contract as the
+            // plain modal.
+            await api.patchBackend(remoteEditTarget.id, { name, owner_user_id: owner ?? 0 });
             setRemoteEditTarget(null);
             backends.reload();
           }}
@@ -248,13 +254,15 @@ export default function BackendsPage() {
       )}
 
       {syncTarget && (
-        <SyncModal
+        <BackendSyncModal
           // Keyed on the backend id: the modal seeds its probe/checked state
           // per mount, so a re-render that swaps the target must remount it
           // rather than carry one backend's checked ids into another.
           key={syncTarget.id}
           backend={syncTarget}
           catalog={models.data ?? []}
+          probe={api.probeBackend}
+          addModels={api.addBackendModels}
           onClose={() => setSyncTarget(null)}
           onAdded={(count, skipped) => {
             toast.push(
@@ -273,156 +281,7 @@ export default function BackendsPage() {
   );
 }
 
-// ---------- add / edit form ----------
-
-function BackendFormModal({
-  title,
-  backend,
-  users,
-  onClose,
-  onSubmit,
-}: {
-  title: string;
-  backend?: Backend;
-  users: AdminUser[];
-  onClose: () => void;
-  onSubmit: (
-    name: string,
-    base_url: string,
-    apiKey: string,
-    clearKey?: boolean,
-    owner?: number | null,
-  ) => Promise<void>;
-}) {
-  const [name, setName] = useState(backend?.name ?? '');
-  const [baseUrl, setBaseUrl] = useState(backend?.base_url ?? '');
-  const [apiKey, setApiKey] = useState('');
-  const [clearKey, setClearKey] = useState(false);
-  // Fairness-credit owner (ticket #12): '' = no owner, else the user id.
-  const [owner, setOwner] = useState<string>(backend?.owner_user_id != null ? String(backend.owner_user_id) : '');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setError(null);
-    try {
-      const ownerVal = owner === '' ? null : Number(owner);
-      await onSubmit(name.trim(), baseUrl.trim(), apiKey.trim(), clearKey, ownerVal);
-    } catch (err: unknown) {
-      setError(errMsg(err));
-    } finally {
-      // Cleared on every path: on success the parent unmounts this modal,
-      // but a handler that keeps it open must not leave the form stuck in
-      // "Saving…".
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Modal title={title} onClose={onClose}>
-      <form onSubmit={submit} className="form-stack">
-        {error && <Banner>{error}</Banner>}
-        <Field label="Name">
-          <input className="input" value={name} onChange={(e) => setName(e.target.value)} autoFocus />
-        </Field>
-        <Field label="Base URL">
-          <input
-            className="input mono"
-            placeholder="http://localhost:8080"
-            value={baseUrl}
-            onChange={(e) => setBaseUrl(e.target.value)}
-          />
-        </Field>
-        <Field label={backend?.has_key ? 'API key (leave blank to keep)' : 'API key (optional)'}>
-          <input
-            className="input"
-            type="password"
-            placeholder={backend?.has_key ? '••••••••' : 'sk-…'}
-            value={apiKey}
-            disabled={clearKey}
-            onChange={(e) => setApiKey(e.target.value)}
-          />
-        </Field>
-        {backend?.has_key && (
-          <label className="checkbox-line">
-            <input type="checkbox" checked={clearKey} onChange={(e) => setClearKey(e.target.checked)} />
-            <span>Remove stored API key</span>
-          </label>
-        )}
-        <Field label="Owner">
-          <select className="input" value={owner} onChange={(e) => setOwner(e.target.value)}>
-            <option value="">No owner (usage uncredited)</option>
-            {users.map((u) => (
-              <option key={u.id} value={u.id}>
-                {u.display_name || u.username}
-              </option>
-            ))}
-          </select>
-        </Field>
-        <p className="dim">
-          The owner is credited in the federation fairness ledger when this backend’s own
-          hardware serves a peer — the hub-side mirror of a spoke’s capacity crediting its
-          peer owner.
-        </p>
-        <div className="modal-actions">
-          <button type="button" className="btn" onClick={onClose}>
-            Cancel
-          </button>
-          <button type="submit" className="btn primary" disabled={busy || !name.trim() || !baseUrl.trim()}>
-            {busy ? 'Saving…' : 'Save'}
-          </button>
-        </div>
-      </form>
-    </Modal>
-  );
-}
-
 // ---------- remote backends ----------
-
-// TokenReveal shows a connect token exactly once: the server stores only the
-// hash, so whatever is not copied here is gone. Copy button + explicit
-// warning; the modal cannot be dismissed by an outside click (the default
-// Modal has none — closing is the button). With onAck set (the rotate flow),
-// a successful copy — or the explicit acknowledgement button — reports that
-// the user has secured the token, which is what releases the modal's
-// dismissal lock.
-function TokenReveal({ token, label, onAck }: { token: string; label: string; onAck?: () => void }) {
-  const [copied, setCopied] = useState(false);
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(token);
-      setCopied(true);
-      onAck?.();
-    } catch {
-      /* clipboard unavailable (http origin): the field is selectable anyway */
-    }
-  };
-  return (
-    <>
-      <Banner kind="info">
-        {label} — it is shown once and cannot be recovered; rotating replaces it.
-      </Banner>
-      <div className="token-row">
-        <input className="input mono" readOnly value={token} onFocus={(e) => e.currentTarget.select()} />
-        {/* type="button" is load-bearing: TokenReveal renders inside the
-            edit modal's <form>, and a type-less button is an IMPLICIT
-            SUBMIT — clicking Copy would also fire rename (PATCHing
-            half-typed edits) and onRenamed() would unmount the modal,
-            destroying the one-time token mid-copy. */}
-        <button type="button" className="btn" onClick={copy}>
-          {copied ? 'Copied' : 'Copy'}
-        </button>
-        {onAck && (
-          <button type="button" className="btn" onClick={onAck}>
-            I copied the token
-          </button>
-        )}
-      </div>
-    </>
-  );
-}
 
 function RemoteCreateModal({
   onClose,
@@ -494,316 +353,6 @@ function RemoteCreateModal({
           </button>
         </div>
       </form>
-    </Modal>
-  );
-}
-
-function RemoteEditModal({
-  backend,
-  users,
-  onClose,
-  onRenamed,
-}: {
-  backend: Backend;
-  users: AdminUser[];
-  onClose: () => void;
-  onRenamed: () => void;
-}) {
-  const [name, setName] = useState(backend.name);
-  // Fairness-credit owner (ticket #19): the plain modal's selector, same
-  // semantics — '' = no owner, else the user id. The API already accepts
-  // owner_user_id on remote rows; only base_url edits are refused there.
-  const [owner, setOwner] = useState<string>(backend.owner_user_id != null ? String(backend.owner_user_id) : '');
-  const [token, setToken] = useState<string | null>(null);
-  // A rotated token kills the old one server-side and is shown exactly once.
-  // Until the user copies it (or acknowledges they have), every path that
-  // closes this modal — × , overlay click, Close, and a successful rename,
-  // which closes via onRenamed — would destroy the only copy and lock the
-  // remote box out until another rotation. So dismissal stays locked.
-  const [tokenAck, setTokenAck] = useState(false);
-  const tokenPending = token !== null && !tokenAck;
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  // The rotation REQUEST in flight counts too: rotate() has already killed
-  // the old token server-side, but setToken has not landed yet — closing
-  // during that window loses the new token before it was ever shown.
-  // Same idiom as ResetPasswordModal: busy also holds the dialog shut.
-  const locked = busy || tokenPending;
-
-  const rename = async (e: FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setError(null);
-    try {
-      // Always send the owner so the selector is authoritative: a number
-      // sets it, null clears it (0 on the wire) — same contract as the
-      // plain modal.
-      await api.patchBackend(backend.id, {
-        name: name.trim(),
-        owner_user_id: owner === '' ? 0 : Number(owner),
-      });
-      onRenamed();
-    } catch (err: unknown) {
-      setError(errMsg(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const rotate = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      const res = await api.rotateRemoteToken(backend.id);
-      setToken(res.token);
-      setTokenAck(false); // a fresh rotation re-locks the modal until acknowledged
-    } catch (err: unknown) {
-      setError(errMsg(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Modal
-      title={`Edit remote backend — ${backend.name}`}
-      onClose={onClose}
-      dismissable={!locked}
-    >
-      <form onSubmit={rename} className="form-stack">
-        {error && <Banner>{error}</Banner>}
-        {token && (
-          <TokenReveal
-            // Keyed on the token value: a second rotation must remount the
-            // reveal, or its internal "Copied" state survives reconciliation
-            // and the fresh, never-copied token reads as already secured.
-            key={token}
-            token={token}
-            label="New connect token (the old one is dead)"
-            onAck={() => setTokenAck(true)}
-          />
-        )}
-        <Field label="Name">
-          <input className="input" value={name} onChange={(e) => setName(e.target.value)} />
-        </Field>
-        <Field label="Owner">
-          <select className="input" value={owner} onChange={(e) => setOwner(e.target.value)}>
-            <option value="">No owner (usage uncredited)</option>
-            {users.map((u) => (
-              <option key={u.id} value={u.id}>
-                {u.display_name || u.username}
-              </option>
-            ))}
-          </select>
-        </Field>
-        <p className="dim">
-          The owner is credited in the federation fairness ledger when this remote box’s own
-          hardware serves a peer — the hub-side mirror of a spoke’s capacity crediting its
-          peer owner.
-        </p>
-        <div className="modal-actions">
-          <button
-            type="button"
-            className="btn"
-            disabled={busy}
-            onClick={rotate}
-            title="Replaces the connect token and drops the live connection"
-          >
-            Rotate token
-          </button>
-          <button
-            type="button"
-            className="btn"
-            onClick={onClose}
-            disabled={locked}
-            title={locked ? 'The connect token is being rotated or still needs copying — it is gone once this dialog closes' : undefined}
-          >
-            Close
-          </button>
-          <button
-            type="submit"
-            className="btn primary"
-            disabled={busy || !name.trim() || tokenPending}
-            title={tokenPending ? 'Saving closes this dialog — copy the new connect token first' : undefined}
-          >
-            {busy ? 'Saving…' : 'Save'}
-          </button>
-        </div>
-      </form>
-    </Modal>
-  );
-}
-
-// ---------- model sync ----------
-
-function SyncModal({
-  backend,
-  catalog,
-  onClose,
-  onAdded,
-}: {
-  backend: Backend;
-  catalog: CatalogModel[];
-  onClose: () => void;
-  onAdded: (count: number, skipped: string[]) => void;
-}) {
-  const [probe, setProbe] = useState<ProbeResult | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [checked, setChecked] = useState<Set<string>>(new Set());
-  const [adding, setAdding] = useState(false);
-
-  useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    api
-      .probeBackend(backend.id)
-      .then((p) => {
-        if (cancelled) return;
-        setProbe(p);
-        // Pre-check every newly discovered model (not yet in the catalog).
-        setChecked(new Set((p.models ?? []).filter((m) => !m.in_catalog).map((m) => m.id)));
-      })
-      .catch((e: unknown) => {
-        if (!cancelled) setError(errMsg(e));
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [backend.id]);
-
-  // The backend sends null when the probe failed or found nothing.
-  const discovered = useMemo(() => probe?.models ?? [], [probe]);
-
-  const discoveredIds = useMemo(() => new Set(discovered.map((m) => m.id)), [discovered]);
-
-  // In the catalog for this backend but no longer offered upstream. Only a
-  // successful probe tells us what upstream actually offers; a failed probe
-  // would make every catalog model look vanished.
-  const vanished = useMemo(
-    () =>
-      probe?.ok
-        ? catalog.filter(
-            (m) => m.backend_id === backend.id && !discoveredIds.has(m.upstream_model),
-          )
-        : [],
-    [probe, catalog, backend.id, discoveredIds],
-  );
-
-  const toggle = (id: string) => {
-    setChecked((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
-
-  const addSelected = async () => {
-    const ids = [...checked];
-    if (ids.length === 0) return;
-    setAdding(true);
-    let res: Awaited<ReturnType<typeof api.addBackendModels>>;
-    try {
-      res = await api.addBackendModels(backend.id, ids);
-    } catch (e: unknown) {
-      setError(errMsg(e));
-      setAdding(false);
-      return;
-    }
-    // OUTSIDE the try: the add succeeded, so a throw from the parent's
-    // handler must not surface as an add-failure banner (and re-arm the
-    // button for a duplicate submit).
-    onAdded(res.created.length, res.skipped ?? []);
-  };
-
-  const newCount = discovered.filter((m) => !m.in_catalog).length;
-
-  return (
-    <Modal title={`Sync models — ${backend.name}`} onClose={onClose} wide>
-      {loading ? (
-        <Loading label="Probing backend…" />
-      ) : (
-        <>
-          {error && <Banner>{error}</Banner>}
-          {probe && !probe.ok && <Banner>{probe.error || 'Probe failed.'}</Banner>}
-          {probe && probe.ok && (
-            <Banner kind="info">
-              Connected{probe.server_version ? ` — server version ${probe.server_version}` : ''}.{' '}
-              {discovered.length} model(s) discovered, {newCount} new.
-            </Banner>
-          )}
-
-          {probe && probe.ok && discovered.length === 0 && !error && (
-            <Empty label="No models discovered." />
-          )}
-
-          {probe && discovered.length > 0 && (
-            <div className="table-scroll sync-list">
-              <table>
-                <thead>
-                  <tr>
-                    <th></th>
-                    <th>Upstream model id</th>
-                    <th>Status</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {discovered.map((m) => (
-                    <tr key={m.id} className={m.in_catalog ? 'row-muted' : ''}>
-                      <td>
-                        <input
-                          type="checkbox"
-                          checked={checked.has(m.id)}
-                          disabled={m.in_catalog}
-                          onChange={() => toggle(m.id)}
-                          aria-label={`Select ${m.id}`}
-                        />
-                      </td>
-                      <td className="mono">{m.id}</td>
-                      <td>
-                        {m.in_catalog ? (
-                          <span className="badge ok">in catalog</span>
-                        ) : (
-                          <span className="badge new">new</span>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-
-          {vanished.length > 0 && (
-            <div className="vanished">
-              <h4>⚠ In catalog but not discovered upstream</h4>
-              {vanished.map((m) => (
-                <div key={m.id} className="vanished-row">
-                  <span className="mono">{m.upstream_model}</span>
-                  <span className="dim">as “{m.name}”</span>
-                </div>
-              ))}
-            </div>
-          )}
-
-          <div className="modal-actions">
-            <button className="btn" onClick={onClose}>
-              Close
-            </button>
-            <button
-              className="btn primary"
-              disabled={adding || checked.size === 0}
-              onClick={addSelected}
-            >
-              {adding ? 'Adding…' : `Add selected (${checked.size})`}
-            </button>
-          </div>
-        </>
-      )}
     </Modal>
   );
 }

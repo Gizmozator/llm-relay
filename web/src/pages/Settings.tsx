@@ -4,6 +4,8 @@ import { api, errMsg } from '../api';
 import type { TlsView } from '../api';
 import { useLoad } from '../useLoad';
 import { retentionOptions } from '../retention';
+import { buildSettingsPut } from '../settingsPut';
+import { useUserBackends } from '../userbackends';
 import { useToast } from '../components/Toast';
 import { Banner, ConfirmButton, CopyField, Field, Loading } from '../components/ui';
 
@@ -11,21 +13,39 @@ export default function SettingsPage() {
   const toast = useToast();
   const settings = useLoad(() => api.settings(), []);
   const info = useLoad(() => api.info(), []);
+  // The sidebar's "My servers" entry gates on this shared flag; a save here
+  // pushes the echoed value into it so the nav reacts without a reload.
+  const ubFlags = useUserBackends();
   const [currency, setCurrency] = useState<string | null>(null);
   const [retention, setRetention] = useState<number | null>(null);
   const [versionWarn, setVersionWarn] = useState<boolean | null>(null);
+  // Self-service backends (ticket #35): same "null = untouched" discipline
+  // as version_warn — the PUT only carries what the admin actually moved.
+  const [userBackends, setUserBackends] = useState<boolean | null>(null);
+  const [ubAllowPrivate, setUbAllowPrivate] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
 
   const current = currency ?? settings.data?.currency ?? '';
   const currentRetention = retention ?? settings.data?.retention_days ?? 0;
   const currentVersionWarn = versionWarn ?? settings.data?.version_warn ?? true;
+  const currentUserBackends = userBackends ?? settings.data?.user_backends ?? false;
+  const currentUbAllowPrivate = ubAllowPrivate ?? settings.data?.user_backends_allow_private ?? false;
+  // allow_private is meaningless while the master toggle is off — the checkbox
+  // is disabled and shown off, and its edit never counts as dirty (the PUT
+  // builder additionally pins it false whenever the master is off, so a
+  // stale relaxation cannot survive any save).
   const dirty =
     (currency !== null && currency !== (settings.data?.currency ?? '')) ||
     (retention !== null && retention !== (settings.data?.retention_days ?? 0)) ||
-    (versionWarn !== null && versionWarn !== (settings.data?.version_warn ?? true));
+    (versionWarn !== null && versionWarn !== (settings.data?.version_warn ?? true)) ||
+    (userBackends !== null && userBackends !== (settings.data?.user_backends ?? false)) ||
+    (currentUserBackends &&
+      ubAllowPrivate !== null &&
+      ubAllowPrivate !== (settings.data?.user_backends_allow_private ?? false));
 
   const save = async (e: FormEvent) => {
     e.preventDefault();
+    if (!settings.data) return;
     const code = current.trim().toUpperCase();
     if (!/^[A-Z]{3}$/.test(code)) {
       toast.push('error', 'Currency must be a 3-letter ISO code, e.g. EUR.');
@@ -33,11 +53,26 @@ export default function SettingsPage() {
     }
     setBusy(true);
     try {
-      await api.putSettings(code, currentRetention, currentVersionWarn);
+      // Only what the admin actually moved rides the PUT (buildSettingsPut):
+      // always sending all five values could silently revert a second admin's
+      // concurrent change with this page's stale copy.
+      const echo = await api.putSettings(
+        buildSettingsPut(settings.data, {
+          currency: code,
+          retentionDays: retention ?? undefined,
+          versionWarn: versionWarn ?? undefined,
+          userBackends: userBackends ?? undefined,
+          userBackendsAllowPrivate: ubAllowPrivate ?? undefined,
+        }),
+      );
+      // The nav's "My servers" entry follows the echoed truth immediately.
+      ubFlags.saved(echo.user_backends);
       toast.push('success', 'Settings saved.');
       setCurrency(null);
       setRetention(null);
       setVersionWarn(null);
+      setUserBackends(null);
+      setUbAllowPrivate(null);
       settings.reload();
     } catch (err: unknown) {
       toast.push('error', errMsg(err));
@@ -98,6 +133,48 @@ export default function SettingsPage() {
                 <span>
                   Show a red banner to all users when a connected server runs a newer
                   version than this relay
+                </span>
+              </label>
+            </Field>
+            <Field label="Let users register their own servers">
+              <label className="checkbox-line">
+                <input
+                  type="checkbox"
+                  checked={currentUserBackends}
+                  onChange={(e) => setUserBackends(e.target.checked)}
+                />
+                <span>
+                  Users get a “My servers” page to register and sync their own
+                  backends (owned by them, credited in the fairness ledger).
+                  Meant for spoke / standalone boxes — on a hub keep this off:
+                  user capacity arrives through federation instead.
+                </span>
+              </label>
+            </Field>
+            <Field label="Allow private targets for user servers">
+              <label className="checkbox-line">
+                <input
+                  type="checkbox"
+                  // Gated on the master toggle: while user registration is off
+                  // this flag means nothing, and letting it be armed early
+                  // would pre-disable the SSRF guard for the moment someone
+                  // enables the feature. Disabled + visually off; the save
+                  // pins it false too (see settingsPut.ts).
+                  checked={currentUserBackends && currentUbAllowPrivate}
+                  disabled={!currentUserBackends}
+                  title={
+                    currentUserBackends
+                      ? undefined
+                      : 'Turn on user server registration first — while that is off this flag is kept off'
+                  }
+                  onChange={(e) => setUbAllowPrivate(e.target.checked)}
+                />
+                <span>
+                  By default user-supplied server URLs may not point at link-local
+                  or cloud-metadata addresses (169.254.0.0/16, fe80::/10 — cheap
+                  SSRF defence; private LAN ranges and localhost are always
+                  allowed). Check this to drop that block entirely. Only
+                  meaningful while user registration is on.
                 </span>
               </label>
             </Field>

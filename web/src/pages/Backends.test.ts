@@ -5,11 +5,13 @@
 // and fails the suite when one disappears. Each pin maps to a real bug:
 // implicit-submit Copy (token destroyed mid-rename), dismissal during the
 // rotate round-trip, and a stale "Copied" state across a second rotation.
+// The modals live in components/BackendModals.tsx since the #35 review —
+// shared with the self-service My servers page.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-const src = readFileSync(new URL('./Backends.tsx', import.meta.url), 'utf8');
+const src = readFileSync(new URL('../components/BackendModals.tsx', import.meta.url), 'utf8');
 
 /** Slice the source between two literal markers (fails loudly if moved). */
 function between(start: string, end: string): string {
@@ -21,7 +23,7 @@ function between(start: string, end: string): string {
 }
 
 test('TokenReveal buttons all carry an explicit type (no implicit form submit)', () => {
-  const body = between('function TokenReveal(', '\nfunction RemoteCreateModal(');
+  const body = between('export function TokenReveal(', '\n// ---------- add / edit form');
   const buttons = body.match(/<button\b[^>]*>/g) ?? [];
   assert.ok(buttons.length >= 2, 'Copy and acknowledge buttons present');
   for (const tag of buttons) {
@@ -29,13 +31,13 @@ test('TokenReveal buttons all carry an explicit type (no implicit form submit)',
   }
 });
 
-test('RemoteEditModal remounts TokenReveal per token (key={token})', () => {
-  const body = between('function RemoteEditModal(', '\n// ---------- model sync');
+test('RemoteRenameModal remounts TokenReveal per token (key={token})', () => {
+  const body = between('export function RemoteRenameModal(', '\n// ---------- model sync');
   assert.match(body, /<TokenReveal[^>]*\bkey=\{token\}/);
 });
 
-test('RemoteEditModal stays undismissable while a rotation is in flight or a token is unacknowledged', () => {
-  const body = between('function RemoteEditModal(', '\n// ---------- model sync');
+test('RemoteRenameModal stays undismissable while a rotation is in flight or a token is unacknowledged', () => {
+  const body = between('export function RemoteRenameModal(', '\n// ---------- model sync');
   assert.match(body, /dismissable=\{!locked\}/);
   assert.match(body, /const locked = busy \|\| tokenPending/);
 });

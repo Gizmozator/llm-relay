@@ -1,0 +1,163 @@
+// Self-service user backends (ticket #35): the SQL side of the user-owned
+// registration surface. Every mutation carries the owner INSIDE its WHERE
+// clause — the same join-guard shape the federation share checks use — so a
+// wrong id can only ever miss the row (ErrNotFound → a plain 404, no
+// existence leak), never touch another user's hardware. Reads apply the
+// same predicate, and materialized peer://hub:// rows are excluded even if
+// one ever carried an owner: the materializer never writes owner_user_id
+// (federated hardware is owned through the peers table), so the exclusion
+// is defence-in-depth, not a behaviour change. Every query here aliases the
+// table as b so it can share syntheticWhereB with the rest of the package.
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// ownBackendsWhere is the owner + non-synthetic predicate every self-service
+// query shares (one definition, so list/count/guard can never drift apart).
+// Placeholders bind in order: owner id first.
+const ownBackendsWhere = `b.owner_user_id=? AND NOT (` + syntheticWhereB + `)`
+
+// ListBackendsByOwner returns the caller's own backends (fairness owner =
+// userID), model counts included, synthetic federation rows excluded.
+func ListBackendsByOwner(db *sql.DB, userID int64) ([]Backend, error) {
+	rows, err := db.Query(`SELECT `+backendCols+`,
+		(SELECT COUNT(*) FROM models m WHERE m.backend_id = b.id)
+		FROM backends b WHERE `+ownBackendsWhere+` ORDER BY b.name`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Backend{}
+	for rows.Next() {
+		b := &Backend{}
+		targets, finalize := backendScanTargets(b)
+		if err := rows.Scan(append(targets, &b.ModelCount)...); err != nil {
+			return nil, err
+		}
+		finalize()
+		out = append(out, *b)
+	}
+	return out, rows.Err()
+}
+
+// BackendOwnedBy reads one backend the caller owns — the full row (the API
+// key included, for the probe flow). Another user's row, a synthetic row,
+// or a missing one is ErrNotFound: the handlers answer all three with the
+// same 404, so probing cannot distinguish "exists" from "not yours".
+func BackendOwnedBy(db *sql.DB, id, owner int64) (*Backend, error) {
+	b, err := scanBackend(db.QueryRow(`SELECT `+backendCols+`
+		FROM backends b WHERE b.id=? AND `+ownBackendsWhere, id, owner))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err == nil {
+		b.ModelCount, err = BackendModelCount(db, id)
+	}
+	return b, err
+}
+
+// CountBackendsByOwner counts the user's own backends — the USER_BACKENDS_MAX
+// cap input. Synthetic rows never count (they are never user-owned).
+func CountBackendsByOwner(db *sql.DB, userID int64) (int, error) {
+	var n int
+	err := db.QueryRow(`SELECT COUNT(*) FROM backends b WHERE `+ownBackendsWhere, userID).Scan(&n)
+	return n, err
+}
+
+// UpdateBackendOwned applies the user-writable field set (name, base_url,
+// api_key, enabled — owner reassignment and draining stay admin-only and
+// never reach this function) to a row the caller owns. The guard SELECT and
+// every UPDATE carry the owner in WHERE (join-guard pattern): a row that is
+// not the caller's affects 0 rows and the whole PATCH rolls back as
+// ErrNotFound. The write tx serializes concurrent writers, so the guard and
+// the writes cannot interleave with an owner change. The final re-read
+// applies the same guard, so even a field-less PATCH answers 404 for a
+// foreign row.
+func UpdateBackendOwned(db *sql.DB, id, owner int64, name, baseURL *string, apiKey *string, enabled *bool) (*Backend, error) {
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var one int
+	err = tx.QueryRow(`SELECT 1 FROM backends b WHERE b.id=? AND `+ownBackendsWhere, id, owner).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	guard := ` WHERE id=? AND owner_user_id=?`
+	if name != nil {
+		if _, err := tx.Exec(`UPDATE backends SET name=?`+guard, *name, id, owner); err != nil {
+			if isUniqueErr(err) {
+				return nil, fmt.Errorf("%w: backend name taken", ErrConflict)
+			}
+			return nil, err
+		}
+	}
+	if baseURL != nil {
+		if _, err := tx.Exec(`UPDATE backends SET base_url=?`+guard, strings.TrimRight(*baseURL, "/"), id, owner); err != nil {
+			return nil, err
+		}
+	}
+	if apiKey != nil {
+		if _, err := tx.Exec(`UPDATE backends SET api_key=?`+guard, nullable(*apiKey), id, owner); err != nil {
+			return nil, err
+		}
+	}
+	if enabled != nil {
+		v := 0
+		if *enabled {
+			v = 1
+		}
+		if _, err := tx.Exec(`UPDATE backends SET enabled=?`+guard, v, id, owner); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return BackendOwnedBy(db, id, owner)
+}
+
+// DeleteBackendOwned removes the caller's own backend. The owner+synthetic
+// guard SELECT runs FIRST — before the catalog check — because the 409 would
+// otherwise be an oracle: a foreign backend that has catalog models would
+// answer 409 instead of 404, leaking "this id exists and has models" to an
+// id-enumerating caller. Guard first, so every not-owned id is a uniform
+// ErrNotFound on every verb. Only then the same catalog guard as the admin
+// delete: models must be removed first (409) — a user cannot silently take
+// the shared catalog down with their machine. The DELETE itself still carries
+// the owner guard, so nothing slips through even if state shifts in between.
+func DeleteBackendOwned(db *sql.DB, id, owner int64) error {
+	var one int
+	err := db.QueryRow(`SELECT 1 FROM backends b WHERE b.id=? AND `+ownBackendsWhere, id, owner).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	n, err := BackendModelCount(db, id)
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		return fmt.Errorf("%w: backend still has catalog models; remove them first", ErrConflict)
+	}
+	res, err := db.Exec(`DELETE FROM backends WHERE id=? AND owner_user_id=?
+		AND base_url NOT LIKE 'peer://%' AND base_url NOT LIKE 'hub://%'`, id, owner)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}

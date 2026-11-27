@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -269,7 +270,14 @@ func (s *Server) AdminListBackends(w http.ResponseWriter, r *http.Request, c *au
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	status := s.healthStatus().Status(r.Context(), backends)
+	writeJSON(w, http.StatusOK, map[string]any{"backends": s.backendViews(r.Context(), backends)})
+}
+
+// backendViews stamps each row with the live reachability verdict from the
+// shared health cache — the shape both the admin Backends page and the
+// self-service surface serve.
+func (s *Server) backendViews(ctx context.Context, backends []store.Backend) []backendView {
+	status := s.healthStatus().Status(ctx, backends)
 	views := make([]backendView, 0, len(backends))
 	for _, b := range backends {
 		v := backendView{Backend: b, Online: status[b.ID].Online}
@@ -278,7 +286,7 @@ func (s *Server) AdminListBackends(w http.ResponseWriter, r *http.Request, c *au
 		}
 		views = append(views, v)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"backends": views})
+	return views
 }
 
 func (s *Server) AdminCreateBackend(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
@@ -505,6 +513,15 @@ func (s *Server) AdminProbeBackend(w http.ResponseWriter, r *http.Request, c *au
 		writeErr(w, http.StatusBadRequest, "bad id")
 		return
 	}
+	s.serveProbeBackend(w, r, id)
+}
+
+// serveProbeBackend is the probe flow behind both the admin route and the
+// self-service surface (ticket #35): the caller has already resolved and
+// authorized the id; everything after that — synthetic refusal, remote
+// channel probe, RecordProbe, catalog diff — is one shared implementation,
+// so discovery semantics can never fork.
+func (s *Server) serveProbeBackend(w http.ResponseWriter, r *http.Request, id int64) {
 	b, err := store.BackendByID(s.DB, id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "backend not found")
@@ -577,7 +594,15 @@ func (s *Server) AdminAddBackendModels(w http.ResponseWriter, r *http.Request, c
 		writeErr(w, http.StatusBadRequest, "bad id")
 		return
 	}
-	_, err = store.BackendByID(s.DB, id)
+	s.serveAddBackendModels(w, r, id, c)
+}
+
+// serveAddBackendModels is the bulk-add flow shared by the admin route and
+// the self-service surface (ticket #35): the caller has already authorized
+// the id; the existence check, batch limits, the store call and the audit
+// (with the acting user) are one implementation.
+func (s *Server) serveAddBackendModels(w http.ResponseWriter, r *http.Request, id int64, c *auth.Claims) {
+	_, err := store.BackendByID(s.DB, id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "backend not found")
 		return
@@ -1463,10 +1488,17 @@ var currencyRe = regexp.MustCompile(`^[A-Za-z]{2,5}$`)
 // (plan 2026-11-25-usage-retention-v1); 0 keeps rows forever.
 // VersionWarn gates the red "update this relay" dashboard banner
 // (plan 2026-11-25-version-awareness); default on.
+// UserBackends (ticket #35) gates the self-service backend surface
+// (/api/backends + the dashboard nav entry); default off — meant for spoke
+// / standalone deployments, hubs keep it off (user capacity arrives through
+// federation). UserBackendsAllowPrivate relaxes the link-local / cloud-
+// metadata block on user-supplied base_urls; default off, see checkUserBackendURL.
 type settingsView struct {
-	Currency      string `json:"currency"`
-	RetentionDays int    `json:"retention_days"`
-	VersionWarn   bool   `json:"version_warn"`
+	Currency                 string `json:"currency"`
+	RetentionDays            int    `json:"retention_days"`
+	VersionWarn              bool   `json:"version_warn"`
+	UserBackends             bool   `json:"user_backends"`
+	UserBackendsAllowPrivate bool   `json:"user_backends_allow_private"`
 }
 
 func (s *Server) AdminGetSettings(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
@@ -1484,6 +1516,7 @@ func (s *Server) AdminGetSettings(w http.ResponseWriter, r *http.Request, c *aut
 	}
 	writeJSON(w, http.StatusOK, settingsView{
 		Currency: cur, RetentionDays: days, VersionWarn: versionWarnEnabled(s.DB),
+		UserBackends: s.userBackendsEnabled(), UserBackendsAllowPrivate: s.userBackendsAllowPrivate(),
 	})
 }
 
@@ -1501,6 +1534,10 @@ func (s *Server) AdminPutSettings(w http.ResponseWriter, r *http.Request, c *aut
 		// VersionWarn is optional: absent leaves the setting alone
 		// (plan 2026-11-25-version-awareness).
 		VersionWarn *bool `json:"version_warn"`
+		// The self-service pair (ticket #35) is optional too: absent leaves
+		// each setting alone, same tri-state as version_warn.
+		UserBackends             *bool `json:"user_backends"`
+		UserBackendsAllowPrivate *bool `json:"user_backends_allow_private"`
 	}
 	if err := decode(r, &in); err != nil || !currencyRe.MatchString(in.Currency) {
 		writeErr(w, http.StatusBadRequest, "currency must be a 2-5 letter code")
@@ -1549,7 +1586,39 @@ func (s *Server) AdminPutSettings(w http.ResponseWriter, r *http.Request, c *aut
 		}
 		warn = *in.VersionWarn
 	}
+	// The self-service pair (ticket #35): same tri-state, same storage
+	// shape ("1"/"0"), audited on the same settings.update line.
+	ub := s.userBackendsEnabled()
+	if in.UserBackends != nil {
+		if err := setSettingBool(s.DB, "user_backends", *in.UserBackends); err != nil {
+			writeErr(w, http.StatusInternalServerError, "settings update failed")
+			return
+		}
+		ub = *in.UserBackends
+	}
+	ubPriv := s.userBackendsAllowPrivate()
+	if in.UserBackendsAllowPrivate != nil {
+		if err := setSettingBool(s.DB, "user_backends_allow_private", *in.UserBackendsAllowPrivate); err != nil {
+			writeErr(w, http.StatusInternalServerError, "settings update failed")
+			return
+		}
+		ubPriv = *in.UserBackendsAllowPrivate
+	}
 	s.audit(c, "settings.update", "instance",
-		fmt.Sprintf("currency=%s retention_days=%d version_warn=%v", cur, days, warn))
-	writeJSON(w, http.StatusOK, settingsView{Currency: cur, RetentionDays: days, VersionWarn: warn})
+		fmt.Sprintf("currency=%s retention_days=%d version_warn=%v user_backends=%v user_backends_allow_private=%v",
+			cur, days, warn, ub, ubPriv))
+	writeJSON(w, http.StatusOK, settingsView{
+		Currency: cur, RetentionDays: days, VersionWarn: warn,
+		UserBackends: ub, UserBackendsAllowPrivate: ubPriv,
+	})
+}
+
+// setSettingBool writes one "0"/"1" settings row (the user_backends pair,
+// ticket #35; the read side is settingBool).
+func setSettingBool(db *sql.DB, key string, on bool) error {
+	v := "0"
+	if on {
+		v = "1"
+	}
+	return store.SetSetting(db, key, v)
 }

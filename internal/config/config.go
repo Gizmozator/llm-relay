@@ -88,6 +88,13 @@ type Config struct {
 	RateLockAfter       int     `env:"RATELIMIT_LOGIN_LOCK_AFTER" envDefault:"5"`
 	RateLockSeconds     int     `env:"RATELIMIT_LOGIN_LOCK_SECONDS" envDefault:"30"`
 	RateGlobalMax       int64   `env:"RATELIMIT_GLOBAL_MAX_INFLIGHT" envDefault:"1024"`
+
+	// Self-service backends (ticket #35): how many backends one user may
+	// own through /api/backends (the user_backends admin toggle gates the
+	// surface itself; this caps a user who has it on). Negative = unlimited.
+	// The toggle's own state lives in the settings table (admin Settings
+	// page), not here — it is runtime config, not deployment config.
+	UserBackendsMax int `env:"USER_BACKENDS_MAX" envDefault:"5"`
 }
 
 // RateLimits assembles the resolved tier configuration from the environment.

@@ -1,0 +1,427 @@
+// Self-service backends (ticket #35): user-owned backend registration behind
+// the user_backends admin toggle. The whole surface is gated per request —
+// off (the default) every route answers exactly like a route that does not
+// exist, so disabling the feature is byte-identical to not having it.
+//
+// Trust model: the toggle is meant for spoke / standalone deployments — one
+// user's home box or a small group of colleagues, people the operator
+// already trusts. On a hub it stays off: user capacity arrives through
+// federation (spokes connect as peer backends, owned via peers.owner_user_id),
+// so hub users never need to register backends directly. There is no
+// role-based enforcement — it is a plain operator choice, documented.
+//
+// Ownership is the fairness unit (ledger rule 2): a created backend's owner
+// is auto-assigned to the caller, so user hardware earns red-limit quota
+// with no extra code. Materialized peer://hub:// rows are never user-owned
+// or listable here (the store guards enforce it), and remote:// rows can only
+// arrive in a user's list when an admin assigned one (#19) — creating and
+// managing remote backends stays admin-only.
+package api
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"llm-relay/internal/auth"
+	"llm-relay/internal/store"
+)
+
+// defaultUserBackendsMax is the per-user backend cap when USER_BACKENDS_MAX
+// is unset (struct-literal Server builds and a zero config both land here).
+const defaultUserBackendsMax = 5
+
+// settingBool reads a "0"/"1" settings row. Absent or unreadable = false:
+// both user_backends flags are opt-in, and a DB hiccup must not silently
+// expose the surface (the opposite polarity of version_warn, whose default
+// is on — there failing open keeps a warning visible; here it would open a
+// feature).
+func settingBool(db *sql.DB, key string) bool {
+	v, err := store.GetSetting(db, key)
+	switch {
+	case err == nil:
+		return v == "1"
+	case errors.Is(err, store.ErrNotFound):
+		return false
+	default:
+		log.Printf("relay: setting %s read failed: %v (keeping default off)", key, err)
+		return false
+	}
+}
+
+func (s *Server) userBackendsEnabled() bool { return settingBool(s.DB, "user_backends") }
+
+// userBackendsAllowPrivate reports whether the link-local/metadata block on
+// user-supplied base_urls is relaxed (see checkUserBackendURL).
+func (s *Server) userBackendsAllowPrivate() bool {
+	return settingBool(s.DB, "user_backends_allow_private")
+}
+
+// userBackendsCap resolves the per-user backend cap: 0 (unset) takes the
+// documented default 5, a negative value means unlimited.
+func (s *Server) userBackendsCap() int {
+	if s.UserBackendsMax == 0 {
+		return defaultUserBackendsMax
+	}
+	return s.UserBackendsMax
+}
+
+// UserBackends gates the self-service surface on the user_backends setting.
+// Off, the request is answered with http.NotFound — byte-for-byte what the
+// SPA fallback already returns for an unknown /api/ path today — and this
+// happens BEFORE auth on purpose: today an unauthenticated GET /api/backends
+// gets that same plain 404, not a 401, so the disabled feature must not
+// introduce one. On, the caller's Auth-wrapped handler takes over.
+func (s *Server) UserBackends(next func(w http.ResponseWriter, r *http.Request, c *auth.Claims)) http.HandlerFunc {
+	authed := s.Auth(next)
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.userBackendsEnabled() {
+			http.NotFound(w, r)
+			return
+		}
+		authed(w, r)
+	}
+}
+
+// ---------------------------------------------------------------- SSRF guard
+
+// ssrfBlockedNets: link-local v4 (which contains the cloud-metadata address
+// 169.254.169.254 every major cloud answers on) and link-local v6. That is
+// the documented default block — private ranges (RFC1918) and loopback are
+// deliberately ALLOWED: the intended deployments are trusted (a home box or
+// a small group), and the user's own engine usually IS on localhost or the
+// LAN, so blocking those would break the feature's primary use case.
+// user_backends_allow_private=true drops this check entirely: it relaxes
+// exactly the link-local + cloud-metadata block, nothing else (private
+// ranges were never blocked).
+var ssrfBlockedNets = func() []*net.IPNet {
+	var out []*net.IPNet
+	for _, cidr := range []string{"169.254.0.0/16", "fe80::/10"} {
+		if _, n, err := net.ParseCIDR(cidr); err == nil {
+			out = append(out, n)
+		}
+	}
+	return out
+}()
+
+var errSSRFBlocked = errors.New("base_url resolves to a blocked address (link-local / cloud-metadata); an admin can allow it with user_backends_allow_private")
+
+// checkUserBackendURL is the cheap defence-in-depth on a user-supplied URL:
+// the relay fetches base_url server-side (probe, health, proxy), so a user
+// could otherwise aim it at link-local or cloud-metadata targets. Resolve
+// and check at write time: every IP the host resolves to must sit outside
+// the blocked ranges; an unresolvable host is refused (nothing to check,
+// and a later DNS answer could be anything). Residual risk: DNS rebinding
+// between this check and the later fetch is NOT defended — this is a guard
+// rail for trusted deployments, not a hard boundary (documented).
+func checkUserBackendURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return errors.New("base_url must be a valid URL")
+	}
+	host := u.Hostname() // strips brackets and any %zone id
+	if host == "" {
+		return errors.New("base_url must include a host")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ipBlocked(ip) {
+			return errSSRFBlocked
+		}
+		return nil
+	}
+	ips, err := net.LookupIP(host)
+	if err != nil || len(ips) == 0 {
+		return errors.New("base_url host does not resolve")
+	}
+	for _, ip := range ips {
+		if ipBlocked(ip) {
+			return errSSRFBlocked
+		}
+	}
+	return nil
+}
+
+func ipBlocked(ip net.IP) bool {
+	for _, n := range ssrfBlockedNets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------------------------------------------------------------- handlers
+
+// UserListBackends serves GET /api/backends: the caller's own backends only
+// (admins keep the full view on /api/admin/backends), with the same live
+// health verdict the admin page shows.
+func (s *Server) UserListBackends(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
+	backends, err := store.ListBackendsByOwner(s.DB, c.UserID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"backends": s.backendViews(r.Context(), backends)})
+}
+
+// UserGetBackend serves GET /api/backends/{id} (own only; anything else is
+// a 404 — no existence leak).
+func (s *Server) UserGetBackend(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
+	id, err := pathID(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad id")
+		return
+	}
+	b, err := store.BackendOwnedBy(s.DB, id, c.UserID)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeErr(w, http.StatusNotFound, "backend not found")
+		return
+	case err != nil:
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.backendViews(r.Context(), []store.Backend{*b})[0])
+}
+
+// UserCreateBackend serves POST /api/backends: create a backend owned by the
+// caller (owner auto-assigned — the fairness credit is the point). Body =
+// {name, base_url, api_key}; owner_user_id is not accepted here (the owner
+// IS the caller). Creation is rate-limited (per-user bucket riding the login
+// tier's sizing) and capped per user (USER_BACKENDS_MAX).
+func (s *Server) UserCreateBackend(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
+	// The bucket first: a script hammering creation pays a 429 before any
+	// decode, DB read or upstream validation. Keyed per user (the Auth
+	// wrapper already bounded the socket-level flood; this bounds one
+	// honest account's creation churn).
+	if ok, wait := s.userBackendCreateLimiter().Allow("u:"+strconv.FormatInt(c.UserID, 10), time.Now()); !ok {
+		w.Header().Set("Retry-After", retryAfter(wait))
+		writeErr(w, http.StatusTooManyRequests, "too many backend creations, slow down")
+		return
+	}
+	var in struct {
+		Name    string `json:"name"`
+		BaseURL string `json:"base_url"`
+		APIKey  string `json:"api_key"`
+	}
+	if err := decode(r, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	in.Name = strings.TrimSpace(in.Name)
+	in.BaseURL = strings.TrimSpace(in.BaseURL)
+	if in.Name == "" || !urlRe.MatchString(in.BaseURL) {
+		writeErr(w, http.StatusBadRequest, "name required and base_url must start with http:// or https://")
+		return
+	}
+	if !s.userBackendsAllowPrivate() {
+		if err := checkUserBackendURL(in.BaseURL); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if limit := s.userBackendsCap(); limit > 0 {
+		n, err := store.CountBackendsByOwner(s.DB, c.UserID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "backend create failed")
+			return
+		}
+		if n >= limit {
+			writeErr(w, http.StatusBadRequest,
+				fmt.Sprintf("backend limit reached: this account may own at most %d backends (USER_BACKENDS_MAX) — delete one or ask an admin", limit))
+			return
+		}
+	}
+	b, err := store.CreateBackendWithOwner(s.DB, in.Name, in.BaseURL, in.APIKey, &c.UserID)
+	switch {
+	case err == store.ErrExists:
+		writeErr(w, http.StatusConflict, "backend name taken")
+	case errors.Is(err, store.ErrInvalid):
+		writeErr(w, http.StatusBadRequest, err.Error())
+	case err != nil:
+		writeErr(w, http.StatusInternalServerError, "backend create failed")
+		return
+	}
+	s.audit(c, "backend.create", b.Name, b.BaseURL)
+	writeJSON(w, http.StatusCreated, b)
+}
+
+// UserUpdateBackend serves PATCH /api/backends/{id} (own only): the user-
+// writable field set is name, base_url, api_key, enabled. owner_user_id and
+// draining are admin-only and REFUSED when mentioned (a client that believes
+// it set draining must hear "no", not have the field silently dropped).
+func (s *Server) UserUpdateBackend(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
+	id, err := pathID(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad id")
+		return
+	}
+	var in struct {
+		Name    *string `json:"name"`
+		BaseURL *string `json:"base_url"`
+		APIKey  *string `json:"api_key"`
+		Enabled *bool   `json:"enabled"`
+		// Admin-only fields, detected by presence: a raw message is nil
+		// exactly when the key is absent from the body.
+		OwnerUserID json.RawMessage `json:"owner_user_id"`
+		Draining    json.RawMessage `json:"draining"`
+	}
+	if err := decode(r, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if in.OwnerUserID != nil || in.Draining != nil {
+		writeErr(w, http.StatusBadRequest, "owner_user_id and draining are admin-only fields")
+		return
+	}
+	// Read the row through the owner guard first: a foreign id is a 404
+	// before any validation noise, and the current base_url is needed to
+	// tell a round-trip echo from a real change (an admin-assigned remote://
+	// row echoes base_url = remote://<id> when the client edits another
+	// field — the echo must pass, a real change must not, same rule as the
+	// admin PATCH).
+	cur, err := store.BackendOwnedBy(s.DB, id, c.UserID)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeErr(w, http.StatusNotFound, "backend not found")
+		return
+	case err != nil:
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if in.BaseURL != nil {
+		trimmed := strings.TrimSpace(*in.BaseURL)
+		if _, isRemote := store.RemoteBackendID(cur.BaseURL); isRemote {
+			if trimmed != cur.BaseURL {
+				writeErr(w, http.StatusBadRequest,
+					"remote backends are addressed by their connect token, not a base_url")
+				return
+			}
+			in.BaseURL = nil // identical echo: drop it, urlRe must not see remote://
+		} else {
+			if !urlRe.MatchString(trimmed) {
+				writeErr(w, http.StatusBadRequest, "base_url must start with http:// or https://")
+				return
+			}
+			if trimmed != cur.BaseURL && !s.userBackendsAllowPrivate() {
+				if err := checkUserBackendURL(trimmed); err != nil {
+					writeErr(w, http.StatusBadRequest, err.Error())
+					return
+				}
+			}
+			in.BaseURL = &trimmed
+		}
+	}
+	if in.Name != nil {
+		trimmed := strings.TrimSpace(*in.Name)
+		if trimmed == "" {
+			writeErr(w, http.StatusBadRequest, "name cannot be empty")
+			return
+		}
+		in.Name = &trimmed
+	}
+	b, err := store.UpdateBackendOwned(s.DB, id, c.UserID, in.Name, in.BaseURL, in.APIKey, in.Enabled)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeErr(w, http.StatusNotFound, "backend not found")
+		return
+	case errors.Is(err, store.ErrConflict):
+		writeErr(w, http.StatusConflict, "backend name taken")
+		return
+	case err != nil:
+		writeErr(w, http.StatusInternalServerError, "backend update failed")
+		return
+	}
+	s.catalogChanged()
+	var changed []string
+	if in.Name != nil {
+		changed = append(changed, "name="+*in.Name)
+	}
+	if in.BaseURL != nil {
+		changed = append(changed, "base_url="+*in.BaseURL)
+	}
+	if in.APIKey != nil {
+		changed = append(changed, "api_key") // the fact only, never the key
+	}
+	if in.Enabled != nil {
+		changed = append(changed, fmt.Sprintf("enabled=%v", *in.Enabled))
+	}
+	s.audit(c, "backend.update", b.Name, strings.Join(changed, " "))
+	writeJSON(w, http.StatusOK, b)
+}
+
+// UserDeleteBackend serves DELETE /api/backends/{id} (own only). Catalog
+// models on the backend block the delete with 409 (the companion user-model
+// surface will give owners a way to remove them; until then an admin does).
+func (s *Server) UserDeleteBackend(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
+	id, err := pathID(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad id")
+		return
+	}
+	name := fmt.Sprintf("#%d", id)
+	if b, err := store.BackendOwnedBy(s.DB, id, c.UserID); err == nil {
+		name = b.Name
+	}
+	err = store.DeleteBackendOwned(s.DB, id, c.UserID)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeErr(w, http.StatusNotFound, "backend not found")
+	case errors.Is(err, store.ErrConflict):
+		writeErr(w, http.StatusConflict, err.Error())
+	case err != nil:
+		writeErr(w, http.StatusInternalServerError, "backend delete failed")
+	default:
+		s.audit(c, "backend.delete", name, "")
+		s.catalogChanged()
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// UserProbeBackend serves POST /api/backends/{id}/probe (own only): the
+// user-facing sync entry — the shared admin probe flow runs against the
+// caller's backend (discovery proposes; nothing is auto-added).
+func (s *Server) UserProbeBackend(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
+	id, err := pathID(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad id")
+		return
+	}
+	if _, err := store.BackendOwnedBy(s.DB, id, c.UserID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "backend not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	s.serveProbeBackend(w, r, id)
+}
+
+// UserAddBackendModels serves POST /api/backends/{id}/models (own only):
+// bulk-adds discovered ids for the caller's backend through the shared
+// admin flow.
+func (s *Server) UserAddBackendModels(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
+	id, err := pathID(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad id")
+		return
+	}
+	if _, err := store.BackendOwnedBy(s.DB, id, c.UserID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "backend not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	s.serveAddBackendModels(w, r, id, c)
+}
