@@ -16,9 +16,24 @@ import (
 
 const KeyPrefixLen = 11 // "sk-" + 8 hex chars, kept for display
 
-// HashPassword hashes a plaintext password with bcrypt.
+// BcryptCost is the bcrypt work factor HashPassword uses. The production
+// default is bcrypt.DefaultCost and production code must NEVER change it —
+// the var exists only so test binaries can lower it (ticket #43: the suite
+// burned ~70 s of pure bcrypt per package at DefaultCost). The only writers
+// are init() functions inside _test.go files, which the compiler never
+// links into a production binary, so no production path can observe a
+// lowered cost. Two tests pin this from inside the auth package's own test
+// binary (which never lowers it): TestBcryptCostProductionDefault (default
+// value + cost embedded in a real hash) and TestHashPasswordUsesBcryptCost
+// (the wiring). CheckPassword needs no knob: bcrypt reads the cost from the
+// stored hash, so verification of production hashes always runs at the
+// cost they were created with.
+var BcryptCost = bcrypt.DefaultCost
+
+// HashPassword hashes a plaintext password with bcrypt at BcryptCost
+// (bcrypt.DefaultCost in production; see the var docs).
 func HashPassword(pass string) (string, error) {
-	b, err := bcrypt.GenerateFromPassword([]byte(pass), bcrypt.DefaultCost)
+	b, err := bcrypt.GenerateFromPassword([]byte(pass), BcryptCost)
 	return string(b), err
 }
 

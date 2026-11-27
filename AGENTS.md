@@ -56,6 +56,10 @@ Detail lives in `docs/` — read the one file you need, never the whole folder:
 
 `make ci` passes, then the `reviewer` subagent returns `VERDICT: APPROVE` (full
 gate: `docs/workflows/review-protocol.md`). Never commit on "it looked fine".
+`make ci` races only the packages whose tests share mutable state across
+goroutines (fed/admission/proxy/remote/store/ratelimit);
+`make ci-full-race` sweeps every package under `-race` — run it nightly and
+before releases.
 
 ## Current work
 

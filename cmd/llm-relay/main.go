@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
+
 	assets "llm-relay"
 	"llm-relay/internal/admission"
 	"llm-relay/internal/api"
@@ -59,10 +61,32 @@ func fedOptions() *fed.Options {
 	return &fed.Options{Version: buildVersion()}
 }
 
+// assertProductionBcryptCost returns an error unless auth.BcryptCost is the
+// production default (ticket #43 review). The pin test in internal/auth
+// guards the DECLARED default in its own binary; this guards every RUNTIME
+// path that could mutate the var — the runtime enforcement the exported var
+// otherwise lacks. main fatals on it before any hashing happens.
+func assertProductionBcryptCost() error {
+	if auth.BcryptCost != bcrypt.DefaultCost {
+		return fmt.Errorf("auth.BcryptCost = %d, want bcrypt.DefaultCost (%d): refusing to start with weakened password hashing",
+			auth.BcryptCost, bcrypt.DefaultCost)
+	}
+	return nil
+}
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.LUTC)
 	cfg, err := config.Load()
 	if err != nil {
+		log.Fatalf("startup: %v", err)
+	}
+	// Ticket #43 review: refuse to boot if the bcrypt work factor is not the
+	// production default. auth.BcryptCost is a var so test binaries can lower
+	// it (only _test.go inits assign it today), but a future config option or
+	// handler that ever assigns it would silently weaken every password this
+	// server stores. Checked AFTER config.Load so a config-driven assignment
+	// is caught, and before any hashing, in every mode.
+	if err := assertProductionBcryptCost(); err != nil {
 		log.Fatalf("startup: %v", err)
 	}
 

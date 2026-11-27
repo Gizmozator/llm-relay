@@ -631,12 +631,23 @@ For local dev without Docker: `make web && make run`.
 |---|---|
 | list all targets | `make` |
 | build binary / web dashboard | `make build` / `make web` |
-| full check (fmt + vet + tests) | `make ci` |
+| full check (fmt + vet + tests) | `make ci` (selective `-race`, see note below) |
+| full `-race` sweep (nightly / pre-release) | `make ci-full-race` |
 | run locally | `make run` (relay `:PORT`, dashboard `:ADMIN_PORT`) |
 | build container | `make docker-build` |
 | start / stop local stack | `make docker-up` / `make docker-down` |
 | publish container image | `make docker-release` (tags `:<git-stamp>` + `:latest`; `VERSION=x.y.z` to name it) |
 | federation e2e (manual, localhost 18xxx) | `scripts/e2e-federation.sh` |
+
+`make ci` runs `-race` on the packages whose tests exercise shared state
+from goroutines (fed, admission, proxy, remote, store, ratelimit — fed
+always alone first, see the Makefile note); every other package still runs
+in full, just without instrumentation. That
+plus a test-only bcrypt cost (production hashing is unchanged) cut a cold
+run from ~8 min to a fraction of it. The complete sweep — every package
+under `-race` — is `make ci-full-race`: run it nightly and before releases.
+This repo has no CI workflow file, so the nightly is an operator habit (a
+cron or systemd timer running `make ci-full-race`), not automation.
 
 ## Configuration
 
