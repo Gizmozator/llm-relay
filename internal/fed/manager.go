@@ -126,11 +126,11 @@ func NewManager(db *sql.DB, opts *Options) *Manager {
 		o.Log = log.Default()
 	}
 	m := &Manager{db: db, opts: o,
-		hub:     NewHub(db, o, o.InstanceName, o.Version),
-		dialers: map[int64]*dialer{},
-		served:  map[string]context.CancelFunc{},
-		transit: map[string]int64{},
-		events:  make(chan peerEventMsg, peerEventQueue),
+		hub:        NewHub(db, o, o.InstanceName, o.Version),
+		dialers:    map[int64]*dialer{},
+		served:     map[string]context.CancelFunc{},
+		transit:    map[string]int64{},
+		events:     make(chan peerEventMsg, peerEventQueue),
 		eventsDone: make(chan struct{})}
 	empty := map[int64]*spokeState{}
 	m.spokes.Store(&empty)
