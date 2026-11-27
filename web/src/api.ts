@@ -692,8 +692,12 @@ export interface LiveUtil {
 }
 
 /** One proxied request in the admin connections panel: running now, or
- *  finished within the 60 s memory window (running=false). */
+ *  finished within the 60 s memory window (running=false). `id` is the
+ *  in-memory stream id (ticket #38): the dashboard keys one running row per
+ *  stream by it — started_at is second-precision and parallel subagents can
+ *  start in the same second, so it cannot key rows. */
 export interface LiveConnection {
+  id: number;
   user: string;
   key: string;
   model: string;
