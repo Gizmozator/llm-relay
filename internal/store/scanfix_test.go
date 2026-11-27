@@ -253,7 +253,7 @@ func TestSpokePublishSetContextMerge(t *testing.T) {
 	stated := mk("ctx-stated")
 	unset := mk("ctx-unset")
 	ctx := int64(8192)
-	if err := store.UpdateModelMeta(d, stated.ID, &ctx, nil, nil, nil, nil); err != nil {
+	if err := store.UpdateModelMeta(d, stated.ID, &ctx, nil, nil, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -270,7 +270,7 @@ func TestSpokePublishSetContextMerge(t *testing.T) {
 
 	// Both stated: the minimum is the conservative claim.
 	ctx2 := int64(4096)
-	if err := store.UpdateModelMeta(d, unset.ID, &ctx2, nil, nil, nil, nil); err != nil {
+	if err := store.UpdateModelMeta(d, unset.ID, &ctx2, nil, nil, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	models, _, err = store.SpokePublishSet(d)

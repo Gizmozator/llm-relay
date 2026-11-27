@@ -38,6 +38,12 @@ type ModelStatus struct {
 	Active           int     `json:"active"`
 	ConcurrencyLimit int64   `json:"concurrency_limit"`
 	UtilizationPct   float64 `json:"utilization_pct"`
+	// MaxTokensCap is the row's per-request output ceiling (#37), omitted
+	// when unset so the payload shape stays stable for consumers that
+	// predate it. An agent sizes max_tokens against it; a pool row carries
+	// the MIN over its accepting members (0 = unset never wins over a
+	// stated cap — the merged number is one every accepting member honors).
+	MaxTokensCap int64 `json:"max_tokens_cap,omitempty"`
 	// Queued is how many requests wait for a slot on this row's admission
 	// gate right now (ticket #33; 0 when no gate or nothing waiting). Active
 	// counts requests in the system — running AND queued — so the honest
@@ -164,6 +170,7 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 				Name:             m.Name,
 				Active:           active[m.ID],
 				ConcurrencyLimit: m.ConcurrencyLimit,
+				MaxTokensCap:     m.MaxTokensCap,
 				UtilizationPct:   math.Round(busyPct[m.Name]*10) / 10,
 			}
 			ms.Queued, ms.FastpassArmed = snaps[m.ID].Queued, snaps[m.ID].Armed
@@ -207,6 +214,11 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 			}
 			var limit int64
 			unknown := false
+			// Pool output cap (#37): min over ACCEPTING members' stated caps,
+			// 0 = unset never wins over a stated value — the merged number is
+			// one every accepting member honors, so an agent sizing max_tokens
+			// against it cannot overshoot whichever member serves.
+			var poolCap int64
 			servable := false
 			online := false
 			accepting := false // a servable member actually taking new sessions
@@ -265,6 +277,9 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 				if mem.Model.ConcurrencyLimit == 0 {
 					unknown = true
 				}
+				if mem.Model.MaxTokensCap > 0 && (poolCap == 0 || mem.Model.MaxTokensCap < poolCap) {
+					poolCap = mem.Model.MaxTokensCap
+				}
 				pct := 0.0
 				if mem.Model.Name != g.Name && !seenName[mem.Model.Name] {
 					seenName[mem.Model.Name] = true
@@ -319,6 +334,7 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 				Draining:         !accepting, // nothing servable is actually accepting
 				Active:           poolActive,
 				ConcurrencyLimit: limit,
+				MaxTokensCap:     poolCap,
 				UtilizationPct:   pct,
 				Queued:           poolQueued,
 				FastpassArmed:    poolArmed,
@@ -363,6 +379,7 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 				Name:             m.Name,
 				Active:           active[m.ID],
 				ConcurrencyLimit: m.ConcurrencyLimit,
+				MaxTokensCap:     m.MaxTokensCap,
 				UtilizationPct:   math.Round(busyPct[m.Name]*10) / 10,
 			}
 			ms.Queued, ms.FastpassArmed = snaps[m.ID].Queued, snaps[m.ID].Armed

@@ -6,7 +6,7 @@ import { fmtDateTime } from '../format';
 import { useLoad } from '../useLoad';
 import { useToast } from '../components/Toast';
 import { Banner, ConfirmButton, Empty, Field, Loading, Modal, Toggle } from '../components/ui';
-import { BackendFormModal, BackendSyncModal, RemoteRenameModal, TokenReveal } from '../components/BackendModals';
+import { addModelsToastText, BackendFormModal, BackendSyncModal, RemoteRenameModal, TokenReveal } from '../components/BackendModals';
 
 export default function BackendsPage() {
   const toast = useToast();
@@ -263,13 +263,13 @@ export default function BackendsPage() {
           catalog={models.data ?? []}
           probe={api.probeBackend}
           addModels={api.addBackendModels}
+          patchModel={api.patchModel}
+          metaWhere="the Models page"
           onClose={() => setSyncTarget(null)}
-          onAdded={(count, skipped) => {
+          onAdded={(count, skipped, metaFailed, metaError) => {
             toast.push(
               'success',
-              skipped.length > 0
-                ? `Added ${count} model(s); skipped ${skipped.length} (name already in catalog): ${skipped.join(', ')}.`
-                : `Added ${count} model(s) to the catalog.`,
+              addModelsToastText(count, skipped, metaFailed, 'the Models page', metaError),
             );
             setSyncTarget(null);
             backends.reload();

@@ -283,6 +283,7 @@ func catalogModels(rows []store.CatalogShareableModel) []CatalogModel {
 			PriceCacheRead: r.PriceCacheRead, PriceCacheWrite: r.PriceCacheWrite,
 			ContextLength: r.ContextLength, BenchTokPerS: r.BenchTokPerS,
 			ConcurrencyLimit: r.ConcurrencyLimit, BusyThresholdPct: r.BusyThresholdPct,
+			MaxTokensCap: r.MaxTokensCap, MaxTokensDefault: r.MaxTokensDefault,
 			// Fast-pass meta rides the wire (ticket #33) so the receiver
 			// gates the borrowed row at the provider's own limits. The
 			// allowlist side never crosses (local ids only).

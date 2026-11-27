@@ -156,10 +156,10 @@ func TestAdminGroupWeightSeeding(t *testing.T) {
 	fast := newCatalogModel(t, e, "node-a", "fast")
 	slow := newCatalogModel(t, e, "node-b", "slow")
 	manual := newCatalogModel(t, e, "node-c", "manual")
-	if err := store.UpdateModelMeta(e.db, fast.ID, nil, nil, nil, ptrF(42.5), nil); err != nil {
+	if err := store.UpdateModelMeta(e.db, fast.ID, nil, nil, nil, ptrF(42.5), nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateModelMeta(e.db, slow.ID, nil, nil, nil, ptrF(0), nil); err != nil {
+	if err := store.UpdateModelMeta(e.db, slow.ID, nil, nil, nil, ptrF(0), nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 

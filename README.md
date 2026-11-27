@@ -623,6 +623,16 @@ enter the machine's power draw for generation and prompt processing plus the
 electricity price, and it derives cost-recovery prices (rounded up to 1 cent per 1M
 tokens, editable before applying).
 
+Engines that advertise per-request **output token limits** on their `/v1/models`
+entries (`max_tokens_cap` — hard output ceiling; `max_tokens_default` — what the
+engine generates when the client omits `max_tokens`; halogen-style) have them
+carried into the catalog under the engine's own names: **Sync** proposes them for
+newly discovered models (admin-set values are never overwritten by a later probe),
+the Models page edits them as **Out cap** / **Out default** cells beside Context,
+and `/v1/models` plus the agent utilization view surface them so clients size
+`max_tokens` correctly. They are informational — the relay passes request
+`max_tokens` through untouched.
+
 For local dev without Docker: `make web && make run`.
 
 ## Common tasks

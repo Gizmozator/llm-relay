@@ -41,6 +41,7 @@ Response:
       "online": true,
       "active": 1,
       "concurrency_limit": 4,
+      "max_tokens_cap": 8192,
       "utilization_pct": 37.5,
       "status": "free"
     }
@@ -55,6 +56,7 @@ Response:
 | `draining` | admin is shutting this backend down: existing sessions may finish, new ones are refused |
 | `active` | streams currently generating on this model (server-wide) |
 | `concurrency_limit` | engine slots for this model (0 = unset) |
+| `max_tokens_cap` | hard per-request **output** token ceiling (omitted when unset; for a group row it is the minimum over its accepting members) — size `max_tokens` at or below this |
 | `utilization_pct` | mean busy % of the last 5 minutes, including streams still running; >100 = parallel streams |
 | `status` | derived verdict: `free`, `busy`, `draining` or `offline` |
 
@@ -131,13 +133,29 @@ Response (OpenAI model list):
 {
   "object": "list",
   "data": [
-    { "id": "halogen-flash", "object": "model", "owned_by": "llm-relay" }
+    {
+      "id": "halogen-flash",
+      "object": "model",
+      "owned_by": "llm-relay",
+      "context_length": 262144,
+      "max_tokens_cap": 8192,
+      "max_tokens_default": 1024
+    }
   ]
 }
 ```
 
 Each `id` is a name you can request. A **model group** shows up as one name
 here; requesting it lets the relay pick a member for you (see section 2).
+
+Entries may carry three **sizing fields** beside the standard trio —
+`context_length` (input window), `max_tokens_cap` (hard per-request output
+ceiling) and `max_tokens_default` (what the engine generates when the request
+omits `max_tokens`). They are omitted when unset and use the same names as the
+engines themselves. Size your `max_tokens` at or below `max_tokens_cap` (and
+keep prompt + `max_tokens_cap` inside `context_length`): above the cap the
+engine errors or truncates. The relay passes your `max_tokens` through
+untouched — the fields are advisory, so read them once per model and cache.
 
 ### Generate
 

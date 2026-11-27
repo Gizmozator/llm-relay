@@ -1,7 +1,7 @@
-// Shared model-editing cells (#36 review): the price/context/fast-pass/share
-// cells render identically on the admin Models page and on the user
-// My-servers model table, so the field lists, the display labels and the cell
-// markup live in ONE module — a fifth price column or a new fed_visibility
+// Shared model-editing cells (#36 review): the price/context/output-limit/
+// fast-pass/share cells render identically on the admin Models page and on the
+// user My-servers model table, so the field lists, the display labels and the
+// cell markup live in ONE module — a fifth price column or a new fed_visibility
 // value can no longer be added on one side only. Behaviour that genuinely
 // differs stays in the pages: name editing, bench speeds, group badges and
 // synthetic-row locking are admin-only; the user table has none of them.
@@ -49,7 +49,37 @@ export function fedShareTitle(role?: string): string {
  *  user page's narrower UserModelPatch fn is structurally assignable. */
 export type ModelPatchFn = (id: number, p: ModelPatch) => Promise<boolean>;
 
-/** The four price columns + Context (expanded metrics row). */
+// Meta numerics on the expanded row: Context plus the engine output limits
+// (#37). Table-driven like PRICE_FIELDS — PATCH key, label, aria name and
+// tooltip in one row each, so a fourth meta column is one line, not a third
+// hand-copied cell shape. All three are informational: the relay surfaces
+// them so clients size requests correctly; it never clamps anything.
+const META_FIELDS = [
+  {
+    key: 'context_length',
+    label: 'Context',
+    aria: 'Context length',
+    title:
+      'Input window in tokens the engine advertises (0 = unset). Keep the prompt plus the output size inside this.',
+  },
+  {
+    key: 'max_tokens_cap',
+    label: 'Out cap',
+    aria: 'Max tokens cap',
+    title:
+      'Hard per-request output token ceiling the engine advertises (0 = unset). Size request max_tokens at or below this. Informational: the relay surfaces it but never clamps.',
+  },
+  {
+    key: 'max_tokens_default',
+    label: 'Out default',
+    aria: 'Max tokens default',
+    title:
+      'Output tokens the engine generates when the client omits max_tokens (0 = unset). May not exceed Out cap (server rule).',
+  },
+] as const;
+
+/** The four price columns + the meta numerics — Context and the engine
+ *  output limits (#37) — on the expanded metrics row. */
 export function PriceContextCells({
   m,
   currency,
@@ -73,14 +103,16 @@ export function PriceContextCells({
           />
         </span>
       ))}
-      <span className="metric">
-        <span className="metric-label">Context</span>
-        <EditableNumber
-          display={String(m.context_length)}
-          ariaLabel={`Context length of ${m.name}`}
-          onCommit={(n) => patch(m.id, { context_length: Math.round(n) })}
-        />
-      </span>
+      {META_FIELDS.map((f) => (
+        <span className="metric" key={f.key} title={f.title}>
+          <span className="metric-label">{f.label}</span>
+          <EditableNumber
+            display={String(m[f.key])}
+            ariaLabel={`${f.aria} of ${m.name}`}
+            onCommit={(n) => patch(m.id, { [f.key]: Math.round(n) } as ModelPatch)}
+          />
+        </span>
+      ))}
     </>
   );
 }

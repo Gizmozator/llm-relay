@@ -96,6 +96,14 @@ type CatalogModel struct {
 	BenchTokPerS     float64 `json:"bench_tok_per_s,omitempty"`
 	ConcurrencyLimit int64   `json:"concurrency_limit,omitempty"`
 	BusyThresholdPct int64   `json:"busy_threshold_pct,omitempty"`
+	// Output-token limits (#37) ride the catalog like the other numeric
+	// meta: the receiver materializes the provider engine's output
+	// ceiling/default onto the borrowed row, so clients behind the receiver
+	// size max_tokens against the same numbers as at the provider. Optional
+	// and backward-compatible: an old receiver ignores the unknown fields
+	// and the row keeps its defaults (0 = unset = today's behaviour).
+	MaxTokensCap     int64 `json:"max_tokens_cap,omitempty"`
+	MaxTokensDefault int64 `json:"max_tokens_default,omitempty"`
 	// Owner is the provider username behind this model (ticket #24): the
 	// hub-side backend owner for the hub's own hardware, or the peer
 	// registration owner for a spoke's hardware. The spoke builds the

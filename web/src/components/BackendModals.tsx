@@ -15,7 +15,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
 import { errMsg } from '../api';
-import type { AdminUser, Backend, CatalogModel, ProbeResult } from '../api';
+import type { AdminUser, Backend, CatalogModel, ModelPatch, ProbeResult } from '../api';
 import { Banner, Empty, Field, Loading, Modal } from './ui';
 
 // ---------- token reveal ----------
@@ -332,11 +332,35 @@ export interface AddModelsResult {
   skipped?: string[];
 }
 
+/** Toast copy for a finished add — ONE composition for both pages (#37
+ *  review): the two copies differed only in where the user is told to fix
+ *  unapplied engine meta, which `metaWhere` now carries. */
+export function addModelsToastText(
+  count: number,
+  skipped: string[],
+  metaFailed: number | undefined,
+  metaWhere: string,
+  metaError?: string,
+): string {
+  const base =
+    skipped.length > 0
+      ? `Added ${count} model(s); skipped ${skipped.length} (name already in catalog): ${skipped.join(', ')}.`
+      : `Added ${count} model(s) to the catalog.`;
+  if (!metaFailed) return base;
+  return (
+    base +
+    ` Engine meta could not be applied to ${metaFailed} model(s) — set it on ${metaWhere}.` +
+    (metaError ? ` Last error: ${metaError}.` : '')
+  );
+}
+
 export function BackendSyncModal({
   backend,
   catalog,
   probe,
   addModels,
+  patchModel,
+  metaWhere,
   onClose,
   onAdded,
 }: {
@@ -346,8 +370,20 @@ export function BackendSyncModal({
   catalog?: CatalogModel[];
   probe: (id: number) => Promise<ProbeResult>;
   addModels: (id: number, ids: string[]) => Promise<AddModelsResult>;
+  /** PATCH fn used to adopt the engine's proposed meta (#37) onto the rows
+   *  the admin adds — admin page passes the admin PATCH, the user page the
+   *  owner PATCH (the proposal fields are in both field sets). Omitted =
+   *  proposals are shown but never applied. */
+  patchModel?: (id: number, p: ModelPatch) => Promise<unknown>;
+  /** Where the engine meta can be edited afterwards ("the Models page" on
+   *  the admin surface, "your model row" on the self-service one) — the
+   *  tooltip must not send users on the user surface to an admin page. */
+  metaWhere: string;
   onClose: () => void;
-  onAdded: (count: number, skipped: string[]) => void;
+  /** metaFailed/metaError: how many added rows could not take the engine's
+   *  proposed limits (#37) and the first failure's message — informational
+   *  cells, editable wherever metaWhere says. */
+  onAdded: (count: number, skipped: string[], metaFailed?: number, metaError?: string) => void;
 }) {
   const [probe_, setProbe] = useState<ProbeResult | null>(null);
   const [loading, setLoading] = useState(true);
@@ -418,10 +454,41 @@ export function BackendSyncModal({
       setAdding(false);
       return;
     }
+    // Engine proposals (#37): the admin just chose to add these rows, so
+    // adopt what the engine advertised FOR THE NEW ROWS ONLY. Rows already
+    // in the catalog are never touched — admin-set values always win over
+    // proposed ones. Best-effort: a failed PATCH leaves that row's cells at
+    // 0 (editable wherever metaWhere says). The PATCHes are independent, so
+    // they run CONCURRENTLY (#37 review) — serial awaits would block the
+    // modal on "Adding…" for N round-trips; allSettled keeps a per-item
+    // verdict, counts failures, and keeps the first error for the toast.
+    let metaFailed = 0;
+    let metaError: string | undefined;
+    if (patchModel) {
+      const byId = new Map(discovered.map((m) => [m.id, m]));
+      const jobs: Promise<unknown>[] = [];
+      for (const c of res.created) {
+        const p = byId.get(c.upstream_model);
+        if (!p) continue;
+        const body: ModelPatch = {};
+        if (p.context_length) body.context_length = p.context_length;
+        if (p.max_tokens_cap) body.max_tokens_cap = p.max_tokens_cap;
+        if (p.max_tokens_default) body.max_tokens_default = p.max_tokens_default;
+        if (Object.keys(body).length === 0) continue;
+        jobs.push(patchModel(c.id, body));
+      }
+      const results = await Promise.allSettled(jobs);
+      for (const r of results) {
+        if (r.status === 'rejected') {
+          metaFailed++;
+          metaError ??= errMsg(r.reason);
+        }
+      }
+    }
     // OUTSIDE the try: the add succeeded, so a throw from the parent's
     // handler must not surface as an add-failure banner (and re-arm the
     // button for a duplicate submit).
-    onAdded(res.created.length, res.skipped ?? []);
+    onAdded(res.created.length, res.skipped ?? [], metaFailed, metaError);
   };
 
   const newCount = discovered.filter((m) => !m.in_catalog).length;
@@ -455,6 +522,7 @@ export function BackendSyncModal({
                     <th></th>
                     <th>Upstream model id</th>
                     <th>Status</th>
+                    <th>Engine meta</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -475,6 +543,32 @@ export function BackendSyncModal({
                           <span className="badge ok">in catalog</span>
                         ) : (
                           <span className="badge new">new</span>
+                        )}
+                      </td>
+                      {/* Engine-advertised sizing (#37): applied to the row
+                          when it is added; an in-catalog row keeps whatever
+                          the catalog already says (proposals never overwrite
+                          admin-set values). */}
+                      <td className="dim">
+                        {/* Boolean condition (#37 review): `a || b || c` would
+                            render a stray "0" if the server ever sends an
+                            explicit zero — compare, don't coerce. */}
+                        {((m.context_length ?? 0) > 0 ||
+                          (m.max_tokens_cap ?? 0) > 0 ||
+                          (m.max_tokens_default ?? 0) > 0) && (
+                          <span
+                            title={
+                              m.in_catalog
+                                ? `Engine advertises these values; this row is already in the catalog, so its stored values stand (edit them on ${metaWhere}).`
+                                : 'Engine-advertised values; adopted when the model is added.'
+                            }
+                          >
+                            {[m.context_length && `ctx ${m.context_length}`,
+                              m.max_tokens_cap && `cap ${m.max_tokens_cap}`,
+                              m.max_tokens_default && `def ${m.max_tokens_default}`]
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </span>
                         )}
                       </td>
                     </tr>
