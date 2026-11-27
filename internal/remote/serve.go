@@ -189,6 +189,12 @@ func (r *Registry) serveEdgeReq(ctx context.Context, cancel context.CancelFunc, 
 			_ = c.Send(&fed.ResEnd{T: fed.TResEnd, ID: req.ID, Error: fmt.Sprintf("internal error: %v", rec)})
 			return
 		}
+		// A handler that returns without ever writing a head gets net/http's
+		// own rule — an explicit 204 (WriteHeader is once-guarded, so this
+		// is a no-op whenever the handler wrote anything). Without it the
+		// edge saw a bare ResEnd and answered 502 (ticket #39; latent today
+		// because every wired handler writes).
+		w.WriteHeader(http.StatusNoContent)
 		_ = c.Send(&fed.ResEnd{T: fed.TResEnd, ID: req.ID})
 		// Channel-attributed access line: which box forwarded what, for
 		// whom, and how it ended.

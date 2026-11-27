@@ -122,10 +122,21 @@ func BackendByRemoteTokenHash(db *sql.DB, hash string) (*Backend, error) {
 // still carries the token hash the connect authenticated with. Catches
 // rotate/disable/delete revocations that raced past the kick endpoints —
 // same role TouchPeer revalidation plays for federation peers.
-func RemoteTokenLive(db *sql.DB, id int64, hash string) bool {
+//
+// A query failure is reported as an error, NOT folded into "false"
+// (ticket #39): a transient DB blip must not close a fleet of healthy
+// channels under a false "revoked" label. A missing row is a genuine
+// revocation (delete = revoked), reported as (false, nil).
+func RemoteTokenLive(db *sql.DB, id int64, hash string) (bool, error) {
 	var cur string
 	var enabled bool
 	err := db.QueryRow(`SELECT COALESCE(remote_token_hash,''), enabled FROM backends WHERE id=?`, id).
 		Scan(&cur, &enabled)
-	return err == nil && enabled && cur != "" && cur == hash
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return enabled && cur != "" && cur == hash, nil
 }

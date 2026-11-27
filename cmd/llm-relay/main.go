@@ -74,7 +74,30 @@ func assertProductionBcryptCost() error {
 	return nil
 }
 
+// main is the exit-code wrapper: run() does the work and returns its fatal
+// error, and the process exits non-zero only AFTER run's deferred teardown
+// has finished (ticket #39). The old trailing os.Exit(1) inside main skipped
+// every defer — the fed manager, the remote registry and the DB were never
+// closed on a server-failure shutdown, so dialers kept redialing against
+// dead listeners and the audit/usage writes raced process teardown.
 func main() {
+	if err := run(); err != nil {
+		os.Exit(1)
+	}
+}
+
+// startupFail logs a fatal startup error and returns it (ticket #39 review):
+// the old log.Fatalf on these paths skipped the very teardown the run()/main
+// split guarantees (d.Close, fedMgr.Close, remoteReg.CloseAll). Same loud
+// log, same exit code — main still exits 1 — but the deferred teardown runs
+// first. Only paths reached AFTER the first defer may use this; earlier
+// failures (nothing open yet) keep log.Fatalf.
+func startupFail(err error) error {
+	log.Print(err)
+	return err
+}
+
+func run() error {
 	log.SetFlags(log.LstdFlags | log.LUTC)
 	cfg, err := config.Load()
 	if err != nil {
@@ -96,7 +119,7 @@ func main() {
 	// listeners, no federation manager.
 	if cfg.Headless {
 		runHeadless(cfg)
-		return
+		return nil
 	}
 
 	d, err := db.Open(cfg.DBPath)
@@ -105,9 +128,11 @@ func main() {
 	}
 	defer d.Close()
 	if err := db.Migrate(d); err != nil {
-		log.Fatalf("startup: %v", err)
+		return startupFail(fmt.Errorf("startup: %w", err))
 	}
-	bootstrapAdmin(d, cfg)
+	if err := bootstrapAdmin(d, cfg); err != nil {
+		return startupFail(err)
+	}
 
 	rec := usage.NewRecorder(d)
 	rec.Start()
@@ -343,7 +368,7 @@ func main() {
 	// Embedded SPA with index.html fallback for client-side routes.
 	spa, err := fs.Sub(assets.Web, "web/dist")
 	if err != nil {
-		log.Fatalf("startup: embedded web assets missing: %v", err)
+		return startupFail(fmt.Errorf("startup: embedded web assets missing: %w", err))
 	}
 	adminMux.Handle("/", spaHandler(spa))
 
@@ -471,9 +496,7 @@ func main() {
 	}
 	rec.Close(5 * time.Second)
 	log.Println("bye")
-	if fatal != nil {
-		os.Exit(1)
-	}
+	return fatal
 }
 
 // retentionLoop enforces the usage retention setting (plan
@@ -569,20 +592,22 @@ func spaHandler(root fs.FS) http.Handler {
 }
 
 // bootstrapAdmin creates the first admin account from env on an empty DB.
-func bootstrapAdmin(d *sql.DB, cfg *config.Config) {
+// Errors return (ticket #39 review): the old log.Fatalf skipped d.Close.
+func bootstrapAdmin(d *sql.DB, cfg *config.Config) error {
 	n, err := store.UserCount(d)
 	if err != nil {
-		log.Fatalf("startup: user count: %v", err)
+		return fmt.Errorf("startup: user count: %w", err)
 	}
 	if n > 0 || cfg.AdminUsername == "" || cfg.AdminPassword == "" {
-		return
+		return nil
 	}
 	hash, err := auth.HashPassword(cfg.AdminPassword)
 	if err != nil {
-		log.Fatalf("startup: admin hash: %v", err)
+		return fmt.Errorf("startup: admin hash: %w", err)
 	}
 	if _, err := store.CreateUser(d, cfg.AdminUsername, "", hash, "admin"); err != nil {
-		log.Fatalf("startup: admin create: %v", err)
+		return fmt.Errorf("startup: admin create: %w", err)
 	}
 	log.Printf("bootstrap admin account created: %s", cfg.AdminUsername)
+	return nil
 }

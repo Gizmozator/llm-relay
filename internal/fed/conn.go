@@ -126,6 +126,11 @@ type Conn struct {
 	lastInbound atomic.Int64 // unix nanos of the last inbound frame
 	lastTouch   atomic.Int64
 
+	// pongWatch is the deadline timer for the ping that most recently went
+	// OUT (armed by the writer, see armPongWatch). Exactly one is live at
+	// a time; each new ping replaces (and stops) the previous one.
+	pongWatch atomic.Pointer[time.Timer]
+
 	closeOnce sync.Once
 	closed    chan struct{}
 
@@ -170,8 +175,11 @@ func (c *Conn) Send(f Frame) error {
 	if err != nil {
 		return err
 	}
+	// A ping carries a deadline marker: the pong watch must start when the
+	// frame actually HITS THE WIRE, not when it is queued (see writeLoop).
+	_, isPing := f.(*Ping)
 	select {
-	case c.out <- rawFrame{data: data}:
+	case c.out <- rawFrame{data: data, pongDeadline: isPing}:
 		return nil
 	case <-c.closed:
 		return ErrClosed
@@ -179,7 +187,10 @@ func (c *Conn) Send(f Frame) error {
 }
 
 // rawFrame pre-renders into the queue so the writer never marshals.
-type rawFrame struct{ data []byte }
+type rawFrame struct {
+	data         []byte
+	pongDeadline bool // this frame is a ping: arm the pong watch once written
+}
 
 func (c *Conn) writeLoop() {
 	for {
@@ -192,16 +203,41 @@ func (c *Conn) writeLoop() {
 				c.Close(websocket.StatusInternalError, "write failed")
 				return
 			}
+			if rf.pongDeadline {
+				c.armPongWatch()
+			}
 		case <-c.closed:
 			return
 		}
 	}
 }
 
+// armPongWatch starts the pong deadline for the ping that just went out:
+// if no inbound frame lands within PongTimeout of the WRITE, the peer is
+// silent and the channel closes. Stamping at write time (not at Send /
+// enqueue time, as the first cut did) is the whole point: a ping queued
+// behind a full out-queue of large frames can sit there far longer than
+// PongTimeout, and a deadline measured from the enqueue would close a
+// perfectly healthy channel before the peer ever saw the ping.
+func (c *Conn) armPongWatch() {
+	sent := time.Now().UnixNano()
+	old := c.pongWatch.Swap(time.AfterFunc(c.opts.PongTimeout, func() {
+		if c.lastInbound.Load() <= sent {
+			c.Close(websocket.StatusPolicyViolation, "pong timeout")
+		}
+	}))
+	if old != nil {
+		old.Stop()
+	}
+}
+
 // pinger runs the liveness loop: every PingInterval, an idle channel is
 // closed (idle = no inbound frame for PingInterval+PongTimeout); otherwise
 // a ping goes out and the channel must show *some* inbound frame within
-// PongTimeout (any frame counts as liveness evidence, not just pong).
+// PongTimeout (any frame counts as liveness evidence, not just pong). The
+// pong deadline itself is armed by the writer when the ping actually goes
+// out (armPongWatch) — a ping stuck behind a full out-queue must not be
+// timed from its enqueue.
 func (c *Conn) pinger() {
 	tick := time.NewTicker(c.opts.PingInterval)
 	defer tick.Stop()
@@ -216,15 +252,9 @@ func (c *Conn) pinger() {
 			c.Close(websocket.StatusPolicyViolation, "liveness timeout")
 			return
 		}
-		sent := now.UnixNano()
 		if err := c.Send(&Ping{T: TPing}); err != nil {
 			return
 		}
-		time.AfterFunc(c.opts.PongTimeout, func() {
-			if c.lastInbound.Load() <= sent {
-				c.Close(websocket.StatusPolicyViolation, "pong timeout")
-			}
-		})
 	}
 }
 
@@ -383,6 +413,16 @@ func (c *Conn) OpenRequest(id string) (<-chan Frame, func(), error) {
 // routeInflight decodes and delivers a frame to the registry entry for id.
 // Returns false when no request owns the id. typ is the already-peeked
 // frame type (single-parse path, see decodeWith).
+//
+// The delivery is BOUNDED (ticket #39): the read pump is shared by every
+// request on the channel, so a consumer that stopped draining its own
+// stream must never hold it. The old unbounded wait head-of-line-blocked
+// every other stream and every liveness read until the pinger tore the
+// channel down ~PingInterval+PongTimeout later — misattributing a live
+// peer as dead. A consumer given PongTimeout without draining a single
+// frame is treated as dead: the channel closes with an honest reason and
+// every consumer unwinds off Done() (the OpenRequest contract already
+// requires selecting on it, so no consumer hangs).
 func (c *Conn) routeInflight(id, typ string, data []byte) bool {
 	c.mu.Lock()
 	ch, ok := c.inflight[id]
@@ -395,9 +435,31 @@ func (c *Conn) routeInflight(id, typ string, data []byte) bool {
 		c.opts.Log.Printf("fed: dropping routed frame: %v", err)
 		return true
 	}
+	// The peek fast path reads the FIRST "id" in canonical position while
+	// encoding/json lets a duplicate key win; a frame routed to request A
+	// but carrying a different id after the full parse is a hostile
+	// cross-stream injection attempt — refuse it (ticket #39).
+	if got := frameIDField(f); got != id {
+		c.opts.Log.Printf("fed: dropping routed frame: routed to %q but carries id %q", id, got)
+		return true
+	}
+	select {
+	case ch <- f:
+		return true
+	case <-c.closed:
+		return true
+	default:
+	}
+	// The consumer's buffer is full: give it PongTimeout (the same budget a
+	// silent peer gets) to take a frame before the channel is dropped.
+	grace := time.NewTimer(c.opts.PongTimeout)
+	defer grace.Stop()
 	select {
 	case ch <- f:
 	case <-c.closed:
+	case <-grace.C:
+		c.opts.Log.Printf("fed: request %s: consumer drained nothing within %v — dropping the channel, not blaming the peer", id, c.opts.PongTimeout)
+		c.Close(websocket.StatusInternalError, "request consumer stalled")
 	}
 	return true
 }
@@ -418,6 +480,11 @@ const closeForceDelay = time.Second
 func (c *Conn) Close(code websocket.StatusCode, reason string) {
 	c.closeOnce.Do(func() {
 		close(c.closed)
+		// A pending pong watch has nothing left to police: stop it so it
+		// does not fire (and re-Close) after the channel is already gone.
+		if t := c.pongWatch.Swap(nil); t != nil {
+			t.Stop()
+		}
 		// Detached: ws.Close writes our close frame right away, then
 		// waits for the peer's reply — a wait that can outlive the
 		// socket (the pump force-cancel frees the library's readMu at

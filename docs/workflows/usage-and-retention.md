@@ -6,8 +6,8 @@ Two coupled loops: buffered write path (`internal/usage/recorder.go`) and retent
 
 Handlers `Submit(*store.UsageEvent)` → buffered chan (1024) → single writer goroutine: `store.InsertUsage` + `store.TouchKey` (`last_used_at`, skipped for key 0 = synthetic federation key). Contract:
 - `Submit` never blocks: full buffer → event dropped, logged throttled (1st + every 100th: `usage recorder full, dropped N events`). A sustained drop rate = SQLite write path slower than traffic.
-- `Submit` after `Close` drops instead of panicking (streams finishing past the shutdown deadline).
-- `Close(timeout)` drains; on timeout abandons the queue (logged count) and still waits for the in-flight insert (bounded by busy_timeout) before the caller closes the DB. Shutdown calls `Close(5s)`.
+- `Submit` after `Close` drops instead of panicking (streams finishing past the shutdown deadline), logged throttled like the full-buffer case (1st + every 100th).
+- `Close(timeout)` drains; on timeout abandons the queue (logged count) and waits a further bounded grace for the writer to exit its in-flight insert — the writer checks the abandon signal first, so at most one more insert lands, bounded by busy_timeout. If even that grace expires (wedged driver) Close logs loudly and returns anyway: guaranteed return over unbounded hang (#39). Shutdown calls `Close(5s)`.
 - Insert failure = logged `usage insert failed`, event lost; request unaffected.
 
 Row content (highlights): ts UTC RFC3339, user/key, client_ip, session_id, endpoint, model id/requested/upstream, token buckets (prompt incl. cached/cache-write, completion), cost micro-units, price snapshot, plus fed stamps `fed_direction`/`fed_peer_id`/`fed_user`/`fed_conn_id` → [federation.md](federation.md). The same table IS the fairness ledger (query, not structure) → [fairness.md](fairness.md).

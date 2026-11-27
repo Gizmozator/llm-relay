@@ -13,6 +13,7 @@ import (
 	"math/rand"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -40,6 +41,15 @@ type dialer struct {
 	// pinErr holds a pin-parse failure surfaced per dial. The store validates
 	// hub_pin on write, so this is nil in practice.
 	pinErr error
+	// mu guards the start/stop handshake (ticket #39): ConnStop can be
+	// handed a dialer that Reload created but has not started yet (it
+	// stops outside m.mu while Reload's start loop is still ahead), and
+	// waiting on d.done for a run() that never launched would block until
+	// that start loop releases it. started records the launch; stopped
+	// makes a later start() a no-op.
+	mu      sync.Mutex
+	started bool
+	stopped bool
 }
 
 // sameDial reports whether a live dialer still matches its connection's dial
@@ -68,13 +78,32 @@ func newDialer(db *sql.DB, c store.HubConnection, opts Options, mgr *Manager) *d
 	return d
 }
 
-func (d *dialer) start() { go d.run() }
+func (d *dialer) start() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.started || d.stopped {
+		// stopped: a stop() already landed on this dialer before its
+		// start (Reload/ConnStop race) — launching now would dial forever.
+		return
+	}
+	d.started = true
+	go d.run()
+}
 
 // stop cancels the loop and waits for it to exit: after stop returns, no
-// dial can still fire (Reload relies on this for "no further dials").
+// dial can still fire (Reload relies on this for "no further dials"). On a
+// dialer that was never started there is nothing to wait for — done only
+// closes when run() exits, so waiting on it would hang until a (possibly
+// still-pending) start() launched the loop just to let it die (ticket #39).
 func (d *dialer) stop() {
 	d.cancel()
-	<-d.done
+	d.mu.Lock()
+	d.stopped = true
+	started := d.started
+	d.mu.Unlock()
+	if started {
+		<-d.done
+	}
 }
 
 func (d *dialer) run() {
@@ -160,14 +189,21 @@ func (d *dialer) dialOnce() error {
 	}
 	// The slug may have moved with the reported name (slugSource prefers it),
 	// so re-derive it and read it back: the materializer namespaces this
-	// connection's rows with it.
+	// connection's rows with it. A failed read FAILS the attempt (ticket
+	// #39): publishing a "" slug through setSpokeConn would materialize
+	// this hub's rows un-namespaced until the next frame — a transient DB
+	// blip polluting the local namespace. Redialing costs one backoff cycle
+	// and re-reads the row; the socket is closed here because the handshake
+	// already consumed the upgrade.
 	if err := store.EnsureConnectionSlugs(d.db); err != nil {
 		d.opts.Log.Printf("fed: refresh connection slug (conn %d): %v", d.connID, err)
 	}
-	slug := ""
-	if hc, err := store.HubConnectionByID(d.db, d.connID); err == nil {
-		slug = hc.Slug
+	hc, err := store.HubConnectionByID(d.db, d.connID)
+	if err != nil {
+		_ = ws.Close(websocket.StatusInternalError, "slug lookup failed")
+		return fmt.Errorf("read connection slug (conn %d): %w", d.connID, err)
 	}
+	slug := hc.Slug
 	conn := NewConn(ws, d.opts)
 	d.mgr.attachChannel(conn, nil, d.connID)
 	d.mgr.setSpokeConn(d.connID, conn, ack.Name, ack.Version, slug)

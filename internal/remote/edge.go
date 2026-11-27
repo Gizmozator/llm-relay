@@ -261,7 +261,7 @@ func (e *Edge) forward(w http.ResponseWriter, r *http.Request) {
 		case f := <-ch:
 			switch t := f.(type) {
 			case *fed.Res:
-				pumpEdgeResponse(w, conn, id, ch, release, t, r.Context())
+				pumpEdgeResponse(w, e, conn, id, ch, release, t, r.Context())
 				return
 			case *fed.ResEnd:
 				release()
@@ -289,14 +289,22 @@ func (e *Edge) forward(w http.ResponseWriter, r *http.Request) {
 // chunk goes to the local client and flushes (SSE must flow live), and
 // either side dying sends a Cancel so the relay stops generating into a
 // dead stream.
-func pumpEdgeResponse(w http.ResponseWriter, conn *fed.Conn, id string, ch <-chan fed.Frame, release func(), head *fed.Res, ctx context.Context) {
+func pumpEdgeResponse(w http.ResponseWriter, e *Edge, conn *fed.Conn, id string, ch <-chan fed.Frame, release func(), head *fed.Res, ctx context.Context) {
 	defer release()
 	for k, vs := range fed.WireResponseHeader(head.Headers) {
 		for _, v := range vs {
 			w.Header().Add(k, v)
 		}
 	}
-	w.WriteHeader(head.Status)
+	// The status rides the wire from the relay — validate it before handing
+	// it to net/http (ticket #39): WriteHeader(0) trips checkWriteHeaderCode
+	// and a hostile or buggy relay would abort this connection with a
+	// recovered panic per response instead of an honest 502.
+	status := fed.ResponseStatus(head.Status)
+	if status != head.Status {
+		e.logf("remote: edge: relay sent invalid status %d — answering 502", head.Status)
+	}
+	w.WriteHeader(status)
 	fl, _ := w.(http.Flusher)
 	if fl != nil {
 		fl.Flush()
