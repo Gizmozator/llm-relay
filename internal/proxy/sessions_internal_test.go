@@ -65,9 +65,10 @@ func TestSessionTrackerPrunesOnInsert(t *testing.T) {
 	s := NewSessionTracker()
 	s.Mark("stale-one")
 	time.Sleep(40 * time.Millisecond)
-	// The amortized insert sweep (every sessionSweep marks) must drop the
-	// expired entry without any timer: mark past the sweep interval.
-	for i := 0; i < sessionSweep+2; i++ {
+	// The front prune on insert must drop the expired entry without any
+	// timer: the LRU front IS the oldest last-mark, so one fresh mark is
+	// enough to sweep everything expired.
+	for i := 0; i < 5; i++ {
 		s.Mark(fmt.Sprintf("fresh-%d", i))
 	}
 	s.mu.Lock()
@@ -75,28 +76,95 @@ func TestSessionTrackerPrunesOnInsert(t *testing.T) {
 	n := len(s.seen)
 	s.mu.Unlock()
 	if stale {
-		t.Error("expired entry survived the insert sweep")
+		t.Error("expired entry survived the insert prune")
 	}
-	if n != sessionSweep+2 {
-		t.Errorf("tracked = %d, want the %d fresh sessions", n, sessionSweep+2)
+	if n != 5 {
+		t.Errorf("tracked = %d, want the 5 fresh sessions", n)
 	}
 }
 
 // #40 (ocr round): eviction is oldest-LAST-MARK first, not oldest-insertion
-// first — a re-marked session moved its live entry to a newer bucket, and
-// the stale copy left in the old bucket must be skipped, not evicted.
+// first — a re-mark moves the entry to the back of the LRU, so the cap
+// eviction (front pop) must take the oldest never-re-marked session and
+// leave the re-marked veteran alone.
 func TestSessionTrackerReMarkSurvives(t *testing.T) {
 	s := NewSessionTracker()
 	s.Mark("veteran") // the oldest insertion of them all
 	for i := 0; i < sessionMax-1; i++ {
 		s.Mark(fmt.Sprintf("f-%d", i))
 	}
-	s.Mark("veteran") // re-mark: moves to the current bucket
+	s.Mark("veteran") // re-mark: moves to the back of the LRU
 	s.Mark("push")    // one past the cap: evicts exactly one entry
 	if !s.Recent("veteran") {
-		t.Error("re-marked session was evicted — the stale bucket copy was not skipped")
+		t.Error("re-marked session was evicted — the move-to-back did not happen")
 	}
 	if s.Recent("f-0") {
 		t.Error("the oldest never-re-marked session should have been the eviction")
+	}
+}
+
+// #40 (review round, finding 2): internal bookkeeping must be bounded by
+// the cardinality cap, NOT by the mark rate. The per-minute bucket refs
+// this replaced grew with every re-mark — a flood of the same ≤cap ids
+// never trips sessionMax, so eviction never consumed refs and they piled
+// up (~55 MB at 1k marks/s over the window). The LRU holds exactly ONE
+// element per tracked session: pin that under a sustained re-mark flood.
+func TestSessionTrackerRefsBoundedByCardinality(t *testing.T) {
+	s := NewSessionTracker()
+	const ids = 200
+	for i := 0; i < ids; i++ {
+		s.Mark(fmt.Sprintf("k-%d", i))
+	}
+	// 10k re-marks of the same ids: seen stays at ids, and the list must
+	// not grow one element per mark.
+	for round := 0; round < 50; round++ {
+		for i := 0; i < ids; i++ {
+			s.Mark(fmt.Sprintf("k-%d", i))
+		}
+	}
+	s.mu.Lock()
+	n, refs := len(s.seen), s.lru.Len()
+	s.mu.Unlock()
+	if n != ids {
+		t.Errorf("tracked sessions = %d, want %d", n, ids)
+	}
+	if refs != n {
+		t.Errorf("list elements = %d, want exactly one per tracked session (%d) — "+
+			"bookkeeping must not grow with the mark rate", refs, n)
+	}
+}
+
+// #40 (review round, finding 1): the basic window-tracker contract the
+// bounds rewrite must not lose — fresh marks are recent, unknown and
+// empty ids are not, recency expires with the window, and the nil
+// tracker is a safe no-op (the drain path calls it unconditionally).
+func TestSessionTrackerWindowBasics(t *testing.T) {
+	old := drainSessionWindow
+	drainSessionWindow = 60 * time.Millisecond
+	defer func() { drainSessionWindow = old }()
+
+	s := NewSessionTracker()
+	s.Mark("alpha")
+	if !s.Recent("alpha") {
+		t.Error("fresh mark must be recent")
+	}
+	if s.Recent("beta") {
+		t.Error("unknown session reported recent")
+	}
+	s.Mark("")
+	if s.Recent("") {
+		t.Error("empty id must never be tracked")
+	}
+	// Window expiry: past the (shrunk) window the mark stops counting,
+	// even though the entry may still be held for the prune-on-insert.
+	time.Sleep(90 * time.Millisecond)
+	if s.Recent("alpha") {
+		t.Error("mark survived the drain window")
+	}
+	// Nil receiver: Mark is a no-op, Recent is false (no panic).
+	var nilT *SessionTracker
+	nilT.Mark("x")
+	if nilT.Recent("x") {
+		t.Error("nil tracker reported recent")
 	}
 }
