@@ -47,7 +47,9 @@ func TestServedPathOK(t *testing.T) {
 // pile unlimited engine calls onto the connector: onReq sheds beyond
 // fed.MaxInflight, mirroring the relay-side backpressure.
 func TestConnectorInflightCap(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// Bounds the whole connector scenario (convergence class), not a
+	// behavior timeout — generous bound per the #32 harness rule.
+	ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
 	defer cancel()
 
 	connCh := make(chan *fed.Conn, 1)
@@ -104,7 +106,7 @@ func TestConnectorInflightCap(t *testing.T) {
 		if re.ID != "over" || re.Error == "" {
 			t.Fatalf("ResEnd = %+v, want id=over with a capacity error", re)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(waitTimeout):
 		t.Fatal("over-capacity request was not shed")
 	}
 }

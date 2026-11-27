@@ -30,7 +30,7 @@ import (
 // those.
 func rawSpoke(t *testing.T, hubURL, token string, client *http.Client) *websocket.Conn {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), fedWaitTimeout)
 	defer cancel()
 	ws, _, err := websocket.Dial(ctx, hubURL+"/federation/v1/connect",
 		&websocket.DialOptions{HTTPClient: client,
@@ -59,7 +59,7 @@ func rawSpoke(t *testing.T, hubURL, token string, client *http.Client) *websocke
 // rawSend writes one encoded frame on a raw spoke socket.
 func rawSend(t *testing.T, ws *websocket.Conn, f fed.Frame) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), fedWaitTimeout)
 	defer cancel()
 	raw, err := fed.Encode(f)
 	if err != nil {
@@ -75,7 +75,7 @@ func rawSend(t *testing.T, ws *websocket.Conn, f fed.Frame) {
 func rawReq(t *testing.T, ws *websocket.Conn, req *fed.Req) (int, string) {
 	t.Helper()
 	rawSend(t, ws, req)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), fedWaitTimeout)
 	defer cancel()
 	var status int
 	var text strings.Builder
@@ -195,7 +195,7 @@ func TestReloadStormUnderTraffic(t *testing.T) {
 			spoke.mgr.Reload()
 		}
 	}()
-	deadline := time.After(20 * time.Second)
+	deadline := time.After(fedWaitTimeout)
 	for {
 		select {
 		case <-done:
@@ -452,6 +452,9 @@ func TestChannelDeathAbortsServed(t *testing.T) {
 	peer, tok := hub.enroll("spoke-a")
 	hub.serveConnect()
 	spoke := newRelay(t, "spoke-a")
+	// The 5 s is the SIMULATED upstream generation time — the abort under
+	// test must land before it completes. It is the behavior under test,
+	// not a convergence deadline (ticket #32 audit: kept).
 	e := newEngine(t, "spoke-a", 5*time.Second)
 	b, err := store.CreateBackend(spoke.db, "slow", e.srv.URL, "")
 	if err != nil {
@@ -485,6 +488,9 @@ func TestCloseAbortsServedRequests(t *testing.T) {
 	peer, tok := hub.enroll("spoke-a")
 	hub.serveConnect()
 	spoke := newRelay(t, "spoke-a")
+	// The 5 s is the SIMULATED upstream generation time — the abort under
+	// test must land before it completes. It is the behavior under test,
+	// not a convergence deadline (ticket #32 audit: kept).
 	e := newEngine(t, "spoke-a", 5*time.Second)
 	b, err := store.CreateBackend(spoke.db, "slow", e.srv.URL, "")
 	if err != nil {

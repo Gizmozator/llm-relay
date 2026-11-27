@@ -35,7 +35,7 @@ func setFedRole(t *testing.T, e *testEnv, admin, role, hubURL, hubToken, hubPin 
 
 func dialConnect(t *testing.T, e *testEnv, token string) (*websocket.Conn, error) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), apiWaitTimeout)
 	defer cancel()
 	url := "ws" + strings.TrimPrefix(e.srv.URL, "http") + "/federation/v1/connect"
 	c, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{
@@ -85,7 +85,7 @@ func TestFederationConnectRoute(t *testing.T) {
 		t.Fatalf("hub connect: %v", err)
 	}
 	defer c.CloseNow()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), apiWaitTimeout)
 	defer cancel()
 	msg, _ := fed.Encode(&fed.Hello{T: fed.THello, Proto: fed.Protocol,
 		Name: "spoke", Version: "0.4.2"})
@@ -121,7 +121,7 @@ func hubHandshake(t *testing.T, e *testEnv, token string) *websocket.Conn {
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), apiWaitTimeout)
 	defer cancel()
 	msg, _ := fed.Encode(&fed.Hello{T: fed.THello, Proto: fed.Protocol,
 		Name: "spoke", Version: "0.4.2"})
@@ -146,7 +146,7 @@ func hubHandshake(t *testing.T, e *testEnv, token string) *websocket.Conn {
 // close code + reason.
 func expectChannelClosed(t *testing.T, c *websocket.Conn, wantReason string) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(apiWaitTimeout)
 	for time.Now().Before(deadline) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		_, _, err := c.Read(ctx)

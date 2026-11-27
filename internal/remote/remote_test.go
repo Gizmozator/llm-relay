@@ -162,7 +162,7 @@ func remoteURL(b *store.Backend, path string) string {
 
 func TestRemoteConnectAndServe(t *testing.T) {
 	env, b, _ := newRemoteEnv(t, fastOpts().Options)
-	waitFor(t, 5*time.Second, "channel online", func() bool { return env.reg.Online(b.ID) })
+	waitFor(t, remoteWaitTimeout, "channel online", func() bool { return env.reg.Online(b.ID) })
 
 	// Tunneled GET /v1/models.
 	req := httptest.NewRequest("GET", remoteURL(b, "/v1/models"), nil)
@@ -215,7 +215,7 @@ func TestRemoteConnectAndServe(t *testing.T) {
 
 func TestRemoteCancelMidStream(t *testing.T) {
 	env, b, _ := newRemoteEnv(t, fastOpts().Options)
-	waitFor(t, 5*time.Second, "channel online", func() bool { return env.reg.Online(b.ID) })
+	waitFor(t, remoteWaitTimeout, "channel online", func() bool { return env.reg.Online(b.ID) })
 
 	req := httptest.NewRequest("POST", remoteURL(b, "/v1/slow"), nil)
 	resp, err := env.reg.RoundTrip(req)
@@ -229,13 +229,13 @@ func TestRemoteCancelMidStream(t *testing.T) {
 	// Hang up mid-stream: the pump must send a Cancel frame and the engine
 	// must see its request context cancelled.
 	resp.Body.Close()
-	waitFor(t, 5*time.Second, "engine cancellation via Cancel frame",
+	waitFor(t, remoteWaitTimeout, "engine cancellation via Cancel frame",
 		func() bool { return env.eng.cancelled.Load() })
 }
 
 func TestRemotePathGate(t *testing.T) {
 	env, b, _ := newRemoteEnv(t, fastOpts().Options)
-	waitFor(t, 5*time.Second, "channel online", func() bool { return env.reg.Online(b.ID) })
+	waitFor(t, remoteWaitTimeout, "channel online", func() bool { return env.reg.Online(b.ID) })
 
 	// The connector refuses anything outside /v1/* and /health: the relay
 	// must not be able to use the tunnel to probe the box's network.
@@ -268,12 +268,12 @@ func TestRemotePathGate(t *testing.T) {
 
 func TestRemoteOfflineAndReconnect(t *testing.T) {
 	env, b, _ := newRemoteEnv(t, fastOpts().Options)
-	waitFor(t, 5*time.Second, "channel online", func() bool { return env.reg.Online(b.ID) })
+	waitFor(t, remoteWaitTimeout, "channel online", func() bool { return env.reg.Online(b.ID) })
 
 	// Kick the channel: the connector is offline until it redials, and
 	// RoundTrip fails dial-class (group failover signal) in the meantime.
 	env.reg.Kick(b.ID, "test kick")
-	waitFor(t, 5*time.Second, "channel offline after kick", func() bool { return !env.reg.Online(b.ID) })
+	waitFor(t, remoteWaitTimeout, "channel offline after kick", func() bool { return !env.reg.Online(b.ID) })
 
 	req := httptest.NewRequest("GET", remoteURL(b, "/v1/models"), nil)
 	if _, err := env.reg.RoundTrip(req); !errors.Is(err, remote.ErrNotConnected) {
@@ -281,7 +281,7 @@ func TestRemoteOfflineAndReconnect(t *testing.T) {
 	}
 
 	// The connector redials on its own and service is restored.
-	waitFor(t, 5*time.Second, "reconnect", func() bool { return env.reg.Online(b.ID) })
+	waitFor(t, remoteWaitTimeout, "reconnect", func() bool { return env.reg.Online(b.ID) })
 	resp, err := env.reg.RoundTrip(req)
 	if err != nil {
 		t.Fatal(err)
@@ -294,7 +294,7 @@ func TestRemoteOfflineAndReconnect(t *testing.T) {
 // takeover is unambiguous.
 func TestRemoteReplaceOnReconnect(t *testing.T) {
 	env, b, token := newRemoteEnv(t, fed.Options{BackoffMin: time.Hour, BackoffMax: time.Hour})
-	waitFor(t, 5*time.Second, "first connector online", func() bool { return env.reg.Online(b.ID) })
+	waitFor(t, remoteWaitTimeout, "first connector online", func() bool { return env.reg.Online(b.ID) })
 
 	// A second connector with the same token takes over immediately (a
 	// restarted box replaces its old channel instead of queueing behind it).
@@ -304,7 +304,7 @@ func TestRemoteReplaceOnReconnect(t *testing.T) {
 		ServerURL: env.srvURL, Token: token, Pin: env.pin, EngineURL: env.eng.URL, Version: "v2",
 		Options: fed.Options{BackoffMin: 50 * time.Millisecond, BackoffMax: 200 * time.Millisecond},
 	}, nil)
-	waitFor(t, 5*time.Second, "second connector takes over", func() bool {
+	waitFor(t, remoteWaitTimeout, "second connector takes over", func() bool {
 		on, _, ver, _ := env.reg.Connected(b.ID)
 		return on && ver == "v2"
 	})
@@ -321,12 +321,12 @@ func TestRemoteRevocationSweep(t *testing.T) {
 		TouchThrottle: 50 * time.Millisecond,
 		BackoffMin:    time.Hour, BackoffMax: time.Hour,
 	})
-	waitFor(t, 5*time.Second, "channel online", func() bool { return env.reg.Online(b.ID) })
+	waitFor(t, remoteWaitTimeout, "channel online", func() bool { return env.reg.Online(b.ID) })
 
 	// Rotate straight in the DB — no API call, so no Kick ever ran.
 	if _, err := store.RotateRemoteToken(env.db, b.ID); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, 5*time.Second, "sweep closes the channel on rotation",
+	waitFor(t, remoteWaitTimeout, "sweep closes the channel on rotation",
 		func() bool { return !env.reg.Online(b.ID) })
 }

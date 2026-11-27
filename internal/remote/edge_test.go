@@ -202,7 +202,7 @@ func newEdgeEnvWithLimit(t *testing.T, channelRate ratelimit.Rate) *edgeEnv {
 	env.edgeURL = edgeSrv.URL
 	env.muxSrv = httptest.NewServer(mux)
 	t.Cleanup(env.muxSrv.Close)
-	waitFor(t, 5*time.Second, "box-x channel online", func() bool { return env.reg.Online(env.bX.ID) })
+	waitFor(t, remoteWaitTimeout, "box-x channel online", func() bool { return env.reg.Online(env.bX.ID) })
 	return env
 }
 
@@ -229,7 +229,7 @@ func (env *edgeEnv) addBox(t *testing.T, name string) (*store.Backend, *taggedUp
 	}, nil)
 	srv := httptest.NewServer(edge.Handler())
 	t.Cleanup(srv.Close)
-	waitFor(t, 5*time.Second, "channel online for "+name, func() bool { return env.reg.Online(b.ID) })
+	waitFor(t, remoteWaitTimeout, "channel online for "+name, func() bool { return env.reg.Online(b.ID) })
 	return b, up, srv.URL
 }
 
@@ -341,7 +341,7 @@ func TestEdgeAuthAndMetering(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Fatalf("valid key: %d", resp.StatusCode)
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(remoteWaitTimeout)
 	for {
 		_, rows, err := store.UsageDetail(env.db, &store.UsageFilter{AllUsers: true}, 1, 10)
 		if err != nil {
@@ -475,13 +475,16 @@ func TestEdgeChannelFullFailFast(t *testing.T) {
 			t.Fatalf("slow stream %d: %v", i, err)
 		}
 	}
-	waitFor(t, 5*time.Second, "all slow streams in flight",
+	waitFor(t, remoteWaitTimeout, "all slow streams in flight",
 		func() bool { return env.upY.inflight.Load() == n })
 
 	// The (n+1)-th: immediate 503. A client timeout bounds the wait — a
 	// queueing implementation would hang here instead of answering.
 	start := time.Now()
-	resp := edgeDoTimeout(t, 5*time.Second, env.edgeURL+"/v1/chat/completions", "POST",
+	// Client guard only: the fail-fast gate is the elapsed<=3s assertion
+	// below (the behavior under test). The timeout just bounds the hang if
+	// the edge never answers, so it takes the generous bound.
+	resp := edgeDoTimeout(t, remoteWaitTimeout, env.edgeURL+"/v1/chat/completions", "POST",
 		`{"model":"slow-model","stream":true}`, env.key)
 	elapsed := time.Since(start)
 	body, _ := io.ReadAll(resp.Body)
@@ -504,8 +507,8 @@ func TestEdgeChannelFullFailFast(t *testing.T) {
 		h.resp.Body.Close()
 	}
 	wg.Wait()
-	waitFor(t, 5*time.Second, "slots released", func() bool { return env.upY.inflight.Load() < n })
-	resp = edgeDoTimeout(t, 5*time.Second, env.edgeURL+"/v1/chat/completions", "POST",
+	waitFor(t, remoteWaitTimeout, "slots released", func() bool { return env.upY.inflight.Load() < n })
+	resp = edgeDoTimeout(t, remoteWaitTimeout, env.edgeURL+"/v1/chat/completions", "POST",
 		`{"model":"pub-model"}`, env.key)
 	body, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
@@ -534,7 +537,7 @@ func TestEdgeBodyErrorReleasesSlot(t *testing.T) {
 		}
 	}
 	// Every slot was released by the 413 path, so the tunnel is still usable.
-	resp := edgeDoTimeout(t, 5*time.Second, env.edgeURL+"/v1/chat/completions", "POST",
+	resp := edgeDoTimeout(t, remoteWaitTimeout, env.edgeURL+"/v1/chat/completions", "POST",
 		`{"model":"pub-model"}`, env.key)
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
@@ -568,7 +571,7 @@ func TestEdgeCancelMidStream(t *testing.T) {
 	// Hang up mid-stream: closing an undrained body tears the connection,
 	// the edge sees r.Context().Done and must Cancel.
 	resp.Body.Close()
-	waitFor(t, 5*time.Second, "engine cancellation via the Cancel chain",
+	waitFor(t, remoteWaitTimeout, "engine cancellation via the Cancel chain",
 		func() bool { return env.upY.cancelled.Load() })
 }
 

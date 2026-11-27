@@ -16,7 +16,7 @@ import (
 // semver — this variant needs real ones).
 func helloVer(t *testing.T, c *websocket.Conn, ver string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), fedWaitTimeout)
 	t.Cleanup(cancel)
 	msg, _ := fed.Encode(&fed.Hello{T: fed.THello, Proto: fed.Protocol,
 		Name: "test-spoke", Version: ver})
@@ -50,7 +50,7 @@ func TestHubVersionWarnings(t *testing.T) {
 		helloVer(t, c, tc.spokeVer)
 		defer c.CloseNow()
 		// Registration lands right after the ack; wait for it.
-		deadline := time.Now().Add(2 * time.Second)
+		deadline := time.Now().Add(fedWaitTimeout)
 		for !e.mgr.Online(e.peer.ID) && time.Now().Before(deadline) {
 			time.Sleep(10 * time.Millisecond)
 		}

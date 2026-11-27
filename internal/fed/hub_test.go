@@ -124,7 +124,7 @@ func wsURL(srv *httptest.Server) string {
 
 func wsDial(t *testing.T, url, token string, client *http.Client) (*websocket.Conn, error) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), fedWaitTimeout)
 	defer cancel()
 	c, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{
 		HTTPClient: client,
@@ -136,7 +136,7 @@ func wsDial(t *testing.T, url, token string, client *http.Client) (*websocket.Co
 // clientHello runs the spoke half of the handshake over a fresh socket.
 func clientHello(t *testing.T, c *websocket.Conn, proto int) *fed.HelloAck {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), fedWaitTimeout)
 	defer cancel()
 	msg, _ := fed.Encode(&fed.Hello{T: fed.THello, Proto: proto,
 		Name: "test-spoke", Version: "testver"})
@@ -202,7 +202,7 @@ func TestConnectRoleAndAuthMatrix(t *testing.T) {
 		t.Errorf("ack = %+v", ack)
 	}
 	// Registration lands right after the ack write; give it a moment.
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(fedWaitTimeout)
 	for !e.mgr.Online(e.peer.ID) && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -284,7 +284,7 @@ func TestProtoMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.CloseNow()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), fedWaitTimeout)
 	defer cancel()
 	msg, _ := fed.Encode(&fed.Hello{T: fed.THello, Proto: 99, Name: "x", Version: "y"})
 	if err := c.Write(ctx, websocket.MessageText, msg); err != nil {
@@ -307,7 +307,7 @@ func TestHelloTimeout(t *testing.T) {
 		t.Fatal(err) // the upgrade itself succeeds; hello is what times out
 	}
 	defer c.CloseNow()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), fedWaitTimeout)
 	defer cancel()
 	_, _, err = c.Read(ctx) // we never send hello
 	if got := websocket.CloseStatus(err); got != websocket.StatusPolicyViolation {
@@ -336,7 +336,7 @@ func TestReplaceSamePeer(t *testing.T) {
 	defer b.CloseNow()
 	clientHello(t, b, fed.Protocol)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), fedWaitTimeout)
 	defer cancel()
 	_, _, err = a.Read(ctx) // the old socket must be closed 'replaced'
 	if got := websocket.CloseStatus(err); got != websocket.StatusPolicyViolation {
@@ -350,7 +350,7 @@ func TestReplaceSamePeer(t *testing.T) {
 	}
 	// The old conn's exit must not evict the new entry (identity check).
 	b.CloseNow()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(fedWaitTimeout)
 	for e.mgr.Online(e.peer.ID) && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -390,7 +390,7 @@ func TestLivenessAndTouch(t *testing.T) {
 	dead := make(chan error, 1)
 	go func() {
 		for {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), fedWaitTimeout)
 			_, data, err := c.Read(ctx)
 			cancel()
 			if err != nil {
@@ -405,6 +405,9 @@ func TestLivenessAndTouch(t *testing.T) {
 			}
 		}
 	}()
+	// Kept short on purpose: the RFC3339 last_seen stamp has 1 s resolution,
+	// so the alive phase must outlast a full second — this duration IS the
+	// behavior under test, not a convergence wait.
 	time.Sleep(1200 * time.Millisecond) // >1s so the RFC3339 stamp moves
 	if !e.mgr.Online(e.peer.ID) {
 		t.Fatal("channel dropped while the peer was answering pings")
@@ -423,10 +426,10 @@ func TestLivenessAndTouch(t *testing.T) {
 		if got := closeReason(err); got != "pong timeout" && got != "liveness timeout" {
 			t.Errorf("liveness close reason = %q", got)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(fedWaitTimeout):
 		t.Fatal("hub never closed the silent channel")
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(fedWaitTimeout)
 	for e.mgr.Online(e.peer.ID) && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -469,7 +472,7 @@ func autoPong(t *testing.T, c *websocket.Conn) <-chan error {
 // error carrying the close frame.
 func waitForClose(t *testing.T, c *websocket.Conn) error {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(fedWaitTimeout)
 	for time.Now().Before(deadline) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		_, _, err := c.Read(ctx)
@@ -484,7 +487,7 @@ func waitForClose(t *testing.T, c *websocket.Conn) error {
 
 func waitOffline(t *testing.T, e *hubEnv) bool {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(fedWaitTimeout)
 	for e.mgr.Online(e.peer.ID) && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -502,7 +505,7 @@ func liveChannel(t *testing.T, e *hubEnv) *websocket.Conn {
 	}
 	t.Cleanup(func() { c.CloseNow() })
 	clientHello(t, c, fed.Protocol)
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(fedWaitTimeout)
 	for !e.mgr.Online(e.peer.ID) && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}

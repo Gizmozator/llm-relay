@@ -657,7 +657,7 @@ func TestFedNameSetting(t *testing.T) {
 // waitFor polls cond until it holds or the deadline passes.
 func waitFor(t *testing.T, desc string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(apiWaitTimeout)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return

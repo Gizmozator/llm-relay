@@ -28,7 +28,7 @@ func TestReloadKeepsDialerOnSettingsReadError(t *testing.T) {
 		if err != nil {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), fedWaitTimeout)
 		defer cancel()
 		if _, _, err := c.Read(ctx); err != nil {
 			return
@@ -65,10 +65,10 @@ func TestReloadKeepsDialerOnSettingsReadError(t *testing.T) {
 	}
 	select {
 	case <-handshakes:
-	case <-time.After(5 * time.Second):
+	case <-time.After(fedWaitTimeout):
 		t.Fatal("spoke never dialed the stub hub")
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(fedWaitTimeout)
 	for connected, _, _ := mgr.SpokeStatus(); !connected; connected, _, _ = mgr.SpokeStatus() {
 		if time.Now().After(deadline) {
 			t.Fatal("spoke status never reported connected")
@@ -84,6 +84,9 @@ func TestReloadKeepsDialerOnSettingsReadError(t *testing.T) {
 	if err := mgr.Reload(); err == nil {
 		t.Fatal("Reload must report a failed settings read")
 	}
+	// Short by design (negative assertion): a failed Reload must tear down
+	// nothing and trigger no redial; 400 ms is several BackoffMax cycles, so
+	// a redial would have landed. A longer wait only slows the suite.
 	time.Sleep(400 * time.Millisecond)
 	if connected, _, _ := mgr.SpokeStatus(); !connected {
 		t.Fatal("failed Reload tore down the live spoke channel")
@@ -111,7 +114,7 @@ func TestDispatchPanicDoesNotKillPump(t *testing.T) {
 	}))
 	defer func() { close(release); srv.Close() }()
 
-	dctx, dcancel := context.WithTimeout(context.Background(), 3*time.Second)
+	dctx, dcancel := context.WithTimeout(context.Background(), fedWaitTimeout)
 	defer dcancel()
 	client, _, err := websocket.Dial(dctx, srv.URL, nil)
 	if err != nil {
@@ -132,7 +135,7 @@ func TestDispatchPanicDoesNotKillPump(t *testing.T) {
 	conn.On(fed.TCancel, func(*fed.Conn, fed.Frame) { close(survived) })
 	go conn.Serve(context.Background())
 
-	wctx, wcancel := context.WithTimeout(context.Background(), 3*time.Second)
+	wctx, wcancel := context.WithTimeout(context.Background(), fedWaitTimeout)
 	defer wcancel()
 	for _, msg := range []string{`{"t":"status","peer_id":1,"online":true}`, `{"t":"cancel","id":"x"}`} {
 		if err := client.Write(wctx, websocket.MessageText, []byte(msg)); err != nil {
