@@ -207,6 +207,12 @@ export type ModelPatch = Partial<{
   fastpass_slots: number;
 }>;
 
+/** Body of PATCH /api/models/{id} (the user surface, #36): the admin-only
+ *  keys are OMITTED, not just discouraged — the server refuses them with 400
+ *  when mentioned, so the type makes passing one a compile error instead of
+ *  a runtime surprise. */
+export type UserModelPatch = Omit<ModelPatch, 'name' | 'bench_tok_per_s' | 'bench_pp_tok_per_s'>;
+
 export interface CatalogModel {
   id: number;
   name: string;
@@ -240,6 +246,15 @@ export interface CatalogModel {
   fastpass_schedule: string;
   fastpass_limit: number;
   fastpass_slots: number;
+}
+
+/** Minimal identity row from GET /api/users (ticket #36): id + names only —
+ *  exactly what the share / fast-pass allowlist pickers consume, no admin
+ *  columns (role, multiplier, disabled state never leave /api/admin/users). */
+export interface PublicUser {
+  id: number;
+  username: string;
+  display_name: string;
 }
 
 /** Result of POST /api/admin/models/{id}/benchmark. The prefill pass can
@@ -915,6 +930,15 @@ export const api = {
       created: { id: number; name: string; upstream_model: string }[];
       skipped: string[];
     }>('POST', `/api/backends/${id}/models`, { body: { model_ids } }),
+
+  // user model settings (models on the caller's own backends, ticket #36 —
+  // same user_backends toggle gate as the backends above; the PATCH refuses
+  // platform fields: name, alias, bench speeds, backend_id, group)
+  myModels: () => request<{ models: CatalogModel[] }>('GET', '/api/models/mine'),
+  patchMyModel: (id: number, patch: UserModelPatch) =>
+    request<CatalogModel>('PATCH', `/api/models/${id}`, { body: patch }),
+  // minimal identity list for the share / fast-pass allowlist pickers
+  publicUsers: () => request<{ users: PublicUser[] }>('GET', '/api/users'),
 
   // public model catalog (any user)
   getModels: () => request<{ models: PublicModel[] }>('GET', '/api/models'),

@@ -1393,28 +1393,44 @@ func UpdateModelPatch(db *sql.DB, id int64, p ModelPatch) (*Model, error) {
 		return nil, err
 	}
 	defer tx.Rollback()
-	if err := updateModelTx(tx, id, p.Name, p.Enabled, p.Prices); err != nil {
+	if err := updateModelPatchTx(tx, id, p); err != nil {
 		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return ModelByID(db, id)
+}
+
+// updateModelPatchTx is the whole PATCH body, shared by the admin
+// UpdateModelPatch and the owner-guarded UpdateModelPatchOwned (#36) so the
+// two paths can never drift in field handling or validation. Callers own the
+// transaction: the guard SELECT of the owned variant runs in the SAME tx,
+// before this, so the guard and the writes cannot interleave with an owner
+// change (_txlock=immediate serializes writers).
+func updateModelPatchTx(tx *sql.Tx, id int64, p ModelPatch) error {
+	if err := updateModelTx(tx, id, p.Name, p.Enabled, p.Prices); err != nil {
+		return err
 	}
 	if p.Alias != nil {
 		if err := updateModelAliasTx(tx, id, *p.Alias); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	if p.Visibility != nil {
 		if *p.Visibility != "public" && *p.Visibility != "internal" {
-			return nil, fmt.Errorf("%w: visibility must be public or internal", ErrInvalid)
+			return fmt.Errorf("%w: visibility must be public or internal", ErrInvalid)
 		}
 		if err := updateModelVisibilityTx(tx, id, *p.Visibility); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	if err := updateModelMetaTx(tx, id, p.ContextLength, p.ConcurrencyLimit,
 		p.BusyThresholdPct, p.BenchTokPerS, p.BenchPPTokPerS); err != nil {
-		return nil, err
+		return err
 	}
 	if err := updateModelFastpassTx(tx, id, p); err != nil {
-		return nil, err
+		return err
 	}
 	if p.FedVisibility != "" {
 		// PATCH semantics for the allowlist pair: an unmentioned list does
@@ -1428,18 +1444,16 @@ func UpdateModelPatch(db *sql.DB, id int64, p ModelPatch) (*Model, error) {
 		case p.FedUserIDs != nil:
 			ids = *p.FedUserIDs
 		case p.FedVisibility == FedVisAllowlist:
-			if ids, err = modelFedAllowlistTx(tx, id); err != nil {
-				return nil, err
+			var ferr error
+			if ids, ferr = modelFedAllowlistTx(tx, id); ferr != nil {
+				return ferr
 			}
 		}
 		if err := setModelFedVisibilityTx(tx, id, p.FedVisibility, ids); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return ModelByID(db, id)
+	return nil
 }
 
 func DeleteModel(db *sql.DB, id int64) error {

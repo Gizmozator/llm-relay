@@ -41,7 +41,7 @@ Reset semantics: rolling 7d/30d → guaranteed release after one full window (bl
 
 No separate structure: double-entry query over `usage_log` (`store.FedUserTotals`/`FedLedger`, `store/fedstats.go`), role-agnostic. Cutoff + stats run the same query ⇒ can't disagree. Passes keyed by `user_id`:
 1. stamped rows `fed_direction∈{served,consumed}` (`fed_peer_id` = hosting peer).
-2. `backends.owner_user_id` credit (rows `fed_peer_id IS NULL` on owned backend → owner served). Self-service user backends (ticket #35) are ordinary owned rows — a user's own registered hardware earns quota through this same pass, no special case.
+2. `backends.owner_user_id` credit (rows `fed_peer_id IS NULL` on owned backend → owner served). Self-service user backends (ticket #35) are ordinary owned rows — a user's own registered hardware earns quota through this same pass, no special case. The prices a backend owner sets on their own models (ticket #36) are what consumers pay and what the owner earns — owner-set and admin-set prices are indistinguishable to the ledger.
 3. hub-local cross-user: plain rows on owned backend, `user_id≠owner` → owner served / spender consumed.
 4. federation consumption on synthetic `peer://`/`hub://` backends: user consumed, virtual account served — `FedConnVirtualID(connID)=-1-connID` label `Federation - <hub>`; pre-#24 rows → `FedVirtualUserID=-1` "Federation".
 5. spoke incoming: per-connection Federation account consumed.

@@ -239,6 +239,12 @@ func main() {
 	adminMux.Handle("DELETE /api/backends/{id}", apiSrv.UserBackends(apiSrv.UserDeleteBackend))
 	adminMux.Handle("POST /api/backends/{id}/probe", apiSrv.UserBackends(apiSrv.UserProbeBackend))
 	adminMux.Handle("POST /api/backends/{id}/models", apiSrv.UserBackends(apiSrv.UserAddBackendModels))
+	// User model settings (ticket #36): models on the caller's own backends —
+	// same toggle, same gate-before-auth shape as the backend surface.
+	adminMux.Handle("GET /api/models/mine", apiSrv.UserBackends(apiSrv.UserListMyModels))
+	adminMux.Handle("PATCH /api/models/{id}", apiSrv.UserBackends(apiSrv.UserUpdateMyModel))
+	// Minimal identity list for the share / fast-pass allowlist pickers.
+	adminMux.Handle("GET /api/users", apiSrv.UserBackends(apiSrv.UserListUsers))
 
 	adminMux.Handle("GET /api/admin/users", apiSrv.Admin(apiSrv.AdminListUsers))
 	adminMux.Handle("POST /api/admin/users", apiSrv.Admin(apiSrv.AdminCreateUser))

@@ -47,9 +47,30 @@ under the same `backend.*` actions with the acting user as actor.
 - `GET /api/backends/{id}` → one backend object (own only) · `404`
 - `POST /api/backends` — `{"name","base_url","api_key"?}` → `201` backend object (owner auto-set; `api_key` never echoed, `has_key` marks its presence). `400` blank name / bad URL / blocked address / cap reached · `409` name taken (one namespace with admin backends) · `429` creation rate limit
 - `PATCH /api/backends/{id}` — any of `{"name","base_url","api_key","enabled"}` (`api_key:""` clears) → backend object. `owner_user_id` and `draining` are admin-only: **mentioning either is `400`**, not silently ignored. On an admin-assigned `remote://` row a real `base_url` change is `400` (the URL is the registry key; an identical echo passes). `404` not yours · `409` name taken
-- `DELETE /api/backends/{id}` → `204` · `409` catalog models still reference the backend (the user-model surface is a companion ticket; until then an admin removes them)
+- `DELETE /api/backends/{id}` → `204` · `409` catalog models still reference the backend (model **removal** stays admin-only — the user surface below manages their settings, not the catalog)
 - `POST /api/backends/{id}/probe` → same shape as the admin probe — discovery **proposes**, nothing is auto-added
 - `POST /api/backends/{id}/models` — `{"model_ids":[…]}` → `201 {"created":[…],"skipped":[…]}` (same batch rules as the admin route)
+
+### Self-service models (JWT, any user — the **My servers** page, ticket #36)
+Rides the same `user_backends` toggle as **Self-service backends** (off = every
+route answers the plain `404` of a route that does not exist, no auth consulted).
+Covers the models on backends the caller **owns** (guard:
+`models.backend_id → backends.owner_user_id = caller`): another user's model,
+an admin-owned model, and a materialized `peer://`/`hub://` row are invisible
+here — every verb answers the uniform `404`, and the guard runs **before** any
+field validation, so even an invalid body on a foreign row is `404` (no
+validation error can confirm that an id exists). A model an admin moves onto
+another backend simply leaves the caller's reach. Prices set here are what
+consumers pay and what the owner earns: they feed billing and the fairness
+ledger exactly like admin-set prices (the proxy re-reads the row per request —
+an edit bites the very next request). `visibility:"public"` lists the model in
+the public catalog with the same semantics as admin-set; sharing to federation
+still needs `fed_visibility` + the allowlist (#21). All mutations are audited
+as `model.update` under the same actions the admin surface uses, with the
+acting user as the actor.
+- `GET /api/models/mine` → `{"models":[ …same row shape as GET /api/admin/models… ]}` — models on the caller's own backends only
+- `PATCH /api/models/{id}` — any of `{"enabled","visibility","price_in","price_out","price_cache_read","price_cache_write","context_length","concurrency_limit","busy_threshold_pct","fed_visibility","fed_user_ids","fastpass_mode","fastpass_user_ids","fastpass_schedule","fastpass_limit","fastpass_slots"}` → model object. Same validation, pairing rules (`fed_user_ids` only with `fed_visibility:"allowlist"`, `fastpass_user_ids` only with `fastpass_mode:"allowlist"`, unknown user ids → `400`) and fast-pass cross-field invariants as the admin model PATCH (see **Admin — models**). Platform fields — `name`, `alias`, `bench_tok_per_s`, `bench_pp_tok_per_s`, `backend_id`, `group` — stay admin-only (catalog/routing identity spans backends): **mentioning any is `400`**, not silently ignored. `404` not yours / materialized / unknown id · `400` validation
+- `GET /api/users` → `{"users":[{"id":1,"username":"a","display_name":"Ada"}]}` — the minimal identity list the share / fast-pass allowlist pickers need (no role, multiplier or disabled columns; those stay on `/api/admin/users`)
 
 ### Usage (personal endpoints always scope to the caller — admins included; the `/api/admin/usage/*` variants are unscoped and accept `user_id` & `key_id` filters)
 Proxy requests may carry `X-Session-Id: <string>`; without it the relay derives a stable session id (hash of key+model+first user message) for conversation-shaped endpoints. Session ids appear on usage rows and as a `group_by` value.

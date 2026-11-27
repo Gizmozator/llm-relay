@@ -86,6 +86,16 @@ red-limit quota with no extra setup. Owner reassignment and draining stay
 admin-only; another user's backend answers `404` everywhere, and materialized
 federation rows never appear on the user surface.
 
+The models on your backends are yours to manage too (**ticket #36**): each
+server row opens a **Models** panel where you price, tune and share its models
+with the same fields admins edit — prices, context, concurrency, busy
+threshold, the admission fast-pass, visibility and federation sharing. What
+you price is what consumers pay and what your hardware earns: owner-set prices
+feed billing and the fairness ledger exactly like admin-set ones. Platform
+fields stay admin-only — model renames, aliases, benchmark runs, group
+membership and model removal — and mentioning one on the user API is a
+refusal, never a silent drop.
+
 **Trust model.** The toggle is meant for **spoke / standalone** deployments —
 one person's home box or a small group of colleagues the operator already
 trusts; self-service is the whole point there. On a **hub** leave it off:
