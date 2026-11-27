@@ -72,6 +72,62 @@ func TestAuditEndpoint(t *testing.T) {
 	}
 }
 
+// #40: an absurd page number must not overflow (page-1)*size into a
+// negative OFFSET — SQLite reads that as 0 and would serve page 1 for a
+// page nobody asked for. The honest answer is an empty page with the true
+// total, and the echoed page must be the requested one.
+func TestAuditEndpointOverflowPage(t *testing.T) {
+	e := newTestEnv(t, nil)
+	admin := loginAs(t, e, "admin", "adminpass1")
+	resp := e.do(t, "POST", "/api/admin/users", `{"username":"pageme","password":"pass123456","role":"user"}`, admin)
+	resp.Body.Close()
+
+	resp = e.do(t, "GET", "/api/admin/audit?page=9223372036854775807&page_size=500", "", admin)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("overflow page = %d, want 200 with an empty page", resp.StatusCode)
+	}
+	var out struct {
+		Entries []json.RawMessage `json:"entries"`
+		Total   int               `json:"total"`
+		Page    int64             `json:"page"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Total < 1 {
+		t.Fatalf("total = %d, want the real count", out.Total)
+	}
+	if len(out.Entries) != 0 {
+		t.Errorf("overflow page entries = %d, want empty (not page 1 served under a huge page)", len(out.Entries))
+	}
+	if out.Page != 9223372036854775807 {
+		t.Errorf("echoed page = %d, want the requested value", out.Page)
+	}
+	// A merely-large (non-overflowing) page also answers empty, total intact.
+	resp2 := e.do(t, "GET", "/api/admin/audit?page=1000000", "", admin)
+	var out2 struct {
+		Entries []json.RawMessage `json:"entries"`
+		Total   int               `json:"total"`
+	}
+	json.NewDecoder(resp2.Body).Decode(&out2)
+	resp2.Body.Close()
+	if len(out2.Entries) != 0 || out2.Total < 1 {
+		t.Errorf("deep page = %d entries/total %d, want empty/real total", len(out2.Entries), out2.Total)
+	}
+	// A category of "%" is data, not a wildcard: it must not match every
+	// action through the LIKE pattern.
+	resp3 := e.do(t, "GET", "/api/admin/audit?category=%25", "", admin)
+	var out3 struct {
+		Total int `json:"total"`
+	}
+	json.NewDecoder(resp3.Body).Decode(&out3)
+	resp3.Body.Close()
+	if out3.Total != 0 {
+		t.Errorf("category=%% total = %d, want 0 (literal prefix match, not every action)", out3.Total)
+	}
+}
+
 func TestAdminDeleteUserFlow(t *testing.T) {
 	e := newTestEnv(t, nil)
 	admin := loginAs(t, e, "admin", "adminpass1")

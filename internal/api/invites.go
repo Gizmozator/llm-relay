@@ -150,11 +150,12 @@ func inviteSentinel(err error) bool {
 		errors.Is(err, store.ErrInviteExpired) || errors.Is(err, store.ErrInviteRevoked)
 }
 
-// undoSignup removes the account a failed invite-consume just created. If
-// the DELETE itself fails (BUSY under exactly the write-contended race this
-// branch handles), the account must still not stand usable — disable it as
-// the fallback so the caller cannot log in with a username+password no live
-// invite entitles. The last-admin guard cannot fire on a fresh role=user row.
+// undoSignup removes the account whose post-commit step just failed (the
+// only caller left since #40 made create+consume one tx: token signing). If
+// the DELETE itself fails (BUSY under write contention), the account must
+// still not stand usable — disable it as the fallback so the caller cannot
+// log in with a username+password no live invite entitles. The last-admin
+// guard cannot fire on a fresh role=user row.
 func undoSignup(s *Server, user *store.User) {
 	if err := store.DeleteUser(s.DB, user.ID); err != nil {
 		log.Printf("api: signup rollback of user %q failed: %v", user.Username, err)
@@ -225,40 +226,38 @@ func (s *Server) Signup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	user, err := store.CreateUser(s.DB, in.Username, "", hash, "user")
+	// The switch above was the friendly check; this is the gate, and it is
+	// ATOMIC: the account row and the spent code commit in one tx (ticket
+	// #40). Between the pre-check and here another signup (or a revoke) can
+	// have spent the code — the UPDATE's RowsAffected still decides, and
+	// the loser now leaves no account behind: there is nothing to undo,
+	// because the insert rolls back with the failed consume.
+	user, err := store.CreateUserWithInvite(s.DB, in.Username, hash, in.Code)
 	if errors.Is(err, store.ErrExists) {
 		writeErr(w, http.StatusConflict, "username taken")
 		return
 	}
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "user create failed")
+		if !inviteSentinel(err) {
+			// A storage failure, not a client error: same taxonomy as
+			// the lookup path above — log it and answer 500, never
+			// masquerade as "code is not valid". No account stands
+			// (the tx rolled back), so nothing to compensate.
+			log.Printf("api: signup invite consume failed: %v", err)
+			writeErr(w, http.StatusInternalServerError, "signup unavailable")
+			return
+		}
+		writeErr(w, http.StatusForbidden, inviteReject(err))
 		return
 	}
-	// Sign the auto-login token BEFORE consuming the invite: signing only
-	// needs the fresh user row, and a signing failure after the consume
-	// would burn the code while answering 500 — the account would stand
-	// with no live invite behind it. Signing first makes failure free.
+	// Sign after the commit: signing only needs the fresh user row, and a
+	// signing failure is the one case that still needs the undo (local
+	// HMAC signing — practically cannot fail; the code is spent and the
+	// account is removed best-effort, leaving no usable orphan).
 	tok, err := auth.SignToken(s.JWTSecret, user.ID, user.Role, s.JWTTTL)
 	if err != nil {
 		undoSignup(s, user)
 		writeErr(w, http.StatusInternalServerError, "token signing failed")
-		return
-	}
-	// The switch above was the friendly check; this is the gate. Between
-	// the two another signup (or a revoke) can have spent the code — the
-	// atomic UPDATE decides, and the loser's unearned account is undone.
-	if err := store.UseInvite(s.DB, in.Code, user.ID); err != nil {
-		if !inviteSentinel(err) {
-			// A storage failure, not a client error: same taxonomy as
-			// the lookup path above — log it and answer 500, never
-			// masquerade as "code is not valid".
-			log.Printf("api: signup invite consume failed: %v", err)
-			undoSignup(s, user)
-			writeErr(w, http.StatusInternalServerError, "signup unavailable")
-			return
-		}
-		undoSignup(s, user)
-		writeErr(w, http.StatusForbidden, inviteReject(err))
 		return
 	}
 	// The actor is the new account itself: nobody else did this.

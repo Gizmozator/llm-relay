@@ -11,7 +11,7 @@ In-process token buckets (`ratelimit.Store`, `StoreMax=65536` buckets, TTL sweep
 | 1a Login | `POST /api/auth/login`, `POST /api/signup` | src IP | `LOGIN_RATE/BURST` 0.2/10 | 200 response resets bucket |
 | 1b Connect | `/federation/v1/*` (PeerAuth), `/remote/v1/connect` (RemoteAuth), shared store | src IP | `CONNECT_RATE/BURST` 0.2/10 | valid token resets bucket |
 | 2 Lockout | login failures | IP+NUL+username | `LOGIN_LOCK_AFTER`=5, `LOGIN_LOCK_SECONDS`=30 | see below |
-| 3a V1IP | public `/v1/` pre-auth (`PathPrefix` scope; `/healthz` + machine channels exempt) | src IP | `V1_IP_RATE/BURST` 100/200 | |
+| 3a V1IP | public `/v1/` pre-auth (`PathPrefix` scope; `/mcp` rides the same bucket — its authKey pays a hash + DB lookup per request, #40; `/healthz` + machine channels exempt) | src IP | `V1_IP_RATE/BURST` 100/200 | |
 | 3b V1Key | per resolved key, post-auth (`Handler.KeyLimit`) | `k:<keyID>`; tunneled fed: hub `p:<peerID>`, spoke `c:<connID>` | `V1_KEY_RATE/BURST` 50/100 | fed buckets key on the receiver-derived channel identity, never request content (synthetic key 0 is never a bucket); per-owner-user rejected for v1 — peer identity is what the connection guarantees, owners with several peers get one bucket each (#34) |
 | 4 Admin | JWT dashboard API (`Auth` wrapper) | `u:<userID>` | `ADMIN_RATE/BURST` 100/200 | |
 | 5 RemoteChannel | edge-proxy requests over remote-backend channel | `rb:<backendID>` (never socket IP) | `REMOTE_CHANNEL_RATE/BURST` 100/200 | |

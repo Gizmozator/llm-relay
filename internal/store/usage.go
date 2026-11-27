@@ -537,13 +537,13 @@ func scanUsageRow(rows *sql.Rows, r *UsageRow) error {
 }
 
 // UsageDetail returns one page of per-request rows, newest first.
-func UsageDetail(db *sql.DB, f *UsageFilter, page, pageSize int) (int64, []UsageRow, error) {
+func UsageDetail(ctx context.Context, db *sql.DB, f *UsageFilter, page, pageSize int) (int64, []UsageRow, error) {
 	if err := f.scopedErr(); err != nil {
 		return 0, nil, err
 	}
 	where, args := f.where()
 	var total int64
-	if err := db.QueryRow(`SELECT COUNT(*) FROM usage_log u`+where, args...).Scan(&total); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM usage_log u`+where, args...).Scan(&total); err != nil {
 		return 0, nil, err
 	}
 	if page < 1 {
@@ -552,7 +552,7 @@ func UsageDetail(db *sql.DB, f *UsageFilter, page, pageSize int) (int64, []Usage
 	if pageSize < 1 || pageSize > 500 {
 		pageSize = 50
 	}
-	rows, err := db.Query(usageRowSelect+where+
+	rows, err := db.QueryContext(ctx, usageRowSelect+where+
 		` ORDER BY u.id DESC LIMIT ? OFFSET ?`, append(args, pageSize, (page-1)*pageSize)...)
 	if err != nil {
 		return total, nil, err

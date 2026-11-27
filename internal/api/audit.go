@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"log"
+	"math"
 	"net/http"
 	"strconv"
 
@@ -90,12 +91,25 @@ func (s *Server) AdminGetAudit(w http.ResponseWriter, r *http.Request, c *auth.C
 		}
 		size = n
 	}
-	entries, total, err := store.QueryAudit(s.DB, store.AuditFilter{
+	// (page-1)*size in int64: an absurd page number (an admin token held
+	// by a script with a runaway counter) must not overflow int and turn
+	// into a negative OFFSET — SQLite reads that as 0 and silently serves
+	// page 1 for page 10^18. Saturating at MaxInt keeps the verdict
+	// honest: QueryAudit sees offset >= total and answers an empty page.
+	offset := 0
+	if page > 1 {
+		if o := (int64(page) - 1) * int64(size); o > math.MaxInt || o < 0 {
+			offset = math.MaxInt
+		} else {
+			offset = int(o)
+		}
+	}
+	entries, total, err := store.QueryAudit(r.Context(), s.DB, store.AuditFilter{
 		Category: q.Get("category"),
 		Actor:    q.Get("actor"),
 		Q:        q.Get("q"),
 		Limit:    size,
-		Offset:   (page - 1) * size,
+		Offset:   offset,
 	})
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		writeErr(w, http.StatusInternalServerError, "internal error")

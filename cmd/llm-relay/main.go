@@ -375,10 +375,12 @@ func run() error {
 	// Abuse-protection wrapping (ticket #18), applied in every mode —
 	// standalone, hub and spoke all serve these muxes:
 	//
-	//   • Tier 3a: per-source-IP bucket on the public /v1 surface,
-	//     pre-auth, so a bad-key flood (each attempt costs a hash + DB
-	//     lookup before the 401) is bounded per client. Path-scoped so
-	//     /healthz stays free and the machine channels keep their own
+	//   • Tier 3a: per-source-IP bucket on the public /v1 surface AND the
+	//     MCP endpoint (both pre-auth), so a bad-key flood (each attempt
+	//     costs a hash + DB lookup before the 401) is bounded per client —
+	//     /mcp's authKey pays the same hash + KeyByHash lookup per request
+	//     and must not sit outside the tier (#40). Path-scoped so /healthz
+	//     stays free and the machine channels keep their own
 	//     stricter buckets; tunneled federation traffic is served through
 	//     relayMux directly (the frame server calls the mux, not this
 	//     wrapper), so it skips the per-IP tier and hits tier 3b on the
@@ -395,7 +397,7 @@ func run() error {
 	v1IPMW := ratelimit.Middleware(ratelimit.NewStore(lim.V1IP, ratelimit.StoreMax),
 		func(r *http.Request) string { return ratelimit.SourceIP(r, cfg.TrustProxyHeaders) },
 		"too many requests from this client, slow down")
-	relayHandler := ratelimit.PathPrefix([]string{"/v1/"}, v1IPMW)(relayMux)
+	relayHandler := ratelimit.PathPrefix([]string{"/v1/", "/mcp"}, v1IPMW)(relayMux)
 	shed := ratelimit.NewShed(lim.GlobalMax)
 	relayHandler = shed.Middleware(relayHandler)
 	adminHandler := shed.Middleware(adminMux)

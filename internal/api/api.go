@@ -2,7 +2,9 @@
 package api
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -226,6 +228,27 @@ func pathID(r *http.Request) (int64, error) {
 // timing uniform when the username does not exist.
 var dummyHash = "$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi"
 
+// lockoutNameMax is the byte bound on the username half of a lockout pair
+// key. The username is attacker-controlled (only the 1 MiB body cap bounds
+// it) and FailureTracker's MaxEntries caps the entry COUNT, not the key
+// size — a flood of megabyte usernames would grow the tracker in bytes, not
+// entries. Names longer than this are replaced by their SHA-256 digest:
+// the key stays a deterministic per-(ip,username) identity (the lockout
+// semantics are unchanged, and a collision between a long name and a short
+// one is impossible), with a hard byte bound. Short names — every real one
+// — pass through untouched.
+const lockoutNameMax = 64
+
+// lockoutKey builds the tier-2 pair key (source IP, NUL, username) with the
+// username half size-bounded per lockoutNameMax.
+func lockoutKey(ip, username string) string {
+	if len(username) <= lockoutNameMax {
+		return ip + "\x00" + username
+	}
+	sum := sha256.Sum256([]byte(username))
+	return ip + "\x00" + "sha256:" + hex.EncodeToString(sum[:])
+}
+
 // ---------------------------------------------------------------- auth
 
 func (s *Server) Login(w http.ResponseWriter, r *http.Request) {
@@ -241,10 +264,12 @@ func (s *Server) Login(w http.ResponseWriter, r *http.Request) {
 	// Checked before the DB lookup and the bcrypt compare — the whole point
 	// of the lockout is that a locked-out guesser costs nothing. The pair
 	// key is NUL-joined so no (ip, username) split can collide with
-	// another. This is what the per-IP bucket alone cannot do: a
-	// distributed guesser sprays one password per source IP and never
-	// drains any single bucket, yet each source hammers one account.
-	pair := ratelimit.SourceIP(r, s.TrustProxy) + "\x00" + in.Username
+	// another, and the username half is size-bounded (lockoutKey): the
+	// tracker caps entries, not key bytes. This is what the per-IP bucket
+	// alone cannot do: a distributed guesser sprays one password per source
+	// IP and never drains any single bucket, yet each source hammers one
+	// account.
+	pair := lockoutKey(ratelimit.SourceIP(r, s.TrustProxy), in.Username)
 	if locked, wait := s.lockoutTracker().Locked(pair, time.Now()); locked {
 		w.Header().Set("Retry-After", retryAfter(wait))
 		writeErr(w, http.StatusTooManyRequests, "too many failed attempts, try again later")
@@ -712,7 +737,7 @@ func (s *Server) UsageDetail(w http.ResponseWriter, r *http.Request, c *auth.Cla
 		writeErr(w, http.StatusBadRequest, "bad page_size")
 		return
 	}
-	total, rows, err := store.UsageDetail(s.DB, f, page, size)
+	total, rows, err := store.UsageDetail(r.Context(), s.DB, f, page, size)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return

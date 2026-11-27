@@ -7,7 +7,6 @@ package proxy
 
 import (
 	"context"
-	"errors"
 	"log"
 	"math"
 	"net/http"
@@ -200,18 +199,26 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 		if err != nil {
 			return nil, err
 		}
+		// ONE members query for every enabled group (ticket #40, same N+1
+		// as the live poll): a group deleted between the two reads simply
+		// has no member rows and renders nothing, as the old ErrNotFound
+		// skip did.
+		groupIDs := make([]int64, 0, len(groups))
+		for _, g := range groups {
+			if g.Enabled {
+				groupIDs = append(groupIDs, g.ID)
+			}
+		}
+		membersByGroup, err := store.GroupMembersByIDs(h.DB, groupIDs)
+		if err != nil {
+			return nil, err
+		}
 		poolNames := map[string]bool{}
 		for _, g := range groups {
 			if !g.Enabled {
 				continue // a disabled group is not advertised
 			}
-			_, members, err := store.GetGroup(h.DB, g.ID)
-			if errors.Is(err, store.ErrNotFound) {
-				continue // deleted between ListGroups and GetGroup
-			}
-			if err != nil {
-				return nil, err
-			}
+			members := membersByGroup[g.ID]
 			var limit int64
 			unknown := false
 			// Pool output cap (#37): min over ACCEPTING members' stated caps,

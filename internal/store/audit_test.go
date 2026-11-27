@@ -4,6 +4,7 @@
 package store_test
 
 import (
+	"context"
 	"testing"
 
 	"llm-relay/internal/store"
@@ -22,7 +23,7 @@ func TestAuditInsertQuery(t *testing.T) {
 		}
 	}
 
-	all, total, err := store.QueryAudit(d, store.AuditFilter{})
+	all, total, err := store.QueryAudit(context.Background(), d, store.AuditFilter{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,22 +38,80 @@ func TestAuditInsertQuery(t *testing.T) {
 		t.Errorf("newest row = %+v", all[0])
 	}
 
-	if page, total, err := store.QueryAudit(d, store.AuditFilter{Category: "backend"}); err != nil ||
+	if page, total, err := store.QueryAudit(context.Background(), d, store.AuditFilter{Category: "backend"}); err != nil ||
 		total != 1 || page[0].Action != "backend.create" {
 		t.Errorf("category filter: %d/%d %v", len(page), total, err)
 	}
-	if page, total, err := store.QueryAudit(d, store.AuditFilter{Actor: "system"}); err != nil ||
+	if page, total, err := store.QueryAudit(context.Background(), d, store.AuditFilter{Actor: "system"}); err != nil ||
 		total != 1 || page[0].Action != "fed.peer.connect" {
 		t.Errorf("actor filter: %d/%d %v", len(page), total, err)
 	}
-	if page, total, err := store.QueryAudit(d, store.AuditFilter{Q: "spoke"}); err != nil ||
+	if page, total, err := store.QueryAudit(context.Background(), d, store.AuditFilter{Q: "spoke"}); err != nil ||
 		total != 1 || page[0].Target != "spoke-a" {
 		t.Errorf("q filter: %d/%d %v", len(page), total, err)
 	}
 	// Paging: total stays the full count, the page is the slice.
-	page, total, err := store.QueryAudit(d, store.AuditFilter{Limit: 2, Offset: 2})
+	page, total, err := store.QueryAudit(context.Background(), d, store.AuditFilter{Limit: 2, Offset: 2})
 	if err != nil || total != 4 || len(page) != 2 || page[0].Action != "backend.create" {
 		t.Errorf("paging: %d/%d %v", len(page), total, err)
+	}
+}
+
+// #40: LIKE wildcards in the filters are data, not pattern. A category of
+// "%" must match the literal prefix "%." (nothing here), not every action;
+// q="%" searches for a percent sign; "_" must not single-match.
+func TestAuditFiltersEscapeWildcards(t *testing.T) {
+	d := migratedDB(t)
+	for _, e := range []struct{ actor, action, target, detail string }{
+		{"alice", "user.create", "bob", "100% done"},
+		{"alice", "backend.create", "halogen", "plain"},
+	} {
+		if err := store.InsertAudit(d, e.actor, e.action, e.target, e.detail); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if page, total, err := store.QueryAudit(context.Background(), d, store.AuditFilter{Category: "%"}); err != nil ||
+		total != 0 || len(page) != 0 {
+		t.Errorf("category=%%: %d/%d %v, want an empty match, not every action", len(page), total, err)
+	}
+	if page, total, err := store.QueryAudit(context.Background(), d, store.AuditFilter{Q: "%"}); err != nil ||
+		total != 1 || len(page) != 1 || page[0].Detail != "100% done" {
+		t.Errorf("q=%%: %d/%d %v, want only the row literally containing %%", len(page), total, err)
+	}
+	if _, total, err := store.QueryAudit(context.Background(), d, store.AuditFilter{Q: "100_"}); err != nil || total != 0 {
+		t.Errorf("q=100_ (wildcard _): total=%d %v, want 0 — the underscore must match literally", total, err)
+	}
+	// A literal backslash in the filter also matches literally (the escape
+	// char itself is doubled by the escaper).
+	if err := store.InsertAudit(d, "a", "x.y", `c:\d`, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, total, err := store.QueryAudit(context.Background(), d, store.AuditFilter{Q: `c:\d`}); err != nil || total != 1 {
+		t.Errorf("q with backslash: total=%d %v, want the literal match", total, err)
+	}
+}
+
+// #40: paging bounds. An offset at or past the filtered total answers an
+// empty page (no OFFSET walk), and a negative offset is clamped to 0
+// instead of being read as "page 1" by SQLite.
+func TestAuditOffsetBounds(t *testing.T) {
+	d := migratedDB(t)
+	for i := 0; i < 3; i++ {
+		if err := store.InsertAudit(d, "a", "user.create", "t", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, total, err := store.QueryAudit(context.Background(), d, store.AuditFilter{Limit: 10, Offset: 3})
+	if err != nil || total != 3 || len(page) != 0 {
+		t.Errorf("offset==total: %d/%d %v, want empty page, total 3", len(page), total, err)
+	}
+	page, total, err = store.QueryAudit(context.Background(), d, store.AuditFilter{Limit: 10, Offset: 1 << 40})
+	if err != nil || total != 3 || len(page) != 0 {
+		t.Errorf("absurd offset: %d/%d %v, want empty page, total 3", len(page), total, err)
+	}
+	page, total, err = store.QueryAudit(context.Background(), d, store.AuditFilter{Limit: 10, Offset: -5})
+	if err != nil || total != 3 || len(page) != 3 {
+		t.Errorf("negative offset: %d/%d %v, want clamp to 0 (full page)", len(page), total, err)
 	}
 }
 

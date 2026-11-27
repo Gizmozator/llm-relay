@@ -258,7 +258,7 @@ func TestSummarizeUsageModelGroupRollup(t *testing.T) {
 
 	// The detail rows keep the per-request identity: the group name as
 	// requested, the member's upstream id for distinguishing members.
-	total, rows, err := store.UsageDetail(d, &store.UsageFilter{AllUsers: true}, 1, 10)
+	total, rows, err := store.UsageDetail(context.Background(), d, &store.UsageFilter{AllUsers: true}, 1, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -516,7 +516,7 @@ func TestUsageDetailKeyOriginSignals(t *testing.T) {
 	defer d.Close()
 	peerName := fedSeed(t, d)
 
-	total, rows, err := store.UsageDetail(d, &store.UsageFilter{AllUsers: true}, 1, 10)
+	total, rows, err := store.UsageDetail(context.Background(), d, &store.UsageFilter{AllUsers: true}, 1, 10)
 	if err != nil {
 		t.Fatal(err)
 	}

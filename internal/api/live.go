@@ -5,7 +5,6 @@
 package api
 
 import (
-	"errors"
 	"math"
 	"net/http"
 	"sort"
@@ -279,15 +278,22 @@ func (s *Server) Live(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
 		}
+		// ONE members query for every group (ticket #40: this poll runs
+		// every 5 s — the old ListGroups + GetGroup-per-group shape was an
+		// N+1 on the shared 4-conn pool). A group deleted between the two
+		// reads simply has no member rows — it renders nothing, exactly as
+		// the old ErrNotFound skip did.
+		groupIDs := make([]int64, 0, len(groups))
 		for _, g := range groups {
-			_, members, err := store.GetGroup(s.DB, g.ID)
-			if errors.Is(err, store.ErrNotFound) {
-				continue // deleted between ListGroups and GetGroup (as AdminListGroups tolerates)
-			}
-			if err != nil {
-				writeErr(w, http.StatusInternalServerError, "internal error")
-				return
-			}
+			groupIDs = append(groupIDs, g.ID)
+		}
+		membersByGroup, err := store.GroupMembersByIDs(s.DB, groupIDs)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		for _, g := range groups {
+			members := membersByGroup[g.ID]
 			// Fold map covers every group's internal members, enabled or
 			// not: their names must never surface on the personal route.
 			for _, mem := range members {

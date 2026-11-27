@@ -70,16 +70,27 @@ func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 }
 
 func CreateUser(db *sql.DB, username, displayName, passHash, role string) (*User, error) {
-	res, err := db.Exec(`INSERT INTO users(username, display_name, pass_hash, role, created_at) VALUES(?,?,?,?,?)`,
-		username, displayName, passHash, role, now())
+	return createUser(db, username, displayName, passHash, role)
+}
+
+// createUser is CreateUser's body on any executor (db or tx), so
+// CreateUserWithInvite can insert the signup row inside the same
+// transaction that consumes the invite code.
+func createUser(q dbExec, username, displayName, passHash, role string) (*User, error) {
+	ts := now()
+	res, err := q.Exec(`INSERT INTO users(username, display_name, pass_hash, role, created_at) VALUES(?,?,?,?,?)`,
+		username, displayName, passHash, role, ts)
 	if err != nil {
 		if isUniqueErr(err) {
 			return nil, ErrExists
 		}
 		return nil, err
 	}
-	id, _ := res.LastInsertId()
-	return &User{ID: id, Username: username, DisplayName: displayName, Role: role, CreatedAt: now()}, nil
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, err
+	}
+	return &User{ID: id, Username: username, DisplayName: displayName, Role: role, CreatedAt: ts}, nil
 }
 
 func UserByName(db *sql.DB, username string) (*User, string, error) {
