@@ -27,9 +27,12 @@ type Config struct {
 	// deployment — LLM requests take seconds each, so even a busy batch
 	// client sits in the single digits per second; floods run thousands/s.
 	V1IP Rate
-	// V1Key is tier 3b: per-resolved-key bucket applied after auth,
-	// before proxy work. 50 req/s sustained per API key: honest clients
-	// on one key are limited by generation latency, not by this.
+	// V1Key is tier 3b: per-identity bucket applied after auth, before
+	// proxy work. 50 req/s sustained per API key: honest clients on one
+	// key are limited by generation latency, not by this. Tunneled
+	// federation traffic does NOT share the synthetic key 0's bucket — it
+	// keys per peer (hub) / per hub connection (spoke), see proxy.keyBucket
+	// (ticket #34).
 	V1Key Rate
 	// RemoteChannel is tier 5: per-remote-backend bucket on client
 	// requests forwarded over a remote backend's live channel (ticket #17

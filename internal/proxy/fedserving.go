@@ -19,7 +19,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"llm-relay/internal/store"
@@ -178,6 +180,72 @@ func WithFedServe(ctx context.Context, fs *FedServe) context.Context {
 func FedServeFrom(ctx context.Context) *FedServe {
 	fs, _ := ctx.Value(fedServeKey{}).(*FedServe)
 	return fs
+}
+
+// fedIdentityActive reports whether fs carries a COMPLETE federation identity
+// — the single predicate for "does the tunnel's injected identity replace the
+// resolved API key?". handle() uses it to pick the metered identity and
+// keyBucket uses it to pick the tier-3b bucket; both call sites must agree
+// exactly, or tier 3b silently mis-buckets traffic that handle() metered
+// under a different identity — so there is exactly one copy of this test.
+func fedIdentityActive(fs *FedServe) bool {
+	return fs != nil && fs.User != nil && fs.Key != nil
+}
+
+// keyBucket picks the tier-3b bucket identity (Handler.KeyLimit) for a
+// request that resolved to `key`, optionally under a tunneled federation
+// identity fs (ticket #34).
+//
+// Tunneled traffic carries the synthetic key 0 on BOTH sides, so keying the
+// tier on the key id collapses every federation tenant into one shared
+// bucket: one loud spoke drains it and 429s every polite peer of the same
+// hub. The bucket therefore keys on the federation identity instead — and
+// only on the identity the RECEIVER derived from the authenticated channel
+// (fed.serveFrame), never on anything the request itself carries: a
+// sender-chosen bucket key is a sender-chosen escape hatch.
+//
+//   - Hub serving a peer (FedConsumed): one bucket per authenticated peer,
+//     p:<peerID>. Per-peer rather than per-owner-user by decision: peer
+//     identity is what the connection guarantees, and an owner running
+//     several peers gets one allowance each.
+//   - Spoke serving a hub (FedServed): one bucket per hub connection,
+//     c:<connID>. The hub-stamped FedUser is a name, not a local identity,
+//     and per-connection isolation is what keeps two hubs from draining
+//     each other's credits on a multi-hub spoke.
+//
+// Everything else — local traffic, and any served frame whose identity is
+// not connection-derived (peer/conn id missing) — keeps the per-key bucket,
+// k:<keyID>. Whether fs replaces the key at all is fedIdentityActive, the
+// same predicate handle() runs. A fed-marked frame that reaches here WITHOUT
+// its connection-derived id (or without a known direction) is an invariant
+// break (no shipped serve path produces one), so it degrades LOUD: the
+// warning names what is missing — peer id, connection id, or direction —
+// making a future frame path that forgets to stamp identity visible instead
+// of silently sharing one bucket again. Failing closed instead was rejected:
+// the hook contract is a bucket string, and a stamping bug would then deny
+// every tunneled request outright rather than serving it under the
+// conservative shared bucket the pre-#34 code always gave it.
+func keyBucket(fs *FedServe, key *store.APIKey) string {
+	if fedIdentityActive(fs) {
+		switch fs.FedDirection {
+		case FedConsumed:
+			if fs.OriginPeer > 0 {
+				return "p:" + strconv.FormatInt(fs.OriginPeer, 10)
+			}
+			log.Printf("fed tier-3b: consumed-direction request has no origin peer (owner %q) — falling back to shared bucket k:%d; a serve path forgot to stamp receiver-derived identity (#34)",
+				fs.User.Username, key.ID)
+		case FedServed:
+			if fs.FedConnID > 0 {
+				return "c:" + strconv.FormatInt(fs.FedConnID, 10)
+			}
+			log.Printf("fed tier-3b: served-direction request has no hub-connection id (fed_user %q) — falling back to shared bucket k:%d; a serve path forgot to stamp receiver-derived identity (#34)",
+				fs.FedUser, key.ID)
+		default:
+			log.Printf("fed tier-3b: request carries a federation identity with unknown direction %q — falling back to shared bucket k:%d; a serve path forgot to stamp it (#34)",
+				fs.FedDirection, key.ID)
+		}
+	}
+	return "k:" + strconv.FormatInt(key.ID, 10)
 }
 
 type reqUserKey struct{}

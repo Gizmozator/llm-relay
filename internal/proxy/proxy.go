@@ -60,14 +60,17 @@ type Handler struct {
 	// creation page. Empty drops the mention.
 	DashboardURL string
 	// KeyLimit is tier 3b of the abuse-protection stack (ticket #18): a
-	// per-resolved-key token bucket applied after authentication and
-	// before any proxy work. It is a hook rather than mux middleware
-	// because the identity it keys on — the resolved key id — only exists
-	// after authKey (or the tunnel's injected identity) has run; keying
-	// middleware on the raw bearer string would re-hash every request a
-	// second time and let bad keys mint unbounded buckets. nil = tier off.
+	// per-identity token bucket applied after authentication and before
+	// any proxy work. It is a hook rather than mux middleware because the
+	// identity it keys on — the resolved key, or the tunnel's injected
+	// federation identity — only exists after authKey (or the tunnel's
+	// injected identity) has run; keying middleware on the raw bearer
+	// string would re-hash every request a second time and let bad keys
+	// mint unbounded buckets. It receives the already-namespaced bucket
+	// key (see keyBucket: k:<keyID>, or p:<peerID>/c:<connID> for tunneled
+	// federation traffic — ticket #34). nil = tier off.
 	// Returns (wait, ok); !ok means shed with wait as the Retry-After.
-	KeyLimit func(keyID int64) (wait time.Duration, ok bool)
+	KeyLimit func(bucket string) (wait time.Duration, ok bool)
 	// Fairness red-limit cache (ticket #26): the settings block and each
 	// user's verdict, reused for RedTTL so a steady-state request never
 	// touches the ledger. No DB work runs under its lock (see redlimit.go).
@@ -177,11 +180,13 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	start := time.Now()
 
 	// A tunneled request arrives with an injected identity (fed frame
-	// server); ordinary traffic authenticates its relay API key.
+	// server); ordinary traffic authenticates its relay API key. The
+	// predicate is shared with keyBucket (fedIdentityActive): the identity
+	// chosen here and the tier-3b bucket chosen below must agree.
 	fs := FedServeFrom(r.Context())
 	var key *store.APIKey
 	var user *store.User
-	if fs != nil && fs.User != nil && fs.Key != nil {
+	if fedIdentityActive(fs) {
 		key, user = fs.Key, fs.User
 	} else {
 		var err error
@@ -191,13 +196,16 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 			return
 		}
 	}
-	// Tier 3b (ticket #18): per-key bucket after auth, before any proxy
-	// work — body reads, resolution, upstream dial all cost something, and
-	// a leaked or runaway key must not buy unbounded work. Keyed on the
-	// already-resolved key id (no second hash/lookup). Unknown keys never
-	// get here — they are bounded per source by the mux-level tier.
+	// Tier 3b (ticket #18): per-identity bucket after auth, before any
+	// proxy work — body reads, resolution, upstream dial all cost
+	// something, and a leaked or runaway key must not buy unbounded work.
+	// Keyed on the already-resolved identity (no second hash/lookup);
+	// tunneled federation traffic keys on the receiver-derived federation
+	// identity instead of the synthetic key 0 (ticket #34, see keyBucket).
+	// Unknown keys never get here — they are bounded per source by the
+	// mux-level tier.
 	if h.KeyLimit != nil && key != nil {
-		if wait, ok := h.KeyLimit(key.ID); !ok {
+		if wait, ok := h.KeyLimit(keyBucket(fs, key)); !ok {
 			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
 			writeError(w, http.StatusTooManyRequests, "rate limit exceeded for this key, slow down")
 			return
