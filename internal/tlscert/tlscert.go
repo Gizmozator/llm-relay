@@ -106,22 +106,33 @@ func Generate(hosts []string) (*Cert, error) {
 }
 
 func splitHosts(hosts []string) (dns []string, ips []net.IP, err error) {
+	// Dedupe on the NORMALIZED form, not the raw string: "Relay.Example.Fi"
+	// and "relay.example.fi" are one DNS SAN, and "::1" and
+	// "0:0:0:0:0:0:0:1" are one IP — raw-string dedupe mints duplicate SANs
+	// and burns MaxHosts slots on them.
 	seen := map[string]bool{}
 	for _, h := range hosts {
 		h = strings.TrimSpace(h)
 		if h == "" {
 			continue
 		}
-		if seen[h] {
-			continue
-		}
-		seen[h] = true
 		if ip := net.ParseIP(h); ip != nil {
+			key := "ip:" + ip.String() // canonical: "::1" == "0:0:0:0:0:0:0:1"
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
 			ips = append(ips, ip)
 			continue
 		}
 		if validDNSName(h) {
-			dns = append(dns, strings.ToLower(h))
+			lower := strings.ToLower(h)
+			key := "dns:" + lower
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			dns = append(dns, lower)
 			continue
 		}
 		return nil, nil, fmt.Errorf("tlscert: %q is neither a valid IP nor a DNS name", h)

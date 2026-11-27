@@ -269,11 +269,15 @@ func DeleteBackendCascade(db *sql.DB, id int64) error {
 		WHERE model_id IN (SELECT id FROM models WHERE backend_id=?)`, id); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM models WHERE backend_id=?`, id); err != nil {
-		return err
-	}
+	// Allowlist rows first: the FK cascade would also drop them with the
+	// models, but running the sweep BEFORE the model delete keeps this
+	// statement honest on its own terms (after it, the subselect is empty
+	// and the statement silently deletes nothing).
 	if _, err := tx.Exec(`DELETE FROM fed_allowlist WHERE model_id IN
 		(SELECT id FROM models WHERE backend_id=?)`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM models WHERE backend_id=?`, id); err != nil {
 		return err
 	}
 	res, err := tx.Exec(`DELETE FROM backends WHERE id=?`, id)
@@ -376,6 +380,12 @@ type FedModelInput struct {
 	// and group memberships) instead of inserting a duplicate and letting
 	// the prune sweep delete it. "" = nothing extra to match.
 	LegacyName string
+	// Owner is the owner segment Name was built from (FederatedName's
+	// middle segment, "" when ownerless). The alias-arm match consults it:
+	// a row reached through the alias may only be renamed when it belongs
+	// to the SAME owner (see aliasArmMayRename). "" = the frame carries no
+	// owner claim (hub-side unstamped frames, which never set Alias).
+	Owner string
 }
 
 // UpsertFedModel inserts or updates one materialized model row. With no
@@ -402,7 +412,8 @@ func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
 	// that value.
 	var rowID int64
 	var curAlias sql.NullString
-	q := `SELECT id, alias FROM models WHERE backend_id=? AND (name=?`
+	var rowName string
+	q := `SELECT id, alias, name FROM models WHERE backend_id=? AND (name=?`
 	args := []any{backendID, in.Name}
 	if in.Alias != "" {
 		q += ` OR alias=?`
@@ -414,9 +425,20 @@ func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
 	}
 	q += `) ORDER BY CASE WHEN name=? THEN 0 WHEN alias=? THEN 1 ELSE 2 END LIMIT 1`
 	args = append(args, in.Name, in.Alias)
-	err = tx.QueryRow(q, args...).Scan(&rowID, &curAlias)
+	err = tx.QueryRow(q, args...).Scan(&rowID, &curAlias, &rowName)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
+	}
+	if err == nil && rowName != in.Name && rowName != in.LegacyName &&
+		!aliasArmMayRename(rowName, in.Owner, in.Alias) {
+		// The match came through the ALIAS arm and the row belongs to a
+		// different owner: two frame entries share this alias and this one
+		// is not the row's entry — renaming it would be a rename-hijack
+		// (the other entry's model silently loses its row). Refuse the
+		// match: the insert below then hits the per-backend unique alias
+		// index, the caller keeps the previous row (logged), and nothing
+		// is stolen.
+		err = sql.ErrNoRows
 	}
 	// The alias is the row's hub-side WIRE name (the frame's plain name) and
 	// is written whenever the frame carries one (spoke side; the hub side
@@ -453,6 +475,30 @@ func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// aliasArmMayRename reports whether the alias-arm match may be renamed to
+// this entry's canonical name. A legitimate previous name of the row was
+// built by FederatedName(<slug>, owner, <model part>): it ends with
+// "/<owner>/<alias>" (or "/<alias>" when ownerless), with exactly one slug
+// segment in front — the alias is the frame's plain name, the model part of
+// every name this arm can legitimately hit (a uniquified row keeps its
+// canonical name and matches through the name arm instead). A row whose
+// name carries a different owner — or an extra segment where the slug
+// should be — is another entry's canonical row: renaming it would steal it.
+func aliasArmMayRename(rowName, owner, alias string) bool {
+	if alias == "" {
+		return false
+	}
+	tail := "/" + alias
+	if owner != "" {
+		tail = "/" + owner + tail
+	}
+	if !strings.HasSuffix(rowName, tail) {
+		return false
+	}
+	slug := strings.TrimSuffix(rowName, tail)
+	return slug != "" && !strings.Contains(slug, "/")
 }
 
 // FedModelCollision reports why an advertised name may NOT be materialized:
@@ -702,7 +748,10 @@ func ResolveFedMember(db *sql.DB, name, alt, groupName string) (int64, bool, err
 // with the resolved ids in frame order. A local (federated=0) group already
 // owns the name → ErrConflict: the caller skips the frame group and logs.
 // A public model owning the name → ErrExists (same rule CreateGroup enforces
-// for admin groups).
+// for admin groups). A model's ALIAS owning the name → ErrConflict too: the
+// row is born enabled WITH members — a SERVING transition that never runs
+// UpdateGroup's post-condition — so without this gate a frame group could
+// silently kill a local alias, the exact invariant UpdateGroup enforces.
 func UpsertFederatedGroup(db *sql.DB, name string, memberIDs []int64, weights []float64) error {
 	if len(memberIDs) == 0 {
 		return fmt.Errorf("%w: federated group %q has no resolvable member", ErrInvalid, name)
@@ -724,6 +773,13 @@ func UpsertFederatedGroup(db *sql.DB, name string, memberIDs []int64, weights []
 			return err
 		} else if n > 0 {
 			return fmt.Errorf("%w: a public model owns the name %q", ErrExists, name)
+		}
+		// Born enabled + members = SERVING on arrival, bypassing the
+		// UpdateGroup transition gate: the alias claim must run here too
+		// (see the doc comment), or a frame group silently kills a local
+		// model's alias.
+		if err := assertNoModelAlias(tx, name, nil); err != nil {
+			return err
 		}
 		if _, err := tx.Exec(`INSERT INTO model_groups(name, enabled, federated) VALUES(?,1,1)`,
 			name); err != nil {

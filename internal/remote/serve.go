@@ -148,8 +148,15 @@ func (r *Registry) serveEdgeReq(ctx context.Context, cancel context.CancelFunc, 
 
 	// The origin stamp feeds the loop guard in RoundTrip: routing may
 	// reach every backend EXCEPT the one this request came in on.
+	// The LAN client's query string rides the frame (edge.go stamps it);
+	// re-attach it or every ?... dies one hop later here — the same
+	// guarantee the fed frame server makes for tunneled requests.
+	target := "http://edge" + req.Path
+	if req.Query != "" {
+		target += "?" + req.Query
+	}
 	httpReq, err := http.NewRequestWithContext(withEdgeOrigin(ctx, backendID),
-		req.Method, "http://edge"+req.Path, bytes.NewReader(req.Body))
+		req.Method, target, bytes.NewReader(req.Body))
 	if err != nil {
 		_ = c.Send(&fed.ResEnd{T: fed.TResEnd, ID: req.ID, Error: "bad request: " + err.Error()})
 		return

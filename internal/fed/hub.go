@@ -183,6 +183,59 @@ func (h *Hub) CloseAll(reason string) {
 	}
 }
 
+// quiesceWait bounds CloseAllAndWait: Conn.Close force-tears the read pump's
+// socket down within closeForceDelay, so Done lands shortly after even
+// against a peer that never answers the close handshake. The extra margin
+// covers a handler the pump was dispatching when Close landed (a catalog
+// materialization is a handful of bounded DB writes).
+const quiesceWait = closeForceDelay + 2*time.Second
+
+// CloseAllAndWait closes every live channel and waits — bounded — for each
+// read pump to EXIT before returning. Reload's role transition needs this
+// stronger guarantee than CloseAll: a catalog frame already past onCatalog's
+// guards runs on its pump's goroutine, and only pump exit proves no
+// materialization can still land after the purge that follows — otherwise a
+// stale frame resurrects the just-purged rows and the role transition is
+// marked done on top of them. Close marks the channel closed synchronously
+// (so connFor-based guards reject anything dispatched after this point);
+// Done proves the in-flight dispatch finished. A pump stuck past the bound
+// is logged and left behind INDIVIDUALLY — the loop continues over every
+// remaining channel (once the shared deadline has fired, later checks
+// return at once), because one stuck pump must not hide the check on the
+// pump mid-onCatalog the purge must not race. Reload must not be held
+// hostage, but it must also not stop looking early.
+func (h *Hub) CloseAllAndWait(reason string) {
+	h.mu.Lock()
+	conns := make([]*Conn, 0, len(h.entries))
+	for _, e := range h.entries {
+		conns = append(conns, e.conn)
+	}
+	h.mu.Unlock()
+	for _, c := range conns {
+		c.Close(websocket.StatusPolicyViolation, reason)
+	}
+	// Absolute deadline; a FRESH timer per wait (time.After fires once —
+	// one consumed tick would strand every later channel forever). Once
+	// the deadline has passed, time.Until ≤ 0 fires immediately, so later
+	// checks return at once without extending the bound.
+	deadline := time.Now().Add(quiesceWait)
+	for _, c := range conns {
+		// Done first, non-blocking: a channel that already quiesced must
+		// never be reported stuck, even after the deadline has fired
+		// (select would otherwise pick between two ready cases at random).
+		select {
+		case <-c.Done():
+			continue
+		default:
+		}
+		select {
+		case <-c.Done():
+		case <-time.After(time.Until(deadline)):
+			h.opts.Log.Printf("fed: CloseAllAndWait: a channel did not quiesce within %v — left behind, continuing", quiesceWait)
+		}
+	}
+}
+
 // ServeConn is the /federation/v1/connect body, reached behind PeerAuth
 // (the peer is authenticated already). Order: role gate → WS upgrade →
 // hello within HelloTimeout → version check → hello_ack → registry.

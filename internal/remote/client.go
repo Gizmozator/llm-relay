@@ -273,6 +273,19 @@ func (s *engineServer) onReq(_ *fed.Conn, f fed.Frame) {
 		return
 	}
 	s.mu.Lock()
+	// A reused in-flight id would overwrite the first request's cancel
+	// entry (cancellation lost), hide the true concurrency from the cap
+	// below, and let the first request's deferred delete remove the
+	// second's entry — the same duplicate OpenRequest rejects on the fed
+	// side. But inbound frames route BY id: a ResEnd under the duplicate
+	// id would be delivered to the FIRST request's consumer, aborting a
+	// healthy stream to punish the sender. The duplicate has no consumer
+	// of its own — drop the frame and log it.
+	if _, dup := s.served[req.ID]; dup {
+		s.mu.Unlock()
+		s.logf("remote: dropping Req with duplicate in-flight id %q (first request keeps its slot)", req.ID)
+		return
+	}
 	// Backpressure mirror of the relay side: an honest relay never exceeds
 	// fed.MaxInflight (OpenRequest's semaphore caps it), but the package
 	// treats a hostile relay as in scope — each req frame costs a goroutine
@@ -317,6 +330,9 @@ func (s *engineServer) onCancel(_ *fed.Conn, f fed.Frame) {
 func (s *engineServer) serveFrame(ctx context.Context, req *fed.Req) {
 	w := &frameWriter{conn: s.conn, id: req.ID}
 	url := strings.TrimRight(s.cfg.EngineURL, "/") + req.Path
+	if req.Query != "" {
+		url += "?" + req.Query
+	}
 	httpReq, err := http.NewRequestWithContext(ctx, req.Method, url,
 		bytes.NewReader(req.Body))
 	if err != nil {

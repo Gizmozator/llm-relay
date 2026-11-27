@@ -21,8 +21,18 @@ func (s *Server) actorName(c *auth.Claims) string {
 	if c == nil {
 		return store.AuditSystem
 	}
-	if u, err := store.UserByID(s.DB, c.UserID); err == nil {
+	u, err := store.UserByID(s.DB, c.UserID)
+	switch {
+	case err == nil:
 		return u.Username
+	case errors.Is(err, store.ErrNotFound):
+		// Genuinely vanished account: the documented fallback, quiet.
+	default:
+		// A transient read error is NOT a vanished account: silently
+		// writing user#<id> would bake the wrong actor into an
+		// append-only row forever, with no trace. Log loudly; keep the
+		// fallback so the audit line itself still lands.
+		log.Printf("AUDIT: actor lookup user %d failed: %v (recording fallback actor)", c.UserID, err)
 	}
 	return "user#" + strconv.FormatInt(c.UserID, 10)
 }

@@ -412,15 +412,18 @@ func (s *Server) AdminUpdateBackend(w http.ResponseWriter, r *http.Request, c *a
 	// Apply the owner change last (its own single UPDATE): the field update
 	// above already committed, and the owner is validated, so this only fails
 	// on a vanished row. Re-read through it so the response carries the owner.
+	// A failure here must NOT skip the audit/catalog announce: the field
+	// update is committed either way, and a committed change may never sit
+	// unaudited (same rule as AdminUpdateUser) — record the change, then
+	// surface the owner error.
+	var ownerErr error
 	if in.OwnerUserID != nil {
-		b, err = store.SetBackendOwner(s.DB, id, owner)
+		b2, err := store.SetBackendOwner(s.DB, id, owner)
 		switch {
-		case errors.Is(err, store.ErrNotFound):
-			writeErr(w, http.StatusNotFound, "backend not found")
-			return
 		case err != nil:
-			writeErr(w, http.StatusInternalServerError, "backend update failed")
-			return
+			ownerErr = err
+		default:
+			b = b2
 		}
 	}
 	// Enabled state gates what the catalog shares (both roles push).
@@ -452,6 +455,16 @@ func (s *Server) AdminUpdateBackend(w http.ResponseWriter, r *http.Request, c *a
 		if _, ok := store.RemoteBackendID(b.BaseURL); ok {
 			s.Remote.Kick(id, "backend disabled")
 		}
+	}
+	if ownerErr != nil {
+		// The committed field change is now announced + audited; report the
+		// owner failure honestly (the field half did land).
+		if errors.Is(ownerErr, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "backend not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "backend update failed")
+		return
 	}
 	writeJSON(w, http.StatusOK, b)
 }

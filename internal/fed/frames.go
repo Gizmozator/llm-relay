@@ -185,9 +185,16 @@ type Req struct {
 	// name for spoke-originated traffic (the hub holds that identity; a
 	// spoke sends nothing — spoke-local usernames never leave the spoke).
 	// A serving spoke records it on its served usage row.
-	FedUser string  `json:"fed_user,omitempty"`
-	Method  string  `json:"method"`
-	Path    string  `json:"path"`
+	FedUser string `json:"fed_user,omitempty"`
+	Method  string `json:"method"`
+	Path    string `json:"path"`
+	// Query is the raw query string (no leading "?"), carried separately so
+	// Path stays the clean routing key every gate matches on (serve gate,
+	// endpoint metering, servedPathOK). Without it a LAN client's query —
+	// e.g. GET /v1/files?purpose= — is silently dropped at the hop.
+	// Optional and backward-compatible: an old peer ignores the unknown
+	// field, and "" (the fed tunnel today) means unchanged behavior.
+	Query   string  `json:"query,omitempty"`
 	Headers Headers `json:"headers,omitempty"`
 	Body    []byte  `json:"body,omitempty"` // base64 on the wire
 }

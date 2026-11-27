@@ -433,9 +433,14 @@ func (s *Shed) Middleware(next http.Handler) http.Handler {
 // X-Forwarded-For is consulted ONLY when trust is on (TRUST_PROXY_HEADERS):
 // without that gate an attacker mints one fresh bucket per spoofed header
 // value and every per-IP tier evaporates. When trust is on the RIGHTMOST
-// entry wins — everything left of it was appended by clients or earlier
-// hops and is spoofable; the rightmost entry was appended by our own
-// reverse proxy (the same rule the proxy's metering uses).
+// entry of the LAST header line wins — everything left of it was appended
+// by clients or earlier hops and is spoofable; the last line is the one our
+// own reverse proxy appended (Go's ReverseProxy uses Add, which creates a
+// SEPARATE header line rather than extending an existing one), and its
+// rightmost entry is the address our proxy saw. Header.Get would return
+// only the FIRST line — an attacker's own XFF line — handing the identity
+// choice back to the client (per-IP tiers bypassed, lockouts forged onto
+// victim IPs). Same rule the proxy's metering uses.
 //
 // The trust gate here is TrustProxy alone, deliberately NOT the narrower
 // TrustProxy && !SelfTLS gate the X-Forwarded-Proto TLS check uses: that
@@ -448,9 +453,11 @@ func (s *Shed) Middleware(next http.Handler) http.Handler {
 // is exactly the mass-lockout the flag exists to prevent.
 func SourceIP(r *http.Request, trust bool) string {
 	if trust {
-		if xf := r.Header.Get("X-Forwarded-For"); xf != "" {
-			parts := strings.Split(xf, ",")
-			return strings.TrimSpace(parts[len(parts)-1])
+		if lines := r.Header.Values("X-Forwarded-For"); len(lines) > 0 {
+			if xf := lines[len(lines)-1]; xf != "" {
+				parts := strings.Split(xf, ",")
+				return strings.TrimSpace(parts[len(parts)-1])
+			}
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)

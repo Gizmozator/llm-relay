@@ -49,6 +49,33 @@ func TestGenerate(t *testing.T) {
 	}
 }
 
+// Dedupe must happen on the NORMALIZED form: "Relay.Example.Fi" and
+// "relay.example.fi" are one DNS SAN, "::1" and "0:0:0:0:0:0:0:1" one IP
+// SAN. Raw-string dedupe minted duplicate SANs and burned MaxHosts slots.
+func TestGenerateDedupesNormalizedHosts(t *testing.T) {
+	c, err := tlscert.Generate([]string{
+		"Relay.Example.Fi", "relay.example.fi",
+		"::1", "0:0:0:0:0:0:0:1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.SANs) != 2 {
+		t.Fatalf("SANs = %v, want [relay.example.fi ::1]", c.SANs)
+	}
+	block, _ := pem.Decode([]byte(c.CertPEM))
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cert.DNSNames) != 1 || cert.DNSNames[0] != "relay.example.fi" {
+		t.Errorf("DNSNames = %v, want one lowercased entry", cert.DNSNames)
+	}
+	if len(cert.IPAddresses) != 1 || cert.IPAddresses[0].String() != "::1" {
+		t.Errorf("IPAddresses = %v, want one canonical ::1", cert.IPAddresses)
+	}
+}
+
 func TestGenerateRejectsBadHosts(t *testing.T) {
 	tooMany := make([]string, 0, 11)
 	for i := 0; i < 11; i++ {

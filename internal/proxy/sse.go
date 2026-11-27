@@ -146,7 +146,13 @@ func (a *sseAccum) feed(payload []byte) {
 						Output int64 `json:"output_tokens"`
 					} `json:"usage"`
 				}
-				if json.Unmarshal(wrapped, &probe) == nil && probe.Usage != nil {
+				// Only a POSITIVE output count is authoritative: a usage
+				// object without output_tokens (or with a negative one)
+				// would set the flag at 0, and result()'s first branch
+				// (message_start + delta) would then return Completion:0
+				// with ok=true — under-billing with the estimate skipped.
+				// Without the flag the caller estimates instead.
+				if json.Unmarshal(wrapped, &probe) == nil && probe.Usage != nil && probe.Usage.Output > 0 {
 					a.anthOut = probe.Usage.Output
 					a.anthOutF = true
 				}

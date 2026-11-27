@@ -451,7 +451,7 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 			return
 		}
 		fwdBody := rewriteBody(body, upstreamFor(cand), endpoint, peek.Stream)
-		url := joinBackendURL(cand.Backend.BaseURL, r.URL.Path)
+		url := joinBackendURL(cand.Backend.BaseURL, r.URL.Path, r.URL.RawQuery)
 		var derr error
 		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, url, bytes.NewReader(fwdBody))
 		if err != nil {
@@ -879,12 +879,17 @@ func authError(w http.ResponseWriter, err error) {
 
 func (h *Handler) clientIP(r *http.Request) string {
 	if h.TrustProxyHeaders {
-		if xf := r.Header.Get("X-Forwarded-For"); xf != "" {
-			// Rightmost entry: everything to its left was appended by
-			// clients or earlier hops and is spoofable; the rightmost one
-			// was appended by our own reverse proxy.
-			parts := strings.Split(xf, ",")
-			return strings.TrimSpace(parts[len(parts)-1])
+		// Values, not Get: our own ReverseProxy appends via Add, which
+		// creates a SEPARATE header line — Get returns only the first, so
+		// a client-supplied XFF line would win and the metered IP would be
+		// attacker-chosen. The LAST line is the one our proxy appended; its
+		// rightmost entry is the address it saw (same rule as
+		// ratelimit.SourceIP).
+		if lines := r.Header.Values("X-Forwarded-For"); len(lines) > 0 {
+			if xf := lines[len(lines)-1]; xf != "" {
+				parts := strings.Split(xf, ",")
+				return strings.TrimSpace(parts[len(parts)-1])
+			}
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)

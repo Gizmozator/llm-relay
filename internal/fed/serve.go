@@ -264,7 +264,14 @@ func (m *Manager) serveFrame(c *Conn, peer *store.Peer, origin int64, connID int
 		fs.FedConnID = connID
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, req.Method, "http://federation"+req.Path,
+	// The query string rides its own frame field: re-attach it so handlers
+	// that read r.URL.Query() see what the original client sent. The gates
+	// above key off Path alone, so routing is unaffected.
+	target := "http://federation" + req.Path
+	if req.Query != "" {
+		target += "?" + req.Query
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, req.Method, target,
 		bytes.NewReader(req.Body))
 	if err != nil {
 		_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: "bad request: " + err.Error()})
@@ -595,6 +602,16 @@ func (m *Manager) meterTransit(fromPeer, targetPeer int64, mt *transitMeter) {
 // fedEndpointFor maps a served path to the usage_log endpoint name
 // (mirrors the proxy's own endpoint constants; "" = not metered).
 func fedEndpointFor(path string) string {
+	// Strip the query string AND any fragment before matching: the serve
+	// gate is HasPrefix "/v1/" (serveFrame), so a sender-controlled path
+	// like "/v1/chat/completions?x=1" or "...#frag" IS served (the mux
+	// routes on the path and parks the rest in Fragment) — an exact match
+	// here would return "" and meterTransit would silently skip the
+	// fairness rows that served traffic must produce. Match the gate's
+	// semantics: cut at the first delimiter of either kind.
+	if i := strings.IndexAny(path, "?#"); i >= 0 {
+		path = path[:i]
+	}
 	switch path {
 	case "/v1/chat/completions":
 		return proxy.EpChat

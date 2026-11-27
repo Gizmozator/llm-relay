@@ -209,10 +209,12 @@ func (m *Manager) Reload() error {
 	// Tear live hub channels down before the purge: a dying channel's
 	// queued catalog frame must not re-materialize rows the purge is
 	// about to delete (the onCatalog role check cannot reject them until
-	// the new role is committed below). CloseAll is async per connection
-	// and takes only h.mu.
+	// the new role is committed below). CloseAllAndWait quiesces: it
+	// returns only once every pump has exited (bounded), so no frame past
+	// the guards can still be materializing when the purge runs — the
+	// async CloseAll left exactly that window open.
 	if f.Role != store.FedRoleHub {
-		m.hub.CloseAll("role changed")
+		m.hub.CloseAllAndWait("role changed")
 	}
 
 	// Materialized rows are rebuilt from live catalog frames, so anything
