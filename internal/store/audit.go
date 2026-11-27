@@ -51,10 +51,12 @@ type AuditFilter struct {
 // must search for a percent sign, not select everything. The ESCAPE '\'
 // clause on each LIKE makes the backslash-introduced characters literal.
 // (The value is already a bound parameter — this is pattern semantics, not
-// SQL injection.)
+// SQL injection.) The Replacer is immutable and built once (#40 ocr round:
+// it was rebuilt on every filtered query for nothing).
+var likeReplacer = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
 func likeEscaper(s string) string {
-	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
-	return r.Replace(s)
+	return likeReplacer.Replace(s)
 }
 
 // QueryAudit returns the newest-first page plus the total row count behind

@@ -104,6 +104,21 @@ func TestAuditEndpointOverflowPage(t *testing.T) {
 	if out.Page != 9223372036854775807 {
 		t.Errorf("echoed page = %d, want the requested value", out.Page)
 	}
+	// Wrap case (#40 ocr round): the PRODUCT can wrap to a small positive
+	// — (2^62+1 − 1) × 4 = 2^64 ≡ 0 — so a post-multiply overflow check
+	// sails past it and serves page 1 under an absurd page. The guard
+	// must bound the factors before multiplying.
+	respW := e.do(t, "GET", "/api/admin/audit?page=4611686018427387905&page_size=4", "", admin)
+	var outW struct {
+		Entries []json.RawMessage `json:"entries"`
+		Total   int               `json:"total"`
+	}
+	json.NewDecoder(respW.Body).Decode(&outW)
+	respW.Body.Close()
+	if len(outW.Entries) != 0 || outW.Total < 1 {
+		t.Errorf("wrap-case page = %d entries/total %d, want empty page + real total "+
+			"(product wrapped to 0 and served page 1)", len(outW.Entries), outW.Total)
+	}
 	// A merely-large (non-overflowing) page also answers empty, total intact.
 	resp2 := e.do(t, "GET", "/api/admin/audit?page=1000000", "", admin)
 	var out2 struct {

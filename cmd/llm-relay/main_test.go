@@ -1,7 +1,10 @@
 package main
 
 import (
+	"crypto/tls"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -121,5 +124,109 @@ func TestCertCacheServesWithinTTL(t *testing.T) {
 	time.Sleep(80 * time.Millisecond)
 	if _, err := c.get(nil); err == nil {
 		t.Error("deleted cert still served after TTL expiry")
+	}
+}
+
+// #40 (ocr round): concurrent TTL expiries must collapse into ONE store
+// load (single-flight, load outside the mutex), and a panicking load must
+// neither wedge the slot nor hand waiters a (nil, nil) handshake.
+func TestCertCacheSingleFlight(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/sf.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	gen, err := tlscert.Generate([]string{"relay.example.fi"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RemoteTLSPut(d, &store.RemoteTLS{
+		CertPEM: gen.CertPEM, KeyPEM: gen.KeyPEM, Fingerprint: gen.Fingerprint,
+		SANs: strings.Join(gen.SANs, ","), NotAfter: gen.NotAfter,
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	old := certCacheTTL
+	certCacheTTL = time.Hour // cold burst only: no expiry mid-test
+	defer func() { certCacheTTL = old }()
+
+	var loads atomic.Int64
+	gate := make(chan struct{})
+	certLoadProbe = func() { loads.Add(1); <-gate }
+	defer func() { certLoadProbe = nil }()
+
+	c := &certCache{db: d}
+	const n = 16
+	certs := make([]*tls.Certificate, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			certs[i], errs[i] = c.get(nil)
+		}(i)
+	}
+	time.Sleep(50 * time.Millisecond) // pile the rest onto the leader
+	close(gate)
+	wg.Wait()
+	if got := loads.Load(); got != 1 {
+		t.Errorf("store loads for %d concurrent cold gets = %d, want exactly 1 (single-flight)", n, got)
+	}
+	for i := range certs {
+		if errs[i] != nil || certs[i] == nil {
+			t.Fatalf("get %d = %v/%v, want the stored cert", i, certs[i], errs[i])
+		}
+	}
+}
+
+func TestCertCachePanicDoesNotWedge(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/panic.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	gen, err := tlscert.Generate([]string{"relay.example.fi"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RemoteTLSPut(d, &store.RemoteTLS{
+		CertPEM: gen.CertPEM, KeyPEM: gen.KeyPEM, Fingerprint: gen.Fingerprint,
+		SANs: strings.Join(gen.SANs, ","), NotAfter: gen.NotAfter,
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls atomic.Int64
+	certLoadProbe = func() {
+		if calls.Add(1) == 1 {
+			panic("boom: cert store on fire")
+		}
+	}
+	defer func() { certLoadProbe = nil }()
+
+	c := &certCache{db: d}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("panicking load must propagate (handshake fails), not be swallowed")
+			}
+		}()
+		_, _ = c.get(nil)
+	}()
+	// The slot was cleared by the defer: the next get becomes a fresh
+	// leader and succeeds (no permanent wedge, no cached poison).
+	cert, err := c.get(nil)
+	if err != nil || cert == nil {
+		t.Errorf("get after panic = %v/%v, want the stored cert", cert, err)
 	}
 }

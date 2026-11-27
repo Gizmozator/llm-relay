@@ -490,11 +490,6 @@ func run() error {
 	return fatal
 }
 
-// retentionLoop enforces the usage retention setting (plan
-// 2026-11-25-usage-retention-v1): one purge pass at startup, then one
-// every 24 h until shutdown. The drain is uncapped here — each batch is
-// its own short transaction, so even a big backlog never starves the
-// write path for long.
 // certCache serves the TLS listener's certificate (#40). The old closure
 // ran RemoteTLSGet — a DB read on the 4-conn SQLite pool — on EVERY TLS
 // handshake: a connection storm (each new client TCP connection handshakes)
@@ -511,20 +506,65 @@ type certCache struct {
 	err  error
 	at   time.Time
 	have bool
+	// loading is non-nil while a store read is in flight (single-flight):
+	// concurrent TTL expiries share ONE load instead of stampeding the
+	// pool, and the load runs OUTSIDE mu (#40 ocr round) so a stalled
+	// read parks the waiters on the channel instead of behind a mutex
+	// held across an unbounded DB call.
+	loading chan struct{}
 }
 
 // certCacheTTL bounds how stale a served (or failed) lookup may get. A var
 // so tests can shrink it.
 var certCacheTTL = 5 * time.Second
 
+// certLoadProbe, when set (tests only), runs inside the leader of each
+// real store load — call-counting / stall / panic injection.
+var certLoadProbe func()
+
 func (c *certCache) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.have && time.Since(c.at) < certCacheTTL {
-		return c.cert, c.err
+		cert, err := c.cert, c.err
+		c.mu.Unlock()
+		return cert, err
+	}
+	if c.loading != nil {
+		ch := c.loading
+		c.mu.Unlock()
+		<-ch
+		c.mu.Lock()
+		cert, err := c.cert, c.err
+		c.mu.Unlock()
+		return cert, err
+	}
+	ch := make(chan struct{})
+	c.loading = ch
+	c.mu.Unlock()
+
+	// The defer is the invariant (same wedge class as the redlimit gate):
+	// whatever happens to the load, the slot clears and the waiters are
+	// released — never a mutex or slot left held. If the load never
+	// published (a panic), waiters get an honest error instead of a
+	// (nil, nil) handshake, and have stays false so the next call retries.
+	published := false
+	defer func() {
+		c.mu.Lock()
+		if !published {
+			c.err = errors.New("TLS certificate load aborted before completion")
+		}
+		c.loading = nil
+		close(ch)
+		c.mu.Unlock()
+	}()
+	if certLoadProbe != nil {
+		certLoadProbe()
 	}
 	cert, err := loadStoredCert(c.db)
+	c.mu.Lock()
 	c.cert, c.err, c.have, c.at = cert, err, true, time.Now()
+	published = true
+	c.mu.Unlock()
 	return cert, err
 }
 
@@ -545,6 +585,11 @@ func loadStoredCert(d *sql.DB) (*tls.Certificate, error) {
 	return &cert, nil
 }
 
+// retentionLoop enforces the usage retention setting (plan
+// 2026-11-25-usage-retention-v1): one purge pass at startup, then one
+// every 24 h until shutdown. The drain is uncapped here — each batch is
+// its own short transaction, so even a big backlog never starves the
+// write path for long.
 func retentionLoop(ctx context.Context, d *sql.DB) {
 	for {
 		n, _, err := store.PurgeByRetention(d, 0)

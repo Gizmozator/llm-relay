@@ -155,8 +155,13 @@ func csvRow(r *store.UsageRow) []string {
 // the network write happens after it closes. A read failure therefore
 // surfaces as a clean 500 (nothing was on the wire yet); only a client
 // dying during the final write still gets the "# incomplete:" note.
-// Worst-case memory is the cap times one formatted row (~200 B ⇒ a few MB
-// per concurrent export).
+// Worst-case memory is honest: the cap (50k rows) times one formatted
+// row — 17 columns, ~200–400 B with model/error text ⇒ ~10–20 MB per
+// concurrent export, plus the bytes.Buffer doubling transient (up to ~2×
+// headroom while it grows). The cap stays: the export is admin-authenticated
+// and the truncation header tells the consumer when it bit; lowering it
+// would silently cut honest exports to shrink a bound that is already
+// bounded (#40 ocr round).
 func (s *Server) UsageRequestsExport(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	f, _, err := requestsFilter(r, c)
 	if err != nil {

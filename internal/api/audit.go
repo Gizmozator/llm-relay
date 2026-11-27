@@ -94,14 +94,18 @@ func (s *Server) AdminGetAudit(w http.ResponseWriter, r *http.Request, c *auth.C
 	// (page-1)*size in int64: an absurd page number (an admin token held
 	// by a script with a runaway counter) must not overflow int and turn
 	// into a negative OFFSET — SQLite reads that as 0 and silently serves
-	// page 1 for page 10^18. Saturating at MaxInt keeps the verdict
-	// honest: QueryAudit sees offset >= total and answers an empty page.
+	// page 1 for page 10^18. The bounds are checked on the FACTORS before
+	// multiplying (#40 ocr round): the product itself can wrap to a small
+	// positive (page=2^62+1, size=4 → 0), which would sail past a
+	// post-multiply check and serve page 1 again. Saturating at MaxInt
+	// keeps the verdict honest: QueryAudit sees offset >= total and
+	// answers an empty page.
 	offset := 0
 	if page > 1 {
-		if o := (int64(page) - 1) * int64(size); o > math.MaxInt || o < 0 {
+		if int64(page)-1 > int64(math.MaxInt)/int64(size) {
 			offset = math.MaxInt
 		} else {
-			offset = int(o)
+			offset = (page - 1) * size
 		}
 	}
 	entries, total, err := store.QueryAudit(r.Context(), s.DB, store.AuditFilter{
