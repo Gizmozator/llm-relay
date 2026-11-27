@@ -49,6 +49,33 @@ type UsageEvent struct {
 	FedConnID *int64
 }
 
+// maxRowCostMicro bounds one stored cost column (#40). pricing.mulDiv
+// saturates each line item at MaxInt64/4 so Costs.Total cannot overflow
+// within one row — but a single crafted row (hostile upstream reporting
+// near-int64-max token counts, or an absurd admin price) can still carry
+// a cost_total near MaxInt64, and ONE such row poisons every
+// SUM(cost_total) aggregate and budget view downstream (the fairness
+// ledger, usage summaries). The aggregate queries are many and scattered;
+// the insert point is one, so the bound lives here: no stored cost exceeds
+// 1e12 micro-units (1M EUR — orders of magnitude above the most extreme
+// conceivable single request, so honest rows never touch it). Overflowing
+// a SUM then needs ~9 million max-clamped rows, each one a full proxied
+// request through a hostile engine: bounded in practice, and every such
+// row is visible on the Usage page. Negative costs (corruption — prices
+// are never negative) clamp to 0 for the same reason.
+const maxRowCostMicro int64 = 1_000_000_000_000
+
+func clampCost(v int64) int64 {
+	switch {
+	case v < 0:
+		return 0
+	case v > maxRowCostMicro:
+		return maxRowCostMicro
+	default:
+		return v
+	}
+}
+
 func InsertUsage(db *sql.DB, e *UsageEvent) error {
 	_, err := db.Exec(`INSERT INTO usage_log(ts, user_id, api_key_id, client_ip, session_id, endpoint,
 			model_id, model_requested, model_upstream,
@@ -60,7 +87,7 @@ func InsertUsage(db *sql.DB, e *UsageEvent) error {
 		e.TS, e.UserID, e.KeyID, e.ClientIP, nullable(e.SessionID), e.Endpoint,
 		e.ModelID, e.ModelRequ, e.ModelUpstream,
 		e.Prompt, e.Completion, e.Cached, e.CacheWrite,
-		e.CostIn, e.CostOut, e.CostCache, e.CostWrite, e.CostTotal,
+		clampCost(e.CostIn), clampCost(e.CostOut), clampCost(e.CostCache), clampCost(e.CostWrite), clampCost(e.CostTotal),
 		b2i(e.Streamed), b2i(e.Estimated), e.Status, e.LatencyMS, nullable(e.Error),
 		e.FedDirection, e.FedPeerID, e.FedUser, e.FedConnID)
 	return err

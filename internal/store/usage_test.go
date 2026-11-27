@@ -5,6 +5,7 @@ package store_test
 import (
 	"context"
 	"database/sql"
+	"math"
 	"testing"
 	"time"
 
@@ -635,5 +636,45 @@ func TestSummarizeUsageAliasFold(t *testing.T) {
 	}
 	if groups[0].Key != "pool" || groups[1].Key != "ranta/alice/llama" {
 		t.Errorf("group bucket renamed by the fold: %+v", groups)
+	}
+}
+
+// #40: one crafted row must not poison the SUM(cost_total) aggregates.
+// Insert clamps every stored cost column into [0, 1e12 micro]: absurd
+// values saturate, negatives (corruption) floor to 0, honest rows pass
+// through untouched — and a SUM over max-clamped rows stays in int64.
+func TestInsertUsageCostClamp(t *testing.T) {
+	d := migratedDB(t)
+	u, err := store.CreateUser(d, "alice", "", "h", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mk := func(cost int64) *store.UsageEvent {
+		return &store.UsageEvent{TS: "2026-11-27T10:00:00Z", UserID: u.ID, KeyID: 1,
+			Endpoint: "chat", ModelRequ: "m", CostTotal: cost, Status: 200}
+	}
+	if err := store.InsertUsage(d, mk(math.MaxInt64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InsertUsage(d, mk(-5)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InsertUsage(d, mk(1234)); err != nil {
+		t.Fatal(err)
+	}
+	var total int64
+	if err := d.QueryRow(`SELECT COALESCE(SUM(cost_total),0) FROM usage_log`).Scan(&total); err != nil {
+		t.Fatalf("SUM over clamped rows must stay a plain int64: %v", err)
+	}
+	want := int64(1_000_000_000_000) + 0 + 1234
+	if total != want {
+		t.Errorf("SUM(cost_total) = %d, want %d (clamp at 1e12, negative floored)", total, want)
+	}
+	var neg int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM usage_log WHERE cost_total < 0`).Scan(&neg); err != nil {
+		t.Fatal(err)
+	}
+	if neg != 0 {
+		t.Errorf("negative stored costs = %d, want 0", neg)
 	}
 }

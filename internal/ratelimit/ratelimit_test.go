@@ -204,6 +204,35 @@ func TestFailureTrackerBound(t *testing.T) {
 	}
 }
 
+// #40: at the cap the sweep must drop to a low-water mark (~90%), not one
+// slot — otherwise every new-pair failure re-sorts the whole map under the
+// mutex. Proof shape: fill to the cap, then insert exactly one fresh pair;
+// the map must land at or below the low-water mark (one-slot eviction
+// would leave it at the cap, so the NEXT insert sweeps again).
+func TestFailureTrackerLowWaterEviction(t *testing.T) {
+	const cap = 200
+	f := NewFailureTracker(Lockout{Threshold: 5, Base: time.Minute, Max: time.Hour, IdleTTL: time.Hour, MaxEntries: cap})
+	t0 := time.Now()
+	for i := 0; i < cap; i++ {
+		f.Record(fmt.Sprintf("a%04d", i), t0)
+	}
+	if n := f.Len(); n != cap {
+		t.Fatalf("pre-fill len = %d, want %d", n, cap)
+	}
+	f.Record("fresh-1", t0)
+	n := f.Len()
+	// The sweep runs before the insert: the map lands at the low-water
+	// mark plus the new entry (one-slot eviction would leave it at cap).
+	if low := cap - cap/10 + 1; n > low {
+		t.Errorf("len after one over-cap insert = %d, want <= low-water+1 %d (sweep must amortize)", n, low)
+	}
+	// The freshest pair is always kept; the evicted ones are the
+	// least-recently-seen (all equal here, but the new entry must stand).
+	if d := f.Record("fresh-1", t0); d != 0 {
+		t.Errorf("fresh pair not tracked: Record = %v", d)
+	}
+}
+
 // A disabled tracker never locks (0 = tier off).
 func TestLockoutDisabled(t *testing.T) {
 	f := NewFailureTracker(Lockout{Threshold: 0, Base: 0})

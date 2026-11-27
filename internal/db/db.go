@@ -87,13 +87,6 @@ func Migrate(db *sql.DB) error {
 	sort.Strings(names)
 
 	for _, name := range names {
-		var exists int
-		if err := db.QueryRow(`SELECT COUNT(*) FROM schema_version WHERE version = ?`, name).Scan(&exists); err != nil {
-			return fmt.Errorf("check %s: %w", name, err)
-		}
-		if exists > 0 {
-			continue
-		}
 		content, err := migrations.ReadFile("migrations/" + name)
 		if err != nil {
 			return fmt.Errorf("read %s: %w", name, err)
@@ -101,6 +94,22 @@ func Migrate(db *sql.DB) error {
 		tx, err := db.Begin()
 		if err != nil {
 			return fmt.Errorf("begin %s: %w", name, err)
+		}
+		// The applied-check runs INSIDE the tx (#40). Outside, two
+		// processes booting against one file both read exists==0 and both
+		// apply: the second aborts on the DDL ("table already exists") or
+		// on the schema_version PRIMARY KEY, and its startup dies on a
+		// migration that already succeeded. The DSN sets _txlock=immediate,
+		// so Begin takes the write lock here: the second process blocks,
+		// then reads exists==1 after the first commits and skips cleanly.
+		var exists int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM schema_version WHERE version = ?`, name).Scan(&exists); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("check %s: %w", name, err)
+		}
+		if exists > 0 {
+			tx.Rollback()
+			continue
 		}
 		if _, err := tx.Exec(string(content)); err != nil {
 			tx.Rollback()
