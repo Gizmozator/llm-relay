@@ -147,6 +147,56 @@ func TestLegacyHubPutReEnablesPrimary(t *testing.T) {
 	}
 }
 
+// The rename path carries the same rule as the SERVING transition: an alias
+// is an independent public name, so the member `except` exemption must not
+// apply. A SERVING group renamed onto one of its own members' aliases would
+// otherwise silently shadow that alias (the group resolves first).
+func TestGroupRenameOntoMemberAliasRejected(t *testing.T) {
+	d := migratedDB(t)
+	b, err := store.CreateBackend(d, "node-a", "http://127.0.0.1:1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.CreateModel(d, b.ID, "m-up", "member")
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias := "target"
+	if _, err := store.UpdateModelPatch(d, m.ID, store.ModelPatch{Alias: &alias}); err != nil {
+		t.Fatal(err)
+	}
+	g, err := store.CreateGroup(d, "g1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	yes := true
+	if _, err := store.UpdateGroup(d, g.ID, nil, &yes,
+		[]store.GroupMemberInput{{ModelID: m.ID, Position: 0}}); err != nil {
+		t.Fatal(err)
+	}
+	// Rename the SERVING group onto its own member's alias: rejected — the
+	// member is NOT an exemption for the alias arm.
+	newName := "target"
+	_, err = store.UpdateGroup(d, g.ID, &newName, nil, nil)
+	if !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("rename SERVING group onto member's alias = %v, want ErrConflict", err)
+	}
+	var got string
+	if err := d.QueryRow(`SELECT alias FROM models WHERE id=?`, m.ID).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != "target" {
+		t.Errorf("alias = %q, want it to survive the rejected rename", got)
+	}
+	cur, err := store.GroupByID(d, g.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur.Name != "g1" {
+		t.Errorf("group name = %q, want the rejected rename to leave g1", cur.Name)
+	}
+}
+
 // A materialized (federated) group is born enabled WITH members — a SERVING
 // transition that never runs UpdateGroup's post-condition — so the alias
 // gate must run at creation too: a frame group whose name collides with a

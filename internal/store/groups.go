@@ -639,7 +639,13 @@ func UpdateGroup(db *sql.DB, id int64, name *string, enabled *bool, members []Gr
 		if err := assertNoPublicModelNameExcept(tx, strings.TrimSpace(*name), except); err != nil {
 			return nil, err
 		}
-		if err := assertNoModelAlias(tx, strings.TrimSpace(*name), except); err != nil {
+		// No except exemption on the alias arm (same rule as the SERVING
+		// post-condition below): an alias is an independent public name,
+		// not the group's own business — renaming a SERVING group onto a
+		// member's own alias would silently shadow that alias (the group
+		// resolves first), exactly what the member exemption used to let
+		// through.
+		if err := assertNoModelAlias(tx, strings.TrimSpace(*name), nil); err != nil {
 			return nil, err
 		}
 	}
