@@ -316,12 +316,21 @@ func UpdateHubConnection(db *sql.DB, id int64, p HubConnectionPatch) (*HubConnec
 	// The slug follows the identity inputs: a renamed hub or label moves the
 	// namespace, and the materializer aliases the displaced names. A URL
 	// re-point feeds the slug the URL fallback (hubName was just cleared).
-	slug, err := uniqueSlug(tx, id, slugSource(hubURL, label, hubName))
-	if err != nil {
-		return nil, err
-	}
-	if _, err := tx.Exec(`UPDATE hub_connections SET slug=? WHERE id=?`, slug, id); err != nil {
-		return nil, err
+	// #40 (ocr round): the SAME stability rule as EnsureConnectionSlugs —
+	// re-derive only when the row's own slug stopped being a variant of
+	// its own base (identity moved) or was never set. Re-deriving
+	// unconditionally let a sibling's delete/rename snatch the freed base
+	// through an unrelated PATCH — the exact untouched-row churn the
+	// slug-stability rule forbids, just reachable via this path.
+	slug := cur.Slug
+	if slug == "" || !slugIsOwnVariant(slug, slugSource(hubURL, label, hubName)) {
+		slug, err = uniqueSlug(tx, id, slugSource(hubURL, label, hubName))
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(`UPDATE hub_connections SET slug=? WHERE id=?`, slug, id); err != nil {
+			return nil, err
+		}
 	}
 	c, err := scanHubConn(tx.QueryRow(`SELECT `+hubConnCols+` FROM hub_connections WHERE id=?`, id))
 	if err != nil {

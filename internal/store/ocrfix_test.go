@@ -237,3 +237,42 @@ func TestUpdateHubConnectionFedTokenSemantics(t *testing.T) {
 		t.Errorf("whitespace fed_token = %v, want ErrFedConfig", err)
 	}
 }
+
+// #40 (ocr round): the PATCH path must honor the same slug-stability rule
+// as EnsureConnectionSlugs. Old shape: every PATCH re-derived the slug, so
+// deleting the base holder and touching the twin for ANY reason (token
+// rotation, enable flip) snatched the freed base — the materialized-name
+// churn the rule forbids, just reached through a different door.
+func TestUpdateHubConnectionSlugStableAcrossSiblingDelete(t *testing.T) {
+	d := migratedDB(t)
+	a, err := store.CreateHubConnection(d, "hub", "https://a.example.fi", "fed-a", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := store.CreateHubConnection(d, "hub", "https://b.example.fi", "fed-b", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteHubConnection(d, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	// An unrelated PATCH (token rotation) must NOT re-shuffle the slug.
+	tok := "fed-rotated"
+	got, err := store.UpdateHubConnection(d, b.ID, store.HubConnectionPatch{FedToken: &tok})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Slug != "hub-2" {
+		t.Errorf("slug after token-only PATCH = %q, want hub-2 (freed base must not be snatched)", got.Slug)
+	}
+	// An identity change still re-derives: renaming the connection moves
+	// the namespace (that is what the materializer aliases).
+	label := "solo-hub"
+	got, err = store.UpdateHubConnection(d, b.ID, store.HubConnectionPatch{Label: &label})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Slug != "solo-hub" {
+		t.Errorf("slug after rename = %q, want solo-hub (identity change re-derives)", got.Slug)
+	}
+}
