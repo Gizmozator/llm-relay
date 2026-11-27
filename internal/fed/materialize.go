@@ -80,10 +80,23 @@ func (m *materializer) stampGlobal(backendID, peerID int64, models []CatalogMode
 		return models
 	}
 	owner := ""
-	if p, err := store.PeerByID(m.db, peerID); err == nil && p.OwnerUserID != 0 {
-		if u, err := store.UserByID(m.db, p.OwnerUserID); err == nil {
-			owner = u.Username
+	p, err := store.PeerByID(m.db, peerID)
+	if err != nil {
+		// A lookup ERROR is transient, not "ownerless": stamping the
+		// 2-segment name here would permanently mark the wrong name
+		// stable once the next frame's alias match finds it — the
+		// documented contract is "transient failures leave entries
+		// unstamped", so the whole frame stays plain this frame.
+		m.logf("fed: peer %d lookup: %v (materializing plain names this frame)", peerID, err)
+		return models
+	}
+	if p.OwnerUserID != 0 {
+		u, err := store.UserByID(m.db, p.OwnerUserID)
+		if err != nil {
+			m.logf("fed: peer %d owner lookup: %v (materializing plain names this frame)", peerID, err)
+			return models
 		}
+		owner = u.Username
 	}
 	localBuilt, err := store.LocalFederatedNames(m.db, ownSlug)
 	if err != nil {
@@ -92,20 +105,30 @@ func (m *materializer) stampGlobal(backendID, peerID int64, models []CatalogMode
 	}
 	out := make([]CatalogModel, len(models))
 	copy(out, models)
+	// Names handed out WITHIN this frame: the DB-side uniquifier cannot see
+	// a name an earlier entry of the same frame just claimed (the upserts
+	// run later, in applyModels), so two entries resolving to the same
+	// candidate would both get it and the second upsert would silently
+	// overwrite the first entry's row. Track every name this loop hands out.
+	handed := map[string]bool{}
 	for i := range out {
 		cm := &out[i]
+		// The stamped copy carries the owner segment actually used, so
+		// applyModels can hand it to the store's cross-owner alias guard.
+		cm.Owner = owner
 		candidate := store.FederatedName(ownSlug, owner, cm.Name)
 		id, cur, found, err := store.PeerModelRowByName(m.db, backendID, candidate, cm.Name)
 		if err != nil {
 			m.logf("fed: name lookup for spoke model %q: %v (plain name this frame)", cm.Name, err)
 			continue
 		}
-		if found && cur != cm.Name {
+		if found && cur != cm.Name && !handed[cur] {
 			cm.GlobalName = cur // already migrated (or uniquified earlier): stable
+			handed[cur] = true
 			continue
 		}
 		exclude := int64(0)
-		if found {
+		if found && cur == cm.Name {
 			exclude = id // the pre-namespacing row being renamed: not a collision
 		}
 		final := candidate
@@ -115,12 +138,13 @@ func (m *materializer) stampGlobal(backendID, peerID int64, models []CatalogMode
 				m.logf("fed: name-free check for %q: %v (keeping candidate)", final, err)
 				break
 			}
-			if !taken && !localBuilt[final] {
+			if !taken && !localBuilt[final] && !handed[final] {
 				break
 			}
 			final = candidate + "-" + strconv.Itoa(n)
 		}
 		cm.GlobalName = final
+		handed[final] = true
 	}
 	return out
 }
@@ -242,7 +266,7 @@ func (m *materializer) applyModels(backendID int64, models []CatalogModel, slug 
 			PriceCacheRead: cm.PriceCacheRead, PriceCacheWrite: cm.PriceCacheWrite,
 			ContextLength: cm.ContextLength, BenchTokPerS: cm.BenchTokPerS,
 			ConcurrencyLimit: cm.ConcurrencyLimit, BusyThresholdPct: cm.BusyThresholdPct,
-			Alias: alias, LegacyName: legacy,
+			Alias: alias, LegacyName: legacy, Owner: cm.Owner,
 		}
 		if err := store.UpsertFedModel(m.db, backendID, in); err != nil {
 			// Transient failure: keep the existing row (add to keep) —

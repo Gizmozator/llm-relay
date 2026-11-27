@@ -95,3 +95,100 @@ func TestRedVerdictSingleflight(t *testing.T) {
 		t.Fatalf("cached read ran a second walk (calls=%d)", got)
 	}
 }
+
+// A panicking store call must never wedge the singleflight: the runner's
+// channel is closed and its map entry cleared on EVERY exit (defer), so
+// later requests re-run the check instead of parking on a dead runner
+// forever. A panic is a failed check: fail open, do not cache.
+func TestRedConfigPanicDoesNotWedge(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/panic-cfg.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	g := newRedGate(d)
+	redConfigProbe = func() { panic("boom: settings store on fire") }
+	defer func() { redConfigProbe = nil }()
+
+	// The panic must not escape, and the caller fails open (ok=false).
+	if _, ok := g.config(); ok {
+		t.Fatal("panicking settings read must fail open (ok=false)")
+	}
+	g.mu.Lock()
+	slot := g.cfgCall
+	g.mu.Unlock()
+	if slot != nil {
+		t.Fatal("cfgCall slot left registered after panic: later callers would park forever")
+	}
+	// A later call must land without hanging (the failed read is cached for
+	// the TTL): proof the waiters' channel was closed and the slot cleared.
+	done := make(chan bool, 1)
+	go func() { _, ok := g.config(); done <- ok }()
+	select {
+	case ok := <-done:
+		if ok {
+			t.Error("second panicking read reported ok=true")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("config() wedged after the first panic")
+	}
+}
+
+func TestRedVerdictPanicDoesNotWedge(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/panic-verdict.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	u, err := store.CreateUser(d, "bob", "", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, err := store.UserByID(d, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	g := newRedGate(d)
+	redCheckProbe = func() { panic("boom: ledger walk on fire") }
+	defer func() { redCheckProbe = nil }()
+
+	cfg := store.FedRedLimitConfig{Limit: 1, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}
+	// The panic must not escape and the request fails open (not blocked).
+	if retry, blocked := g.verdict(user, cfg); blocked || retry != 0 {
+		t.Fatalf("panicking check must fail open, got retry=%v blocked=%v", retry, blocked)
+	}
+	g.mu.Lock()
+	inflight := len(g.inflight)
+	g.mu.Unlock()
+	if inflight != 0 {
+		t.Fatalf("inflight slot left registered after panic (%d): waiters would park forever", inflight)
+	}
+	// The next request becomes a fresh runner (probe panics again) and must
+	// land without hanging.
+	done := make(chan bool, 1)
+	go func() { _, blocked := g.verdict(user, cfg); done <- blocked }()
+	select {
+	case blocked := <-done:
+		if blocked {
+			t.Error("panicking check reported blocked; fail-open violated")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("verdict() wedged after the first panic")
+	}
+	// A panic must not publish a verdict: the cache stays empty so the next
+	// healthy run recomputes honestly.
+	g.mu.Lock()
+	cached := len(g.verdicts)
+	g.mu.Unlock()
+	if cached != 0 {
+		t.Errorf("panicking check cached a verdict (%d entries)", cached)
+	}
+}

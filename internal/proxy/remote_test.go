@@ -119,6 +119,27 @@ func TestRemoteBackendRouting(t *testing.T) {
 	}
 }
 
+// The client's query string must ride the remote seam: the proxy builds
+// the remote URL and the Registry rebuilds a Req frame from its Path+
+// RawQuery — if joinBackendURL drops the query, the frame's Query field
+// is dead plumbing and every LAN/remote client's ?... silently dies.
+func TestRemoteBackendQueryForwarded(t *testing.T) {
+	h, stub, b := newRemoteHarness(t)
+	stub.online.Store(true)
+
+	resp := h.post(t, "/v1/chat/completions?debug=1&x=2",
+		`{"model":"pub-model","messages":[{"role":"user","content":"hi"}]}`, nil)
+	if resp.StatusCode != 200 {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+	resp.Body.Close()
+	want := b.BaseURL + "/v1/chat/completions?debug=1&x=2"
+	if got := stub.seen(); len(got) != 1 || got[0] != want {
+		t.Fatalf("tunneled URLs = %v, want [%s]", got, want)
+	}
+}
+
 func TestRemoteBackendOffline(t *testing.T) {
 	h, stub, _ := newRemoteHarness(t)
 	stub.online.Store(false)

@@ -200,7 +200,12 @@ func upsertPrimaryConnection(q dbExec, hubURL, token, pin string) error {
 	if oldURL != hubURL {
 		newName = ""
 	}
-	res, err := q.Exec(`UPDATE hub_connections SET hub_url=?, fed_token=?, hub_pin=?, hub_name=? WHERE id=?`,
+	// The legacy single-hub PUT expresses intent to BE connected (create
+	// semantics: insertHubConnection enables), so it re-enables a primary
+	// that a PATCH had disabled — otherwise the PUT reports "spoke
+	// configured" while Reload dials only enabled rows: a silent no-dial
+	// state the operator cannot see from the legacy form.
+	res, err := q.Exec(`UPDATE hub_connections SET hub_url=?, fed_token=?, hub_pin=?, hub_name=?, enabled=1 WHERE id=?`,
 		hubURL, token, pin, newName, id)
 	if err != nil {
 		return err

@@ -502,15 +502,12 @@ func (s *Server) AdminPutFederation(w http.ResponseWriter, r *http.Request, c *a
 	// Live-safe role change: the Manager reconciles the spoke dialer
 	// with the stored config (spoke→standalone drops the channel,
 	// standalone→spoke starts it; hub acceptance is role-checked per
-	// request, so nothing else needs to happen). A failed reconcile
-	// leaves the stored settings in place — report it distinctly so the
-	// operator knows the live state may lag until the next PUT/restart.
-	if s.Fed != nil {
-		if err := s.Fed.Reload(); err != nil {
-			writeErr(w, http.StatusInternalServerError, "settings saved but live reload failed")
-			return
-		}
-	}
+	// request, so nothing else needs to happen). The settings write is
+	// COMMITTED before the reconcile runs, so it is audited and answered
+	// regardless of the reconcile outcome — a committed change must never
+	// sit unaudited behind a 500 (same rule as the connection create):
+	// the degraded reconcile rides the response as a warning.
+	reloadErr := s.reloadFedErr()
 	f, err := store.GetFederationSettings(s.DB)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal error")
@@ -524,7 +521,11 @@ func (s *Server) AdminPutFederation(w http.ResponseWriter, r *http.Request, c *a
 	// The shared view, not the raw struct: the PUT response used to serialize
 	// store.FederationSettings wholesale and echo the token the operator had
 	// just written (#24 audit).
-	writeJSON(w, http.StatusOK, s.fedSettingsView(f))
+	view := s.fedSettingsView(f)
+	if reloadErr != nil {
+		view["warning"] = "settings saved, but the live reload failed — the dialer reconciles at the next save or restart"
+	}
+	writeJSON(w, http.StatusOK, view)
 }
 
 // ------------------------------------------------------------- hub connections
@@ -559,25 +560,15 @@ func (s *Server) connView(c store.HubConnection) hubConnView {
 }
 
 // reloadFedErr reconciles the dialer set and returns the failure without
-// writing anything: callers that owe the client a committed-write payload
-// (create's one-time token) report a degraded reconcile beside that payload
-// instead of over it.
+// writing anything: the write is committed before the reconcile runs, so
+// every caller audits the committed change first and then reports a
+// degraded reconcile beside its own payload (create's warning field) or as
+// a distinct status (PATCH/DELETE) — never as a 500 that hides the write.
 func (s *Server) reloadFedErr() error {
 	if s.Fed == nil {
 		return nil
 	}
 	return s.Fed.Reload()
-}
-
-// reloadFed reconciles the dialer set after a connection edit. A failure means
-// the row is stored but the live channels have not caught up — reported
-// distinctly (same rule as the settings PUT) so the operator knows to retry.
-func (s *Server) reloadFed(w http.ResponseWriter) bool {
-	if err := s.reloadFedErr(); err != nil {
-		writeErr(w, http.StatusInternalServerError, "saved but live reload failed")
-		return false
-	}
-	return true
 }
 
 // AdminListHubConnections serves GET /api/admin/federation/connections: every
@@ -677,10 +668,13 @@ func (s *Server) AdminUpdateHubConnection(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusInternalServerError, "connection update failed")
 		return
 	}
-	if !s.reloadFed(w) {
+	// The row is committed: audit BEFORE the reconcile outcome is reported,
+	// so a failed reload can never leave the committed change unaudited.
+	s.audit(c, "hubconn.update", conn.Label, fmt.Sprintf("hub_url=%s slug=%s enabled=%v", conn.HubURL, conn.Slug, conn.Enabled))
+	if err := s.reloadFedErr(); err != nil {
+		writeErr(w, http.StatusInternalServerError, "saved but live reload failed")
 		return
 	}
-	s.audit(c, "hubconn.update", conn.Label, fmt.Sprintf("hub_url=%s slug=%s enabled=%v", conn.HubURL, conn.Slug, conn.Enabled))
 	writeJSON(w, http.StatusOK, s.connView(*conn))
 }
 
@@ -712,7 +706,7 @@ func (s *Server) AdminDeleteHubConnection(w http.ResponseWriter, r *http.Request
 	if s.Fed != nil {
 		s.Fed.ConnStop(id)
 	}
-	reloaded := s.reloadFed(w)
+	reloadErr := s.reloadFedErr()
 	// Purge the materialized rows even when the reconcile failed: the rows
 	// are orphaned either way (the connection row is gone) and nothing will
 	// re-push them, so leaving them routable-but-dead until a restart is the
@@ -721,10 +715,16 @@ func (s *Server) AdminDeleteHubConnection(w http.ResponseWriter, r *http.Request
 	if s.Fed != nil {
 		s.Fed.ConnRemoved(id)
 	}
-	if !reloaded {
+	// The delete is committed and the purge has run: audit regardless of
+	// the reconcile outcome (a committed change must never sit unaudited).
+	// The 204 carries no body to degrade onto, so the failed reconcile
+	// stays a distinct 500 — the operator learns the live state lags while
+	// the trail still records the delete.
+	s.audit(c, "hubconn.delete", conn.Label, fmt.Sprintf("hub_url=%s", conn.HubURL))
+	if reloadErr != nil {
+		writeErr(w, http.StatusInternalServerError, "saved but live reload failed")
 		return
 	}
-	s.audit(c, "hubconn.delete", conn.Label, fmt.Sprintf("hub_url=%s", conn.HubURL))
 	w.WriteHeader(http.StatusNoContent)
 }
 

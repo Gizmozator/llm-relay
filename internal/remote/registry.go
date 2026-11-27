@@ -400,7 +400,7 @@ func (r *Registry) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, fmt.Errorf("remote: request body %d bytes over the %d cap", len(body), fed.MaxBody)
 	}
 	frame := &fed.Req{T: fed.TReq, ID: id, Method: req.Method, Path: req.URL.Path,
-		Headers: fed.StripRequestHeaders(req.Header), Body: body}
+		Query: req.URL.RawQuery, Headers: fed.StripRequestHeaders(req.Header), Body: body}
 	if err := conn.Send(frame); err != nil {
 		release()
 		return nil, err
