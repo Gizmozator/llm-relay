@@ -3,7 +3,8 @@
 // with filters, paging and a CSV export. Times render in the viewer's
 // local clock (the wire carries UTC RFC3339; fmtDateTime parses and
 // localizes, same pattern as the rest of the dashboard).
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { collectErrors, diffErrorFeed } from '../errorFeed';
 import { api, downloadUsageRequestsCsv, errMsg } from '../api';
 import type { AdminUser, UsageDetail, UsageRequestQuery } from '../api';
 import { daysAgoISO, fmtDateTime, fmtInt, fmtMoney, inNewTokens } from '../format';
@@ -40,12 +41,17 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
   const [exporting, setExporting] = useState(false);
   const [exportNote, setExportNote] = useState<string | null>(null);
 
-  // Any filter change resets the page and drops an export note that would
-  // otherwise keep describing a query that was never re-run.
-  useEffect(() => {
+  // A filter change resets paging in the SAME commit as the filter (#50 ocr,
+  // matching Usage.tsx): an after-render effect let the first load fire with
+  // the new filter and the OLD page — a throwaway request the generation guard
+  // then discarded. React batches both setStates in one handler, so the loader
+  // only ever sees a consistent (filter, page) pair. The export note goes too:
+  // it would otherwise keep describing a query that was never re-run.
+  const changeFilter = useCallback((apply: () => void) => {
+    apply();
     setPage(1);
     setExportNote(null);
-  }, [from, to, userId, keyId, modelFilter, sessionFilter]);
+  }, []);
 
   // ISO dates compare lexicographically; the shared rule (dateRange.ts)
   // rejects inverted ranges AND cleared bounds — an empty bound would drop
@@ -70,8 +76,11 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
 
   useEffect(() => {
     if (keys.stale) return;
-    setKeyId((cur) => keyFilterAfterOptions(cur, keys.data));
-  }, [keys.stale, keys.data]);
+    const next = keyFilterAfterOptions(keyId, keys.data);
+    if (next === keyId) return;
+    // The filter changed under the user, so paging follows in the same commit.
+    changeFilter(() => setKeyId(next));
+  }, [keys.stale, keys.data, keyId, changeFilter]);
 
   // (the query object moved into the useMemo below with #41; the old typed
   // key-id box and its commit helper are gone — see the Key dropdown.)
@@ -137,20 +146,19 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
   // Auxiliary loads (users/keys/model list) failing must not hide behind a
   // successful row feed — mirror the Usage page: toast each distinct error
   // once (seen-set); the row feed keeps its own inline banner in the panel.
-  const auxError = users.error || keys.error || modelSummary.error;
+  // Every failing auxiliary feed is reported, not just the first of an ||
+  // chain, and the seen-set syncs to the current list (#50 ocr) — the same
+  // gate the Usage page uses; rule + tests live in ../errorFeed.
+  const auxErrors = collectErrors(users.error, keys.error, modelSummary.error);
   const push = toast.push;
   const seen = useRef(new Set<string>());
+  // Deps are the list itself, not a joined key (a message containing the
+  // separator would alias two lists); the gate is idempotent.
   useEffect(() => {
-    if (!auxError) {
-      // Recovered: forget what was reported, or the same failure coming
-      // back later would be muted forever (Usage.tsx already did this) (#50).
-      seen.current.clear();
-      return;
-    }
-    if (seen.current.has(auxError)) return;
-    seen.current.add(auxError);
-    push('error', auxError);
-  }, [auxError, push]);
+    const next = diffErrorFeed(seen.current, auxErrors);
+    seen.current = next.seen;
+    for (const e of next.fresh) push('error', e);
+  }, [auxErrors, push]);
 
   const totalPages = rows.data ? pageCount(rows.data.total, PAGE_SIZE) : 1;
   // Shared clamp rule (../pagination, #41 ocr round): no per-page drift.
@@ -212,11 +220,21 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
       <div className="filter-bar">
         <label className="field">
           <span className="field-label">From</span>
-          <input className="input" type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
+          <input
+            className="input"
+            type="date"
+            value={from}
+            onChange={(e) => changeFilter(() => setFrom(e.target.value))}
+          />
         </label>
         <label className="field">
           <span className="field-label">To</span>
-          <input className="input" type="date" value={to} onChange={(e) => setTo(e.target.value)} />
+          <input
+            className="input"
+            type="date"
+            value={to}
+            onChange={(e) => changeFilter(() => setTo(e.target.value))}
+          />
         </label>
         {admin && (
           <label className="field">
@@ -226,10 +244,12 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
               value={userId === '' ? '' : String(userId)}
               onChange={(e) => {
                 const next = e.target.value === '' ? '' : Number(e.target.value);
-                setUserId(next);
-                // Cascading (#44): the key list is the picked user's keys,
-                // so a user change resets the key pick.
-                setKeyId(keyAfterUserChange(next, userId, keyId));
+                changeFilter(() => {
+                  setUserId(next);
+                  // Cascading (#44): the key list is the picked user's keys,
+                  // so a user change resets the key pick.
+                  setKeyId(keyAfterUserChange(next, userId, keyId));
+                });
               }}
             >
               <option value="">All users</option>
@@ -253,7 +273,7 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
             className="input"
             value={keyId}
             disabled={keyDropdownDisabled(admin, userId, keys.stale)}
-            onChange={(e) => setKeyId(e.target.value)}
+            onChange={(e) => changeFilter(() => setKeyId(e.target.value))}
           >
             <option value="">All keys</option>
             {(keys.stale ? [] : (keys.data ?? [])).map((k) => (
@@ -266,7 +286,11 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
         </label>
         <label className="field">
           <span className="field-label">Model</span>
-          <select className="input" value={modelFilter} onChange={(e) => setModelFilter(e.target.value)}>
+          <select
+            className="input"
+            value={modelFilter}
+            onChange={(e) => changeFilter(() => setModelFilter(e.target.value))}
+          >
             <option value="">All models</option>
             {modelChoices.map((m) => (
               <option key={m} value={m}>
@@ -281,11 +305,11 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
             className="input"
             placeholder="exact session id"
             value={sessionFilter}
-            onChange={(e) => setSessionFilter(e.target.value)}
+            onChange={(e) => changeFilter(() => setSessionFilter(e.target.value))}
           />
         </label>
         {clearSessionFilter && (
-          <button className="btn small" onClick={() => setSessionFilter('')} title="clear the session filter">
+          <button className="btn small" onClick={() => changeFilter(() => setSessionFilter(''))} title="clear the session filter">
             Clear session
           </button>
         )}
@@ -329,7 +353,16 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
         ) : rows.error && !rows.data ? (
           <Banner>{rows.error}</Banner>
         ) : !rows.data || rows.data.rows.length === 0 ? (
-          <Empty label="No requests in this range." />
+          <>
+            {/* Retained ZERO rows are still retained data (#50 ocr): a failed
+                refetch over an empty page must not read as an authoritative
+                "no requests in this range". */}
+            {rows.error && (
+              <Banner>Refresh failed — this empty result may be stale. {rows.error}</Banner>
+            )}
+            {rows.stale && !rows.error && <p className="dim">Refreshing…</p>}
+            <Empty label="No requests in this range." />
+          </>
         ) : (
           <>
             {/* A failed refetch keeps the rows and says what happened, and an
@@ -401,7 +434,7 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
                         <button
                           className="link-btn"
                           title={`${r.session_id} — click to filter by this session`}
-                          onClick={() => setSessionFilter(r.session_id ?? '')}
+                          onClick={() => changeFilter(() => setSessionFilter(r.session_id ?? ''))}
                         >
                           {r.session_id.slice(0, 8)}
                         </button>

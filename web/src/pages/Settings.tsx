@@ -266,18 +266,23 @@ function TlsPanel() {
   const [busy, setBusy] = useState(false);
   const [certPem, setCertPem] = useState('');
 
-  const generate = async (regenerate: boolean) => {
+  const generate = async (regenerate: boolean, fallbackHosts: string[] = []) => {
     const list = hosts
       .split(/[\n,]/)
       .map((h) => h.trim())
       .filter(Boolean);
-    if (list.length === 0) {
+    // The configured view shows the SANs read-only, so there is nothing to
+    // type there: Regenerate re-issues for the names the certificate already
+    // has (#50 ocr — without this the two-step arm could only ever produce an
+    // "enter a host name" toast, i.e. a guard on an action that cannot run).
+    const names = list.length > 0 ? list : fallbackHosts.filter(Boolean);
+    if (names.length === 0) {
       toast.push('error', 'Enter at least one host name or IP.');
       return;
     }
     setBusy(true);
     try {
-      const res = await api.tlsGenerate(list);
+      const res = await api.tlsGenerate(names);
       toast.push(
         'success',
         regenerate ? 'Certificate regenerated.' : 'Certificate generated.',
@@ -369,8 +374,8 @@ function TlsPanel() {
               label={busy ? 'Working…' : 'Regenerate'}
               className="btn"
               disabled={busy}
-              title="Mints a new key pair; every peer must re-pin the new fingerprint."
-              onConfirm={() => generate(true)}
+              title="Re-issues the certificate for its current host names; mints a new key pair, so every peer must re-pin the new fingerprint."
+              onConfirm={() => generate(true, view.sans ?? [])}
             />
             <ConfirmButton label="Delete" onConfirm={remove} disabled={busy} />
           </div>

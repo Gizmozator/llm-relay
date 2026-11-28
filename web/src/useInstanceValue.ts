@@ -44,9 +44,30 @@ export function useInstanceValue<T>(opts: {
     }
     let cancelled = false;
     const seen = writeSeq.current;
-    cb.current.load().then(
+    // A synchronous throw from `load` (a bad accessor, a future non-async
+    // loader) must surface as the load error, not escape the effect and take
+    // the whole provider tree down — these providers sit above the router
+    // (#50 ocr; useLoad already makes this promise).
+    let pending: Promise<T>;
+    try {
+      pending = cb.current.load();
+    } catch (e: unknown) {
+      cb.current.onError(e);
+      return;
+    }
+    pending.then(
       (v) => {
-        if (!cancelled && writeSeq.current === seen) cb.current.apply(v);
+        if (cancelled || writeSeq.current !== seen) return;
+        // The two-argument .then does NOT route a throw in the fulfilment
+        // handler to the rejection handler below — it becomes an unhandled
+        // rejection and the provider silently keeps the old value. `apply`
+        // reads runtime JSON the types do not guarantee, so its failures are
+        // reported as a load failure instead (#50 ocr).
+        try {
+          cb.current.apply(v);
+        } catch (e: unknown) {
+          cb.current.onError(e);
+        }
       },
       (e: unknown) => {
         if (!cancelled && writeSeq.current === seen) cb.current.onError(e);

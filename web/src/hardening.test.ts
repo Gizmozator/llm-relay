@@ -385,17 +385,22 @@ test('#50[44]/[45]/[51]/[52]/[68]/[72]/[73]/[74]/[75]/[76]/[77] list pages', () 
   assert.match(hist, /rows\.error && !rows\.data/);
   assert.match(hist, /Refresh failed — showing the last loaded rows/);
   assert.match(hist, /rows\.stale && !rows\.error/);
-  assert.match(hist, /seen\.current\.clear\(\)/);
+  assert.match(hist, /collectErrors\(users\.error, keys\.error, modelSummary\.error\)/);
+  assert.match(hist, /diffErrorFeed\(seen\.current, auxErrors\)/);
   assert.match(hist, /JSON\.stringify\(queryRef\.current\) !== askedFor/);
-  // Usage: every failing feed toasts, not just the first of an || chain;
-  // paging resets in the same commit as the filter; the model option query
-  // spreads the shared base instead of copying its fields.
+  // Usage: every failing feed toasts through the shared set-sync gate (not the
+  // first of an || chain); paging resets in the same commit as the filter; the
+  // model option query spreads the shared base instead of copying its fields;
+  // and the panels keep their data across a failed refetch.
   const usage = src('./pages/Usage.tsx');
-  assert.match(usage, /const loadErrors = Array\.from/);
+  assert.match(usage, /collectErrors\(\s*daySummary\.error,/);
+  assert.match(usage, /diffErrorFeed\(seen\.current, loadErrors\)/);
   assert.doesNotMatch(usage, /const loadError =\n\s+daySummary\.error \|\|/);
-  assert.match(usage, /const changeFilter = /);
+  assert.match(usage, /const changeFilter = useCallback/);
   assert.match(usage, /\.\.\.baseQuery,\n\s+model: undefined/);
   assert.doesNotMatch(usage, /useEffect\(\(\) => setPage\(1\)/);
+  assert.match(usage, /Refresh failed — showing the last loaded rows/);
+  assert.match(usage, /detail\.stale && !detail\.error/);
   // Users: delete carries the same double-fire guard as the toggle; the reset
   // modal remounts per user; the role select keeps the user's pick while a
   // PATCH is in flight.
@@ -424,7 +429,8 @@ test('#50[11]/[34] session and mount guards', () => {
   assert.match(main, /catch \(e: unknown\) \{/);
 });
 
-test('#50[61] dev server exposes only the template dirs it imports', () => {  const cfg = src('../vite.config.ts');
+test('#50[61] dev server exposes only the template dirs it imports', () => {
+  const cfg = src('../vite.config.ts');
   // The ?raw imports reach above web/, so fs.allow must exist — but it names
   // the two template directories instead of the whole repo root.
   assert.match(
@@ -432,4 +438,29 @@ test('#50[61] dev server exposes only the template dirs it imports', () => {  co
     /allow: \['\.', '\.\.\/deploy\/remote-backend', '\.\.\/deploy\/full-server'\]/,
   );
   assert.doesNotMatch(cfg, /allow: \['\.\.'\]/);
+});
+
+// ---------- ocr round on the #50 batch ----------
+
+test('#50 ocr[30]/[31]/[32]/[35]/[36] route typing, empty-with-error, payload guards', () => {
+  // The admin element map is keyed by the union derived from ADMIN_ROUTES, so
+  // a menu row without an element is a compile error, not a blank panel.
+  const app = src('./App.tsx');
+  assert.match(app, /Record<AdminPath, ReactNode>/);
+  assert.match(src('./routes.ts'), /export type AdminPath = \(typeof ADMIN_ROUTES\)\[number\]\['path'\]/);
+  assert.match(app, /lazyPage\(\(\) => import\('\.\/pages\/Login'\)\)/);
+  // A failed reload over an EMPTY registry still says so.
+  const fed = src('./pages/AdminFederation.tsx');
+  assert.match(fed, /the server list may be incomplete/);
+  // A 200 that was not JSON is a load failure, not a TypeError in apply().
+  assert.match(src('./fedrole.tsx'), /if \(!r \|\| typeof r !== 'object'/);
+  assert.match(src('./useInstanceValue.ts'), /try \{\n\s+cb\.current\.apply\(v\);/);
+  // Regenerate re-issues for the certificate's own SANs — the configured view
+  // has no host box, so an unguarded generate() could only ever toast.
+  assert.match(src('./pages/Settings.tsx'), /generate\(true, view\.sans \?\? \[\]\)/);
+  // History resets paging in the same commit as the filter, like Usage.
+  const hist = src('./pages/History.tsx');
+  assert.match(hist, /const changeFilter = useCallback/);
+  assert.doesNotMatch(hist, /useEffect\(\(\) => \{\n\s+setPage\(1\);/);
+  assert.match(hist, /this empty result may be stale/);
 });

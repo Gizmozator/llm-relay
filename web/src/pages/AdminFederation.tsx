@@ -587,7 +587,18 @@ export default function AdminFederationPage() {
               ) : peers.error && !peers.data ? (
                 <Banner>{peers.error}</Banner>
               ) : !peers.data || peers.data.length === 0 ? (
-                <Empty label="No servers enrolled yet. Users create server tokens on their My keys page." />
+                <>
+                  {/* A registry that loaded empty and then failed to refresh is
+                      not an authoritative empty list (#50 ocr): the failure has
+                      to survive the empty branch, or an outage reads as truth. */}
+                  {peers.error && (
+                    <Banner>
+                      Refresh failed — the server list may be incomplete. {peers.error}
+                    </Banner>
+                  )}
+                  {peers.stale && !peers.error && <p className="dim">Refreshing…</p>}
+                  <Empty label="No servers enrolled yet. Users create server tokens on their My keys page." />
+                </>
               ) : (
                 <>
                   {/* A failed reload keeps the table (#50): the rows are the

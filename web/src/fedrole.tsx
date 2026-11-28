@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useState } from 'react';
 import type { ReactNode } from 'react';
-import { api, errMsg } from './api';
+import { api, errMsg, FED_ROLES } from './api';
 import type { FedRole } from './api';
 import { useInstanceValue } from './useInstanceValue';
 
@@ -37,6 +37,15 @@ export function FedRoleProvider({ children }: { children: ReactNode }) {
   const invalidate = useInstanceValue({
     load: () => api.fedRole(),
     apply: (r) => {
+      // request() resolves null for a 200 whose body is not JSON (a proxy
+      // page, an API change), and the declared type does not describe it.
+      // Reading r.role would throw a TypeError; useInstanceValue now routes
+      // that to onError, but the honest message is a load failure with its
+      // own words, not "Cannot read properties of null" (#50 ocr).
+      if (!r || typeof r !== 'object' || !FED_ROLES.includes(r.role)) {
+        setError('Could not read the federation role.');
+        return;
+      }
       setRole(r.role);
       // Defensive default: fed_name is runtime JSON and an older backend
       // can omit it.

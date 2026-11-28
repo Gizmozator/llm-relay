@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { collectErrors, diffErrorFeed } from '../errorFeed';
 import { api } from '../api';
 import type { AdminUser, GroupBy, UsageDetail, UsageSummary } from '../api';
 import { daysAgoISO, fmtDateTime, fmtInt, fmtMoney, inNewTokens } from '../format';
@@ -52,10 +53,10 @@ export default function UsagePage({ admin }: { admin: boolean }) {
   // discarded. React batches both setStates in one handler, so the loaders
   // only ever see a consistent (filter, page) pair. groupBy is deliberately
   // not a filter here: it re-groups the breakdown, not the paged table.
-  const changeFilter = (apply: () => void) => {
+  const changeFilter = useCallback((apply: () => void) => {
     apply();
     setPage(1);
-  };
+  }, []);
 
   // ISO dates compare lexicographically; the shared rule (dateRange.ts)
   // rejects inverted ranges AND cleared bounds — an empty bound would drop
@@ -85,8 +86,7 @@ export default function UsagePage({ admin }: { admin: boolean }) {
     // The filter changed under the user, so paging must follow it in the same
     // commit — the same rule as the manual filter changes above (#50).
     changeFilter(() => setKeyFilter(next));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [keyOptions.stale, keyOptions.data]);
+  }, [keyOptions.stale, keyOptions.data, keyFilter, changeFilter]);
 
   // Viewer's minutes east of UTC (JS getTimezoneOffset is west-positive).
   // Sent on every request the page makes so all of them share one window:
@@ -194,34 +194,27 @@ export default function UsagePage({ admin }: { admin: boolean }) {
   // a concurrent secondary failure (the key options while the day summary
   // died) used to stay silent. Distinct messages only — a total outage makes
   // six identical strings, and one toast says that honestly.
-  const loadErrors = Array.from(
-    new Set(
-      [
-        daySummary.error,
-        groupSummary.error,
-        detail.error,
-        users.error,
-        keyOptions.error,
-        modelOptions.error,
-      ].filter((e): e is string => Boolean(e)),
-    ),
+  const loadErrors = collectErrors(
+    daySummary.error,
+    groupSummary.error,
+    detail.error,
+    users.error,
+    keyOptions.error,
+    modelOptions.error,
   );
-  // One stable key for the list, so the effect does not re-run every render.
-  const loadErrorKey = loadErrors.join('\n');
   const push = toast.push;
   const seen = useRef(new Set<string>());
+  // Deps are the list itself, not a joined key: a message containing the
+  // separator would alias two different lists and skip the effect (#50 ocr).
+  // The gate is idempotent, so re-running on a fresh array is a no-op.
   useEffect(() => {
-    if (loadErrors.length === 0) {
-      seen.current.clear();
-      return;
-    }
-    for (const e of loadErrors) {
-      if (seen.current.has(e)) continue;
-      seen.current.add(e);
-      push('error', e);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loadErrorKey, push]);
+    // The gate is a set SYNC, not a clear-on-healthy (#50 ocr): with six
+    // feeds, one persistent failure used to keep a recovered-then-recurring
+    // secondary error muted forever. Rule + tests live in ../errorFeed.
+    const next = diffErrorFeed(seen.current, loadErrors);
+    seen.current = next.seen;
+    for (const e of next.fresh) push('error', e);
+  }, [loadErrors, push]);
 
   const totalPages = detail.data ? pageCount(detail.data.total, PAGE_SIZE) : 1;
 
@@ -333,10 +326,18 @@ export default function UsagePage({ admin }: { admin: boolean }) {
         <>
       {daySummary.loading && !daySummary.data ? (
         <Loading />
-      ) : daySummary.error ? (
+      ) : daySummary.error && !daySummary.data ? (
         <Banner>{daySummary.error}</Banner>
       ) : (
         <>
+          {/* The summary keeps its numbers across a failed refetch, and says
+              so; an in-flight refetch marks them as not current (#50 ocr). */}
+          {daySummary.error && (
+            <Banner>Refresh failed — showing the last loaded summary. {daySummary.error}</Banner>
+          )}
+          {(daySummary.stale || groupSummary.stale) && !daySummary.error && (
+            <p className="dim">Refreshing…</p>
+          )}
           <div className="cards">
             <Card label="Requests" value={fmtInt(totals?.requests ?? 0)} />
             <Card label="In new tokens" value={fmtInt(totals ? inNewTokens(totals) : 0)} />
@@ -447,12 +448,28 @@ export default function UsagePage({ admin }: { admin: boolean }) {
         </div>
         {detail.loading && !detail.data ? (
           <Loading />
-        ) : detail.error ? (
+        ) : detail.error && !detail.data ? (
           <Banner>{detail.error}</Banner>
         ) : !detail.data || detail.data.rows.length === 0 ? (
-          <Empty label="No requests in this range." />
+          <>
+            {/* Retained zero rows are still retained data (#50 ocr). */}
+            {detail.error && (
+              <Banner>Refresh failed — this empty result may be stale. {detail.error}</Banner>
+            )}
+            {detail.stale && !detail.error && <p className="dim">Refreshing…</p>}
+            <Empty label="No requests in this range." />
+          </>
         ) : (
-          <div className="table-scroll">
+          <>
+            {/* The panel-level half of the same fix (#50 ocr): a failed
+                refetch keeps the rows and says what happened, an in-flight
+                refetch marks them as not-current — History's shape, so the
+                two tables tell the same story. */}
+            {detail.error && (
+              <Banner>Refresh failed — showing the last loaded rows. {detail.error}</Banner>
+            )}
+            {detail.stale && !detail.error && <p className="dim">Refreshing…</p>}
+            <div className="table-scroll">
             <table>
               <thead>
                 <tr>
@@ -534,7 +551,8 @@ export default function UsagePage({ admin }: { admin: boolean }) {
                 ))}
               </tbody>
             </table>
-          </div>
+            </div>
+          </>
         )}
       </section>
         </>
