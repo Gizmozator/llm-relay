@@ -216,8 +216,9 @@ test('useLoad generation gate: only the newest load commits (#41 ocr round)', ()
 
 test('#50[3] every page is code-split, the shell stays eager', () => {
   const app = src('./App.tsx');
-  // 18 pages, all behind lazy(); a new page must join the same pattern.
-  assert.equal((app.match(/lazy\(\(\) => import\('\.\/pages\//g) ?? []).length, 18);
+  // 18 pages, all behind lazyPage() (lazy + one retry); a new page must join
+  // the same pattern.
+  assert.equal((app.match(/lazyPage\(\(\) => import\('\.\/pages\//g) ?? []).length, 18);
   assert.doesNotMatch(app, /^import \w+ from '\.\/pages\//m);
   // Suspense must exist both for the routes outside Layout and inside the
   // content area (the shell must not unmount while a chunk loads).
@@ -353,14 +354,20 @@ test('#50[42]/[46]/[47]/[66]/[67]/[70] guides and settings', () => {
     assert.match(src(f), /relayurl/);
     assert.doesNotMatch(src(f), /replace\(\/\\\/\+\$\/, ''\)/);
   }
-  assert.match(src('./pages/AgentGuide.tsx'), /KEY_PLACEHOLDER/);
-  // The agent status table covers every status the guide markdown documents.
+  // The snippets are built by the tested pure builder, not inline in JSX:
+  // the MCP header map and the curl header line are different strings and
+  // only a test can tell them apart (#50 ocr critical).
   const guide = src('./pages/AgentGuide.tsx');
+  assert.match(guide, /agentSnippets\(/);
+  assert.doesNotMatch(guide, /headers: \{/);
+  assert.match(guide, /AUTH_HEADER/);
+  // The agent status table covers every status the guide markdown documents.
   for (const status of ['free', 'busy', 'draining', 'offline']) {
     assert.match(guide, new RegExp(`badge (ok|warn|err)">${status}<`));
   }
-  // "Not configured" waits for the load (#46).
+  // "Not configured" waits for the load, and a failed load says so (#46, ocr).
   assert.match(guide, /Loading server info…/);
+  assert.match(guide, /Server info unavailable/);
   // SetupGuide fills RELAY_PIN for a self-signed hub and warns on http.
   const setup = src('./pages/SetupGuide.tsx');
   assert.match(setup, /RELAY_PIN=\$\{hubPin\}/);

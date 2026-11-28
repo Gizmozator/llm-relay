@@ -30,12 +30,23 @@ export const ROUTES = {
   adminFedPerf: '/admin/fedperf',
   adminSettings: '/admin/settings',
   adminAudit: '/admin/audit',
+  // Legacy path the Federation page replaced. A redirect, not a page: it is
+  // deliberately NOT in ADMIN_ROUTES (no menu entry, no guard of its own — it
+  // navigates to one that has both), it just may not be the one path the
+  // table does not know about (#50 ocr).
+  adminServersLegacy: '/admin/servers',
 } as const;
 
 /** The admin section: one entry per guarded route. `path` is what App wires
  *  (always inside RequireAdmin), `label` is what the sidebar shows — so the
- *  menu and the routing cannot drift apart. */
-export const ADMIN_ROUTES: { path: string; label: string }[] = [  { path: ROUTES.adminBackends, label: 'Backends' },
+ *  menu and the routing cannot drift apart.
+ *
+ *  `as const` keeps each `path` a literal, so `AdminPath` is the union of the
+ *  ten admin paths and App's element map is typed against it: add a row here
+ *  and forget the element there and `tsc` fails instead of shipping a guarded
+ *  panel that renders nothing (#50 ocr). */
+export const ADMIN_ROUTES = [
+  { path: ROUTES.adminBackends, label: 'Backends' },
   { path: ROUTES.adminModels, label: 'Model catalog' },
   { path: ROUTES.adminUsers, label: 'Users' },
   { path: ROUTES.adminInvites, label: 'Invites' },
@@ -45,7 +56,10 @@ export const ADMIN_ROUTES: { path: string; label: string }[] = [  { path: ROUTES
   { path: ROUTES.adminFedPerf, label: 'Fed performance' },
   { path: ROUTES.adminSettings, label: 'Settings' },
   { path: ROUTES.adminAudit, label: 'Audit log' },
-];
+] as const satisfies readonly { path: string; label: string }[];
+
+/** The union of the admin route paths, derived from the table above. */
+export type AdminPath = (typeof ADMIN_ROUTES)[number]['path'];
 
 /** The child form of a route path (no leading slash): <Route> elements nested
  *  under the layout route declare themselves relative to it, while links and

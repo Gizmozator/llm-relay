@@ -1,5 +1,5 @@
 import { lazy, Suspense } from 'react';
-import type { ReactNode } from 'react';
+import type { ComponentType, ReactNode } from 'react';
 import { Navigate, Route, Routes } from 'react-router-dom';
 import { AuthProvider } from './auth';
 import { FedRoleProvider } from './fedrole';
@@ -8,6 +8,7 @@ import { ToastProvider } from './components/Toast';
 import Layout, { RequireAdmin, RequireAuth } from './Layout';
 import { Loading } from './components/ui';
 import { ADMIN_ROUTES, ROUTES, childPath } from './routes';
+import type { AdminPath } from './routes';
 
 // Every page is code-split (#50): a login used to parse all eighteen pages —
 // charts, the federation tables, the guides — before the first screen. Each
@@ -15,30 +16,43 @@ import { ADMIN_ROUTES, ROUTES, childPath } from './routes';
 // stays eager because every authenticated route needs it. Suspense lives in
 // Layout's content area (the sidebar and topbar stay up while a chunk
 // loads); the boundary here covers the routes outside Layout.
-const LoginPage = lazy(() => import('./pages/Login'));
-const DashboardPage = lazy(() => import('./pages/Dashboard'));
-const UsagePage = lazy(() => import('./pages/Usage'));
-const HistoryPage = lazy(() => import('./pages/History'));
-const FairnessPage = lazy(() => import('./pages/Fairness'));
-const KeysPage = lazy(() => import('./pages/Keys'));
-const MyServersPage = lazy(() => import('./pages/MyServers'));
-const AgentGuidePage = lazy(() => import('./pages/AgentGuide'));
-const SetupGuidePage = lazy(() => import('./pages/SetupGuide'));
-const BackendsPage = lazy(() => import('./pages/Backends'));
-const ModelsPage = lazy(() => import('./pages/Models'));
-const AdminModelsPage = lazy(() => import('./pages/AdminModels'));
-const AdminAuditPage = lazy(() => import('./pages/AdminAudit'));
-const AdminFederationPage = lazy(() => import('./pages/AdminFederation'));
-const AdminFedPerfPage = lazy(() => import('./pages/AdminFedPerf'));
-const UsersPage = lazy(() => import('./pages/Users'));
-const InvitesPage = lazy(() => import('./pages/Invites'));
-const SettingsPage = lazy(() => import('./pages/Settings'));
+//
+// A chunk fetch can fail — a tab left open across a redeploy asks for a hashed
+// file that no longer exists — and React.lazy CACHES the rejection, so the
+// ErrorBoundary's "Try again" would rethrow the same failure forever. One
+// retry per page means a blip costs a moment instead of a dead route (#50 ocr).
+function lazyPage<T extends ComponentType<any>>(load: () => Promise<{ default: T }>) {
+  return lazy(() => load().catch(() => load()));
+}
+
+const LoginPage = lazyPage(() => import('./pages/Login'));
+const DashboardPage = lazyPage(() => import('./pages/Dashboard'));
+const UsagePage = lazyPage(() => import('./pages/Usage'));
+const HistoryPage = lazyPage(() => import('./pages/History'));
+const FairnessPage = lazyPage(() => import('./pages/Fairness'));
+const KeysPage = lazyPage(() => import('./pages/Keys'));
+const MyServersPage = lazyPage(() => import('./pages/MyServers'));
+const AgentGuidePage = lazyPage(() => import('./pages/AgentGuide'));
+const SetupGuidePage = lazyPage(() => import('./pages/SetupGuide'));
+const BackendsPage = lazyPage(() => import('./pages/Backends'));
+const ModelsPage = lazyPage(() => import('./pages/Models'));
+const AdminModelsPage = lazyPage(() => import('./pages/AdminModels'));
+const AdminAuditPage = lazyPage(() => import('./pages/AdminAudit'));
+const AdminFederationPage = lazyPage(() => import('./pages/AdminFederation'));
+const AdminFedPerfPage = lazyPage(() => import('./pages/AdminFedPerf'));
+const UsersPage = lazyPage(() => import('./pages/Users'));
+const InvitesPage = lazyPage(() => import('./pages/Invites'));
+const SettingsPage = lazyPage(() => import('./pages/Settings'));
 
 /** The element behind each admin path in ADMIN_ROUTES. Every entry is
  *  rendered through RequireAdmin by the map below — adding a page to the
  *  menu without wiring it here shows an empty panel, never an unguarded one
- *  (#50: the ten hand-copied wrappers this replaces were the hazard). */
-const ADMIN_ELEMENTS: Record<string, ReactNode> = {
+ *  (#50: the ten hand-copied wrappers this replaces were the hazard).
+ *
+ *  Keyed by `AdminPath`, the union derived from ADMIN_ROUTES: a row added to
+ *  the menu without its element is now a compile error, not a blank panel
+ *  someone discovers by clicking (#50 ocr). */
+const ADMIN_ELEMENTS: Record<AdminPath, ReactNode> = {
   [ROUTES.adminBackends]: <BackendsPage />,
   [ROUTES.adminModels]: <AdminModelsPage />,
   [ROUTES.adminUsers]: <UsersPage />,
@@ -87,7 +101,10 @@ export default function App() {
                       as a redirect so old bookmarks and links keep working; replace
                       keeps it out of the back-stack so the browser does not ping-pong
                       between the dead URL and the merged page. */}
-                  <Route path="admin/servers" element={<Navigate to={ROUTES.adminFederation} replace />} />
+                  <Route
+                    path={childPath(ROUTES.adminServersLegacy)}
+                    element={<Navigate to={ROUTES.adminFederation} replace />}
+                  />
                 </Route>
                 <Route path="*" element={<Navigate to={ROUTES.dashboard} replace />} />
               </Routes>
