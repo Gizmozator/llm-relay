@@ -147,24 +147,36 @@ test-js: ## run web unit tests (node --test on *.test.ts)
 	@find web/src -name '*.test.ts' | grep -q . || { echo "test-js: no web tests"; exit 0; }
 	cd web && node --test "src/**/*.test.ts"
 
-# scan2 #1: web/dist is COMMITTED (go:embed needs it on a fresh clone), so a
-# dashboard change that skips `make web` ships a stale bundle silently — the
-# binary embeds the old UI and nothing goes red. This gate fails when the
-# working tree touches web SOURCES (web/src/**, the html shell, the npm
-# manifests, the vite/ts config) without touching web/dist. It is a
-# pre-commit gate by design: `make ci` runs before the commit, exactly when
-# the forgotten rebuild is still cheap to fix. A tree with no git checkout
-# (tarball build) or no commits yet has nothing to compare — it passes.
-web-fresh: ## fail if web sources changed without rebuilding the committed web/dist
+# scan2 #1 + ocr round: web/dist is COMMITTED (go:embed needs it on a fresh
+# clone), so a dashboard change that skips `make web` ships a stale bundle
+# silently — the binary embeds the old UI and nothing goes red. The gate
+# triggers when the working tree touches web BUILD inputs (web/src/**,
+# web/public/** — vite copies publicDir verbatim into dist — the html shell,
+# the npm manifests, the vite/ts config) and VERIFIES by content: it rebuilds
+# into a temp dir and diffs against the committed web/dist. Content (not
+# "dist changed") is the honest check both ways: a legitimate source change
+# that rebuilds a byte-identical bundle passes (vite output is content-
+# hashed), and a touched-but-not-rebuilt dist does not. web/src/**/*.test.ts
+# are NOT build inputs (node --test only) and are excluded — a test-only
+# commit must not trip the gate. When npm or the installed deps are missing
+# the build cannot run, so the check says so and skips rather than blocking
+# on an unverifiable tree. A tree with no git checkout (tarball build) or no
+# commits yet has nothing to compare — it passes.
+web-fresh: ## fail if the committed web/dist does not match a fresh build of the changed web sources
 	@set -eu; \
 	git rev-parse --git-dir >/dev/null 2>&1 || exit 0; \
 	git rev-parse HEAD >/dev/null 2>&1 || exit 0; \
 	changed=$$( { git diff --name-only HEAD; git ls-files --others --exclude-standard; } | sort -u); \
-	src=$$(printf '%s\n' "$$changed" | grep -E '^web/(src/|index\.html|package[^/]*\.json|vite\.config\.|tsconfig)' || true); \
+	src=$$(printf '%s\n' "$$changed" | grep -E '^web/(src/|public/|index\.html|package[^/]*\.json|vite\.config\.|tsconfig)' | grep -vE '\.test\.tsx?$$' || true); \
 	[ -n "$$src" ] || exit 0; \
-	printf '%s\n' "$$changed" | grep -q '^web/dist/' && exit 0; \
-	echo "web-fresh: web sources changed but web/dist was not rebuilt — run 'make web' and commit the bundle:"; \
-	printf '  %s\n' $$src; exit 1
+	command -v npm >/dev/null 2>&1 || { echo "web-fresh: web sources changed but npm is unavailable — cannot verify the bundle, skipping"; exit 0; }; \
+	[ -d web/node_modules ] || { echo "web-fresh: web sources changed but web/node_modules is missing (cd web && npm ci) — cannot verify the bundle, skipping"; exit 0; }; \
+	echo "web-fresh: web sources changed — rebuilding the bundle to verify web/dist (slow)..."; \
+	out=$$(mktemp -d); trap 'rm -rf "$$out"' EXIT; \
+	( cd web && npm run build -- --outDir "$$out" --emptyOutDir ) || { echo "web-fresh: the web build itself failed — fix that first"; exit 1; }; \
+	if diff -r web/dist "$$out" >/dev/null 2>&1; then exit 0; fi; \
+	echo "web-fresh: web sources changed and web/dist does not match a fresh build — run 'make web' and commit the bundle:"; \
+	printf '%s\n' "$$src" | sed 's/^/  /'; exit 1
 
 vet: ## go vet
 	go vet ./...
