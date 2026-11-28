@@ -9,6 +9,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -160,5 +161,41 @@ func TestAuditCountExactAfterInsert(t *testing.T) {
 	}
 	if _, total, err := store.QueryAudit(ctx, d, store.AuditFilter{Category: "backend"}); err != nil || total != 1 {
 		t.Fatalf("backend total after insert = %d %v, want 1", total, err)
+	}
+}
+
+// #42 review (finding 3): an oversized user filter (q is passed through
+// unbounded by the API) skips the memo instead of parking megabytes per
+// entry — and two huge filters sharing a long prefix must NOT collide
+// into one entry (a truncating key would serve q1's total for q2).
+func TestAuditCountOversizedFilterSkipsMemo(t *testing.T) {
+	d := migratedDB(t)
+	ctx := context.Background()
+	big := strings.Repeat("z", 2000)
+	q1, q2 := big+"-one", big+"-two"
+	if err := store.InsertAudit(d, "a", "x.y", "t", q1); err != nil {
+		t.Fatal(err)
+	}
+	h := countingHandle(t, d)
+
+	auditCountedQueries.Store(0)
+	if _, total, err := store.QueryAudit(ctx, h, store.AuditFilter{Q: q1}); err != nil || total != 1 {
+		t.Fatalf("q1 total=%d %v, want 1", total, err)
+	}
+	if n := auditCountedQueries.Load(); n != 2 {
+		t.Errorf("oversized q1 issued %d queries, want 2 (COUNT+page — the memo must be skipped, not keyed on the giant value)", n)
+	}
+	// Repeating q1 does NOT memoize (budget skip, honest and correct).
+	auditCountedQueries.Store(0)
+	if _, total, err := store.QueryAudit(ctx, h, store.AuditFilter{Q: q1}); err != nil || total != 1 {
+		t.Fatalf("q1 repeat total=%d %v, want 1", total, err)
+	}
+	if n := auditCountedQueries.Load(); n != 2 {
+		t.Errorf("oversized q1 repeat issued %d queries, want 2 (memo skipped both times)", n)
+	}
+	// q2 shares q1's 2000-char prefix but matches nothing: a colliding
+	// (truncated) key would serve q1's total of 1.
+	if _, total, err := store.QueryAudit(ctx, h, store.AuditFilter{Q: q2}); err != nil || total != 0 {
+		t.Fatalf("q2 total=%d %v, want 0 — shared-prefix keys must not collide", total, err)
 	}
 }

@@ -8,6 +8,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,13 +34,18 @@ type AuditEntry struct {
 func InsertAudit(db *sql.DB, actor, action, target, detail string) error {
 	_, err := db.Exec(`INSERT INTO audit_log(ts, actor, action, target, detail)
 		VALUES(?,?,?,?,?)`, time.Now().UTC().Format(time.RFC3339), actor, action, target, detail)
-	if err == nil {
-		// The trail grew: every memoized page-count may now be low. Bump
-		// the generation so the next page load re-counts (#42).
-		auditCountMu.Lock()
-		auditGen++
-		auditCountMu.Unlock()
-	}
+	// Bump the generation UNCONDITIONALLY (#42 review, finding 4): "Exec
+	// returned an error" and "the row did not land" are not the same
+	// statement — database/sql's bad-conn retry can hand a non-idempotent
+	// autocommit INSERT to a connection that commits it and then surfaces
+	// an error, and audit insert failures are deliberately logged-and-
+	// ignored, so nothing else would heal a memoized total left a row low.
+	// A spurious bump on a genuinely-failed insert costs at most one extra
+	// COUNT; a missed bump on a committed-but-errored insert is a
+	// permanently low total.
+	auditCountMu.Lock()
+	auditGen++
+	auditCountMu.Unlock()
 	return err
 }
 
@@ -48,25 +54,47 @@ func InsertAudit(db *sql.DB, actor, action, target, detail string) error {
 // changes when a row is inserted. The trail is append-only (InsertAudit is
 // the only write path; no update or delete of audit rows exists anywhere
 // in the codebase), so the memo below invalidates EXACTLY rather than on a
-// timer: every successful insert bumps auditGen, and a cached count is
-// only served while the generation it was computed at is still current.
+// timer: every insert attempt bumps auditGen, and a cached count is only
+// served while the generation it was computed at is still current.
 // Page loads between inserts — an admin clicking through the trail — cost
 // zero COUNTs, and the total stays exact (the API contract is unchanged;
 // a TTL would have made it stale instead). The generation is process-wide,
 // which is the writer set that matters: SQLite here is single-process (one
 // relay per database file) and every audit write goes through InsertAudit.
+// If a delete/prune path is ever added, it MUST bump auditGen too — the
+// memo would otherwise serve permanently too-high totals.
 var (
 	auditCountMu sync.Mutex
 	auditGen     uint64
-	auditCounts  = map[auditCountKey]int{}
+	auditSeq     uint64 // insertion order for FIFO eviction (#42 review)
+	auditCounts  = map[auditCountKey]auditCountEntry{}
 )
 
-// auditCountCacheCap bounds the memo: filter values are user-supplied (an
-// arbitrary q per search), so the map is capped rather than trusted to
-// stay small. On overflow, entries from dead generations are dropped (they
-// can never be served again); if that is not enough the memo is cleared —
-// losing cache entries is cheap, unbounded memory is not.
-const auditCountCacheCap = 256
+// auditCountEntry is one memoized total plus its FIFO stamp.
+type auditCountEntry struct {
+	total int
+	seq   uint64
+}
+
+// auditCountCacheCap bounds the memo entry count; auditCountKeyMax bounds
+// one key's bytes. Together they bound the memo's memory honestly: at most
+// auditCountCacheCap entries of at most ~(auditCountKeyMax + cond literal
+// + key struct overhead) each — a few hundred KB worst case. The entry
+// COUNT alone would NOT be a size bound: filter values are user-supplied
+// (an arbitrary q per search, embedded four times by the Q filter, and
+// AdminGetAudit passes it through unbounded), so a huge q would park a
+// megabyte per entry (#42 review, finding 3). Keys over the budget simply
+// skip the memo — always correct, just un-cached. Both are vars so tests
+// can shrink them (the certCacheTTL idiom).
+var (
+	auditCountCacheCap = 256
+	auditCountKeyMax   = 512
+)
+
+// auditCountProbe, when set (tests only), runs after a memo-missing COUNT
+// completes and before its result is stored — the insert-during-count
+// injection point, same shape as the cert cache's load probe (#42 review).
+var auditCountProbe func()
 
 // auditCountKey identifies one memoized COUNT: the database handle, the
 // fully-built WHERE clause and its bound args, and the insert generation
@@ -82,10 +110,18 @@ type auditCountKey struct {
 // auditArgsKey encodes the bound filter args into the key space with
 // length prefixes, so no two distinct arg lists can encode to the same
 // string (a bare join would let ["ab","c"] and ["a","bc"] collide).
+// Non-string args carry a type tag (#42 review, finding 1): a discarded
+// type assertion would collapse int64(5), time.Time, nil and "" into one
+// key, letting two different filters serve each other's cached total —
+// today every bound arg is a string, but the memo's correctness must not
+// depend on that staying true.
 func auditArgsKey(args []any) string {
 	var b strings.Builder
 	for _, a := range args {
-		s, _ := a.(string)
+		s, ok := a.(string)
+		if !ok {
+			s = fmt.Sprintf("%T:%v", a, a)
+		}
 		b.WriteString(strconv.Itoa(len(s)))
 		b.WriteByte(':')
 		b.WriteString(s)
@@ -147,28 +183,62 @@ func QueryAudit(ctx context.Context, db *sql.DB, f AuditFilter) ([]AuditEntry, i
 	// The COUNT is memoized across page loads and invalidated exactly on
 	// insert (see auditCountMu above). The generation is captured BEFORE
 	// the count runs, so an insert racing the count marks the stored entry
-	// dead instead of blessing a count that missed the new row.
-	auditCountMu.Lock()
-	ckey := auditCountKey{db: db, cond: cond, args: auditArgsKey(args), gen: auditGen}
-	total, cached := auditCounts[ckey]
-	auditCountMu.Unlock()
+	// dead instead of blessing a count that missed the new row. Over-sized
+	// keys (a huge user q) skip the memo entirely (#42 review, finding 3).
+	argsKey := auditArgsKey(args)
+	memoizable := len(cond)+len(argsKey) <= auditCountKeyMax
+	var total int
+	var cached bool
+	var ckey auditCountKey
+	if memoizable {
+		auditCountMu.Lock()
+		ckey = auditCountKey{db: db, cond: cond, args: argsKey, gen: auditGen}
+		ent, hit := auditCounts[ckey]
+		auditCountMu.Unlock()
+		total, cached = ent.total, hit
+	}
 	if !cached {
 		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_log WHERE `+cond, args...).Scan(&total); err != nil {
 			return nil, 0, err
 		}
-		auditCountMu.Lock()
-		if len(auditCounts) >= auditCountCacheCap {
-			for k := range auditCounts {
-				if k.gen != ckey.gen {
-					delete(auditCounts, k)
-				}
-			}
-			if len(auditCounts) >= auditCountCacheCap {
-				clear(auditCounts)
-			}
+		if auditCountProbe != nil {
+			auditCountProbe()
 		}
-		auditCounts[ckey] = total
-		auditCountMu.Unlock()
+		if memoizable {
+			auditCountMu.Lock()
+			// Compare against the LIVE generation (#42 review, finding
+			// 2): ckey.gen was captured before the COUNT, so an insert
+			// that committed mid-count makes it stale — this total is
+			// dead on arrival and storing it would also have evicted
+			// every live entry under the stale comparison. Skip the
+			// store; the next page load re-counts at the current gen.
+			if ckey.gen == auditGen {
+				if len(auditCounts) >= auditCountCacheCap {
+					// Dead generations first (they can never be served
+					// again), then FIFO by insertion order — a plain
+					// clear() would throw away an entirely valid memo
+					// just because an admin browsed cap+1 different
+					// searches on a quiet trail.
+					for k := range auditCounts {
+						if k.gen != auditGen {
+							delete(auditCounts, k)
+						}
+					}
+					for len(auditCounts) >= auditCountCacheCap {
+						oldest, oldestSeq, first := auditCountKey{}, uint64(0), true
+						for k, v := range auditCounts {
+							if first || v.seq < oldestSeq {
+								oldest, oldestSeq, first = k, v.seq, false
+							}
+						}
+						delete(auditCounts, oldest)
+					}
+				}
+				auditSeq++
+				auditCounts[ckey] = auditCountEntry{total: total, seq: auditSeq}
+			}
+			auditCountMu.Unlock()
+		}
 	}
 	limit := f.Limit
 	if limit <= 0 {
