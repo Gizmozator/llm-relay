@@ -159,10 +159,16 @@ func (h *Handler) redCheck(u *store.User) (time.Duration, bool) {
 // RedCheckUser is the exported entry for the federation manager's transit
 // gate (ticket #26 review): resolve the consuming hub-side user and run
 // the same cached verdict. An unknown id or a failed read fails open.
+// The user read runs bounded (scan2 #52, same wedge class #40 bounded for
+// the other red reads): store.UserByID takes a bare *sql.DB, so under pool
+// exhaustion it would park the transit frame indefinitely instead of
+// failing open.
 func (h *Handler) RedCheckUser(userID int64) (time.Duration, bool) {
-	u, err := store.UserByID(h.DB, userID)
+	u, err := callBounded("red limit transit user read", func() (*store.User, error) {
+		return store.UserByID(h.DB, userID)
+	})
 	if err != nil {
-		if !errors.Is(err, store.ErrNotFound) {
+		if !errors.Is(err, store.ErrNotFound) && !errors.Is(err, errBoundedTimeout) {
 			log.Printf("relay: red limit transit user %d: %v", userID, err)
 		}
 		return 0, false

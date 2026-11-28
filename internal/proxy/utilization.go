@@ -59,9 +59,9 @@ type ModelStatus struct {
 	// above the model's threshold, default 80 %), else "free". For a pool
 	// row "busy" means EVERY servable member sits at or above its own
 	// threshold (one free member can still take the session), and
-	// UtilizationPct is the MAX per-member load — the group-name busy
-	// split equally across servable members plus each member's own-name
-	// busy — not a pool-wide sum.
+	// UtilizationPct is the MAX per-member load — each member's ROW-keyed
+	// busy (the physical row that served, group-name sessions included) —
+	// not a pool-wide sum.
 	Status string `json:"status"`
 }
 
@@ -108,45 +108,28 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 	// exceed 100 % (parallel streams stack); that is the intended
 	// semantics, so no clamp. Mirrors BusyByModel's window-start math.
 	now := time.Now()
-	// ONE window query for both views (#40 ocr round): the name-keyed
-	// series feeds the pool synthesis, the row-keyed map the per-row
-	// verdict — BusyWindows folds both from a single scan.
-	busy, rowBusy, err := store.BusyWindows(h.DB, &store.UsageFilter{AllUsers: true}, now, utilWindowMinutes)
+	// ONE window query (#40 ocr round); only the ROW-keyed view is read.
+	// The pool synthesis used to consume the name-keyed twin and split the
+	// group-name bucket equally across members, but that attribution is
+	// strictly weaker (scan2 #56): a group request's usage row carries the
+	// SERVING member's model_id, so the row-keyed map already attributes
+	// group traffic per member — and unlike the name-keyed bucket it does
+	// not fold duplicate-name members into one entry (their combined busy
+	// landed on the first twin while the rest sat at share/N, so allBusy
+	// could never fire for a same-name pool — a saturated pool reporting
+	// "free").
+	_, rowBusy, err := store.BusyWindows(ctx, h.DB, &store.UsageFilter{AllUsers: true}, now, utilWindowMinutes)
 	if err != nil {
 		return nil, err
 	}
 	start := now.UTC().Truncate(time.Minute).Add(-time.Duration(utilWindowMinutes-1) * time.Minute)
 	elapsedMS := math.Max(float64(now.Sub(start).Milliseconds()), 1)
-	// Credit streams still running: their usage row only exists once they
-	// complete, so without this a long request reads as idle until the
-	// moment it finishes (dip-then-retroactive-peak in the graph).
-	series := map[string][]int64{}
-	for _, mb := range busy {
-		series[mb.Model] = mb.Values
-	}
-	for model, since := range h.Flight.BusySince(0) {
-		vals, ok := series[model]
-		if !ok {
-			vals = make([]int64, utilWindowMinutes)
-			series[model] = vals
-		}
-		FoldBusyWindows(vals, start, since, now)
-	}
-	busyPct := map[string]float64{}
-	for model, vals := range series {
-		var total int64
-		for _, ms := range vals {
-			total += ms
-		}
-		busyPct[model] = float64(total) / elapsedMS * 100
-	}
-	// Row-keyed twin of the same math (#40): the per-row verdict reads
-	// busyPct[m.Name], which every same-name row shares — an idle twin of a
-	// busy row inherited its busy % and deriveStatus fired "busy" on it.
-	// Busy is attributed to the PHYSICAL row that served (usage_log.model_id
-	// for completed work, Stream.ModelID for in-flight), matching how
-	// Active is already row-keyed. The name-keyed view above stays the pool
-	// synthesis's input (group-name busy has no single serving row).
+	// Row-keyed math (#40): busy is attributed to the PHYSICAL row that
+	// served (usage_log.model_id for completed work, Stream.ModelID for
+	// in-flight), matching how Active is already row-keyed. Credit streams
+	// still running: their usage row only exists once they complete, so
+	// without this a long request reads as idle until the moment it
+	// finishes (dip-then-retroactive-peak in the graph).
 	rowSeries := map[int64][]int64{}
 	for id, vals := range rowBusy {
 		rowSeries[id] = vals
@@ -262,19 +245,14 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 			poolActive := 0
 			poolQueued := 0
 			poolArmed := false
-			// Per-servable-member load. Group sessions log
-			// model_requested = the group name and are spread across the
-			// servable members by HRW, so each member carries an equal
-			// slice of the group-name busy plus the busy keyed under its
-			// own name (members are requestable by name via the
-			// ResolveTarget fallthrough; same-name members fold once —
-			// the bucket cannot be attributed to one of them). Summing
-			// the names into one pool-wide pct (the old math) inflated
-			// the verdict ~N× for an N-member pool.
-			groupShare := busyPct[g.Name]
+			// Per-servable-member load, ROW-keyed (scan2 #56): rowPct
+			// attributes busy to the physical row that served — group
+			// sessions included (their usage rows carry the serving
+			// member's model_id), so no group-share split is needed and
+			// duplicate-name members each carry their own load instead of
+			// folding into one name bucket the first twin claims.
 			var memPct []float64
 			var memThr []int64
-			seenName := map[string]bool{} // fold per DISTINCT name
 			for _, mem := range members {
 				if mem.Model == nil || mem.Backend == nil {
 					continue
@@ -317,11 +295,7 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 				if mem.Model.MaxTokensCap > 0 && (poolCap == 0 || mem.Model.MaxTokensCap < poolCap) {
 					poolCap = mem.Model.MaxTokensCap
 				}
-				pct := 0.0
-				if mem.Model.Name != g.Name && !seenName[mem.Model.Name] {
-					seenName[mem.Model.Name] = true
-					pct += busyPct[mem.Model.Name]
-				}
+				pct := rowPct[mem.Model.ID]
 				mthr := mem.Model.BusyThresholdPct
 				if mthr <= 0 {
 					mthr = int64(busyPctThreshold)
@@ -331,18 +305,6 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 			}
 			if !servable {
 				continue // nothing servable: the catalog does not advertise it either
-			}
-			// The accepting count is final now: every accepting member carries
-			// its equal slice of the group-name busy (HRW spreads group
-			// sessions across them). Guard the empty case: a group whose
-			// servable members are all offline/draining has no accepting
-			// member, so memPct is empty — the switch below reports it
-			// offline/draining, and dividing groupShare by 0 must be skipped.
-			if len(memPct) > 0 {
-				share := groupShare / float64(len(memPct))
-				for i := range memPct {
-					memPct[i] += share
-				}
 			}
 			if unknown {
 				limit = 0 // any-unset ⇒ unknown, same rule as the live view

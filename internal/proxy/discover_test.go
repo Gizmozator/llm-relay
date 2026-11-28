@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 // probeBackend returns a server whose /health answers healthBody (HTTP 200)
@@ -122,5 +123,50 @@ func TestProbeParsesEngineMeta(t *testing.T) {
 					tc.wantCtx, tc.wantCap, tc.wantDefault)
 			}
 		})
+	}
+}
+
+// scan2 #48: the probe client must never consult HTTP(S)_PROXY — the
+// forwarding transport sets no Proxy, and a discovery verdict reached via
+// the env proxy would call "up" a backend forwarding cannot reach while
+// carrying the backend Authorization to a host the operator never
+// configured. Structural assertion (same idiom as the healthClient test):
+// the shared transport has no Proxy hook at all.
+func TestProbeTransportNoEnvProxy(t *testing.T) {
+	if probeTransport.Proxy != nil {
+		t.Error("probe transport must not consult env proxies (Proxy must be nil)")
+	}
+}
+
+// scan2 #49: a wedged /health must not eat into the models leg's budget.
+// The health leg sleeps past its own 3 s deadline while /v1/models answers
+// after 1 s: sequential legs would need ~4 s, concurrent ones ~3 s — the
+// difference is what kept a slow tunneled connector's models leg inside
+// (or outside) the caller's 10 s probe budget.
+func TestProbeWedgedHealthDoesNotDelayModels(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			time.Sleep(3500 * time.Millisecond) // outlives the 3 s health deadline
+			w.Write([]byte(`{"version":"too-late"}`))
+		case "/v1/models":
+			time.Sleep(1 * time.Second)
+			w.Write([]byte(`{"data":[{"id":"m"}]}`))
+		}
+	}))
+	t.Cleanup(up.Close)
+	start := time.Now()
+	res := Probe(context.Background(), up.URL, "")
+	elapsed := time.Since(start)
+	if !res.OK || len(res.Models) != 1 {
+		t.Fatalf("models leg must succeed despite the wedged health: %+v", res)
+	}
+	if res.Version != "" {
+		t.Errorf("version = %q, want empty (the wedged health must not land)", res.Version)
+	}
+	// Concurrent: max(3 s health deadline, 1 s models) ≈ 3 s.
+	// Sequential (the old shape): 3 s + 1 s = 4 s.
+	if elapsed > 3700*time.Millisecond {
+		t.Errorf("probe took %v — the health leg is delaying the models leg", elapsed)
 	}
 }

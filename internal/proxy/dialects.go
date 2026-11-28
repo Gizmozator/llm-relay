@@ -217,13 +217,16 @@ func flattenContent(raw json.RawMessage) string {
 		Text string `json:"text"`
 	}
 	if json.Unmarshal(raw, &parts) == nil {
-		out := ""
+		// strings.Builder, not `out +=`: a body with ~10^6 content parts
+		// made the repeated concatenation quadratic memcpy on the
+		// authenticated DeriveSession path (scan2 #46).
+		var b strings.Builder
 		for _, p := range parts {
 			if p.Type == "text" || p.Text != "" {
-				out += p.Text
+				b.WriteString(p.Text)
 			}
 		}
-		return out
+		return b.String()
 	}
 	return ""
 }

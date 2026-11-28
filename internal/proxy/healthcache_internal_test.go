@@ -119,3 +119,88 @@ func TestReachableRefusesRedirectsAndEnvProxy(t *testing.T) {
 		t.Error("health probe transport must not consult env proxies (Proxy must be nil)")
 	}
 }
+
+// scan2 #50: the Synthetic/Remote callbacks reach into the fed/hub
+// registries (their own locks). Invoking them under hc.mu creates an
+// hc.mu→fed.mu order edge and lets a stalled registry block every cache
+// reader — they must resolve OUTSIDE hc.mu. Proven by having the callback
+// block while a second caller exercises a hc.mu-taking path: under the old
+// lock-holding shape that second call would deadlock.
+func TestHealthChannelCallbacksRunOutsideLock(t *testing.T) {
+	hc := NewHealthCache()
+	entered, release := make(chan struct{}), make(chan struct{})
+	hc.Synthetic = func(b store.Backend) bool {
+		close(entered)
+		<-release
+		return true
+	}
+	hc.Remote = func(b store.Backend) bool { return true }
+	backends := []store.Backend{
+		{ID: 1, BaseURL: "peer://7", Enabled: true},
+		{ID: 2, BaseURL: "remote://3", Enabled: true},
+	}
+	statusDone := make(chan map[int64]HealthEntry, 1)
+	go func() { statusDone <- hc.Status(context.Background(), backends) }()
+	<-entered // the synthetic callback is now blocked mid-call
+
+	cachedDone := make(chan map[int64]HealthEntry, 1)
+	go func() { cachedDone <- hc.StatusCached(nil) }()
+	select {
+	case <-cachedDone: // hc.mu was free while the callback ran — fixed shape
+	case <-time.After(2 * time.Second):
+		t.Fatal("StatusCached blocked while a channel callback ran: callbacks must resolve outside hc.mu")
+	}
+	close(release)
+	st := <-statusDone
+	if !st[1].Online || !st[2].Online {
+		t.Errorf("channel backends = %+v/%+v, want online", st[1], st[2])
+	}
+}
+
+// scan2 #51: the fan-out probe goroutines run outside any HTTP handler's
+// recover, so a panic inside probe would kill the process. The per-goroutine
+// recover must contain it into an honest offline entry (and probe's own
+// defer must still release the inflight slot — proven by the follow-up
+// probe for the same backend not wedging).
+func TestHealthFanOutProbePanicContained(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	hc := NewHealthCache()
+	probeHook = func(b store.Backend) {
+		if b.ID == 1 {
+			panic("boom")
+		}
+	}
+	defer func() { probeHook = nil }()
+	backends := []store.Backend{
+		{ID: 1, BaseURL: srv.URL, Enabled: true},
+		{ID: 2, BaseURL: srv.URL, Enabled: true},
+	}
+	done := make(chan map[int64]HealthEntry, 1)
+	go func() { done <- hc.Status(context.Background(), backends) }()
+	var status map[int64]HealthEntry
+	select {
+	case status = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Status did not return — the panic escaped the fan-out goroutine")
+	}
+	if status[1].Online || status[1].Err != "health probe panicked" {
+		t.Errorf("panicked backend = %+v, want offline with the panic note", status[1])
+	}
+	if !status[2].Online {
+		t.Errorf("sibling backend = %+v, want online (one panic must not poison the fan-out)", status[2])
+	}
+	// The inflight slot for the panicked backend was released: a fresh
+	// Status (TTL forced stale) probes again instead of parking on the
+	// dead slot.
+	hc.mu.Lock()
+	delete(hc.entries, 1)
+	hc.mu.Unlock()
+	probeHook = nil
+	status = hc.Status(context.Background(), []store.Backend{{ID: 1, BaseURL: srv.URL, Enabled: true}})
+	if !status[1].Online {
+		t.Errorf("re-probe after panic = %+v, want online (slot must not stay wedged)", status[1])
+	}
+}

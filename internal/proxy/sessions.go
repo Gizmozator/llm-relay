@@ -122,9 +122,14 @@ func (s *SessionTracker) Recent(session string) bool {
 	if s == nil || session == "" {
 		return false
 	}
+	// Hash BEFORE the lock (scan2 #53, the documented Mark idiom): a ~1 MB
+	// X-Session-Id costs ~1 ms of SHA-256, and doing it inside the single
+	// global tracker mutex serializes every request's drain check behind
+	// it during a drain storm.
+	key := sessionKey(session)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	e, ok := s.seen[sessionKey(session)]
+	e, ok := s.seen[key]
 	if !ok {
 		return false
 	}

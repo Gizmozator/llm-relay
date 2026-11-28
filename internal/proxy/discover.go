@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -38,6 +39,16 @@ type ProbeResult struct {
 	Error   string
 }
 
+// probeTransport is the discovery probe's network policy, shared so a test
+// can assert it structurally (same idiom as healthClient): no Proxy field,
+// so HTTP(S)_PROXY can never reroute a probe or carry a backend's
+// Authorization to a host the operator never configured.
+var probeTransport = &http.Transport{
+	DialContext:         (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+	TLSHandshakeTimeout: 10 * time.Second,
+	MaxIdleConnsPerHost: 2,
+}
+
 // Probe checks reachability via /health (open even when a key is required)
 // and lists model ids via /v1/models.
 func Probe(ctx context.Context, baseURL, apiKey string) ProbeResult {
@@ -45,8 +56,15 @@ func Probe(ctx context.Context, baseURL, apiKey string) ProbeResult {
 	// API key, and a redirect target is attacker- (or misconfiguration-)
 	// chosen — following it would hand the key to an arbitrary host. The
 	// 3xx surfaces as a plain "returned HTTP 30x" probe error instead.
+	// An explicit Transport, not nil (scan2 #48): a nil Transport means
+	// http.DefaultTransport, whose ProxyFromEnvironment would carry the
+	// backend's Authorization through HTTP(S)_PROXY for http:// targets —
+	// the forwarding transport sets no Proxy, so discovery must not diverge
+	// from it (same policy as healthClient, #40): a probe verdict reached
+	// via the env proxy would call "up" a backend forwarding cannot reach.
 	client := &http.Client{
-		Timeout: 8 * time.Second,
+		Transport: probeTransport,
+		Timeout:   8 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -63,20 +81,39 @@ func ProbeWith(ctx context.Context, client *http.Client, baseURL, apiKey string)
 	base := strings.TrimRight(baseURL, "/")
 
 	// 1. /health — informational (version only), so it gets its own short
-	// deadline and must never delay or fail the model list probe.
-	if req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/health", nil); err == nil {
-		hctx, hcancel := context.WithTimeout(req.Context(), 3*time.Second)
+	// deadline and must never delay or fail the model list probe. Run
+	// CONCURRENTLY with the models leg (scan2 #49): the sequential form let
+	// a wedged /health eat 3 s of the tunneled 10 s remote probe budget,
+	// leaving /v1/models ~7 s of its 8 s ask and surfacing a misleading
+	// "v1/models unreachable" on slow connectors. The deadline is derived
+	// HERE (before the models leg reassigns ctx below — the goroutine would
+	// otherwise race that write). The result rides a buffered channel: the
+	// goroutine always terminates within its own 3 s deadline, and error
+	// paths simply never collect it.
+	hctx, hcancel := context.WithTimeout(ctx, 3*time.Second)
+	verCh := make(chan string, 1)
+	go func() {
 		defer hcancel()
-		if resp, err := client.Do(req.Clone(hctx)); err == nil {
-			defer resp.Body.Close()
-			// Only a successful answer is trusted: error pages can carry
-			// arbitrary JSON bodies.
-			if resp.StatusCode == http.StatusOK {
-				body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-				res.Version = healthVersion(body)
-			}
+		req, err := http.NewRequestWithContext(hctx, http.MethodGet, base+"/health", nil)
+		if err != nil {
+			verCh <- ""
+			return
 		}
-	}
+		resp, err := client.Do(req)
+		if err != nil {
+			verCh <- ""
+			return
+		}
+		defer resp.Body.Close()
+		// Only a successful answer is trusted: error pages can carry
+		// arbitrary JSON bodies.
+		if resp.StatusCode != http.StatusOK {
+			verCh <- ""
+			return
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		verCh <- healthVersion(body)
+	}()
 
 	// 2. /v1/models — the actual model list, with its own full deadline.
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -130,6 +167,10 @@ func ProbeWith(ctx context.Context, client *http.Client, baseURL, apiKey string)
 		}
 	}
 	res.OK = true
+	// The health leg is bounded by its own 3 s deadline, so this wait can
+	// never exceed it — and the models leg already succeeded, so the probe
+	// outcome no longer depends on it.
+	res.Version = <-verCh
 	return res
 }
 
