@@ -1,0 +1,1 @@
+function e(e){return(e??``).replace(/\/+$/,``)}function t(t,n){let r=e(t);return r?`${r}/${n}`:``}function n(e,n){return t(e,`v1${n?`/${n}`:``}`)}function r(e){return n(e,``)}var i=`Bearer sk-YOUR_KEY`,a=`Authorization: ${i}`;export{e as a,n as i,i as n,t as o,r,a as t};
