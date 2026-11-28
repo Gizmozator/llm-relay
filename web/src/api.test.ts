@@ -104,6 +104,25 @@ test('a genuine non-JSON body still resolves as the null body (not a timeout)', 
   assert.equal(await request<null>('GET', '/api/html'), null);
 });
 
+test('a transport error mid-body is an error, not a null success (#50)', async () => {
+  // The remaining hole after #41: the body dies with a non-SyntaxError
+  // (connection reset while the chunked stream is still arriving). Only a
+  // parse miss means "no body"; this one must reach the page as an error.
+  globalThis.fetch = (async () =>
+    ({
+      status: 200,
+      ok: true,
+      json: async () => {
+        throw new TypeError('network error while reading the body');
+      },
+    })) as unknown as typeof fetch;
+
+  await assert.rejects(
+    request('GET', '/api/truncated-body'),
+    (e: unknown) => e instanceof ApiError && e.status === 0 && /interrupted/i.test(e.message),
+  );
+});
+
 test('long server budgets outlast their handlers (#41 ocr round, HIGH)', () => {
   // The benchmark handler runs up to 10 min server-side (admin.go); the
   // client must wait longer or slow models die client-side while the

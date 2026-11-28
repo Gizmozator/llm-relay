@@ -9,7 +9,7 @@ import {
   saveSession,
   setUnauthorizedHandler,
 } from './api';
-import type { User } from './api';
+import type { Session, User } from './api';
 
 interface AuthContextValue {
   ready: boolean;
@@ -86,14 +86,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  // A sign-in reply is the one response the whole session is built from, so
+  // it is checked before it is persisted: request() resolves null for a
+  // 200-with-a-non-JSON body (a proxy page, an API change), and saveSession
+  // would write a half-session that survives reloads with an empty bearer
+  // (#50; the boot path got the same guard in #41).
+  const requireSession = (s: Session | null | undefined): Session => {
+    if (!s || !s.token || !s.user) {
+      throw new ApiError('Sign-in reply was malformed — please try again.', 0);
+    }
+    return s;
+  };
+
   const login = async (username: string, password: string) => {
-    const s = await api.login(username, password);
+    const s = requireSession(await api.login(username, password));
     saveSession(s);
     setUser(s.user);
   };
 
   const signup = async (username: string, password: string, code: string) => {
-    const s = await api.signup(username, password, code);
+    const s = requireSession(await api.signup(username, password, code));
     saveSession(s);
     setUser(s.user);
   };

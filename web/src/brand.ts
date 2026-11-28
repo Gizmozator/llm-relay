@@ -1,8 +1,24 @@
 // Brand name derived from the URL the dashboard is actually served on, so the
 // logo and page title follow the deployment (and any future domain change)
-// without hardcoding. Bare hosts only; dev hosts fall back to the project name.
+// without hardcoding. Bare hosts only; dev hosts fall back to the project
+// name (the documented design — scan2 #8: a raw address is not a brand).
+
+/** True for the addresses a developer reaches this app on rather than a real
+ *  deployment hostname: loopback (named or numeric, v4 or v6), the wildcard
+ *  bind address, and mDNS `.local` names. Pure so node --test can pin it. */
+export function isDevHost(host: string): boolean {
+  if (!host) return true;
+  if (host === 'localhost' || host === '0.0.0.0' || host === '::' || host === '::1') return true;
+  if (/^127\.\d+\.\d+\.\d+$/.test(host)) return true; // the whole 127/8, not just .1
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) return true; // any bare IPv4: an address, not a name
+  if (host.endsWith('.local')) return true;
+  return false;
+}
+
+export function brandForHost(host: string): string {
+  return isDevHost(host) ? 'llm-relay' : host;
+}
+
 export function brandName(): string {
-  const host = window.location.hostname;
-  if (!host || host === 'localhost' || /^\d+\.\d+\.\d+\.\d+$/.test(host)) return 'llm-relay';
-  return host;
+  return brandForHost(window.location.hostname);
 }
