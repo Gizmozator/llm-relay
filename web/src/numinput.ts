@@ -12,7 +12,10 @@
  * separators. A dot is always the decimal separator; "1,000" is REJECTED
  * as ambiguous (comma + exactly three digits could be a thousands
  * separator) instead of silently becoming 1000 or 1 — type 1000 for one
- * thousand. Returns null when the input does not match.
+ * thousand. Values a double cannot carry exactly are rejected too: more
+ * than 15 significant digits (a pasted long id would commit as a rounded
+ * neighbour) and a non-zero decimal that underflows to 0 (a price would
+ * silently become free) (#50). Returns null when the input does not match.
  */
 export function parseNumInput(raw: string): number | null {
   const s = raw.trim();
@@ -21,7 +24,23 @@ export function parseNumInput(raw: string): number | null {
   const n = Number(s.replace(',', '.'));
   // The regex admits arbitrarily long digit runs; a pasted 400-digit
   // number would otherwise commit as Infinity.
-  return Number.isFinite(n) ? n : null;
+  if (!Number.isFinite(n)) return null;
+  // A non-zero decimal that underflows must not commit — in a price field 0
+  // silently means "free" (#50). Two shapes: it lands on a subnormal (still
+  // non-zero), or it underflows all the way to exactly 0, which the first
+  // check alone lets through — so a parsed 0 is only honest if the input
+  // carried no significant digit at all (#50 ocr).
+  if (n === 0 ? /[1-9]/.test(s) : Math.abs(n) < 1e-300) return null;
+  // Beyond 15 significant digits a double cannot hold what was typed: the
+  // committed number would differ from the digits on screen. Reject rather
+  // than silently round (a pasted 21-digit id would "save" as a different
+  // 21-digit id) (#50).
+  let sig = s.replace(/[.,]/, '').replace(/^0+/, '');
+  // Trailing zeros after the separator are not significant digits: a pasted
+  // "1.0000000000000000" is exactly 1 and must still commit (#50 ocr).
+  if (/[.,]/.test(s)) sig = sig.replace(/0+$/, '');
+  if (sig.length > 15) return null;
+  return n;
 }
 
 /** Strict number that must be > 0 (price-calculator inputs: power, speed,

@@ -3,6 +3,7 @@
 // against the Go side (store.ISOWeekStart / fedWindow), ticket #26.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { windowToQuery, isoWeekOf, weekOffset, windowLabel } from './statswindow.ts';
 
 test('windowToQuery maps each kind to its API param (days XOR month XOR week XOR all)', () => {
@@ -34,4 +35,11 @@ test('windowLabel names every window kind honestly', () => {
   assert.equal(windowLabel({ kind: 'month', ym: '2026-11' }), 'November 2026');
   assert.equal(windowLabel({ kind: 'week', yw: '2026-W48' }), 'ISO week 2026-W48');
   assert.equal(windowLabel({ kind: 'all' }), 'all time (retained ledger)');
+});
+
+test('both switches are exhaustive — no default swallowing a new kind (#50)', () => {
+  // A `default:` would silently map a fifth StatsWindow kind to `all` (the
+  // widest window). Without it, adding a kind is a compile error here.
+  const src = readFileSync(new URL('./statswindow.ts', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /default:/);
 });

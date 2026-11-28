@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, errMsg, isSyntheticBackendUrl, FED_ROLES, FED_NAME_MAX_LEN } from '../api';
 import type {
@@ -234,6 +234,33 @@ export default function AdminFederationPage() {
     conns.reload();
   };
 
+  // The enable toggles PATCH on change, so two clicks inside one round-trip
+  // send two PATCHes for one row. The guard is a ref, not state: it flips
+  // synchronously, so both clicks in the same frame are caught, and it is
+  // keyed per row so unrelated rows stay responsive (#50).
+  const pendingRef = useRef<Set<string>>(new Set());
+  // The ref is the guard (synchronous, same-frame safe); this mirror is only
+  // the affordance — a dropped second click must not look like a dead row
+  // (#50 ocr), so the toggle shows disabled while its PATCH is in flight.
+  const [pendingTags, setPendingTags] = useState<Set<string>>(new Set());
+  const withPending = (tag: string, run: () => Promise<void>) => {
+    if (pendingRef.current.has(tag)) return;
+    pendingRef.current.add(tag);
+    setPendingTags(new Set(pendingRef.current));
+    const release = () => {
+      pendingRef.current.delete(tag);
+      setPendingTags(new Set(pendingRef.current));
+    };
+    try {
+      void run().finally(release);
+    } catch (e: unknown) {
+      // run() threw before its promise existed: without this the tag would
+      // stay and that row's toggle would be unresponsive forever (#50 ocr).
+      release();
+      toast.push('error', errMsg(e));
+    }
+  };
+
   const removeConn = async (c: HubConnection) => {
     try {
       await api.deleteHubConnection(c.id);
@@ -462,7 +489,8 @@ export default function AdminFederationPage() {
                                 <Toggle
                                   checked={c.enabled}
                                   ariaLabel={`Enable hub connection ${connLabel(c)}`}
-                                  onChange={(v) => patchConn(c, v)}
+                                  disabled={pendingTags.has(`conn-${c.id}`)}
+                                  onChange={(v) => withPending(`conn-${c.id}`, () => patchConn(c, v))}
                                 />
                               </td>
                               <td className="actions">
@@ -573,12 +601,31 @@ export default function AdminFederationPage() {
               <h3>Servers</h3>
               {peers.loading && !peers.data ? (
                 <Loading />
-              ) : peers.error ? (
+              ) : peers.error && !peers.data ? (
                 <Banner>{peers.error}</Banner>
               ) : !peers.data || peers.data.length === 0 ? (
-                <Empty label="No servers enrolled yet. Users create server tokens on their My keys page." />
+                <>
+                  {/* A registry that loaded empty and then failed to refresh is
+                      not an authoritative empty list (#50 ocr): the failure has
+                      to survive the empty branch, or an outage reads as truth. */}
+                  {peers.error && (
+                    <Banner>
+                      Refresh failed — the server list may be incomplete. {peers.error}
+                    </Banner>
+                  )}
+                  {peers.stale && !peers.error && <p className="dim">Refreshing…</p>}
+                  <Empty label="No servers enrolled yet. Users create server tokens on their My keys page." />
+                </>
               ) : (
-                <div className="table-scroll">
+                <>
+                  {/* A failed reload keeps the table (#50): the rows are the
+                      last known truth and the banner says what happened —
+                      swapping the registry for a banner hid every peer. */}
+                  {peers.error && (
+                    <Banner>Refresh failed — showing the last loaded list. {peers.error}</Banner>
+                  )}
+                  {peers.stale && !peers.error && <p className="dim">Refreshing…</p>}
+                  <div className="table-scroll">
                   <table>
                     <thead>
                       <tr>
@@ -636,7 +683,8 @@ export default function AdminFederationPage() {
                                 <Toggle
                                   checked={p.enabled}
                                   ariaLabel={`Enable server ${p.name}`}
-                                  onChange={(v) => patch(p.id, v)}
+                                  disabled={pendingTags.has(`peer-${p.id}`)}
+                                  onChange={(v) => withPending(`peer-${p.id}`, () => patch(p.id, v))}
                                 />
                               </td>
                               <td className="actions">
@@ -674,7 +722,8 @@ export default function AdminFederationPage() {
                       })}
                     </tbody>
                   </table>
-                </div>
+                  </div>
+                </>
               )}
             </section>
           )}
@@ -833,7 +882,6 @@ function Ledger({
           winLabel={winLabel}
           currency={currency}
           variant="hub"
-          role="hub"
         />
 
         <section className="panel">
@@ -899,7 +947,6 @@ function Ledger({
           winLabel={winLabel}
           currency={currency}
           variant="spoke"
-          role="spoke"
         />
 
         <section className="panel">

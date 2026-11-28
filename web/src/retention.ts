@@ -24,6 +24,12 @@ export function retentionOptions(current: number): RetentionOption[] {
     label: v === 0 ? 'Keep forever (default)' : `${v} days`,
   }));
   if (RETENTION_PRESETS.includes(current)) return opts;
+  // A value that is not a countable number of days (NaN from a missing
+  // field, a negative from an out-of-band write) gets no custom option: a
+  // "NaN days (custom)" entry the select can never match would be a second
+  // lie on top of the first (#50). The presets alone render, and the value
+  // simply does not match — visibly blank rather than fabricated.
+  if (!Number.isFinite(current) || current <= 0) return opts;
   const custom: RetentionOption = { value: current, label: `${current} days (custom)` };
   const after = opts.findIndex((o) => o.value > current);
   if (after === -1) opts.push(custom);

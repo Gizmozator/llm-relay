@@ -13,7 +13,8 @@ import type { CatalogModel, PublicUser, UserModelPatch, Visibility } from '../ap
 import { microToPerM } from '../format';
 import { EditableNumber, Toggle } from './ui';
 import { UserAllowlistPicker } from './UserAllowlistPicker';
-import { FastpassCells, PriceContextCells, ShareCell } from './ModelCells';
+import { FastpassCells, PriceContextCells, safePatch, ShareCell } from './ModelCells';
+import { useToast } from './Toast';
 
 export function OwnedModelTable({
   models,
@@ -37,6 +38,7 @@ export function OwnedModelTable({
    *  rejection contract), false/reject after surfacing the error itself. */
   patch: (id: number, p: UserModelPatch) => Promise<boolean>;
 }) {
+  const toast = useToast();
   // Details expander per row (same shape as the admin table): collapsed rows
   // show a compact read-only summary, expanded rows get the editable inputs.
   const [openRows, setOpenRows] = useState<Set<number>>(new Set());
@@ -47,6 +49,20 @@ export function OwnedModelTable({
       else next.add(id);
       return next;
     });
+
+  // Fire-and-forget PATCH for the controls with no commit contract (toggles,
+  // selects). The contract says `patch` surfaces its own failures and
+  // resolves false — but it may also reject, and a fire-and-forget call with
+  // no handler would then be an unhandled rejection with nothing on screen
+  // (#50).
+  const fire = (id: number, p: UserModelPatch) => {
+    // Same backstop the shared cells use, and it is not silent: a rejected
+    // PATCH leaves the control showing a value the server refused, so the
+    // user gets the same toast ConfirmButton gives (#50 ocr).
+    safePatch(patch, id, p, () =>
+      toast.push('error', 'That change failed — the details are in the browser console.'),
+    );
+  };
 
   return (
     <div className="table-scroll">
@@ -76,14 +92,14 @@ export function OwnedModelTable({
                   <span className="dim mono">{m.upstream_model}</span>
                 </td>
                 <td>
-                  <Toggle checked={m.enabled} ariaLabel={`Enable ${m.name}`} onChange={(v) => void patch(m.id, { enabled: v })} />
+                  <Toggle checked={m.enabled} ariaLabel={`Enable ${m.name}`} onChange={(v) => fire(m.id, { enabled: v })} />
                 </td>
                 <td>
                   <select
                     className="input input-inline"
                     value={m.visibility}
                     aria-label={`Visibility of ${m.name}`}
-                    onChange={(e) => void patch(m.id, { visibility: e.target.value as Visibility })}
+                    onChange={(e) => fire(m.id, { visibility: e.target.value as Visibility })}
                   >
                     {VISIBILITIES.map((v) => (
                       <option key={v} value={v}>
@@ -145,7 +161,7 @@ export function OwnedModelTable({
                         users={users}
                         loading={usersLoading}
                         error={usersError}
-                        onCommit={(ids) => void patch(m.id, { fed_visibility: 'allowlist', fed_user_ids: ids })}
+                        onCommit={(ids) => fire(m.id, { fed_visibility: 'allowlist', fed_user_ids: ids })}
                       />
                     )}
                     {openRows.has(m.id) && m.fastpass_mode === 'allowlist' && (
@@ -157,7 +173,7 @@ export function OwnedModelTable({
                         users={users}
                         loading={usersLoading}
                         error={usersError}
-                        onCommit={(ids) => void patch(m.id, { fastpass_mode: 'allowlist', fastpass_user_ids: ids })}
+                        onCommit={(ids) => fire(m.id, { fastpass_mode: 'allowlist', fastpass_user_ids: ids })}
                       />
                     )}
                   </div>

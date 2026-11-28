@@ -30,3 +30,18 @@ test('failed reload keeps data: stale (the Fairness-page case)', () => {
 test('failed reload while a newer attempt runs: still stale', () => {
   assert.equal(s('rows', true, 'boom'), true);
 });
+
+test('undefined payload is not data (#50)', () => {
+  // An endpoint that stopped sending the field resolves undefined; marking
+  // "the figures below are from the last successful load" over an empty
+  // screen would be a lie, so undefined counts as no data.
+  assert.equal(isStale({ data: undefined as unknown as string | null, loading: true, error: null }), false);
+});
+
+test('an empty error string is no error (#50)', () => {
+  assert.equal(isStale({ data: 'rows', loading: false, error: '' }), false);
+});
+
+test('an undefined error field is no error (#50 ocr)', () => {
+  assert.equal(isStale({ data: 'rows', loading: false, error: undefined }), false);
+});

@@ -67,6 +67,12 @@ export default function MyServersPage() {
   // at render. The rows copy mirrors the Admin Models pattern: a field commit
   // merges the PATCH response in place instead of a reload clobbering mid-edit
   // values in the other inputs of the table.
+  //
+  // The render-phase reset below is deliberate (#50 verdict): it is React's
+  // documented "adjust state when the feed changes" shape — no half-applied
+  // state is ever rendered — and an in-flight edit survives it because
+  // EditableText ignores an adopt while its field has focus and commits on
+  // blur otherwise. A useEffect reset would paint one frame of stale rows.
   const models = useLoad(() => api.myModels().then((r) => r.models), []);
   const [rows, setRows] = useState<CatalogModel[] | null>(null);
   const [rowsBase, setRowsBase] = useState<CatalogModel[] | null>(null);

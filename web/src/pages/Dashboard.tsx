@@ -237,7 +237,7 @@ export default function DashboardPage() {
           <h3>Utilization by model</h3>
           <span className="dim">
             {utilAxis.max
-              ? `busy time per minute · axis max ${utilAxis.max} %${
+              ? `busy time per minute · axis max ${Math.round(utilAxis.max)} %${
                   utilAxis.isPeak
                     ? ' — above every limit line: an unlimited model (or a lowered limit) ran here'
                     : ` = ${utilAxis.max / 100} parallel streams`

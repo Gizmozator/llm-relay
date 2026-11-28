@@ -319,6 +319,10 @@ export default function BackendsPage() {
           key={syncTarget.id}
           backend={syncTarget}
           catalog={models.data ?? []}
+          // Retained rows are still rows: with a stale-but-present catalog the
+          // vanished block is computed from it, so the feed is not "down" and
+          // must not be announced as such beside it (#50 ocr).
+          catalogError={models.data ? null : models.error}
           probe={api.probeBackend}
           addModels={api.addBackendModels}
           patchModel={api.patchModel}

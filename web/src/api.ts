@@ -1002,6 +1002,19 @@ export async function request<T>(method: string, path: string, opts: RequestOpti
     // "no rows" instead of the banner). Only a genuine parse miss falls
     // through to the null body.
     if (signal.aborted || isAbortLike(e)) throw new ApiError(timeoutMessage(timeoutMs), 0);
+    // A SyntaxError is the one failure that really means "this body is not
+    // JSON". Anything else — a transport error raised mid-body (connection
+    // reset, truncated chunked stream) — is a dead response, not an empty
+    // one: resolving null as T would render "no rows" over a broken
+    // connection (#50).
+    //
+    // Only for a 2xx though (#50 ocr): when the status already says the call
+    // failed, the `!res.ok` branch below reports the real code, and callers
+    // branch on it (404 "endpoint disabled", 409 conflict, 401/403). A status
+    // 0 would erase that.
+    if (!(e instanceof SyntaxError) && res.ok) {
+      throw new ApiError('Network error — the response was interrupted.', 0);
+    }
     // body-less or non-JSON response
   }
 

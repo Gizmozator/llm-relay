@@ -4,13 +4,9 @@ import { fmtDateTime, fmtInt, fmtMoney } from '../format';
 import { groupSpeedLabel, spanLabel } from '../groupSpeed';
 import { useLoad } from '../useLoad';
 import { Banner, Empty, Loading } from '../components/ui';
-
-const PRICE_FIELDS = [
-  { key: 'price_in', label: 'Input' },
-  { key: 'price_out', label: 'Output' },
-  { key: 'price_cache_read', label: 'Cache read' },
-  { key: 'price_cache_write', label: 'Cache write' },
-] as const;
+// The same list the shared cells use: a fifth price column is added once
+// (#50 ocr — this page used to hand-copy it).
+import { PRICE_FIELDS } from '../components/ModelCells';
 
 export default function ModelsPage() {
   const models = useLoad(() => api.getModels().then((r) => r.models), []);

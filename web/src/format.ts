@@ -1,7 +1,16 @@
 // Display formatting helpers. Money is integer micro-units; display = micro / 1e6.
 
+/** The one display locale (en-US for numbers, en-GB for dates) — every
+ *  formatter here reads it, so a future locale switch is one line (#50). */
+export const NUM_LOCALE = 'en-US';
+export const DATE_LOCALE = 'en-GB';
+
 export function fmtInt(n: number): string {
-  return n.toLocaleString('en-US');
+  // Contract guard: every counter the server marshals is a Go int, but a
+  // nullable field or an API drift must not throw inside a table cell and
+  // blank the whole page — an em-dash says "no number" honestly (#50).
+  if (!Number.isFinite(n)) return '—';
+  return n.toLocaleString(NUM_LOCALE);
 }
 
 /**
@@ -20,9 +29,12 @@ export function inNewTokens(t: {
 
 /** Money from micro-units: 2 decimals at >=1, 4 below. */
 export function fmtMoney(micro: number, currency: string): string {
+  // Same em-dash contract as fmtInt: a missing cost field renders as a dash,
+  // not "NaN EUR" beside a dashed token count (#50 ocr).
+  if (!Number.isFinite(micro)) return '—';
   const v = micro / 1e6;
   const digits = Math.abs(v) >= 1 ? 2 : 4;
-  const s = v.toLocaleString('en-US', {
+  const s = v.toLocaleString(NUM_LOCALE, {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
   });
@@ -40,7 +52,10 @@ export function fmtDateTime(iso: string | null | undefined): string {
   if (!iso) return '—';
   const d = new Date(iso);
   if (isNaN(d.getTime())) return iso;
-  return `${d.toLocaleDateString('en-GB')} ${d.toLocaleTimeString('en-GB', { hour12: false })}`;
+  // hourCycle h23, not hour12:false: the latter can print "24:00" for
+  // midnight on some engines (the same trap fmtHourMinuteUTC documents) —
+  // h23 pins midnight to 00:00 everywhere (#50).
+  return `${d.toLocaleDateString(DATE_LOCALE)} ${d.toLocaleTimeString(DATE_LOCALE, { hourCycle: 'h23' })}`;
 }
 
 /**
@@ -60,7 +75,7 @@ export function fmtHourMinuteUTC(minute: string | null | undefined): string {
   const hasOffset = /(?:Z|[+-]\d{2}:?\d{2})$/.test(minute);
   const d = new Date(hasOffset ? minute : `${minute}Z`);
   if (isNaN(d.getTime())) return minute.slice(11, 16);
-  return d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  return d.toLocaleTimeString(DATE_LOCALE, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 }
 
 /** Compact elapsed time from seconds: "45s", "1m 23s", "2h 05m", "3d 4h". */

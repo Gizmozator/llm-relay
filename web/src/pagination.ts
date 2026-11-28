@@ -8,6 +8,10 @@ export function pageCount(total: number, pageSize: number): number {
   // to Infinity/NaN and silently disable the clamp this helper exists to
   // enforce — today every caller passes a literal, tomorrow one may not.
   if (!(pageSize > 0)) return 1;
+  // Same reasoning for the total: a missing/NaN count (an API field that
+  // went optional) must not make pageCount NaN — the clamp would pass every
+  // page through and the pager would render "1 / NaN" (#50).
+  if (!Number.isFinite(total)) return 1;
   return Math.max(1, Math.ceil(Math.max(0, total) / pageSize));
 }
 

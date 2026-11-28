@@ -1,6 +1,9 @@
 import { Link } from 'react-router-dom';
 import { api } from '../api';
 import { useLoad } from '../useLoad';
+import { agentSnippets } from '../agentSnippets';
+import { apiBaseUrl, AUTH_HEADER } from '../relayurl';
+import { ROUTES } from '../routes';
 import { Banner, CodeBlock, CopyField, Loading } from '../components/ui';
 
 /**
@@ -12,39 +15,16 @@ export default function AgentGuidePage() {
   const info = useLoad(() => api.info(), []);
   // relay_url is the server root (PUBLIC_RELAY_URL convention: no /v1);
   // the guide, MCP and utilization endpoints link off it directly.
-  const relay = (info.data?.relay_url ?? '').replace(/\/+$/, '');
-
-  const guideUrl = relay ? `${relay}/v1/agent-guide` : '';
-  const mcpConfig = relay
-    ? JSON.stringify(
-        {
-          mcpServers: {
-            'llm-relay': {
-              type: 'http',
-              url: `${relay}/mcp`,
-              headers: { Authorization: 'Bearer sk-YOUR_KEY' },
-            },
-          },
-        },
-        null,
-        2,
-      )
-    : '';
-  const curl = relay
-    ? `curl -s ${relay}/v1/utilization \\\n  -H "Authorization: Bearer sk-YOUR_KEY"`
-    : '';
-  const modelsCurl = relay
-    ? `curl -s ${relay}/v1/models \\\n  -H "Authorization: Bearer sk-YOUR_KEY"`
-    : '';
+  // Every copyable snippet comes from one pure builder so its shape is tested
+  // (agentSnippets.test.ts) — the MCP header map and the curl header line are
+  // different strings and swapping them is a silent 401 (#50 ocr).
+  const snips = agentSnippets(info.data?.relay_url);
   const modelsJson = `{
   "object": "list",
   "data": [
     { "id": "halogen-flash", "object": "model", "owned_by": "llm-relay" }
   ]
 }`;
-  const chatCurl = relay
-    ? `curl -s ${relay}/v1/chat/completions \\\n  -H "Authorization: Bearer sk-YOUR_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{\n    "model": "halogen-flash",\n    "messages": [{ "role": "user", "content": "Hello!" }],\n    "max_tokens": 100\n  }'`
-    : '';
   const chatJson = `{
   "id": "chatcmpl-...",
   "object": "chat.completion",
@@ -58,6 +38,12 @@ export default function AgentGuidePage() {
   ],
   "usage": { "prompt_tokens": 9, "completion_tokens": 5, "total_tokens": 14 }
 }`;
+  // Three states, three diagnoses (#50 ocr): loading is not "not configured",
+  // and a failed load must not blame the admin either — the same rule
+  // SetupGuide states beside its own CopyField.
+  let infoHint = 'Not configured by the admin (PUBLIC_RELAY_URL).';
+  if (info.loading && !info.data) infoHint = 'Loading server info…';
+  else if (!info.data && info.error) infoHint = 'Server info unavailable — see the message above.';
 
   return (
     <div className="page">
@@ -79,8 +65,10 @@ export default function AgentGuidePage() {
           link into your agent and say “read this and set it up”.
         </p>
         <CopyField
-          value={guideUrl}
-          hint="Not configured by the admin (PUBLIC_RELAY_URL)."
+          value={snips.guideUrl}
+          // "Not configured" is a diagnosis, so it waits for the load that
+          // earns it: loading says loading, a failed load says that (#50).
+          hint={infoHint}
         />
         <p className="dim">
           Or show your agent this page — it contains the same instructions.
@@ -92,7 +80,7 @@ export default function AgentGuidePage() {
         <p className="dim">
           Agents authenticate with a normal relay API key — the same{' '}
           <code className="mono">sk-…</code> keys used for inference. Create
-          one named after the agent on the <Link to="/keys">My keys</Link>{' '}
+          one named after the agent on the <Link to={ROUTES.keys}>My keys</Link>{' '}
           page; the full key is shown only once.
         </p>
       </section>
@@ -109,7 +97,7 @@ export default function AgentGuidePage() {
           last 5 min) and a derived{' '}
           <code className="mono">status</code>.
         </p>
-        {mcpConfig && <CodeBlock text={mcpConfig} />}
+        {snips.mcpConfig && <CodeBlock text={snips.mcpConfig} />}
       </section>
 
       <section className="panel">
@@ -117,7 +105,7 @@ export default function AgentGuidePage() {
         <p className="dim">
           Works with any HTTP client; same payload as the MCP tool.
         </p>
-        {curl && <CodeBlock text={curl} />}
+        {snips.utilizationCurl && <CodeBlock text={snips.utilizationCurl} />}
       </section>
 
       <section className="panel">
@@ -127,15 +115,15 @@ export default function AgentGuidePage() {
           plain OpenAI-compatible endpoint: point any OpenAI client (or{' '}
           <code className="mono">curl</code>) at it with the same{' '}
           <code className="mono">sk-…</code> key. Base URL{' '}
-          <code className="mono">{relay ? `${relay}/v1` : '{relay}/v1'}</code>,
-          header <code className="mono">Authorization: Bearer sk-YOUR_KEY</code>.
+          <code className="mono">{apiBaseUrl(info.data?.relay_url) || '{relay}/v1'}</code>,
+          header <code className="mono">{AUTH_HEADER}</code>.
         </p>
         <p className="dim">
           <strong>List models</strong> — each <code className="mono">id</code>{' '}
           is a name you can request; a model group shows as one name and the
           relay picks a member.
         </p>
-        {modelsCurl && <CodeBlock text={modelsCurl} />}
+        {snips.modelsCurl && <CodeBlock text={snips.modelsCurl} />}
         <CodeBlock text={modelsJson} />
         <p className="dim">
           <strong>Generate</strong> — <code className="mono">POST /v1/chat/completions</code>{' '}
@@ -145,7 +133,7 @@ export default function AgentGuidePage() {
           <code className="mono">"stream": true</code> switches to SSE. The
           body is the backend’s reply, passed through untouched.
         </p>
-        {chatCurl && <CodeBlock text={chatCurl} />}
+        {snips.chatCurl && <CodeBlock text={snips.chatCurl} />}
         <CodeBlock text={chatJson} />
       </section>
 
@@ -173,6 +161,15 @@ export default function AgentGuidePage() {
                 <td>
                   all slots in use or ≥ 80 % busy — wait and re-check, or
                   pick another model.
+                </td>
+              </tr>
+              <tr>
+                <td>
+                  <span className="badge warn">draining</span>
+                </td>
+                <td>
+                  the admin is shutting this backend down — existing sessions may
+                  finish, new ones are refused (503). Do not start new work here.
                 </td>
               </tr>
               <tr>

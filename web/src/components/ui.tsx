@@ -89,9 +89,16 @@ export function Modal({
       box
         ? Array.from(
             box.querySelectorAll<HTMLElement>(
-              'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+              // :not([type="hidden"]) (#50) on the input only: a hidden input
+              // matches a focus selector but cannot take focus, so it would
+              // trap the Tab cycle on a dead node. A <button> has no hidden
+              // type (the attribute is submit/reset/button), so no such clause
+              // belongs there (#50 ocr).
+              'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
             ),
-          ).filter((el) => !el.closest('fieldset:disabled')) // a fieldset-disabled control cannot take focus (#41 ocr round)
+          )
+            .filter((el) => !el.closest('fieldset:disabled')) // a fieldset-disabled control cannot take focus (#41 ocr round)
+            .filter((el) => !el.closest('[hidden]')) // nor can one inside a hidden subtree (#50)
         : [];
     // Only move focus when the dialog body has not already taken it: an
     // autoFocus field wins (it fired during commit) — overriding it would
@@ -187,20 +194,26 @@ export function Toggle({
   );
 }
 
-/** Two-step confirm button: first click arms it, second confirms. */
+/** Two-step confirm button: first click arms it, second confirms.
+ *  Like EditableNumber it surfaces failures through useToast, so it must
+ *  render under ToastProvider (every call site does — App wraps the tree). */
 export function ConfirmButton({
   onConfirm,
   label,
   className = 'btn small danger',
   disabled = false,
+  title,
 }: {
   onConfirm: () => void | Promise<void>;
   label: string;
   className?: string;
   /** Blocks both the arm and the confirm (e.g. the action is in flight). */
   disabled?: boolean;
+  /** Hover explanation, for actions whose blast radius needs a sentence. */
+  title?: string;
 }) {
   const [armed, setArmed] = useState(false);
+  const toast = useToast();
 
   useEffect(() => {
     if (!armed) return;
@@ -212,17 +225,22 @@ export function ConfirmButton({
     <button
       className={className}
       disabled={disabled}
+      title={title}
       onClick={() => {
         if (armed) {
           setArmed(false);
           // Callers pass async handlers; a rejected promise would be an
-          // unhandled rejection with the failure invisible. Surface it.
-          try {
-            void Promise.resolve(onConfirm()).catch((e: unknown) => {
-              console.error('confirm action failed:', e);
-            });
-          } catch (e: unknown) {
+          // unhandled rejection with the failure invisible. Surface it:
+          // every current caller catches and toasts on its own, so this is
+          // the backstop for the next one that forwards a raw promise (#50).
+          const fail = (e: unknown) => {
             console.error('confirm action failed:', e);
+            toast.push('error', 'That action failed — the details are in the browser console.');
+          };
+          try {
+            void Promise.resolve(onConfirm()).catch(fail);
+          } catch (e: unknown) {
+            fail(e);
           }
         } else {
           setArmed(true);
@@ -232,6 +250,53 @@ export function ConfirmButton({
       {armed ? 'Confirm?' : label}
     </button>
   );
+}
+
+/**
+ * Copy-button state shared by CopyField and CodeBlock (#50): the reset
+ * timer is owned by a ref, so a second click replaces it instead of leaving
+ * the first to clear "Copied ✓" early. The verdict is dropped when the text
+ * changes and a late copy result is discarded after unmount, so "Copied ✓"
+ * never vouches for something the user did not copy (#50 ocr). A failed copy
+ * says so for the same window instead of silently reading "Copy".
+ */
+function useCopyButton(text: string) {
+  const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const timer = useRef<number | null>(null);
+  // copyToClipboard is async: without this, a copy that lands after the
+  // unmount schedules a timer the cleanup already ran past, and the "Copied ✓"
+  // it arms vouches for a button that is gone (#50 ocr).
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      if (timer.current !== null) window.clearTimeout(timer.current);
+      timer.current = null;
+    };
+  }, []);
+  // A value that changed under the button was never copied: drop the verdict
+  // (and its timer) so "Copied ✓" only ever describes what is on screen —
+  // SetupGuide fills RELAY_URL/RELAY_PIN in later, Settings swaps the PEM on
+  // regenerate, both while an older verdict is still showing (#50 ocr).
+  useEffect(() => {
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    timer.current = null;
+    setState('idle');
+  }, [text]);
+  const copy = () => {
+    void copyToClipboard(text).then((ok) => {
+      if (!alive.current) return;
+      setState(ok ? 'copied' : 'failed');
+      if (timer.current !== null) window.clearTimeout(timer.current);
+      timer.current = window.setTimeout(() => {
+        timer.current = null;
+        setState('idle');
+      }, 2000);
+    });
+  };
+  const label = state === 'copied' ? 'Copied ✓' : state === 'failed' ? 'Copy failed' : 'Copy';
+  return { copy, label };
 }
 
 /** Read-only monospace value with a copy button; muted hint when unset. */
@@ -244,13 +309,7 @@ export function CopyField({
   value: string;
   hint: string;
 }) {
-  const [copied, setCopied] = useState(false);
-
-  const copy = async () => {
-    const ok = await copyToClipboard(value);
-    setCopied(ok);
-    if (ok) window.setTimeout(() => setCopied(false), 2000);
-  };
+  const { copy, label: copyLabel } = useCopyButton(value);
 
   return (
     <div className="field">
@@ -265,7 +324,7 @@ export function CopyField({
             aria-label={label ?? 'Copyable value'}
           />
           <button className="btn" onClick={copy}>
-            {copied ? 'Copied ✓' : 'Copy'}
+            {copyLabel}
           </button>
         </div>
       ) : (
@@ -281,19 +340,14 @@ export function CopyField({
  * guide so the copy affordance stays identical across pages.
  */
 export function CodeBlock({ text, title }: { text: string; title?: string }) {
-  const [copied, setCopied] = useState(false);
-  const copy = async () => {
-    const ok = await copyToClipboard(text);
-    setCopied(ok);
-    if (ok) window.setTimeout(() => setCopied(false), 2000);
-  };
+  const { copy, label } = useCopyButton(text);
   return (
     <>
       {title && <div className="code-block-title mono">{title}</div>}
       <div className="code-block">
         <pre className="mono">{text}</pre>
         <button className="btn small" onClick={copy}>
-          {copied ? 'Copied ✓' : 'Copy'}
+          {label}
         </button>
       </div>
     </>

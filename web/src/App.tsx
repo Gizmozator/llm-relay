@@ -1,27 +1,69 @@
+import { lazy, Suspense } from 'react';
+import type { ComponentType, ReactNode } from 'react';
 import { Navigate, Route, Routes } from 'react-router-dom';
 import { AuthProvider } from './auth';
 import { FedRoleProvider } from './fedrole';
 import { UserBackendsProvider } from './userbackends';
 import { ToastProvider } from './components/Toast';
 import Layout, { RequireAdmin, RequireAuth } from './Layout';
-import LoginPage from './pages/Login';
-import DashboardPage from './pages/Dashboard';
-import UsagePage from './pages/Usage';
-import HistoryPage from './pages/History';
-import FairnessPage from './pages/Fairness';
-import KeysPage from './pages/Keys';
-import MyServersPage from './pages/MyServers';
-import AgentGuidePage from './pages/AgentGuide';
-import SetupGuidePage from './pages/SetupGuide';
-import BackendsPage from './pages/Backends';
-import ModelsPage from './pages/Models';
-import AdminModelsPage from './pages/AdminModels';
-import AdminAuditPage from './pages/AdminAudit';
-import AdminFederationPage from './pages/AdminFederation';
-import AdminFedPerfPage from './pages/AdminFedPerf';
-import UsersPage from './pages/Users';
-import InvitesPage from './pages/Invites';
-import SettingsPage from './pages/Settings';
+import { Loading } from './components/ui';
+import { ADMIN_ROUTES, ROUTES, childPath } from './routes';
+import type { AdminPath } from './routes';
+
+// Every page is code-split (#50): a login used to parse all eighteen pages —
+// charts, the federation tables, the guides — before the first screen. Each
+// page now loads when it is first visited; the shell (Layout, providers)
+// stays eager because every authenticated route needs it. Suspense lives in
+// Layout's content area (the sidebar and topbar stay up while a chunk
+// loads); the boundary here covers the routes outside Layout.
+//
+// A chunk fetch can fail — a tab left open across a redeploy asks for a hashed
+// file that no longer exists — and React.lazy CACHES the rejection, so the
+// ErrorBoundary's "Try again" would rethrow the same failure forever. One
+// retry per page means a blip costs a moment instead of a dead route (#50 ocr).
+function lazyPage<T extends ComponentType<any>>(load: () => Promise<{ default: T }>) {
+  return lazy(() => load().catch(() => load()));
+}
+
+const LoginPage = lazyPage(() => import('./pages/Login'));
+const DashboardPage = lazyPage(() => import('./pages/Dashboard'));
+const UsagePage = lazyPage(() => import('./pages/Usage'));
+const HistoryPage = lazyPage(() => import('./pages/History'));
+const FairnessPage = lazyPage(() => import('./pages/Fairness'));
+const KeysPage = lazyPage(() => import('./pages/Keys'));
+const MyServersPage = lazyPage(() => import('./pages/MyServers'));
+const AgentGuidePage = lazyPage(() => import('./pages/AgentGuide'));
+const SetupGuidePage = lazyPage(() => import('./pages/SetupGuide'));
+const BackendsPage = lazyPage(() => import('./pages/Backends'));
+const ModelsPage = lazyPage(() => import('./pages/Models'));
+const AdminModelsPage = lazyPage(() => import('./pages/AdminModels'));
+const AdminAuditPage = lazyPage(() => import('./pages/AdminAudit'));
+const AdminFederationPage = lazyPage(() => import('./pages/AdminFederation'));
+const AdminFedPerfPage = lazyPage(() => import('./pages/AdminFedPerf'));
+const UsersPage = lazyPage(() => import('./pages/Users'));
+const InvitesPage = lazyPage(() => import('./pages/Invites'));
+const SettingsPage = lazyPage(() => import('./pages/Settings'));
+
+/** The element behind each admin path in ADMIN_ROUTES. Every entry is
+ *  rendered through RequireAdmin by the map below — adding a page to the
+ *  menu without wiring it here shows an empty panel, never an unguarded one
+ *  (#50: the ten hand-copied wrappers this replaces were the hazard).
+ *
+ *  Keyed by `AdminPath`, the union derived from ADMIN_ROUTES: a row added to
+ *  the menu without its element is now a compile error, not a blank panel
+ *  someone discovers by clicking (#50 ocr). */
+const ADMIN_ELEMENTS: Record<AdminPath, ReactNode> = {
+  [ROUTES.adminBackends]: <BackendsPage />,
+  [ROUTES.adminModels]: <AdminModelsPage />,
+  [ROUTES.adminUsers]: <UsersPage />,
+  [ROUTES.adminInvites]: <InvitesPage />,
+  [ROUTES.adminUsage]: <UsagePage admin={true} />,
+  [ROUTES.adminHistory]: <HistoryPage admin={true} />,
+  [ROUTES.adminFederation]: <AdminFederationPage />,
+  [ROUTES.adminFedPerf]: <AdminFedPerfPage />,
+  [ROUTES.adminSettings]: <SettingsPage />,
+  [ROUTES.adminAudit]: <AdminAuditPage />,
+};
 
 export default function App() {
   return (
@@ -29,118 +71,44 @@ export default function App() {
       <AuthProvider>
         <FedRoleProvider>
           <UserBackendsProvider>
-            <Routes>
-              <Route path="/login" element={<LoginPage />} />
-              <Route
-                element={
-                  <RequireAuth>
-                    <Layout />
-                  </RequireAuth>
-                }
-              >
-                <Route index element={<DashboardPage />} />
-                <Route path="usage" element={<UsagePage admin={false} />} />
-                <Route path="history" element={<HistoryPage admin={false} />} />
-                <Route path="fairness" element={<FairnessPage />} />
-                <Route path="keys" element={<KeysPage />} />
-                {/* Self-service backends (ticket #35): any user; the page and
-                    its nav entry only surface when the admin toggle is on, and
-                    the API 404s when it is off. */}
-                <Route path="servers" element={<MyServersPage />} />
-                <Route path="agents" element={<AgentGuidePage />} />
-                <Route path="setup" element={<SetupGuidePage />} />
-                <Route path="models" element={<ModelsPage />} />
+            <Suspense fallback={<Loading label="Loading…" />}>
+              <Routes>
+                <Route path={ROUTES.login} element={<LoginPage />} />
                 <Route
-                  path="admin/backends"
                   element={
-                    <RequireAdmin>
-                      <BackendsPage />
-                    </RequireAdmin>
+                    <RequireAuth>
+                      <Layout />
+                    </RequireAuth>
                   }
-                />
-                <Route
-                  path="admin/models"
-                  element={
-                    <RequireAdmin>
-                      <AdminModelsPage />
-                    </RequireAdmin>
-                  }
-                />
-                <Route
-                  path="admin/users"
-                  element={
-                    <RequireAdmin>
-                      <UsersPage />
-                    </RequireAdmin>
-                  }
-                />
-                <Route
-                  path="admin/invites"
-                  element={
-                    <RequireAdmin>
-                      <InvitesPage />
-                    </RequireAdmin>
-                  }
-                />
-                <Route
-                  path="admin/usage"
-                  element={
-                    <RequireAdmin>
-                      <UsagePage admin={true} />
-                    </RequireAdmin>
-                  }
-                />
-                <Route
-                  path="admin/history"
-                  element={
-                    <RequireAdmin>
-                      <HistoryPage admin={true} />
-                    </RequireAdmin>
-                  }
-                />
-                <Route
-                  path="admin/federation"
-                  element={
-                    <RequireAdmin>
-                      <AdminFederationPage />
-                    </RequireAdmin>
-                  }
-                />
-                {/* Federation performance (ticket #45): routing headroom +
-                    latency, hub-side; separate route so the Federation nav
-                    entry does not double-light. */}
-                <Route
-                  path="admin/fedperf"
-                  element={
-                    <RequireAdmin>
-                      <AdminFedPerfPage />
-                    </RequireAdmin>
-                  }
-                />
-                {/* The Servers page merged into Federation (#7). The route stays
-                    as a redirect so old bookmarks and links keep working; replace
-                    keeps it out of the back-stack so the browser does not ping-pong
-                    between the dead URL and the merged page. */}
-                <Route path="admin/servers" element={<Navigate to="/admin/federation" replace />} />
-                <Route
-                  path="admin/settings"
-                  element={
-                    <RequireAdmin>
-                      <SettingsPage />
-                    </RequireAdmin>
-                  }
-                />
-                <Route
-                  path="admin/audit"
-                  element={
-                    <RequireAdmin>
-                      <AdminAuditPage />
-                    </RequireAdmin>
-                  }
-                />
-              </Route>
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
+                >
+                  <Route index element={<DashboardPage />} />
+                  <Route path={childPath(ROUTES.usage)} element={<UsagePage admin={false} />} />
+                  <Route path={childPath(ROUTES.history)} element={<HistoryPage admin={false} />} />
+                  <Route path={childPath(ROUTES.fairness)} element={<FairnessPage />} />
+                  <Route path={childPath(ROUTES.keys)} element={<KeysPage />} />
+                  <Route path={childPath(ROUTES.servers)} element={<MyServersPage />} />
+                  <Route path={childPath(ROUTES.agents)} element={<AgentGuidePage />} />
+                  <Route path={childPath(ROUTES.setup)} element={<SetupGuidePage />} />
+                  <Route path={childPath(ROUTES.models)} element={<ModelsPage />} />
+                  {ADMIN_ROUTES.map((r) => (
+                    <Route
+                      key={r.path}
+                      path={childPath(r.path)}
+                      element={<RequireAdmin>{ADMIN_ELEMENTS[r.path]}</RequireAdmin>}
+                    />
+                  ))}
+                  {/* The Servers page merged into Federation (#7). The route stays
+                      as a redirect so old bookmarks and links keep working; replace
+                      keeps it out of the back-stack so the browser does not ping-pong
+                      between the dead URL and the merged page. */}
+                  <Route
+                    path={childPath(ROUTES.adminServersLegacy)}
+                    element={<Navigate to={ROUTES.adminFederation} replace />}
+                  />
+                </Route>
+                <Route path="*" element={<Navigate to={ROUTES.dashboard} replace />} />
+              </Routes>
+            </Suspense>
           </UserBackendsProvider>
         </FedRoleProvider>
       </AuthProvider>

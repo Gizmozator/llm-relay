@@ -118,7 +118,9 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
             onChange={(e) => setOldPw(e.target.value)}
           />
         </Field>
-        <Field label="New password (min 8 chars)">
+        {/* The limit is the imported constant, not a hand-typed 8 that would
+            keep lying after the server rule moves (#50). */}
+        <Field label={`New password (min ${MIN_PASSWORD_LEN} chars)`}>
           <input
             className="input"
             type="password"

@@ -95,8 +95,13 @@ export default function LineChart({ labels, values, label, format, series, legen
             callbacks: {
               // dataset.label is kept current by the update effect, so the
               // tooltip follows metric switches without recreating the chart.
-              label: (item) =>
-                ` ${item.dataset.label}: ${formatRef.current(Number((item.parsed as { y: number }).y))}`,
+              // The NaN gap is handled centrally (#50): a formatter that
+              // throws here kills the tooltip for the whole chart, and a
+              // caller that later feeds a sparse series would hit it.
+              label: (item) => {
+                const y = Number((item.parsed as { y: number }).y);
+                return ` ${item.dataset.label}: ${Number.isFinite(y) ? formatRef.current(y) : '—'}`;
+              },
             },
           },
         },
@@ -109,7 +114,12 @@ export default function LineChart({ labels, values, label, format, series, legen
             beginAtZero: true,
             ticks: {
               color: '#94a3b8',
-              callback: (v) => formatRef.current(Number(v)),
+              // Same central guard: a non-finite tick renders an empty label
+              // rather than "NaN" or a thrown formatter (#50).
+              callback: (v) => {
+                const n = Number(v);
+                return Number.isFinite(n) ? formatRef.current(n) : '';
+              },
             },
             grid: { color: 'rgba(148, 163, 184, 0.12)' },
           },

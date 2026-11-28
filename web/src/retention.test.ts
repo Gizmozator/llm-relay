@@ -31,3 +31,10 @@ test('even a nonsensical out-of-band value stays visible (show the truth)', () =
   const opts = retentionOptions(7);
   assert.ok(opts.some((o) => o.value === 7 && o.label === '7 days (custom)'));
 });
+
+test('a value that is not a day count gets no fabricated option (#50)', () => {
+  // NaN (missing field) and a negative (out-of-band write) cannot be shown
+  // as "N days" honestly — the presets alone render.
+  assert.deepEqual(retentionOptions(Number.NaN).map((o) => o.value), RETENTION_PRESETS);
+  assert.deepEqual(retentionOptions(-30).map((o) => o.value), RETENTION_PRESETS);
+});

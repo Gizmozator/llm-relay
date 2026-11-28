@@ -211,3 +211,259 @@ test('useLoad generation gate: only the newest load commits (#41 ocr round)', ()
   assert.match(ul, /!cancelled && gen === genRef\.current/);
   assert.match(ul, /if \(gen === genRef\.current\) setLoading\(false\);/);
 });
+
+// ---------- scan-2 hardening batch (#50) ----------
+
+test('#50[3] every page is code-split, the shell stays eager', () => {
+  const app = src('./App.tsx');
+  // 18 pages, all behind lazyPage() (lazy + one retry); a new page must join
+  // the same pattern.
+  assert.equal((app.match(/lazyPage\(\(\) => import\('\.\/pages\//g) ?? []).length, 18);
+  assert.doesNotMatch(app, /^import \w+ from '\.\/pages\//m);
+  // Suspense must exist both for the routes outside Layout and inside the
+  // content area (the shell must not unmount while a chunk loads).
+  assert.match(app, /<Suspense fallback=\{<Loading/);
+  assert.match(src('./Layout.tsx'), /<Suspense fallback=\{<Loading label="Loading page…" \/>\}/);
+});
+
+test('#50[4]/[5] one route table; admin routes are guarded by construction', () => {
+  const app = src('./App.tsx');
+  // The ten hand-copied RequireAdmin wrappers are gone: exactly one, in the
+  // ADMIN_ROUTES map, so a new admin page cannot be wired unguarded.
+  assert.match(app, /ADMIN_ROUTES\.map\(/);
+  assert.equal((app.match(/<RequireAdmin>/g) ?? []).length, 1);
+  assert.match(app, /element=\{<RequireAdmin>\{ADMIN_ELEMENTS\[r\.path\]\}<\/RequireAdmin>\}/);
+  // Every admin element goes through the map — no page is wired outside it.
+  assert.doesNotMatch(app, /<Route path=\{ROUTES\.admin[A-Za-z]+\} element=\{<(?!RequireAdmin)/);
+  // The sidebar renders the same list instead of re-typing the paths.
+  const layout = src('./Layout.tsx');
+  assert.match(layout, /ADMIN_ROUTES\.map\(/);
+  assert.doesNotMatch(layout, /to="\/admin\//);
+  assert.doesNotMatch(layout, /to="\/(usage|history|fairness|keys|servers|agents|setup|models)"/);
+});
+
+test('#50[6]/[7] RequireAdmin waits for the session; the version banner needs a list', () => {
+  const layout = src('./Layout.tsx');
+  assert.match(layout, /export function RequireAdmin[\s\S]{0,500}if \(!ready\) return <Loading/);
+  assert.match(layout, /const newerThan = ver\?\.newer_than \?\? \[\];/);
+  assert.match(layout, /ver\.warn_enabled && newerThan\.length > 0/);
+});
+
+test('#50[10]/[12]/[13]/[20]/[21] modal and cell backstops', () => {
+  // The password label reads the imported constant, not a hand-typed 8.
+  assert.match(src('./components/AccountModal.tsx'), /min \$\{MIN_PASSWORD_LEN\} chars/);
+  // Cancel honours the busy flag like the × and the overlay do.
+  assert.match(src('./components/BackendModals.tsx'), /onClick=\{onClose\} disabled=\{busy\}/);
+  // A successful add releases the "Adding…" freeze on the normal path.
+  assert.match(src('./components/BackendModals.tsx'), /setAdding\(false\);\n\s*setChecked\(new Set\(\)\);/);
+  // Fire-and-forget patches carry a rejection handler.
+  const omt = src('./components/OwnedModelTable.tsx');
+  assert.match(omt, /safePatch\(patch, id, p, \(\) =>/);
+  assert.doesNotMatch(omt, /void patch\(/);
+  // An over-cap red limit gets the over-cap message, not the parse message.
+  assert.match(src('./components/RedLimitPanel.tsx'), /Limit is too large/);
+});
+
+test('#50[14]/[15]/[16]/[17]/[18]/[19]/[22]/[23] panel, cells and chart hygiene', () => {
+  const fp = src('./components/FairnessPanel.tsx');
+  // The deep ternary chains became early-return components (#7 pattern).
+  for (const fn of ['VariantIntro', 'NoFedActivityNote', 'LocalOnlyFootnote', 'LocalColumnFootnote']) {
+    assert.match(fp, new RegExp(`function ${fn}`));
+  }
+  // The unreachable personal copy of the ledger-state footnote is gone.
+  assert.doesNotMatch(fp, /nothing attributable to you this window/);
+  // variant and role cannot contradict each other at a call site.
+  assert.match(fp, /\{ variant: 'personal'; role: FairnessRole \}/);
+  assert.match(src('./pages/AdminFederation.tsx'), /variant="hub"\n\s*\/>/);
+  // No unchecked patch casts left in the shared cells; the table-driven keys
+  // are constrained to keys ModelPatch can actually carry.
+  const mc = src('./components/ModelCells.tsx');
+  assert.doesNotMatch(mc, /as ModelPatch\)/);
+  assert.match(mc, /satisfies readonly \{ key: PatchableKey/);
+  // One enum-select implementation, tooltip on the control itself.
+  assert.equal((mc.match(/<EnumSelect/g) ?? []).length, 2);
+  assert.match(mc, /function EnumSelect/);
+  // The chart guards non-finite values centrally.
+  const lc = src('./components/LineChart.tsx');
+  assert.match(lc, /Number\.isFinite\(y\)/);
+  assert.match(lc, /Number\.isFinite\(n\)/);
+  // A dead users feed still shows the stored allowlist (#23).
+  assert.match(src('./components/UserAllowlistPicker.tsx'), /stored: \{ids\.map/);
+});
+
+test('#50[24]/[25]/[26] dialog focus set, copy timer, confirm backstop', () => {
+  const ui = src('./components/ui.tsx');
+  // The Tab set excludes controls that cannot take focus.
+  assert.match(ui, /button:not\(\[disabled\]\), input:not\(\[disabled\]\):not\(\[type="hidden"\]\)/);
+  assert.match(ui, /closest\('\[hidden\]'\)/);
+  // One copy hook owns its timer: cleared on re-click and on unmount, and a
+  // failed copy is visible.
+  assert.match(ui, /function useCopyButton/);
+  assert.match(ui, /Copy failed/);
+  assert.match(ui, /if \(timer\.current !== null\) window\.clearTimeout\(timer\.current\);/);
+  assert.doesNotMatch(ui, /const \[copied, setCopied\] = useState/);
+  // A rejected confirm reaches the user, not only the console.
+  assert.match(ui, /toast\.push\('error', 'That action failed/);
+});
+
+test('#50[35]/[62]/[64]/[65]/[78]/[79] shared provider machinery and useLoad paths', () => {
+  const div = src('./useInstanceValue.ts');
+  // The providers are one contract now: neither clones the writeSeq gate.
+  for (const f of ['./fedrole.tsx', './userbackends.tsx']) {
+    const s = src(f);
+    assert.match(s, /useInstanceValue\(/);
+    assert.doesNotMatch(s, /const writeSeq = useRef/);
+  }
+  // No session ⇒ the value resets (a stale role must not survive a logout).
+  assert.match(div, /if \(!ready \|\| !user\) \{\n\s*cb\.current\.reset\(\);/);
+  // useLoad: one loader closure for both paths, superseded rejections
+  // logged, a length-changing deps array called out.
+  const ul = src('./useLoad.ts');
+  assert.match(ul, /pending = loaderRef\.current\(\);/);
+  assert.match(ul, /superseded load rejected/);
+  assert.match(ul, /deps length changed/);
+  // The userbackends contract now describes what a failed reload does.
+  assert.match(src('./userbackends.tsx'), /keeps the last known value/);
+});
+
+test('#50[36]/[38]/[39]/[40]/[48]/[rev-fx] admin page honesty', () => {
+  // Audit: an in-flight refetch over retained rows says "Refreshing…".
+  assert.match(src('./pages/AdminAudit.tsx'), /data\.stale && !data\.error \? <p className="dim">Refreshing…<\/p>/);
+  // FedPerf copy no longer asserts server-side constants.
+  const perf = src('./pages/AdminFedPerf.tsx');
+  assert.doesNotMatch(perf, /tier-3b default/);
+  assert.doesNotMatch(perf, /33 %/);
+  // Federation: a failed peers reload keeps the table and says so; the
+  // enable toggles carry a synchronous per-row guard.
+  const fed = src('./pages/AdminFederation.tsx');
+  assert.match(fed, /peers\.error && !peers\.data/);
+  assert.match(fed, /Refresh failed — showing the last loaded list/);
+  assert.match(fed, /pendingRef\.current\.has\(tag\)/);
+  assert.match(fed, /withPending\(`peer-\$\{p\.id\}`/);
+  // Backends: a down catalog is named inside the sync modal.
+  assert.match(src('./pages/Backends.tsx'), /catalogError=\{models\.data \? null : models\.error\}/);
+  assert.match(src('./components/BackendModals.tsx'), /could not be loaded \(\{catalogError\}\)/);
+  // Dashboard peak caption rounds like the chart does.
+  assert.match(src('./pages/Dashboard.tsx'), /axis max \$\{Math\.round\(utilAxis\.max\)\} %/);
+});
+
+test('#50[42]/[46]/[47]/[66]/[67]/[70] guides and settings', () => {
+  // One home for the relay URL derivation and the example key; no page
+  // re-derives /v1 by hand any more.
+  for (const f of ['./pages/Keys.tsx', './pages/Settings.tsx', './pages/AgentGuide.tsx']) {
+    assert.match(src(f), /relayurl/);
+    assert.doesNotMatch(src(f), /replace\(\/\\\/\+\$\/, ''\)/);
+  }
+  // The snippets are built by the tested pure builder, not inline in JSX:
+  // the MCP header map and the curl header line are different strings and
+  // only a test can tell them apart (#50 ocr critical).
+  const guide = src('./pages/AgentGuide.tsx');
+  assert.match(guide, /agentSnippets\(/);
+  assert.doesNotMatch(guide, /headers: \{/);
+  assert.match(guide, /AUTH_HEADER/);
+  // The agent status table covers every status the guide markdown documents.
+  for (const status of ['free', 'busy', 'draining', 'offline']) {
+    assert.match(guide, new RegExp(`badge (ok|warn|err)">${status}<`));
+  }
+  // "Not configured" waits for the load, and a failed load says so (#46, ocr).
+  assert.match(guide, /Loading server info…/);
+  assert.match(guide, /Server info unavailable/);
+  // SetupGuide fills RELAY_PIN for a self-signed hub and warns on http.
+  const setup = src('./pages/SetupGuide.tsx');
+  assert.match(setup, /RELAY_PIN=\$\{hubPin\}/);
+  assert.match(setup, /URL that is not <code className="mono">https:\/\/<\/code>\./);
+  // The TLS regenerate is a two-step action like the Delete beside it (#70).
+  const settings = src('./pages/Settings.tsx');
+  assert.match(settings, /label=\{busy \? 'Working…' : 'Regenerate'\}/);
+});
+
+test('#50[44]/[45]/[51]/[52]/[68]/[72]/[73]/[74]/[75]/[76]/[77] list pages', () => {
+  // History: failed refetch keeps the rows and says so; in-flight marks them;
+  // the aux-error seen-set resets on recovery; an export note never describes
+  // a query the filter bar no longer shows.
+  const hist = src('./pages/History.tsx');
+  assert.match(hist, /rows\.error && !rows\.data/);
+  assert.match(hist, /Refresh failed — showing the last loaded rows/);
+  assert.match(hist, /rows\.stale && !rows\.error/);
+  assert.match(hist, /collectErrors\(users\.error, keys\.error, modelSummary\.error\)/);
+  assert.match(hist, /diffErrorFeed\(seen\.current, auxErrors\)/);
+  assert.match(hist, /JSON\.stringify\(queryRef\.current\) !== askedFor/);
+  // Usage: every failing feed toasts through the shared set-sync gate (not the
+  // first of an || chain); paging resets in the same commit as the filter; the
+  // model option query spreads the shared base instead of copying its fields;
+  // and the panels keep their data across a failed refetch.
+  const usage = src('./pages/Usage.tsx');
+  assert.match(usage, /collectErrors\(\s*daySummary\.error,/);
+  assert.match(usage, /diffErrorFeed\(seen\.current, loadErrors\)/);
+  assert.doesNotMatch(usage, /const loadError =\n\s+daySummary\.error \|\|/);
+  assert.match(usage, /const changeFilter = useCallback/);
+  assert.match(usage, /\.\.\.baseQuery,\n\s+model: undefined/);
+  assert.doesNotMatch(usage, /useEffect\(\(\) => setPage\(1\)/);
+  assert.match(usage, /Refresh failed — showing the last loaded rows/);
+  assert.match(usage, /detail\.stale && !detail\.error/);
+  // Users: delete carries the same double-fire guard as the toggle; the reset
+  // modal remounts per user; the role select keeps the user's pick while a
+  // PATCH is in flight.
+  const users = src('./pages/Users.tsx');
+  assert.match(users, /if \(pending\[tag\]\) return;\n\s+setPending\(\(p\) => \(\{ \.\.\.p, \[tag\]: true \}\)\);\n\s+try \{\n\s+await api\.deleteUser/);
+  assert.match(users, /key=\{resetFor\}/);
+  assert.match(users, /if \(!inFlight\.current\) setVal\(user\.role\)/);
+  // MyServers and SetupGuide: the two "stale not surfaced" findings are
+  // answered where they live — a written verdict beside the code.
+  assert.match(src('./pages/MyServers.tsx'), /render-phase reset below is deliberate/);
+  assert.match(src('./pages/SetupGuide.tsx'), /one-shot \(#50 verdict on stale\)/);
+});
+
+test('#50[11]/[34] session and mount guards', () => {
+  // A sign-in reply is validated before it is persisted: request() resolves
+  // null for a 200 that was not JSON, and saving that would write a
+  // half-session with an empty bearer.
+  const auth = src('./auth.tsx');
+  // Module scope (pure guard) and mode-aware: a dropped signup reply must not
+  // send the user into an "already taken" failure with "try again" (#50 ocr).
+  assert.match(auth, /^function requireSession\(/m);
+  assert.match(auth, /requireSession\(await api\.login\(username, password\), 'sign in'\)/);
+  assert.match(auth, /requireSession\(await api\.signup\(username, password, code\), 'sign up'\)/);
+  assert.match(auth, /your account may already exist/);
+  // The mount call itself is guarded, so a createRoot/render throw leaves a
+  // message on screen instead of a blank page.
+  const main = src('./main.tsx');
+  assert.match(main, /try \{\n\s+createRoot\(rootEl\)/);
+  assert.match(main, /catch \(e: unknown\) \{/);
+});
+
+test('#50[61] dev server exposes only the template dirs it imports', () => {
+  const cfg = src('../vite.config.ts');
+  // The ?raw imports reach above web/, so fs.allow must exist — but it names
+  // the two template directories instead of the whole repo root.
+  assert.match(
+    cfg,
+    /allow: \['\.', '\.\.\/deploy\/remote-backend', '\.\.\/deploy\/full-server'\]/,
+  );
+  assert.doesNotMatch(cfg, /allow: \['\.\.'\]/);
+});
+
+// ---------- ocr round on the #50 batch ----------
+
+test('#50 ocr[30]/[31]/[32]/[35]/[36] route typing, empty-with-error, payload guards', () => {
+  // The admin element map is keyed by the union derived from ADMIN_ROUTES, so
+  // a menu row without an element is a compile error, not a blank panel.
+  const app = src('./App.tsx');
+  assert.match(app, /Record<AdminPath, ReactNode>/);
+  assert.match(src('./routes.ts'), /export type AdminPath = \(typeof ADMIN_ROUTES\)\[number\]\['path'\]/);
+  assert.match(app, /lazyPage\(\(\) => import\('\.\/pages\/Login'\)\)/);
+  // A failed reload over an EMPTY registry still says so.
+  const fed = src('./pages/AdminFederation.tsx');
+  assert.match(fed, /the server list may be incomplete/);
+  // A 200 that was not JSON is a load failure, not a TypeError in apply().
+  assert.match(src('./fedrole.tsx'), /if \(!r \|\| typeof r !== 'object'/);
+  assert.match(src('./useInstanceValue.ts'), /try \{\n\s+cb\.current\.apply\(v\);/);
+  // Regenerate re-issues for the certificate's own SANs — the configured view
+  // has no host box, so an unguarded generate() could only ever toast.
+  assert.match(src('./pages/Settings.tsx'), /generate\(true, view\.sans \?\? \[\]\)/);
+  // History resets paging in the same commit as the filter, like Usage.
+  const hist = src('./pages/History.tsx');
+  assert.match(hist, /const changeFilter = useCallback/);
+  assert.doesNotMatch(hist, /useEffect\(\(\) => \{\n\s+setPage\(1\);/);
+  assert.match(hist, /this empty result may be stale/);
+});

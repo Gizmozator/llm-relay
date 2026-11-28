@@ -6,16 +6,48 @@
 // differs stays in the pages: name editing, bench speeds, group badges and
 // synthetic-row locking are admin-only; the user table has none of them.
 import { FASTPASS_MODES, FED_VISIBILITIES } from '../api';
-import type { CatalogModel, FastpassMode, FedVisibility, ModelPatch } from '../api';
+import type { CatalogModel, FedVisibility, ModelPatch } from '../api';
 import { microToPerM } from '../format';
 import { EditableNumber, EditableText } from './ui';
+
+/** Keys the catalog row AND the PATCH body both carry. Constraining the
+ *  table-driven field lists to this is what makes them safe: a key the PATCH
+ *  layer cannot carry is a compile error at the table, not a field silently
+ *  dropped on the wire (#50). */
+type PatchableKey = Extract<keyof CatalogModel, keyof ModelPatch>;
+
+/** Single-field PATCH built through a checked key instead of an object
+ *  literal cast to ModelPatch (the old `as` let any key through). The VALUE is
+ *  typed too: `numPatch('price_in', 'oops')` is a compile error, not a payload
+ *  that goes on the wire and is silently dropped (#50 ocr). The cast stays only
+ *  because TS cannot narrow a computed key back to the union. */
+function numPatch<K extends PatchableKey>(key: K, value: ModelPatch[K]): ModelPatch {
+  return { [key]: value } as ModelPatch;
+}
+
+/** Fire-and-forget PATCH with a backstop (#50 ocr): the patch contract says the
+ *  caller surfaces its own failures, but nothing enforces it, and a rejecting
+ *  PATCH from a select or toggle would otherwise be an unhandled rejection with
+ *  the control still showing the value the server refused. OwnedModelTable and
+ *  the selects below share this one implementation. */
+export function safePatch(
+  patch: (id: number, p: ModelPatch) => unknown,
+  id: number,
+  p: ModelPatch,
+  onError?: (e: unknown) => void,
+): void {
+  Promise.resolve(patch(id, p)).catch((e: unknown) => {
+    console.error('model patch failed:', e);
+    onError?.(e);
+  });
+}
 
 export const PRICE_FIELDS = [
   { key: 'price_in', label: 'Input' },
   { key: 'price_out', label: 'Output' },
   { key: 'price_cache_read', label: 'Cache read' },
   { key: 'price_cache_write', label: 'Cache write' },
-] as const;
+] as const satisfies readonly { key: PatchableKey; label: string }[];
 
 // Display labels for the Share dropdown. The stored/wire value stays 'off'
 // (the store CHECK-constrains fed_visibility to off|all|allowlist|owner),
@@ -76,7 +108,7 @@ const META_FIELDS = [
     title:
       'Output tokens the engine generates when the client omits max_tokens (0 = unset). May not exceed Out cap (server rule).',
   },
-] as const;
+] as const satisfies readonly { key: PatchableKey; label: string; aria: string; title: string }[];
 
 /** The four price columns + the meta numerics — Context and the engine
  *  output limits (#37) — on the expanded metrics row. */
@@ -99,7 +131,7 @@ export function PriceContextCells({
           <EditableNumber
             display={microToPerM(m[p.key])}
             ariaLabel={`${p.label} price of ${m.name}`}
-            onCommit={(n) => patch(m.id, { [p.key]: Math.round(n * 1e6) } as ModelPatch)}
+            onCommit={(n) => patch(m.id, numPatch(p.key, Math.round(n * 1e6)))}
           />
         </span>
       ))}
@@ -109,11 +141,55 @@ export function PriceContextCells({
           <EditableNumber
             display={String(m[f.key])}
             ariaLabel={`${f.aria} of ${m.name}`}
-            onCommit={(n) => patch(m.id, { [f.key]: Math.round(n) } as ModelPatch)}
+            onCommit={(n) => patch(m.id, numPatch(f.key, Math.round(n)))}
           />
         </span>
       ))}
     </>
+  );
+}
+
+/**
+ * A labelled enum select on the expanded metrics row (#50): the metric
+ * wrapper, the label, the select and its options lived in one hand-copied
+ * block per dropdown (Share, Fast-pass) — one implementation now. The
+ * tooltip rides the select as well as the wrapper: a title on the wrapping
+ * span alone is not announced together with the control.
+ */
+function EnumSelect<T extends string>({
+  title,
+  label,
+  value,
+  ariaLabel,
+  options,
+  labels,
+  onChange,
+}: {
+  title: string;
+  label: string;
+  value: T;
+  ariaLabel: string;
+  options: readonly T[];
+  labels?: Record<T, string>;
+  onChange: (v: T) => void;
+}) {
+  return (
+    <span className="metric" title={title}>
+      <span className="metric-label">{label}</span>
+      <select
+        className="input input-inline"
+        value={value}
+        title={title}
+        aria-label={ariaLabel}
+        onChange={(e) => onChange(e.target.value as T)}
+      >
+        {options.map((v) => (
+          <option key={v} value={v}>
+            {labels ? labels[v] : v}
+          </option>
+        ))}
+      </select>
+    </span>
   );
 }
 
@@ -123,24 +199,14 @@ export function PriceContextCells({
 export function FastpassCells({ m, patch }: { m: CatalogModel; patch: ModelPatchFn }) {
   return (
     <>
-      <span
-        className="metric"
+      <EnumSelect
         title="Admission fast-pass: who jumps the per-model request queue when concurrency_limit is reached — off: nobody (plain FIFO); owner: the backend owner's requests go first; allowlist: the owner plus the selected users. Needs concurrency_limit or fastpass_limit above 0."
-      >
-        <span className="metric-label">Fast-pass</span>
-        <select
-          className="input input-inline"
-          value={m.fastpass_mode}
-          aria-label={`Fast-pass mode of ${m.name}`}
-          onChange={(e) => void patch(m.id, { fastpass_mode: e.target.value as FastpassMode })}
-        >
-          {FASTPASS_MODES.map((v) => (
-            <option key={v} value={v}>
-              {v}
-            </option>
-          ))}
-        </select>
-      </span>
+        label="Fast-pass"
+        value={m.fastpass_mode}
+        ariaLabel={`Fast-pass mode of ${m.name}`}
+        options={FASTPASS_MODES}
+        onChange={(v) => safePatch(patch, m.id, { fastpass_mode: v })}
+      />
       {m.fastpass_mode !== 'off' && (
         <>
           <span
@@ -198,20 +264,14 @@ export function ShareCell({
   shareTitle: string;
 }) {
   return (
-    <span className="metric" title={shareTitle}>
-      <span className="metric-label">Share</span>
-      <select
-        className="input input-inline"
-        value={m.fed_visibility}
-        aria-label={`Federation sharing of ${m.name}`}
-        onChange={(e) => void patch(m.id, { fed_visibility: e.target.value as FedVisibility })}
-      >
-        {FED_VISIBILITIES.map((v) => (
-          <option key={v} value={v}>
-            {FED_VISIBILITY_LABELS[v]}
-          </option>
-        ))}
-      </select>
-    </span>
+    <EnumSelect
+      title={shareTitle}
+      label="Share"
+      value={m.fed_visibility}
+      ariaLabel={`Federation sharing of ${m.name}`}
+      options={FED_VISIBILITIES}
+      labels={FED_VISIBILITY_LABELS}
+      onChange={(v) => safePatch(patch, m.id, { fed_visibility: v })}
+    />
   );
 }

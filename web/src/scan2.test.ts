@@ -15,7 +15,9 @@ test('#27 allowlist picker: ghosts visible, stripped from the commit, noted', ()
   // ghosts are only computed once the users list has actually arrived —
   // mid-flight every real user would mislabel as removed (ocr round).
   assert.match(p, /const ghosts = users \? ids\.filter\(\(id\) => !knownIds\.has\(id\)\) : \[\]/);
-  assert.match(p, /loading && known\.length === 0 \?/);
+  // The loading state stays gated on "nothing on screen yet" (#50 moved the
+  // ternary chain into early-return components; the gate itself is the pin).
+  assert.match(p, /loading && known\.length === 0/);
   assert.match(p, /\{ghosts\.map\(\(id\) => \(/);
   assert.match(p, /removed user #\$\{id\}/);
   // Committed: ghosts never ride the payload — the server rejects lists

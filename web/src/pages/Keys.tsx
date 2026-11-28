@@ -1,8 +1,10 @@
 import { useRef, useState } from 'react';
+import { ROUTES } from '../routes';
 import type { FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { api, errMsg } from '../api';
 import { copyToClipboard, fmtAgo, fmtDateTime } from '../format';
+import { apiBaseUrl } from '../relayurl';
 import { useLoad } from '../useLoad';
 import { useToast } from '../components/Toast';
 import {
@@ -178,7 +180,7 @@ export default function KeysPage() {
           <Banner>{info.error}</Banner>
         ) : (
           <CopyField
-            value={info.data?.relay_url ? `${info.data.relay_url.replace(/\/+$/, '')}/v1` : ''}
+            value={apiBaseUrl(info.data?.relay_url)}
             hint="Not configured by the admin (PUBLIC_RELAY_URL)."
           />
         )}
@@ -212,7 +214,7 @@ export default function KeysPage() {
       {isHub && effectiveType === 'peer' && (
         <p className="dim">
           A server token lets one of your relays (a spoke) connect to this hub —
-          see the <Link to="/setup">setup guide</Link>. It cannot be used for inference.
+          see the <Link to={ROUTES.setup}>setup guide</Link>. It cannot be used for inference.
         </p>
       )}
 

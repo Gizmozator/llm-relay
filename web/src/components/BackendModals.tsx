@@ -172,7 +172,10 @@ export function BackendFormModal({
           </>
         )}
         <div className="modal-actions">
-          <button type="button" className="btn" onClick={onClose}>
+          {/* Cancel is gated like the × and the overlay (dismissable={!busy}):
+              a save already in flight must not be walked away from through
+              the one control that ignored the busy state (#50). */}
+          <button type="button" className="btn" onClick={onClose} disabled={busy}>
             Cancel
           </button>
           <button type="submit" className="btn primary" disabled={busy || !name.trim() || !baseUrl.trim()}>
@@ -367,6 +370,7 @@ export function addModelsToastText(
 export function BackendSyncModal({
   backend,
   catalog,
+  catalogError,
   probe,
   addModels,
   patchModel,
@@ -378,6 +382,10 @@ export function BackendSyncModal({
   /** Catalog feed for the vanished block (admin only): a user cannot delete
    *  catalog models, so showing them what they cannot clean up is noise. */
   catalog?: CatalogModel[];
+  /** Why the catalog feed failed, if it did: the vanished block is a diff
+   *  against the catalog, so a down feed must be named, not shown as an
+   *  empty list (#50). */
+  catalogError?: string | null;
   probe: (id: number) => Promise<ProbeResult>;
   addModels: (id: number, ids: string[]) => Promise<AddModelsResult>;
   /** PATCH fn used to adopt the engine's proposed meta (#37) onto the rows
@@ -499,6 +507,11 @@ export function BackendSyncModal({
     // handler must not surface as an add-failure banner (and re-arm the
     // button for a duplicate submit).
     onAdded(res.created.length, res.skipped ?? [], metaFailed, metaError);
+    // Normal path only (a throw above skips this): both call sites unmount
+    // the modal here, but a call site that kept it open must not stay frozen
+    // on "Adding…" with dismissable={!adding} locking every other exit (#50).
+    setAdding(false);
+    setChecked(new Set());
   };
 
   const newCount = discovered.filter((m) => !m.in_catalog).length;
@@ -598,6 +611,15 @@ export function BackendSyncModal({
                 </div>
               ))}
             </div>
+          )}
+          {/* The vanished list is a diff against the catalog: with the catalog
+              feed down it is not empty, it is unknown — and silence read as
+              "nothing vanished" (#50). */}
+          {catalogError && (
+            <p className="dim">
+              The model catalog could not be loaded ({catalogError}), so nothing that vanished
+              upstream can be listed here.
+            </p>
           )}
 
           <div className="modal-actions">

@@ -31,6 +31,18 @@ test('parseNumInput rejects anything a parseFloat would truncate', () => {
   assert.equal(parseNumInput('9'.repeat(400)), null); // would be Infinity
 });
 
+test('parseNumInput refuses values a double cannot carry exactly (#50)', () => {
+  // Underflow: a non-zero decimal that rounds to 0 would commit as a free
+  // price in the price editors.
+  assert.equal(parseNumInput(`0.${'0'.repeat(320)}1`), null);
+  assert.equal(parseNumInput('0.000001'), 0.000001); // a real 1-micro price still parses
+  // Beyond 15 significant digits the committed number is a rounded
+  // neighbour of the digits on screen — reject instead.
+  assert.equal(parseNumInput('123456789012345678901'), null);
+  assert.equal(parseNumInput('123456789012345'), 123456789012345); // 15 digits: exact
+  assert.equal(parseNumInput('9'.repeat(300)), null); // finite, but not representable
+});
+
 test('posNumInput keeps only strict numbers > 0', () => {
   assert.equal(posNumInput('500'), 500);
   assert.equal(posNumInput('0.1'), 0.1);
@@ -47,4 +59,21 @@ test('parsePriceFields parses the whole set or nothing', () => {
   assert.equal(parsePriceFields(['0.7', '-1', '0', '2']), null); // negatives never parse (unsigned rule)
   assert.equal(parsePriceFields(['0.7', '', '0', '2']), null); // empty is invalid
   assert.deepEqual(parsePriceFields([]), []);
+});
+
+test('a decimal that underflows to exactly 0 is rejected, not free (#50 ocr)', () => {
+  // Below the smallest subnormal Number() gives 0; the old `n !== 0` guard
+  // let it through and a price field committed "free".
+  assert.equal(parseNumInput('0.' + '0'.repeat(400) + '1'), null);
+  assert.equal(parseNumInput('0.' + '0'.repeat(320) + '1'), null); // subnormal
+  assert.equal(parseNumInput('0'), 0); // a real zero still parses
+  assert.equal(parseNumInput('0.000'), 0);
+});
+
+test('trailing fractional zeros are not significant digits (#50 ocr)', () => {
+  // A double carries these exactly, so the 15-digit rule must not count them.
+  assert.equal(parseNumInput('1.0000000000000000'), 1);
+  assert.equal(parseNumInput('1234.0000000000000'), 1234);
+  // Still rejects what a double cannot hold exactly.
+  assert.equal(parseNumInput('1.2345678901234567'), null);
 });

@@ -27,6 +27,13 @@ export interface LoadState<T> {
 /**
  * Runs `loader` on mount and whenever `deps` change; exposes data/loading/error
  * and a manual `reload`.
+ *
+ * `deps` must keep a FIXED length (a tuple whose shape never changes) —
+ * React diffs it positionally, and a length change silently reorders the
+ * comparison. `data` is deliberately kept across a dep change and after a
+ * failed refetch: consumers must surface `stale` rather than pretend the
+ * rows are fresh (the documented contract since #41; the pages that ignored
+ * it were fixed in this batch).
  */
 export function useLoad<T>(loader: () => Promise<T>, deps: unknown[]): LoadState<T> {
   const [data, setData] = useState<T | null>(null);
@@ -46,11 +53,14 @@ export function useLoad<T>(loader: () => Promise<T>, deps: unknown[]): LoadState
 
   // Latest loader for reloadAsync: the effect below only re-runs on deps
   // changes, but the ref always sees the newest closure (same contract —
-  // deps declare what the loader reads).
+  // deps declare what the loader reads). The effect uses this same ref, so
+  // both load paths run identical code (#50).
   const loaderRef = useRef(loader);
   useEffect(() => {
     loaderRef.current = loader;
   });
+  // Guards against a deps array that changes length between renders.
+  const depsLenRef = useRef(deps.length);
 
   const reloadAsync = useCallback(async () => {
     const gen = ++genRef.current;
@@ -70,13 +80,26 @@ export function useLoad<T>(loader: () => Promise<T>, deps: unknown[]): LoadState
   useEffect(() => {
     const gen = ++genRef.current;
     let cancelled = false;
+    // A deps array that changes LENGTH between renders makes React's diff
+    // meaningless (entries shift position); no call site does this, so the
+    // one that starts it gets a loud hint instead of a mystery reload (#50).
+    if (deps.length !== depsLenRef.current) {
+      console.warn(
+        `useLoad: deps length changed (${depsLenRef.current} → ${deps.length}). Keep a fixed-size deps array.`,
+      );
+      depsLenRef.current = deps.length;
+    }
     setLoading(true);
     setError(null);
     // A synchronous throw from the loader (bad accessor, coding bug)
     // must surface as the load error, not an unhandled rejection.
+    // The newest closure is used here, the same one reloadAsync uses
+    // (#50): two different closures for the same declared contract (deps
+    // declare what the loader reads) was a divergence waiting for a caller
+    // that hides state from deps.
     let pending: Promise<T>;
     try {
-      pending = loader();
+      pending = loaderRef.current();
     } catch (e: unknown) {
       if (gen === genRef.current) {
         setError(errMsg(e));
@@ -95,6 +118,11 @@ export function useLoad<T>(loader: () => Promise<T>, deps: unknown[]): LoadState
         if (!cancelled && gen === genRef.current) {
           setError(errMsg(e));
           setLoading(false);
+        } else if (!cancelled) {
+          // Superseded: the newer load owns the state and reports its own
+          // outcome, so nothing is hidden from the user — but a rejection
+          // that vanishes is a debugging black hole (#50).
+          console.warn('useLoad: a superseded load rejected:', errMsg(e));
         }
       });
     return () => {

@@ -1,5 +1,7 @@
 import { Link } from 'react-router-dom';
+import { ROUTES } from '../routes';
 import { api } from '../api';
+import { relayBase } from '../relayurl';
 import { useAuth } from '../auth';
 import { useLoad } from '../useLoad';
 import { Banner, CodeBlock, CopyField, Loading } from '../components/ui';
@@ -22,18 +24,26 @@ import fullEnvRaw from '../../../deploy/full-server/.env.example?raw';
  */
 export default function SetupGuidePage() {
   const { user } = useAuth();
+  // Both feeds are one-shot (#50 verdict on stale): nothing on this page ever
+  // calls reload, so `stale` cannot fire and there is nothing to surface — the
+  // failed-load paths are the explicit role banner below and the info hints.
   const role = useLoad(() => api.fedRole(), []);
   const info = useLoad(() => api.info(), []);
   // The spoke dials {hub_url}/federation/v1/connect, so what goes into its
   // config is this relay's base URL — no path.
-  const hubUrl = (info.data?.relay_url ?? '').replace(/\/+$/, '');
+  const hubUrl = relayBase(info.data?.relay_url);
+  const hubPin = info.data?.tls_fingerprint ?? '';
   // The shipped .env.example carries a placeholder relay; when this hub
   // advertises its own URL (PUBLIC_RELAY_URL), fill it into the copyable env
-  // so the file works as-is. Everything else is copied verbatim from the repo
-  // file.
-  const connectorEnv = hubUrl
-    ? connectorEnvRaw.replace(/^RELAY_URL=.*$/m, () => `RELAY_URL=${hubUrl}`)
-    : connectorEnvRaw;
+  // so the file works as-is. A self-signed hub also fills RELAY_PIN: the page
+  // shows the pin right above, and a generated .env that left it commented
+  // would fail the very TLS check the guide just told the user to pin to (#50).
+  // Everything else is copied verbatim from the repo file.
+  let connectorEnv = connectorEnvRaw;
+  if (hubUrl) connectorEnv = connectorEnv.replace(/^RELAY_URL=.*$/m, () => `RELAY_URL=${hubUrl}`);
+  // `#?[ \t]*`, not `\s*`: with the m flag \s also eats newlines, so a bare
+  // "#" line above RELAY_PIN would be swallowed together with its line break.
+  if (hubPin) connectorEnv = connectorEnv.replace(/^#?[ \t]*RELAY_PIN=.*$/m, () => `RELAY_PIN=${hubPin}`);
 
   if (role.loading && !role.data) return <Loading />;
   if (role.error) return <Banner>Could not load federation role: {role.error}</Banner>;
@@ -49,7 +59,7 @@ export default function SetupGuidePage() {
           {user?.role === 'admin' ? (
             <>
               An admin can enable the hub role on the{' '}
-              <Link to="/admin/federation">Federation</Link> page.
+              <Link to={ROUTES.adminFederation}>Federation</Link> page.
             </>
           ) : (
             'An admin can enable the hub role in the admin Federation settings.'
@@ -79,7 +89,7 @@ export default function SetupGuidePage() {
       <section className="panel">
         <h3>1. Create your server token</h3>
         <p className="dim">
-          On <b>this</b> dashboard, open <Link to="/keys">My keys</Link> and
+          On <b>this</b> dashboard, open <Link to={ROUTES.keys}>My keys</Link> and
           create a credential of type <b>Server token</b>, named after your
           machine. The <code className="mono">fed-…</code> token is shown once —
           copy it now.
@@ -108,19 +118,30 @@ export default function SetupGuidePage() {
               hint="Not configured by the hub admin (PUBLIC_RELAY_URL) — ask the admin for the hub’s base URL."
             />
           )}
-          {info.data?.tls_fingerprint ? (
+          {/* The connector refuses a non-HTTPS relay outright (config: RELAY_URL
+              must be https://), so any other scheme — or none — is a dead end the
+              guide must name instead of letting the user paste it in and fail
+              later (#50). relay_url is advertised verbatim and unvalidated. */}
+          {hubUrl && !hubUrl.startsWith('https://') && (
+            <Banner>
+              This hub advertises a URL that is not <code className="mono">https://</code>.
+              Federation requires TLS — a spoke will not connect to it (and the token would
+              cross the wire unencrypted). The hub admin must set{' '}
+              <code className="mono">PUBLIC_RELAY_URL</code> to the{' '}
+              <code className="mono">https://</code> address.
+            </Banner>
+          )}
+          {hubPin ? (
             <CopyField
               label="Hub pin (this hub uses a self-signed cert — paste as hub_pin)"
-              value={info.data.tls_fingerprint}
+              value={hubPin}
               hint="No certificate configured."
             />
           ) : null}
         </div>
         <p className="dim">
           and paste your <code className="mono">fed-…</code> token
-          {info.data?.tls_fingerprint
-            ? ' and the hub pin above'
-            : ''}
+          {hubPin ? ' and the hub pin above' : ''}
           . Save — the channel comes up within seconds; the page shows its live status.
         </p>
       </section>
@@ -159,7 +180,7 @@ export default function SetupGuidePage() {
         <p className="dim">
           If that machine runs just one engine and you only want to expose it to{' '}
           <b>this</b> relay: have an admin create a{' '}
-          <b>remote backend</b> on the <Link to="/admin/backends">Backends</Link>{' '}
+          <b>remote backend</b> on the <Link to={ROUTES.adminBackends}>Backends</Link>{' '}
           page — the <code className="mono">rb-…</code> connect token is shown
           once. Put these two files next to each other, fill in the engine and
           that token, then <code className="mono">docker compose up -d</code>.
