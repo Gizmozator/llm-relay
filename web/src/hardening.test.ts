@@ -247,3 +247,18 @@ test('#50[6]/[7] RequireAdmin waits for the session; the version banner needs a 
   assert.match(layout, /const newerThan = ver\?\.newer_than \?\? \[\];/);
   assert.match(layout, /ver\.warn_enabled && newerThan\.length > 0/);
 });
+
+test('#50[10]/[12]/[13]/[20]/[21] modal and cell backstops', () => {
+  // The password label reads the imported constant, not a hand-typed 8.
+  assert.match(src('./components/AccountModal.tsx'), /min \$\{MIN_PASSWORD_LEN\} chars/);
+  // Cancel honours the busy flag like the × and the overlay do.
+  assert.match(src('./components/BackendModals.tsx'), /onClick=\{onClose\} disabled=\{busy\}/);
+  // A successful add releases the "Adding…" freeze on the normal path.
+  assert.match(src('./components/BackendModals.tsx'), /setAdding\(false\);\n\s*setChecked\(new Set\(\)\);/);
+  // Fire-and-forget patches carry a rejection handler.
+  const omt = src('./components/OwnedModelTable.tsx');
+  assert.match(omt, /patch\(id, p\)\.catch\(/);
+  assert.doesNotMatch(omt, /void patch\(/);
+  // An over-cap red limit gets the over-cap message, not the parse message.
+  assert.match(src('./components/RedLimitPanel.tsx'), /Limit is too large/);
+});

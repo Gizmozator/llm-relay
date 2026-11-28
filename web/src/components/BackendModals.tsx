@@ -172,7 +172,10 @@ export function BackendFormModal({
           </>
         )}
         <div className="modal-actions">
-          <button type="button" className="btn" onClick={onClose}>
+          {/* Cancel is gated like the × and the overlay (dismissable={!busy}):
+              a save already in flight must not be walked away from through
+              the one control that ignored the busy state (#50). */}
+          <button type="button" className="btn" onClick={onClose} disabled={busy}>
             Cancel
           </button>
           <button type="submit" className="btn primary" disabled={busy || !name.trim() || !baseUrl.trim()}>
@@ -499,6 +502,11 @@ export function BackendSyncModal({
     // handler must not surface as an add-failure banner (and re-arm the
     // button for a duplicate submit).
     onAdded(res.created.length, res.skipped ?? [], metaFailed, metaError);
+    // Normal path only (a throw above skips this): both call sites unmount
+    // the modal here, but a call site that kept it open must not stay frozen
+    // on "Adding…" with dismissable={!adding} locking every other exit (#50).
+    setAdding(false);
+    setChecked(new Set());
   };
 
   const newCount = discovered.filter((m) => !m.in_catalog).length;

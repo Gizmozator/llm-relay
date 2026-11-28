@@ -48,6 +48,15 @@ export function OwnedModelTable({
       return next;
     });
 
+  // Fire-and-forget PATCH for the controls with no commit contract (toggles,
+  // selects). The contract says `patch` surfaces its own failures and
+  // resolves false — but it may also reject, and a fire-and-forget call with
+  // no handler would then be an unhandled rejection with nothing on screen
+  // (#50).
+  const fire = (id: number, p: UserModelPatch) => {
+    patch(id, p).catch((e: unknown) => console.error('model patch failed:', e));
+  };
+
   return (
     <div className="table-scroll">
       <table>
@@ -76,14 +85,14 @@ export function OwnedModelTable({
                   <span className="dim mono">{m.upstream_model}</span>
                 </td>
                 <td>
-                  <Toggle checked={m.enabled} ariaLabel={`Enable ${m.name}`} onChange={(v) => void patch(m.id, { enabled: v })} />
+                  <Toggle checked={m.enabled} ariaLabel={`Enable ${m.name}`} onChange={(v) => fire(m.id, { enabled: v })} />
                 </td>
                 <td>
                   <select
                     className="input input-inline"
                     value={m.visibility}
                     aria-label={`Visibility of ${m.name}`}
-                    onChange={(e) => void patch(m.id, { visibility: e.target.value as Visibility })}
+                    onChange={(e) => fire(m.id, { visibility: e.target.value as Visibility })}
                   >
                     {VISIBILITIES.map((v) => (
                       <option key={v} value={v}>
@@ -145,7 +154,7 @@ export function OwnedModelTable({
                         users={users}
                         loading={usersLoading}
                         error={usersError}
-                        onCommit={(ids) => void patch(m.id, { fed_visibility: 'allowlist', fed_user_ids: ids })}
+                        onCommit={(ids) => fire(m.id, { fed_visibility: 'allowlist', fed_user_ids: ids })}
                       />
                     )}
                     {openRows.has(m.id) && m.fastpass_mode === 'allowlist' && (
@@ -157,7 +166,7 @@ export function OwnedModelTable({
                         users={users}
                         loading={usersLoading}
                         error={usersError}
-                        onCommit={(ids) => void patch(m.id, { fastpass_mode: 'allowlist', fastpass_user_ids: ids })}
+                        onCommit={(ids) => fire(m.id, { fastpass_mode: 'allowlist', fastpass_user_ids: ids })}
                       />
                     )}
                   </div>

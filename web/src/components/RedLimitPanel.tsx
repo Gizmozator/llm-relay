@@ -46,15 +46,25 @@ export function RedLimitPanel({ currency }: { currency: string }) {
   // off sentinel (the parser is unsigned, so it is matched first).
   const raw = limit.trim();
   const parsed = raw === '-1' ? -1 : parseNumInput(raw);
-  const valid = parsed !== null && (parsed === -1 || parsed <= 1e12);
+  // The server's own ceiling: anything above it is a mistake (a pasted
+  // figure, a unit mix-up), not a value worth offering.
+  const MAX_LIMIT = 1e12;
+  const valid = parsed !== null && (parsed === -1 || parsed <= MAX_LIMIT);
   const cur = currency || 'EUR';
 
   const save = async (e: FormEvent) => {
     e.preventDefault();
     // The button stays enabled for invalid input on purpose: this message
     // IS the feedback path (a disabled submit would also swallow Enter).
-    if (parsed === null || !valid) {
+    if (parsed === null) {
       toast.push('error', 'Limit must be -1 (off) or a number ≥ 0 (no thousands separators).');
+      return;
+    }
+    if (parsed > MAX_LIMIT) {
+      // Distinct from the malformed-input case: the number parsed fine, it
+      // is just far past any sane limit — saying "must be -1 or ≥0" would
+      // send the admin back to a field that already reads correctly (#50).
+      toast.push('error', `Limit is too large — the maximum is ${MAX_LIMIT}.`);
       return;
     }
     setBusy(true);
