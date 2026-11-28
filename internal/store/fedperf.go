@@ -33,7 +33,7 @@
 // Window bounds follow the fed stats convention (fedstats.go): `since` is
 // the inclusive UTC RFC3339 lower bound, `until` the optional exclusive
 // upper bound ("" = open-ended). The bucket width is the caller's choice
-// (the API uses minute buckets for windows ≤ 1 day, hour buckets beyond);
+// (the API downsamples adaptively: minute ≤ 24 h, hour ≤ 31 d, day beyond);
 // the bucket axis spans exactly the buckets that carry data, so an idle
 // window costs nothing on the wire.
 package store

@@ -102,16 +102,19 @@ func TestFedPerfEndpoint(t *testing.T) {
 	if perf.Role != "hub" || perf.MaxInflight != 16 || perf.ReqPerMinCeiling != 3000 {
 		t.Errorf("perf head = %+v, want hub/16/3000", perf)
 	}
-	// days=1 (≤ 24 h) → minute buckets; longer windows fall back to hours.
+	// Adaptive downsampling rule (ocr #45): minute ≤ 24 h, hour ≤ 31 d,
+	// day beyond — the bucket count stays bounded by width-scaled buckets.
 	if perf.Bucket != "minute" {
 		t.Errorf("days=1 bucket = %q, want minute", perf.Bucket)
 	}
-	var wide fedPerfJSON
-	if code := getJSON(t, e, "/api/admin/federation/perf?days=30", tok, &wide); code != 200 {
-		t.Fatalf("days=30 perf = %d", code)
-	}
-	if wide.Bucket != "hour" {
-		t.Errorf("days=30 bucket = %q, want hour", wide.Bucket)
+	for q, want := range map[string]string{"days=30": "hour", "month=2026-03": "hour", "days=90": "day", "all=1": "day"} {
+		var wide fedPerfJSON
+		if code := getJSON(t, e, "/api/admin/federation/perf?"+q, tok, &wide); code != 200 {
+			t.Fatalf("%s perf = %d", q, code)
+		}
+		if wide.Bucket != want {
+			t.Errorf("%s bucket = %q, want %s", q, wide.Bucket, want)
+		}
 	}
 	if len(perf.Peers) != 1 || perf.Peers[0].Peer != "spoke-a" ||
 		perf.Peers[0].Requests != 2 || perf.Peers[0].Peak != 2 {

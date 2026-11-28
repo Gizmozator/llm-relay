@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { api } from '../api';
 import type { FedPerfStats } from '../api';
 import { useLoad } from '../useLoad';
-import { fmtHourMinuteUTC, fmtInt } from '../format';
+import { fmtBytes, fmtInt, fmtLatencyMs } from '../format';
 import LineChart from '../components/LineChart';
 import {
   Banner,
@@ -14,7 +14,7 @@ import {
   windowToQuery,
 } from '../components/ui';
 import type { StatsWindow } from '../components/ui';
-import { perfHeadline, latencySeries, fmtBytes, fmtLatencyMs } from '../fedperf';
+import { perfHeadline, latencySeries, chartBucketLabel } from '../fedperf';
 import type { LatencyStat } from '../fedperf';
 
 /**
@@ -30,7 +30,10 @@ import type { LatencyStat } from '../fedperf';
  * headroom)" — the honest reading is the peak SIMULTANEOUS count (the cap
  * counts requests, not busy time). The streamed-latency caveat: latency_ms
  * for a streamed request is the full stream wall time including queue wait,
- * so the fed-vs-local p95 gap is effectively the WAN+tunnel cost.
+ * so the fed-vs-local p95 gap is effectively the WAN+tunnel cost. The server
+ * downsamples adaptively (minute ≤ 24 h, hour ≤ 31 d, day beyond) so a
+ * year-long window ships hundreds of buckets, not tens of thousands; the
+ * payload's `bucket` drives both the axis labels and the averaging copy.
  */
 export default function AdminFedPerfPage() {
   const [win, setWin] = useState<StatsWindow>({ kind: 'days', days: 7 });
@@ -61,8 +64,16 @@ export default function AdminFedPerfPage() {
         <Body perf={perf.data} winLabel={winLabel} stat={stat} setStat={setStat} />
       )}
 
-      {perf.stale && perf.data && perf.data.role === 'hub' && (
-        <Banner kind="info">Refresh failed — figures are from the last successful load.</Banner>
+      {/* Two stale cases, kept apart (ocr #45, the Fairness/Backends pattern):
+          in-flight is NOT a failure — a window switch keeps the previous
+          payload on screen while the new one loads, so say "Refreshing…";
+          only an errored refresh may claim the figures are from the last
+          successful load. */}
+      {perf.stale && perf.data?.role === 'hub' && !perf.error && (
+        <p className="dim">Refreshing… figures below are from the previous load.</p>
+      )}
+      {perf.stale && perf.data?.role === 'hub' && perf.error && (
+        <Banner kind="info">Refresh failed — figures are from the last successful load. {perf.error}</Banner>
       )}
     </div>
   );
@@ -80,7 +91,11 @@ function Body({
   stat: LatencyStat;
   setStat: (s: LatencyStat) => void;
 }) {
-  const labels = perf.buckets.map(fmtHourMinuteUTC);
+  // Date-aware labels (ocr #45): hour/day axes repeat HH:MM daily otherwise.
+  const labels = perf.buckets.map((b) => chartBucketLabel(perf.bucket, b));
+  // The reconstructed count includes queue wait, so an over-cap excursion is
+  // possible and IS the signal — the cap floors the axis, never clips it.
+  const concYMax = Math.max(perf.max_inflight, ...perf.peers.map((p) => p.peak_concurrency));
   return (
     <>
       <div className="cards">
@@ -110,7 +125,9 @@ function Body({
         <div className="panel-head">
           <h3>Concurrency vs the channel cap ({winLabel})</h3>
           <span className="dim">
-            simultaneous in-flight requests per peer · axis max {perf.max_inflight} = MaxInflight
+            simultaneous in-flight requests per peer · channel cap {perf.max_inflight}
+            {concYMax > perf.max_inflight &&
+              ` · axis raised to ${concYMax}: a reconstructed count may exceed the cap (queue wait included) — the excursion is the signal`}
           </span>
         </div>
         <LineChart
@@ -120,7 +137,7 @@ function Body({
           format={(v) => fmtInt(v)}
           series={perf.peers.map((p) => ({ label: p.peer, values: p.concurrency }))}
           legend
-          yMax={perf.max_inflight}
+          yMax={concYMax}
         />
       </section>
 
@@ -129,7 +146,8 @@ function Body({
           <h3>Request rate ({winLabel})</h3>
           <span className="dim">
             requests/min per peer · sustained ceiling {fmtInt(perf.req_per_min_ceiling)}/min
-            (tier-3b 50/s default); hour buckets show the hour’s average
+            ({fmtInt(perf.req_per_min_ceiling / 60)}/s, tier-3b default)
+            {perf.bucket !== 'minute' && ` · ${perf.bucket} buckets show the ${perf.bucket}’s average`}
           </span>
         </div>
         <LineChart

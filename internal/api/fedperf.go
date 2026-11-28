@@ -25,7 +25,7 @@ const fedPerfReqPerMinCeiling = 3000
 // |week=YYYY-Www|all=1 (same window grammar as the fed stats routes, see
 // fedWindow) — the hub-side routing-headroom view:
 //
-//	{"role":"hub","since":…,"until":…,"bucket":"minute"|"hour",
+//	{"role":"hub","since":…,"until":…,"bucket":"minute"|"hour"|"day",
 //	 "max_inflight":16,"req_per_min_ceiling":3000,
 //	 "buckets":["2026-11-28T10:00",…],
 //	 "peers":[{"peer_id":3,"peer":"spoke-a","requests":42,"peak_concurrency":5,
@@ -35,12 +35,14 @@ const fedPerfReqPerMinCeiling = 3000
 //	{"role":"spoke"|"standalone"}
 //
 // Every per-peer series array is aligned with "buckets". "bucket" is the
-// adaptive width: minute buckets for windows up to 24 h, hour buckets
-// beyond (keeps days=30 responses compact). The latency caveat: for
-// streamed requests latency_ms is the full stream wall time including queue
-// wait, so the fed-vs-local p95 gap is effectively the WAN+tunnel cost.
-// Concurrency counts one row per peer-hosted request (the 'served' mirror;
-// see store/fedperf.go for why not both double-entry halves).
+// adaptive width (ocr #45): minute for windows up to 24 h, hour up to 31 days
+// (calendar months stay hourly), DAY beyond — so days=90 ships ~90 buckets,
+// not ~2160, and all=1 stays bounded by retention instead of by truncation
+// (coarser buckets, never dropped points). The latency caveat: for streamed
+// requests latency_ms is the full stream wall time including queue wait, so
+// the fed-vs-local p95 gap is effectively the WAN+tunnel cost. Concurrency
+// counts one row per peer-hosted request (the 'served' mirror; see
+// store/fedperf.go for why not both double-entry halves).
 func (s *Server) AdminFedPerf(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	since, until, err := fedWindow(r)
 	if err != nil {
@@ -57,21 +59,26 @@ func (s *Server) AdminFedPerf(w http.ResponseWriter, r *http.Request, c *auth.Cl
 		writeJSON(w, http.StatusOK, map[string]any{"role": role})
 		return
 	}
-	// The one-minute tolerance absorbs the skew between fedWindow's "now"
-	// (when the rolling bound was computed) and this measurement — days=1 is
-	// a one-day window even when the clock ticked between the two.
-	bucketMinutes := 60
-	if span, ok := fedPerfSpan(since, until); ok && span <= 24*time.Hour+time.Minute {
-		bucketMinutes = 1
+	// Adaptive width (ocr #45): minute ≤ 24 h, hour ≤ 31 d (calendar months
+	// stay hourly), day beyond — the response stays bounded by the window
+	// divided by a width that grows with it, never by truncating points. The
+	// one-minute tolerance absorbs the skew between fedWindow's "now" (when
+	// the rolling bound was computed) and this measurement — days=1 is a
+	// one-day window even when the clock ticked between the two.
+	const tol = time.Minute
+	bucketMinutes, bucket := 1440, "day"
+	if span, ok := fedPerfSpan(since, until); ok {
+		switch {
+		case span <= 24*time.Hour+tol:
+			bucketMinutes, bucket = 1, "minute"
+		case span <= 31*24*time.Hour+tol:
+			bucketMinutes, bucket = 60, "hour"
+		}
 	}
 	data, err := store.FedPerf(s.DB, since, until, bucketMinutes)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
-	}
-	bucket := "hour"
-	if bucketMinutes == 1 {
-		bucket = "minute"
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"role": role, "since": since, "until": until, "bucket": bucket,

@@ -2,7 +2,7 @@
 // #45): `node --test "web/src/**/*.test.ts"`.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { perfHeadline, latencySeries, fmtBytes, fmtLatencyMs } from './fedperf.ts';
+import { perfHeadline, latencySeries, chartBucketLabel } from './fedperf.ts';
 
 test('perfHeadline: share of ceiling and headroom multiple, one decimal', () => {
   assert.deepEqual(perfHeadline(5, 16), { pct: 31.3, headroom: 3.2 });
@@ -32,21 +32,15 @@ test('latencySeries: projects the chosen stat, nulls become NaN gaps', () => {
   assert.deepEqual(latencySeries([], 'avg'), []);
 });
 
-test('fmtBytes: 1024 steps, plain B below the first step', () => {
-  assert.equal(fmtBytes(0), '0 B');
-  assert.equal(fmtBytes(533), '533 B');
-  assert.equal(fmtBytes(1024), '1.0 kB');
-  assert.equal(fmtBytes(1536), '1.5 kB');
-  assert.equal(fmtBytes(5 * 1024 * 1024), '5.0 MB');
-  assert.equal(fmtBytes(NaN), '—');
-});
-
-test('fmtLatencyMs: ms under a second, s under a minute, min+s beyond', () => {
-  assert.equal(fmtLatencyMs(0), '0 ms');
-  assert.equal(fmtLatencyMs(999), '999 ms');
-  assert.equal(fmtLatencyMs(1000), '1.0 s');
-  assert.equal(fmtLatencyMs(45_500), '45.5 s');
-  assert.equal(fmtLatencyMs(60_000), '1 min 0 s');
-  assert.equal(fmtLatencyMs(125_000), '2 min 5 s');
-  assert.equal(fmtLatencyMs(NaN), '—');
+test('chartBucketLabel: hour/day axes carry the date (ocr #45)', () => {
+  // Minute axis: one window is at most a day, HH:MM is enough — and it is
+  // sliced straight off the UTC axis label (no Date parse, no local drift).
+  assert.equal(chartBucketLabel('minute', '2026-11-28T14:03'), '14:03');
+  // Hour axis (up to 31 days): the date makes each tick attributable.
+  assert.equal(chartBucketLabel('hour', '2026-11-28T14:00'), '11-28 14:00');
+  assert.equal(chartBucketLabel('hour', '2026-12-03T00:00'), '12-03 00:00');
+  // Day axis (long windows): date only.
+  assert.equal(chartBucketLabel('day', '2026-11-28T00:00'), '11-28');
+  // Malformed input shows raw rather than a wrong slice.
+  assert.equal(chartBucketLabel('hour', 'garbage'), 'garbage');
 });

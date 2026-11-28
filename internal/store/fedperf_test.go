@@ -210,6 +210,62 @@ func TestFedPerfP95KnownDistribution(t *testing.T) {
 	}
 }
 
+// Day buckets (the >31d downsampling tier, ocr #45): the axis aligns to UTC
+// midnights and each request lands in the bucket of its completion day.
+func TestFedPerfDayBuckets(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/fedperf4.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	hash, _ := auth.HashPassword("pass1234")
+	owner, err := store.CreateUser(d, "owner", "", hash, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, _, err := store.CreatePeer(d, "spoke-a", owner.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := func(ts string, latency int64) {
+		ev := &store.UsageEvent{TS: ts, Endpoint: "chat", LatencyMS: latency,
+			FedDirection: "served", FedPeerID: &peer.ID, Status: 200}
+		if err := store.InsertUsage(d, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("2026-11-27T23:59:00Z", 60_000)  // day 27
+	seed("2026-11-28T12:00:00Z", 90_000)  // day 28, starts on day 28
+	seed("2026-11-29T00:00:30Z", 120_000) // day 29, busy window reaches back into day 28
+
+	data, err := store.FedPerf(d, "2026-11-26T00:00:00Z", "2026-11-30T00:00:00Z", 1440)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"2026-11-27T00:00", "2026-11-28T00:00", "2026-11-29T00:00"}
+	if len(data.Buckets) != len(want) {
+		t.Fatalf("buckets = %v, want %v", data.Buckets, want)
+	}
+	for i := range want {
+		if data.Buckets[i] != want[i] {
+			t.Errorf("bucket %d = %q, want %q", i, data.Buckets[i], want[i])
+		}
+	}
+	p := data.Peers[0]
+	// Day 29's request overlaps into day 28 (120 s ending 00:00:30) → both
+	// days see one concurrent request; day 27 has its own single.
+	if p.Concurrency[0] != 1 || p.Concurrency[1] != 1 || p.Concurrency[2] != 1 {
+		t.Errorf("concurrency = %v, want [1 1 1]", p.Concurrency)
+	}
+	if p.Peak != 1 {
+		t.Errorf("peak = %d, want 1", p.Peak)
+	}
+}
+
 func TestFedPerfEmptyWindow(t *testing.T) {
 	d, err := db.Open(t.TempDir() + "/fedperf3.db")
 	if err != nil {

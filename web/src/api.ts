@@ -658,14 +658,14 @@ export interface FedPerfPeer {
 }
 
 /** GET /api/admin/federation/perf (ticket #45): hub-side routing headroom.
- *  `bucket` is the adaptive width (minute ≤ 1 day, hour beyond); the two
- *  ceilings are policy (MaxInflight per channel, tier-3b 50/s × 60). */
+ *  `bucket` is the adaptive width (minute ≤ 24 h, hour ≤ 31 d, day beyond);
+ *  the two ceilings are policy (MaxInflight per channel, tier-3b 50/s × 60). */
 export type FedPerfStats =
   | {
       role: 'hub';
       since: string;
       until: string;
-      bucket: 'minute' | 'hour';
+      bucket: 'minute' | 'hour' | 'day';
       max_inflight: number;
       req_per_min_ceiling: number;
       buckets: string[];

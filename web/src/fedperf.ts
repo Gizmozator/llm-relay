@@ -34,25 +34,25 @@ export function latencySeries(
   return latency.map((l) => (l === null ? NaN : l[stat]));
 }
 
-/** fmtBytes renders an estimated byte count (1024 steps, one decimal). */
-export function fmtBytes(n: number): string {
-  if (!Number.isFinite(n) || n < 0) return '—';
-  const units = ['B', 'kB', 'MB', 'GB', 'TB'];
-  let v = n;
-  let i = 0;
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024;
-    i++;
-  }
-  return i === 0 ? `${Math.round(v)} ${units[i]}` : `${v.toFixed(1)} ${units[i]}`;
-}
+/** The bucket widths the perf endpoint reports (server-adaptive). */
+export type BucketKind = 'minute' | 'hour' | 'day';
 
-/** fmtLatencyMs renders a millisecond duration compactly (chart axis safe). */
-export function fmtLatencyMs(ms: number): string {
-  if (!Number.isFinite(ms)) return '—';
-  if (ms < 1000) return `${Math.round(ms)} ms`;
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)} s`;
-  const m = Math.floor(ms / 60_000);
-  const s = Math.round((ms % 60_000) / 1000);
-  return `${m} min ${s} s`;
+/**
+ * chartBucketLabel renders one axis label ("YYYY-MM-DDTHH:MM", UTC-aligned
+ * by construction — sliced, never Date-parsed, so no local-time drift) for
+ * the payload's bucket width (ocr #45). Hour and day buckets carry the date:
+ * a 30-day hour axis otherwise repeats "00:00, 12:00, 00:00…" and no spike
+ * is attributable to a day.
+ */
+export function chartBucketLabel(bucket: BucketKind, axis: string): string {
+  const [date, time] = axis.split('T');
+  if (!time) return axis; // malformed input: show it raw rather than guess
+  switch (bucket) {
+    case 'minute':
+      return time; // "14:03" — one window is at most a day of these
+    case 'day':
+      return date.slice(5); // "11-28"
+    default:
+      return `${date.slice(5)} ${time}`; // "11-28 14:00"
+  }
 }

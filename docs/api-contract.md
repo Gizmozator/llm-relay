@@ -314,17 +314,22 @@ all-time windows).
   `since`/`until` echo as the stats route. Non-hub roles answer the role-only
   payload `{"role":"spoke"|"standalone"}` (the view reads the hub's peer
   channels; a spoke's rows carry no `fed_peer_id` to group by). Hub payload:
-  `{"role":"hub","since":…,"until":…,"bucket":"minute"|"hour","max_inflight":16,`
+  `{"role":"hub","since":…,"until":…,"bucket":"minute"|"hour"|"day","max_inflight":16,`
   `"req_per_min_ceiling":3000,"buckets":["2026-11-28T10:04",…],`
   `"peers":[{"peer_id":3,"peer":"spoke-a","requests":42,"peak_concurrency":5,`
   `"concurrency":[…],"req_per_min":[…],"bandwidth_bytes":[…],`
   `"latency":[{"min":…,"avg":…,"p95":…,"max":…,"n":…}|null,…]}],`
   `"local_latency":[{…}|null,…]}`.
-  - **Adaptive buckets**: windows up to 24 h use `minute` buckets, longer
-    windows `hour` buckets. The axis spans exactly the buckets that carry
-    data — an idle window returns empty arrays, not a long zero-filled
-    series. Every per-peer series array is aligned with `buckets`; `latency`
-    and `local_latency` entries are `null` for buckets with no completions.
+  - **Adaptive buckets (downsampling, ocr round)**: windows up to 24 h use
+    `minute` buckets, up to 31 days `hour` (calendar months stay hourly),
+    **`day` beyond** — the bucket count stays bounded by the window divided
+    by a width that grows with it (days=90 → ~90 buckets, `all=1` bounded
+    by retention), coarser buckets rather than truncated points. The axis
+    spans exactly the buckets that carry data — an idle window returns
+    empty arrays, not a long zero-filled series. Every per-peer series
+    array is aligned with `buckets`; `latency` and `local_latency` entries
+    are `null` for buckets with no completions. `req_per_min` divides by
+    the bucket width, so hour/day buckets show that bucket's average.
   - **Row selection**: exactly one row per peer-hosted request —
     `fed_direction='served' AND fed_peer_id > 0`. The double-entry
     `consumed` twin carries the same ts/latency/peer, so summing both
