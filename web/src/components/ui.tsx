@@ -200,12 +200,15 @@ export function ConfirmButton({
   label,
   className = 'btn small danger',
   disabled = false,
+  title,
 }: {
   onConfirm: () => void | Promise<void>;
   label: string;
   className?: string;
   /** Blocks both the arm and the confirm (e.g. the action is in flight). */
   disabled?: boolean;
+  /** Hover explanation, for actions whose blast radius needs a sentence. */
+  title?: string;
 }) {
   const [armed, setArmed] = useState(false);
   const toast = useToast();
@@ -220,6 +223,7 @@ export function ConfirmButton({
     <button
       className={className}
       disabled={disabled}
+      title={title}
       onClick={() => {
         if (armed) {
           setArmed(false);

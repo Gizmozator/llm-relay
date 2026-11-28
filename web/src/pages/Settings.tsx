@@ -4,6 +4,7 @@ import { api, errMsg } from '../api';
 import type { TlsView } from '../api';
 import { useLoad } from '../useLoad';
 import { retentionOptions } from '../retention';
+import { apiBaseUrl } from '../relayurl';
 import { buildSettingsPut } from '../settingsPut';
 import { useUserBackends } from '../userbackends';
 import { useToast } from '../components/Toast';
@@ -233,7 +234,7 @@ export default function SettingsPage() {
               <div className="form-stack">
                 <CopyField
                   label="Relay URL (what users put in their apps)"
-                  value={info.data?.relay_url ? `${info.data.relay_url.replace(/\/+$/, '')}/v1` : ''}
+                  value={apiBaseUrl(info.data?.relay_url)}
                   hint="Not configured by the admin (PUBLIC_RELAY_URL)."
                 />
                 <CopyField
@@ -361,15 +362,16 @@ function TlsPanel() {
             />
           ) : null}
           <div className="copy-row">
-            <button
+            {/* Regenerate invalidates every peer's pin, so it gets the same
+                two-step arm the Delete beside it has — a single misclick
+                used to break every federation connection at once (#50). */}
+            <ConfirmButton
+              label={busy ? 'Working…' : 'Regenerate'}
               className="btn"
-              type="button"
               disabled={busy}
-              onClick={() => generate(true)}
               title="Mints a new key pair; every peer must re-pin the new fingerprint."
-            >
-              {busy ? 'Working…' : 'Regenerate'}
-            </button>
+              onConfirm={() => generate(true)}
+            />
             <ConfirmButton label="Delete" onConfirm={remove} disabled={busy} />
           </div>
           <p className="dim">

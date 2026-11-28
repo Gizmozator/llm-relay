@@ -345,3 +345,27 @@ test('#50[36]/[38]/[39]/[40]/[48]/[rev-fx] admin page honesty', () => {
   // Dashboard peak caption rounds like the chart does.
   assert.match(src('./pages/Dashboard.tsx'), /axis max \$\{Math\.round\(utilAxis\.max\)\} %/);
 });
+
+test('#50[42]/[46]/[47]/[66]/[67]/[70] guides and settings', () => {
+  // One home for the relay URL derivation and the example key; no page
+  // re-derives /v1 by hand any more.
+  for (const f of ['./pages/Keys.tsx', './pages/Settings.tsx', './pages/AgentGuide.tsx']) {
+    assert.match(src(f), /relayurl/);
+    assert.doesNotMatch(src(f), /replace\(\/\\\/\+\$\/, ''\)/);
+  }
+  assert.match(src('./pages/AgentGuide.tsx'), /KEY_PLACEHOLDER/);
+  // The agent status table covers every status the guide markdown documents.
+  const guide = src('./pages/AgentGuide.tsx');
+  for (const status of ['free', 'busy', 'draining', 'offline']) {
+    assert.match(guide, new RegExp(`badge (ok|warn|err)">${status}<`));
+  }
+  // "Not configured" waits for the load (#46).
+  assert.match(guide, /Loading server info…/);
+  // SetupGuide fills RELAY_PIN for a self-signed hub and warns on http.
+  const setup = src('./pages/SetupGuide.tsx');
+  assert.match(setup, /RELAY_PIN=\$\{hubPin\}/);
+  assert.match(setup, /Federation\n\s*requires TLS/);
+  // The TLS regenerate is a two-step action like the Delete beside it (#70).
+  const settings = src('./pages/Settings.tsx');
+  assert.match(settings, /label=\{busy \? 'Working…' : 'Regenerate'\}/);
+});

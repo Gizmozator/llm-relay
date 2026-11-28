@@ -1,6 +1,7 @@
 import { Link } from 'react-router-dom';
 import { api } from '../api';
 import { useLoad } from '../useLoad';
+import { apiBaseUrl, KEY_PLACEHOLDER, relayBase } from '../relayurl';
 import { Banner, CodeBlock, CopyField, Loading } from '../components/ui';
 
 /**
@@ -12,7 +13,8 @@ export default function AgentGuidePage() {
   const info = useLoad(() => api.info(), []);
   // relay_url is the server root (PUBLIC_RELAY_URL convention: no /v1);
   // the guide, MCP and utilization endpoints link off it directly.
-  const relay = (info.data?.relay_url ?? '').replace(/\/+$/, '');
+  const relay = relayBase(info.data?.relay_url);
+  const authHeader = `Authorization: Bearer ${KEY_PLACEHOLDER}`;
 
   const guideUrl = relay ? `${relay}/v1/agent-guide` : '';
   const mcpConfig = relay
@@ -22,7 +24,7 @@ export default function AgentGuidePage() {
             'llm-relay': {
               type: 'http',
               url: `${relay}/mcp`,
-              headers: { Authorization: 'Bearer sk-YOUR_KEY' },
+              headers: { Authorization: authHeader },
             },
           },
         },
@@ -30,12 +32,8 @@ export default function AgentGuidePage() {
         2,
       )
     : '';
-  const curl = relay
-    ? `curl -s ${relay}/v1/utilization \\\n  -H "Authorization: Bearer sk-YOUR_KEY"`
-    : '';
-  const modelsCurl = relay
-    ? `curl -s ${relay}/v1/models \\\n  -H "Authorization: Bearer sk-YOUR_KEY"`
-    : '';
+  const curl = relay ? `curl -s ${relay}/v1/utilization \\\n  -H "${authHeader}"` : '';
+  const modelsCurl = relay ? `curl -s ${relay}/v1/models \\\n  -H "${authHeader}"` : '';
   const modelsJson = `{
   "object": "list",
   "data": [
@@ -43,7 +41,7 @@ export default function AgentGuidePage() {
   ]
 }`;
   const chatCurl = relay
-    ? `curl -s ${relay}/v1/chat/completions \\\n  -H "Authorization: Bearer sk-YOUR_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{\n    "model": "halogen-flash",\n    "messages": [{ "role": "user", "content": "Hello!" }],\n    "max_tokens": 100\n  }'`
+    ? `curl -s ${relay}/v1/chat/completions \\\n  -H "${authHeader}" \\\n  -H "Content-Type: application/json" \\\n  -d '{\n    "model": "halogen-flash",\n    "messages": [{ "role": "user", "content": "Hello!" }],\n    "max_tokens": 100\n  }'`
     : '';
   const chatJson = `{
   "id": "chatcmpl-...",
@@ -80,7 +78,13 @@ export default function AgentGuidePage() {
         </p>
         <CopyField
           value={guideUrl}
-          hint="Not configured by the admin (PUBLIC_RELAY_URL)."
+          // "Not configured" is a diagnosis, so it waits for the load that
+          // earns it — while info is in flight the box is simply loading (#50).
+          hint={
+            info.loading && !info.data
+              ? 'Loading server info…'
+              : 'Not configured by the admin (PUBLIC_RELAY_URL).'
+          }
         />
         <p className="dim">
           Or show your agent this page — it contains the same instructions.
@@ -127,8 +131,8 @@ export default function AgentGuidePage() {
           plain OpenAI-compatible endpoint: point any OpenAI client (or{' '}
           <code className="mono">curl</code>) at it with the same{' '}
           <code className="mono">sk-…</code> key. Base URL{' '}
-          <code className="mono">{relay ? `${relay}/v1` : '{relay}/v1'}</code>,
-          header <code className="mono">Authorization: Bearer sk-YOUR_KEY</code>.
+          <code className="mono">{apiBaseUrl(info.data?.relay_url) || '{relay}/v1'}</code>,
+          header <code className="mono">{authHeader}</code>.
         </p>
         <p className="dim">
           <strong>List models</strong> — each <code className="mono">id</code>{' '}
@@ -173,6 +177,15 @@ export default function AgentGuidePage() {
                 <td>
                   all slots in use or ≥ 80 % busy — wait and re-check, or
                   pick another model.
+                </td>
+              </tr>
+              <tr>
+                <td>
+                  <span className="badge warn">draining</span>
+                </td>
+                <td>
+                  the admin is shutting this backend down — existing sessions may
+                  finish, new ones are refused (503). Do not start new work here.
                 </td>
               </tr>
               <tr>

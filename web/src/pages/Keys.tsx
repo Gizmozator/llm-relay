@@ -3,6 +3,7 @@ import type { FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { api, errMsg } from '../api';
 import { copyToClipboard, fmtAgo, fmtDateTime } from '../format';
+import { apiBaseUrl } from '../relayurl';
 import { useLoad } from '../useLoad';
 import { useToast } from '../components/Toast';
 import {
@@ -178,7 +179,7 @@ export default function KeysPage() {
           <Banner>{info.error}</Banner>
         ) : (
           <CopyField
-            value={info.data?.relay_url ? `${info.data.relay_url.replace(/\/+$/, '')}/v1` : ''}
+            value={apiBaseUrl(info.data?.relay_url)}
             hint="Not configured by the admin (PUBLIC_RELAY_URL)."
           />
         )}

@@ -27,13 +27,16 @@ export default function SetupGuidePage() {
   // The spoke dials {hub_url}/federation/v1/connect, so what goes into its
   // config is this relay's base URL — no path.
   const hubUrl = (info.data?.relay_url ?? '').replace(/\/+$/, '');
+  const hubPin = info.data?.tls_fingerprint ?? '';
   // The shipped .env.example carries a placeholder relay; when this hub
   // advertises its own URL (PUBLIC_RELAY_URL), fill it into the copyable env
-  // so the file works as-is. Everything else is copied verbatim from the repo
-  // file.
-  const connectorEnv = hubUrl
-    ? connectorEnvRaw.replace(/^RELAY_URL=.*$/m, () => `RELAY_URL=${hubUrl}`)
-    : connectorEnvRaw;
+  // so the file works as-is. A self-signed hub also fills RELAY_PIN: the page
+  // shows the pin right above, and a generated .env that left it commented
+  // would fail the very TLS check the guide just told the user to pin to (#50).
+  // Everything else is copied verbatim from the repo file.
+  let connectorEnv = connectorEnvRaw;
+  if (hubUrl) connectorEnv = connectorEnv.replace(/^RELAY_URL=.*$/m, () => `RELAY_URL=${hubUrl}`);
+  if (hubPin) connectorEnv = connectorEnv.replace(/^#?\s*RELAY_PIN=.*$/m, () => `RELAY_PIN=${hubPin}`);
 
   if (role.loading && !role.data) return <Loading />;
   if (role.error) return <Banner>Could not load federation role: {role.error}</Banner>;
@@ -107,6 +110,17 @@ export default function SetupGuidePage() {
               value={hubUrl}
               hint="Not configured by the hub admin (PUBLIC_RELAY_URL) — ask the admin for the hub’s base URL."
             />
+          )}
+          {/* The connector refuses a non-HTTPS relay outright (config: RELAY_URL
+              must be https://), so an http hub URL is a dead end the guide must
+              name instead of letting the user paste it in and fail later (#50). */}
+          {hubUrl && !hubUrl.startsWith('https://') && (
+            <Banner>
+              This hub advertises a plain <code className="mono">http://</code> URL. Federation
+              requires TLS — a spoke will not connect to it (and the token would cross the wire
+              unencrypted). The hub admin must set <code className="mono">PUBLIC_RELAY_URL</code>{' '}
+              to the <code className="mono">https://</code> address.
+            </Banner>
           )}
           {info.data?.tls_fingerprint ? (
             <CopyField
