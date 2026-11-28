@@ -187,8 +187,14 @@ func (h *Hub) CloseAll(reason string) {
 // socket down within closeForceDelay, so Done lands shortly after even
 // against a peer that never answers the close handshake. The extra margin
 // covers a handler the pump was dispatching when Close landed (a catalog
-// materialization is a handful of bounded DB writes).
-const quiesceWait = closeForceDelay + 2*time.Second
+// materialization is a handful of bounded DB writes) — and "bounded" means
+// the DSN's busy_timeout: ONE contended statement can wait the full 5000 ms
+// (#35: a 2 s margin declared a healthy mid-materialization pump stuck, and
+// Reload's purge then raced the very writes the quiesce exists to prove
+// finished). The margin must therefore EXCEED busy_timeout, not just
+// "a handful" of uncontended writes; a lock held longer than busy_timeout
+// per statement is a wedged box, not something Reload should absorb.
+const quiesceWait = closeForceDelay + 6*time.Second
 
 // CloseAllAndWait closes every live channel and waits — bounded — for each
 // read pump to EXIT before returning. Reload's role transition needs this

@@ -167,7 +167,6 @@ func TestUsageRequestsFilters(t *testing.T) {
 		{"session=nope&" + histRange, 0},
 		{"from=2026-11-21&to=2026-12-31", 2},
 		{"from=2026-11-01&to=2026-11-20", 1},
-		{"model=m1&user_id=0&" + histRange, 2}, // user_id=0 on admin route: no narrowing
 		{"key_id=11&model=m2&" + histRange, 0}, // AND-composed: contradiction
 	}
 	for _, tc := range cases {
@@ -179,6 +178,12 @@ func TestUsageRequestsFilters(t *testing.T) {
 		if d.Total != tc.want {
 			t.Errorf("admin query %q = %d, want %d", tc.q, d.Total, tc.want)
 		}
+	}
+	// user_id=0 is the store's no-filter sentinel: an explicit 0 must not
+	// ride a filtered-looking query that silently widens to ALL users —
+	// the key_id=0 rule (#44) now applied to user_id (#scan2 #16).
+	if resp := e.do(t, "GET", "/api/admin/usage/requests?model=m1&user_id=0&"+histRange, "", admin); resp.StatusCode != 400 {
+		t.Errorf("user_id=0 = %d, want 400", resp.StatusCode)
 	}
 	// Personal scope composes with the filters too — and a foreign key is
 	// rejected outright (#44): bob's key id is not alice's to filter by,

@@ -115,8 +115,21 @@ func (r *Registry) onEdgeReq(c *fed.Conn, backendID int64, backendName, remoteAd
 	// lived inside serveEdgeReq (a different goroutine) the Cancel lookup
 	// could run first, find nothing, and drop the cancel, letting the request
 	// run to completion and bill a client that is already gone.
-	ctx, cancel := context.WithCancel(context.Background())
 	r.edgeMu.Lock()
+	if _, dup := r.edgeServed[req.ID]; dup {
+		r.edgeMu.Unlock()
+		// Two in-flight requests sharing one id: this registration would
+		// overwrite the first's cancel, and the first's deferred delete
+		// would then remove the SECOND's entry — a later Cancel finds
+		// nothing and the request runs to completion billing a client that
+		// is already gone (the exact failure the comment above prevents).
+		// Refuse the duplicate instead (fed OpenRequest's rule).
+		_ = c.Send(&fed.ResEnd{T: fed.TResEnd, ID: req.ID, Error: "duplicate request id"})
+		return
+	}
+	// Made under the lock, after the duplicate check: the loser of the
+	// race above must not leak a context it never hands to anyone.
+	ctx, cancel := context.WithCancel(context.Background())
 	r.edgeServed[req.ID] = cancel
 	r.edgeMu.Unlock()
 	go r.serveEdgeReq(ctx, cancel, c, handler, backendID, backendName, remoteAddr, req)

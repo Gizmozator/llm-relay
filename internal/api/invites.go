@@ -63,8 +63,19 @@ func (s *Server) AdminCreateInvite(w http.ResponseWriter, r *http.Request, c *au
 			writeErr(w, http.StatusBadRequest, "expires_at must be an RFC3339 timestamp")
 			return
 		}
-		t = t.UTC()
-		if !t.After(time.Now()) {
+		// Truncate to the stored precision (RFC3339 seconds) BEFORE the
+		// future check: an expiry inside the current wall second passes a
+		// full-precision compare, stores as `...:00Z`, and is already
+		// InviteExpired on the next read — a 201 minting a dead code,
+		// exactly what this check exists to refuse. Require a FULL second
+		// of margin (ocr round): the store stamps its own now() at insert,
+		// so a truncated t equal to the current second is dead-on-arrival
+		// whenever the insert lands after that second rolls over (a busy
+		// SQLite can wait seconds). t must survive truncation strictly
+		// ahead of the current wall second.
+		now := time.Now().UTC().Truncate(time.Second)
+		t = t.UTC().Truncate(time.Second)
+		if !t.After(now) {
 			writeErr(w, http.StatusBadRequest, "expires_at must be in the future")
 			return
 		}

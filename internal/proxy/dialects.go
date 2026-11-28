@@ -292,15 +292,19 @@ func completionTextStats(endpoint string, body []byte) (chars, words int64) {
 					// would fail the whole unmarshal → 0 stats → the
 					// estimate bills a text-producing response at 0
 					// completion. flattenContent takes both shapes.
-					Content   json.RawMessage `json:"content"`
-					Reasoning string          `json:"reasoning_content"`
+					Content json.RawMessage `json:"content"`
+					// #47: reasoning_content may equally arrive as an
+					// array of parts from a compat upstream — a typed
+					// string there fails the whole choices unmarshal
+					// and zeroes the stats of a text-producing body.
+					Reasoning json.RawMessage `json:"reasoning_content"`
 				} `json:"message"`
 			} `json:"choices"`
 		}
 		if json.Unmarshal(body, &v) == nil {
 			for _, c := range v.Choices {
 				add(flattenContent(c.Message.Content))
-				add(c.Message.Reasoning)
+				add(flattenContent(c.Message.Reasoning))
 			}
 		}
 	case EpCompletions:
@@ -316,7 +320,10 @@ func completionTextStats(endpoint string, body []byte) (chars, words int64) {
 		}
 	case EpResponses:
 		var v struct {
-			OutputText []string `json:"output_text"`
+			// RawMessage (#47): output_text may be a plain string or an
+			// array of strings; a typed []string fails the whole body
+			// unmarshal on the string shape → 0 stats.
+			OutputText json.RawMessage `json:"output_text"`
 			Output     []struct {
 				Content []struct {
 					Text string `json:"text"`
@@ -324,10 +331,30 @@ func completionTextStats(endpoint string, body []byte) (chars, words int64) {
 			} `json:"output"`
 		}
 		if json.Unmarshal(body, &v) == nil {
-			for _, s := range v.OutputText {
+			// The `output` fallback must run when output_text contributed
+			// NOTHING — not when its raw JSON is empty bytes (ocr round:
+			// `"output_text": null` unmarshals into "" with a nil error and
+			// `[]` is 2 raw bytes, both of which used to skip the fallback
+			// while adding no text → 0 stats → a text-producing response
+			// estimated at Completion 0). A non-empty output_text still
+			// suppresses the output scan (no double count).
+			var got bool
+			var s string
+			if json.Unmarshal(v.OutputText, &s) == nil {
 				add(s)
+				got = s != ""
+			} else {
+				var arr []string
+				if json.Unmarshal(v.OutputText, &arr) == nil {
+					for _, s := range arr {
+						add(s)
+						if s != "" {
+							got = true
+						}
+					}
+				}
 			}
-			if len(v.OutputText) == 0 {
+			if !got {
 				for _, o := range v.Output {
 					for _, c := range o.Content {
 						add(c.Text)

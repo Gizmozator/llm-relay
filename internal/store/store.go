@@ -28,6 +28,10 @@ var (
 	// ErrLastAdmin marks a user update that would leave the system with no
 	// enabled admin (UpdateUser). Handlers map it to 400.
 	ErrLastAdmin = errors.New("last enabled admin")
+	// ErrCapFull marks a create that would push its owner past a per-account
+	// cap (USER_BACKENDS_MAX, CreateBackendWithOwnerCapped). Handlers map it
+	// to 400 with the cap message.
+	ErrCapFull = errors.New("cap reached")
 )
 
 func now() string { return time.Now().UTC().Format(time.RFC3339) }

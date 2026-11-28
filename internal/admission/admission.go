@@ -281,9 +281,15 @@ func (m *Manager) acquire(ctx context.Context, spec Spec, userID int64, wait tim
 		released := false
 		if w.inList != nil {
 			// Still queued: leave the list, consume no slot, write no
-			// metering row. Re-arm in case this waiter held the earliest
+			// metering row. The departure itself can open the gate: a
+			// priority head is held at the slot cap only while batch
+			// waits (canAdmit), so removing the last batch waiter makes
+			// it admissible NOW — without a drain it would sit until its
+			// deadline and eat a spurious ErrQueueTimeout while a slot
+			// stood free. Re-arm in case this waiter held the earliest
 			// deadline.
 			q.remove(w)
+			m.drainLocked(q, m.now())
 			m.armTimerLocked(q, m.now())
 		} else {
 			// Decided concurrently (release won the race): the slot is

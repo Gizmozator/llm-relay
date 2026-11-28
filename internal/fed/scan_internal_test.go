@@ -248,7 +248,10 @@ func TestStampGlobalIntraFrameUniquifier(t *testing.T) {
 		{Name: "gamma", UpstreamModel: "g1"},
 		{Name: "gamma", UpstreamModel: "g2"}, // same name, different row at the spoke
 	}
-	out := m.stampGlobal(42, p.ID, models)
+	out, ok := m.stampGlobal(42, p.ID, models)
+	if !ok {
+		t.Fatal("healthy frame must report stamped")
+	}
 	if out[0].GlobalName != "hub/alice/gamma" {
 		t.Fatalf("first entry GlobalName = %q, want hub/alice/gamma", out[0].GlobalName)
 	}
@@ -278,7 +281,10 @@ func TestStampGlobalOwnerShapes(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := &materializer{db: d, logf: func(string, ...any) {}}
-	out := m.stampGlobal(43, p.ID, []CatalogModel{{Name: "solo"}})
+	out, ok := m.stampGlobal(43, p.ID, []CatalogModel{{Name: "solo"}})
+	if !ok {
+		t.Fatal("healthy frame must report stamped")
+	}
 	if out[0].GlobalName != "hub/bob/solo" {
 		t.Errorf("owned stamp = %q, want hub/bob/solo", out[0].GlobalName)
 	}

@@ -147,14 +147,12 @@ func (s *Server) Live(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	isAdmin := c.Role == "admin" && strings.HasPrefix(r.URL.Path, "/api/admin/")
 	f := &store.UsageFilter{AllUsers: true}
 	if isAdmin {
-		if v := r.URL.Query().Get("user_id"); v != "" {
-			id, err := strconv.ParseInt(v, 10, 64)
-			if err != nil {
-				writeErr(w, http.StatusBadRequest, "bad user_id")
-				return
-			}
-			f.UserID = id
+		id, err := adminUserIDFilter(r)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
 		}
+		f.UserID = id
 	}
 	// One clock for the whole response: buckets and busy windows must align.
 	now := time.Now()

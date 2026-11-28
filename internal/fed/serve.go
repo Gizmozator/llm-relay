@@ -35,6 +35,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"llm-relay/internal/pricing"
@@ -345,6 +346,16 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 			Error: "loop guard: request returned to its origin"})
 		return
 	}
+	// Register BEFORE any DB read: a Cancel dispatched on the requester's
+	// pump while this goroutine sits in the red-limit/owner/ResolveTarget
+	// reads (each can wait the full busy_timeout on a contended lock) must
+	// find the route — takeTransit missing means onCancel silently drops
+	// the cancel and the target generates into a gone requester. The route
+	// flag covers the pre-forward arrival (the target drops a Cancel for a
+	// request it has not seen); the re-check after the Send re-forwards it
+	// in order. Unregister on every early refusal below: nothing is in
+	// flight then.
+	route := m.registerTransit(req.ID, req.TargetPeer)
 	// Fairness red limit (ticket #26 review): transit IS consumption —
 	// meterTransit charges the consumed row to exactly this account (the
 	// origin peer's hub-side owner), so the hub's own limit must gate it
@@ -361,6 +372,7 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 			m.opts.Log.Printf("fed: transit red-limit owner lookup peer %d: %v", fromPeer, err)
 		} else if p.OwnerUserID > 0 {
 			if retry, blocked := gate(p.OwnerUserID); blocked {
+				m.unregisterTransit(req.ID)
 				_ = m.hub.Send(fromPeer, &ResEnd{T: TResEnd, ID: req.ID,
 					Error: fmt.Sprintf("fairness red limit reached: retry in %d s", int(retry.Seconds()))})
 				return
@@ -369,6 +381,7 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 	}
 	ch, release, err := m.hub.OpenRequest(req.TargetPeer, req.ID)
 	if err != nil {
+		m.unregisterTransit(req.ID)
 		_ = m.hub.Send(fromPeer, &ResEnd{T: TResEnd, ID: req.ID, Error: err.Error()})
 		return
 	}
@@ -418,11 +431,19 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 	}
 	mt := &transitMeter{start: time.Now(), path: req.Path, reqBody: req.Body}
 	if err := m.hub.Send(req.TargetPeer, &fwd); err != nil {
+		m.unregisterTransit(req.ID)
 		release()
 		_ = m.hub.Send(fromPeer, &ResEnd{T: TResEnd, ID: req.ID, Error: err.Error()})
 		return
 	}
-	m.registerTransit(req.ID, req.TargetPeer)
+	if route.canceled.Load() {
+		// A Cancel arrived while the reads above were still running (or it
+		// raced the Send): the target dropped it — the request had not
+		// arrived yet — so forward it now. The fed channel is ordered: this
+		// Cancel lands behind the request frame and the target unwinds the
+		// stream exactly as it would for a mid-stream cancel.
+		_ = m.hub.Send(req.TargetPeer, &Cancel{T: TCancel, ID: req.ID})
+	}
 	from := m.hub.connFor(fromPeer)
 	// ch was opened on the TARGET's Conn, and a request channel receives no
 	// sentinel when its Conn dies (OpenRequest contract: consumers watch
@@ -678,6 +699,17 @@ func fedEndpointFor(path string) string {
 	return ""
 }
 
+// transitRoute is one in-flight hub transit: the target a Cancel must
+// follow, plus a flag saying a Cancel already arrived. A Cancel can land
+// while transitFrame is still in its DB reads — the target drops a Cancel
+// for a request it has not seen yet, so the flag lets transitFrame
+// re-forward after the Send: the fed channel is ordered, the re-forward
+// lands behind the request frame and the target unwinds it normally.
+type transitRoute struct {
+	target   int64
+	canceled atomic.Bool
+}
+
 func (m *Manager) onCancel(f Frame) {
 	cancel, ok := f.(*Cancel)
 	if !ok {
@@ -687,9 +719,12 @@ func (m *Manager) onCancel(f Frame) {
 		fn()
 		return
 	}
-	// Transit cancel (hub side): forward along the path the request took.
-	if target := m.takeTransit(cancel.ID); target != 0 {
-		_ = m.hub.Send(target, &Cancel{T: TCancel, ID: cancel.ID})
+	// Transit cancel (hub side): forward along the path the request took,
+	// and mark the route so a cancel that outran the forward is re-sent
+	// once the request is on the wire (see transitRoute).
+	if route := m.takeTransit(cancel.ID); route != nil {
+		route.canceled.Store(true)
+		_ = m.hub.Send(route.target, &Cancel{T: TCancel, ID: cancel.ID})
 	}
 }
 
@@ -723,10 +758,12 @@ func (m *Manager) takeServed(id string) context.CancelFunc {
 	return m.served[id]
 }
 
-func (m *Manager) registerTransit(id string, target int64) {
+func (m *Manager) registerTransit(id string, target int64) *transitRoute {
+	r := &transitRoute{target: target}
 	m.mu.Lock()
-	m.transit[id] = target
+	m.transit[id] = r
 	m.mu.Unlock()
+	return r
 }
 
 func (m *Manager) unregisterTransit(id string) {
@@ -735,7 +772,7 @@ func (m *Manager) unregisterTransit(id string) {
 	m.mu.Unlock()
 }
 
-func (m *Manager) takeTransit(id string) int64 {
+func (m *Manager) takeTransit(id string) *transitRoute {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.transit[id]

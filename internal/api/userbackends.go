@@ -240,8 +240,15 @@ func (s *Server) UserCreateBackend(w http.ResponseWriter, r *http.Request, c *au
 			return
 		}
 	}
-	b, err := store.CreateBackendWithOwner(s.DB, in.Name, in.BaseURL, in.APIKey, &c.UserID)
+	// The cap is enforced INSIDE the insert (single statement): the friendly
+	// count above is only the fast path — concurrent burst POSTs would all
+	// pass a separate count and every one of them would insert.
+	b, err := store.CreateBackendWithOwnerCapped(s.DB, in.Name, in.BaseURL, in.APIKey, c.UserID, s.userBackendsCap())
 	switch {
+	case errors.Is(err, store.ErrCapFull):
+		writeErr(w, http.StatusBadRequest,
+			fmt.Sprintf("backend limit reached: this account may own at most %d backends (USER_BACKENDS_MAX) — delete one or ask an admin", s.userBackendsCap()))
+		return
 	case errors.Is(err, store.ErrExists):
 		writeErr(w, http.StatusConflict, "backend name taken")
 	case errors.Is(err, store.ErrInvalid):
@@ -327,6 +334,23 @@ func (s *Server) UserUpdateBackend(w http.ResponseWriter, r *http.Request, c *au
 			return
 		}
 		in.Name = &trimmed
+	}
+	// Catalog guard (mirrors the delete's 409): a row whose models the
+	// shared public catalog serves must not be switched off or repointed
+	// behind everyone's back — disabling takes the shared models offline and
+	// a real base_url change reroutes everyone's traffic (and prompts) to a
+	// new upstream, with none of the friction the delete imposes. Name and
+	// api_key edits stay allowed: they neither hide nor reroute the models.
+	// Both fields are compared against the CURRENT row so a full-object
+	// PATCH round-trip passes: an enabled:false ECHO on an already-disabled
+	// row (reachable — the admin path has no catalog guard, so
+	// "disabled + catalog models" exists) is not a disable any more than an
+	// echoed base_url is a repoint (ocr round).
+	if cur.ModelCount > 0 && ((in.Enabled != nil && !*in.Enabled && cur.Enabled) ||
+		(in.BaseURL != nil && strings.TrimRight(*in.BaseURL, "/") != cur.BaseURL)) {
+		writeErr(w, http.StatusConflict,
+			"backend still has catalog models; remove them first (or ask an admin)")
+		return
 	}
 	b, err := store.UpdateBackendOwned(s.DB, id, c.UserID, in.Name, in.BaseURL, in.APIKey, in.Enabled)
 	switch {
