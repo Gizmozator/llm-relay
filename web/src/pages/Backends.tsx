@@ -319,6 +319,7 @@ export default function BackendsPage() {
           key={syncTarget.id}
           backend={syncTarget}
           catalog={models.data ?? []}
+          catalogError={models.error}
           probe={api.probeBackend}
           addModels={api.addBackendModels}
           patchModel={api.patchModel}

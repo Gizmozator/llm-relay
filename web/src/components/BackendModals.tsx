@@ -370,6 +370,7 @@ export function addModelsToastText(
 export function BackendSyncModal({
   backend,
   catalog,
+  catalogError,
   probe,
   addModels,
   patchModel,
@@ -381,6 +382,10 @@ export function BackendSyncModal({
   /** Catalog feed for the vanished block (admin only): a user cannot delete
    *  catalog models, so showing them what they cannot clean up is noise. */
   catalog?: CatalogModel[];
+  /** Why the catalog feed failed, if it did: the vanished block is a diff
+   *  against the catalog, so a down feed must be named, not shown as an
+   *  empty list (#50). */
+  catalogError?: string | null;
   probe: (id: number) => Promise<ProbeResult>;
   addModels: (id: number, ids: string[]) => Promise<AddModelsResult>;
   /** PATCH fn used to adopt the engine's proposed meta (#37) onto the rows
@@ -606,6 +611,15 @@ export function BackendSyncModal({
                 </div>
               ))}
             </div>
+          )}
+          {/* The vanished list is a diff against the catalog: with the catalog
+              feed down it is not empty, it is unknown — and silence read as
+              "nothing vanished" (#50). */}
+          {catalogError && (
+            <p className="dim">
+              The model catalog could not be loaded ({catalogError}), so nothing that vanished
+              upstream can be listed here.
+            </p>
           )}
 
           <div className="modal-actions">

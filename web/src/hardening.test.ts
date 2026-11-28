@@ -324,3 +324,24 @@ test('#50[35]/[62]/[64]/[65]/[78]/[79] shared provider machinery and useLoad pat
   // The userbackends contract now describes what a failed reload does.
   assert.match(src('./userbackends.tsx'), /keeps the last known value/);
 });
+
+test('#50[36]/[38]/[39]/[40]/[48]/[rev-fx] admin page honesty', () => {
+  // Audit: an in-flight refetch over retained rows says "Refreshing…".
+  assert.match(src('./pages/AdminAudit.tsx'), /data\.stale && !data\.error \? <p className="dim">Refreshing…<\/p>/);
+  // FedPerf copy no longer asserts server-side constants.
+  const perf = src('./pages/AdminFedPerf.tsx');
+  assert.doesNotMatch(perf, /tier-3b default/);
+  assert.doesNotMatch(perf, /33 %/);
+  // Federation: a failed peers reload keeps the table and says so; the
+  // enable toggles carry a synchronous per-row guard.
+  const fed = src('./pages/AdminFederation.tsx');
+  assert.match(fed, /peers\.error && !peers\.data/);
+  assert.match(fed, /Refresh failed — showing the last loaded list/);
+  assert.match(fed, /pendingRef\.current\.has\(tag\)/);
+  assert.match(fed, /withPending\(`peer-\$\{p\.id\}`/);
+  // Backends: a down catalog is named inside the sync modal.
+  assert.match(src('./pages/Backends.tsx'), /catalogError=\{models\.error\}/);
+  assert.match(src('./components/BackendModals.tsx'), /could not be loaded \(\{catalogError\}\)/);
+  // Dashboard peak caption rounds like the chart does.
+  assert.match(src('./pages/Dashboard.tsx'), /axis max \$\{Math\.round\(utilAxis\.max\)\} %/);
+});

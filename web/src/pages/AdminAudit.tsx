@@ -91,6 +91,10 @@ export default function AdminAuditPage() {
   const refreshFailed = data.error ? (
     <Banner>Refresh failed — showing the last loaded page. {data.error}</Banner>
   ) : null;
+  // An in-flight refetch over retained rows says so too (#50): rows from
+  // the previous page load must not read as current just because nothing
+  // failed yet. Same honesty rule as the Fairness page's "Refreshing…".
+  const refreshing = data.stale && !data.error ? <p className="dim">Refreshing…</p> : null;
 
   return (
     <div className="page">
@@ -149,11 +153,13 @@ export default function AdminAuditPage() {
                 "Nothing matches" while the endpoint is down (scan2 #37): the
                 error banner lives here too, not only in the table branch. */}
             {refreshFailed}
+            {refreshing}
             <Empty label="Nothing matches — the log only grows; every account, settings, backend, model or connection change lands here." />
           </>
         ) : (
           <>
             {refreshFailed}
+            {refreshing}
             <div className="table-scroll">
               <table>
                 <thead>

@@ -22,7 +22,7 @@ import type { LatencyStat } from '../fedperf';
  * still free. The engines' occupancy lives on the Dashboard; this page
  * covers the relay's own routing layer and the fed tunnels: per-peer
  * concurrency against the per-channel MaxInflight cap, request rate against
- * the tier-3b sustained ceiling, latency (fed-served vs local overlaid) and
+ * the server-configured sustained ceiling, latency (fed-served vs local overlaid) and
  * an estimated bandwidth series. Everything is reconstructed from existing
  * usage rows (GET /api/admin/federation/perf), so it reads retroactively.
  *
@@ -146,7 +146,7 @@ function Body({
           <h3>Request rate ({winLabel})</h3>
           <span className="dim">
             requests/min per peer · sustained ceiling {fmtInt(perf.req_per_min_ceiling)}/min
-            ({fmtInt(perf.req_per_min_ceiling / 60)}/s, tier-3b default)
+            ({fmtInt(perf.req_per_min_ceiling / 60)}/s, as configured server-side)
             {perf.bucket !== 'minute' && ` · ${perf.bucket} buckets show the ${perf.bucket}’s average`}
           </span>
         </div>
@@ -192,7 +192,7 @@ function Body({
       <section className="panel">
         <div className="panel-head">
           <h3>Estimated tunnel bandwidth ({winLabel})</h3>
-          <span className="dim">tokens × 4 B + 33 % base64 overhead — an estimate, not a wire counter</span>
+          <span className="dim">tokens × ~4 B plus base64 overhead — an estimate, not a wire counter</span>
         </div>
         <LineChart
           labels={labels}
