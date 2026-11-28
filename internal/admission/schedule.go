@@ -76,7 +76,14 @@ func scheduleEnd(s string, now time.Time) (time.Time, bool) {
 	// Local midnight of now, built from the wall-clock fields (time.Truncate
 	// is UTC-anchored and would land on the wrong day off-UTC).
 	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	endT := day.Add(time.Duration(end) * time.Minute)
+	// The end is a WALL-CLOCK time, not midnight + an absolute duration:
+	// across a DST fall-back Add slides the instant off the wall time
+	// inSchedule compares against (NY 08:00-17:00 on a switch day: endT
+	// lands on 16:00 EST while the window stays open until 17:00 wall),
+	// and the mismatch arms a d=0 timer that re-fires for the whole
+	// repeated hour — the pathology armTimerLocked already guards for the
+	// tail deadline. Build both arms from the wall-clock fields instead.
+	endT := time.Date(now.Year(), now.Month(), now.Day(), end/60, end%60, 0, 0, now.Location())
 	switch {
 	case start < end:
 		if m >= start && m < end {
@@ -85,7 +92,9 @@ func scheduleEnd(s string, now time.Time) (time.Time, bool) {
 		return time.Time{}, false
 	default: // wraps: evening arm ends tomorrow, morning arm ends today
 		if m >= start {
-			return endT.AddDate(0, 0, 1), true
+			tomorrow := day.AddDate(0, 0, 1)
+			return time.Date(tomorrow.Year(), tomorrow.Month(), tomorrow.Day(),
+				end/60, end%60, 0, 0, now.Location()), true
 		}
 		if m < end {
 			return endT, true
