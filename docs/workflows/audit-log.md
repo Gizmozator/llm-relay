@@ -22,6 +22,7 @@ Append-only trail of state changes + machine events. Code: `store/audit.go` (tab
 | tls | `tls.generate` `tls.delete` |
 | peer/federation | `peer.create/rotate/delete/update` `federation.update` `federation.redlimit` `hubconn.create/update/delete` |
 | invite | `invite.create/revoke/use` |
+| notice | `notice.create` `notice.update` `notice.delete` `notice.retire` (auto-retire at the 10-active cap) |
 | system (machine) | `fed.peer.connect/disconnect` `fed.hub.connect/disconnect` `remote.backend.connect/disconnect` |
 
 ## Read

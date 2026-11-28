@@ -34,6 +34,8 @@ type Manager struct {
 	hub  *Hub
 	mat  *materializer
 	cats *catalogCtl
+	// notifs owns the hub-side debounced notice-set push (ticket #51).
+	notifs *noticesCtl
 
 	// reloadMu serializes Reload/Close end-to-end (rare: admin PUTs and
 	// startup/shutdown). m.mu alone cannot do it: dialer.stop must run
@@ -136,6 +138,7 @@ func NewManager(db *sql.DB, opts *Options) *Manager {
 	m.spokes.Store(&empty)
 	m.mat = &materializer{db: db, logf: o.Log.Printf}
 	m.cats = newCatalogCtl(m)
+	m.notifs = newNoticesCtl(m)
 	m.hub.SetHooks(m.peerEvent, func(c *Conn, p *store.Peer) { m.attachChannel(c, p, 0) })
 	go m.runPeerEvents()
 	return m
@@ -253,6 +256,17 @@ func (m *Manager) Reload() error {
 		if err := store.PurgeSynthetic(m.db); err != nil {
 			return fmt.Errorf("fed: purge synthetic backends: %w", err)
 		}
+		// The hub notice cache is materialized data too (#51): a box that
+		// is not a spoke has no dialer left whose frames could clear it,
+		// so hub-tagged rows surviving a role change would serve a former
+		// hub's banners forever. Purge whenever the committed role is not
+		// spoke — this also sweeps up rows an older binary left behind
+		// across a role change made while the relay was down.
+		if f.Role != store.FedRoleSpoke {
+			if err := store.DeleteAllHubNotices(m.db); err != nil {
+				return fmt.Errorf("fed: purge hub notices: %w", err)
+			}
+		}
 		m.roleKnown = true
 	}
 
@@ -344,6 +358,11 @@ func (m *Manager) ConnRemoved(connID int64) {
 		return
 	}
 	m.mat.connRemoved(connID)
+	// The notice cache rides the same teardown: the dialer is gone, so no
+	// future frame will ever clear those rows (#51).
+	if err := store.DeleteHubNoticesForConn(m.db, connID); err != nil {
+		m.opts.Log.Printf("fed: notices cache teardown (conn %d): %v", connID, err)
+	}
 }
 
 // Close stops the spoke dialer and every live hub channel (process
@@ -458,6 +477,13 @@ func (m *Manager) PeerRemoved(peerID int64) {
 // backend-enabled and spoke group edits all re-trigger the (debounced)
 // catalog push. No-op cost on a standalone relay (no channels to push to).
 func (m *Manager) CatalogChanged() { m.cats.changed() }
+
+// NoticesChanged is the API-layer hook for the notice surface (ticket #51):
+// a create/update/delete on this hub, or the expiry sweep retiring a row,
+// re-triggers the (debounced) full-set push to every spoke. Hub-role only
+// inside the push loop; a spoke calling it (its own admin edits) costs one
+// role check and changes nothing — spoke notices never travel up.
+func (m *Manager) NoticesChanged() { m.notifs.changed() }
 
 // ServeHub is the connect-route body behind PeerAuth: role gate + WS
 // handshake + registry (see Hub.ServeConn).
@@ -691,6 +717,13 @@ func (m *Manager) runPeerEvents() {
 		if !ev.online {
 			// A dead peer's catalog stops being relayed; it re-sends on connect.
 			m.cats.set(ev.peerID, nil)
+		} else {
+			// Channel-up resync (ticket #51): the new spoke has no notice
+			// cache yet (or an outdated one from before its outage) — the
+			// debounced full-set push lands the hub's current truth. This
+			// is the ONLY resync trigger the notice channel needs: the
+			// push is set-sync, so nothing can drift between events.
+			m.notifs.changed()
 		}
 		for _, p := range m.hub.Peers() {
 			if p.PeerID == ev.peerID {

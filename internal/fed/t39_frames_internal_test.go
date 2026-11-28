@@ -158,7 +158,7 @@ func TestFrameRegistriesAgree(t *testing.T) {
 		}
 	}
 	constants := []string{THello, THelloAck, TCatalog, TStatus, TReq, TRes,
-		TResBody, TResEnd, TCancel, TPing, TPong}
+		TResBody, TResEnd, TCancel, TPing, TPong, TNotices}
 	if len(constants) != len(frameFactories) {
 		t.Errorf("%d type constants vs %d factories — a new frame type must be "+
 			"registered in frameFactories AND covered by frameTField", len(constants), len(frameFactories))

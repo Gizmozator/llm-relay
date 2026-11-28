@@ -42,6 +42,7 @@ const AdminFederationPage = lazyPage(() => import('./pages/AdminFederation'));
 const AdminFedPerfPage = lazyPage(() => import('./pages/AdminFedPerf'));
 const UsersPage = lazyPage(() => import('./pages/Users'));
 const InvitesPage = lazyPage(() => import('./pages/Invites'));
+const AdminNoticesPage = lazyPage(() => import('./pages/AdminNotices'));
 const SettingsPage = lazyPage(() => import('./pages/Settings'));
 
 /** The element behind each admin path in ADMIN_ROUTES. Every entry is
@@ -63,6 +64,7 @@ const ADMIN_ELEMENTS: Record<AdminPath, ReactNode> = {
   [ROUTES.adminFedPerf]: <AdminFedPerfPage />,
   [ROUTES.adminSettings]: <SettingsPage />,
   [ROUTES.adminAudit]: <AdminAuditPage />,
+  [ROUTES.adminNotices]: <AdminNoticesPage />,
 };
 
 export default function App() {

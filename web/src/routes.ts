@@ -30,6 +30,8 @@ export const ROUTES = {
   adminFedPerf: '/admin/fedperf',
   adminSettings: '/admin/settings',
   adminAudit: '/admin/audit',
+  // Admin notices (ticket #51): announcements every user sees as banners.
+  adminNotices: '/admin/notices',
   // Legacy path the Federation page replaced. A redirect, not a page: it is
   // deliberately NOT in ADMIN_ROUTES (no menu entry, no guard of its own — it
   // navigates to one that has both), it just may not be the one path the
@@ -56,6 +58,7 @@ export const ADMIN_ROUTES = [
   { path: ROUTES.adminFedPerf, label: 'Fed performance' },
   { path: ROUTES.adminSettings, label: 'Settings' },
   { path: ROUTES.adminAudit, label: 'Audit log' },
+  { path: ROUTES.adminNotices, label: 'Notices' },
 ] as const satisfies readonly { path: string; label: string }[];
 
 /** The union of the admin route paths, derived from the table above. */

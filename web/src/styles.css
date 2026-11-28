@@ -861,6 +861,97 @@ tr.sub-row > td {
   margin: 12px 16px 0;
 }
 
+/* Notice banner stack (ticket #51): shares the version-banner slot. The
+   slot itself carries NO margin — it renders even when both children are
+   absent, and a margin on an empty flex child would push a permanent gap
+   under the topbar (#51 ocr). Each banner carries its own outer margin
+   instead, so nothing shows when nothing is announced, and the version
+   banner's top margin spaces the two groups when both are present. */
+.banner-slot {
+  display: flex;
+  flex-direction: column;
+}
+.notice-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 12px 16px 0;
+}
+.notice-banner {
+  margin-bottom: 0;
+}
+/* Severity colours: info reuses the info banner, warn is amber, error
+   reuses the red one — the same three-tone language as the badges. */
+.notice-sev-info {
+  background: rgba(56, 189, 248, 0.08);
+  border-color: rgba(56, 189, 248, 0.35);
+  color: #7dd3fc;
+}
+.notice-sev-warn {
+  background: rgba(245, 158, 11, 0.1);
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #fcd34d;
+}
+.notice-sev-error {
+  background: rgba(244, 63, 94, 0.1);
+  border-color: rgba(244, 63, 94, 0.4);
+  color: #fda4af;
+}
+.notice-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.notice-main {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+/* Bodies are plain text (never HTML): pre-wrap keeps admin line breaks
+   without opening any markup surface. */
+.notice-body {
+  margin-top: 4px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.notice-src,
+.notice-expiry {
+  font-size: 11px;
+  opacity: 0.8;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  padding: 0 7px;
+  white-space: nowrap;
+}
+.notice-dismiss {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 2px;
+  opacity: 0.7;
+}
+.notice-dismiss:hover {
+  opacity: 1;
+}
+.notice-more {
+  align-self: flex-start;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+.notice-more:hover {
+  color: var(--accent);
+}
+
 .loading {
   display: flex;
   align-items: center;

@@ -10,6 +10,7 @@ import { ADMIN_ROUTES, ROUTES } from './routes';
 import { Loading } from './components/ui';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import AccountModal from './components/AccountModal';
+import NoticeStack from './components/NoticeStack';
 import type { ReactNode } from 'react';
 
 export function RequireAuth({ children }: { children: ReactNode }) {
@@ -193,14 +194,21 @@ export default function Layout() {
             </button>
           </div>
         </header>
-        {ver && ver.outdated && ver.warn_enabled && newerThan.length > 0 && (
-          <div className="banner banner-error version-banner" role="alert">
-            <strong>This relay is out of date.</strong> {ver.version} is older than{' '}
-            {newerThan.map((w) => `${w.name} (${w.version})`).join(', ')} —{' '}
-            {newerThan.length === 1 ? 'it' : 'they'} {newerThan.length === 1 ? 'runs' : 'run'} a
-            newer version. Update this server.
-          </div>
-        )}
+        {/* Admin notices (ticket #51): the announcement stack shares the
+            banner slot with the version warning — shown on every page for
+            every user, loaded once per shell mount (a tab open for days
+            sees what is active at load time). */}
+        <div className="banner-slot">
+          <NoticeStack />
+          {ver && ver.outdated && ver.warn_enabled && newerThan.length > 0 && (
+            <div className="banner banner-error version-banner" role="alert">
+              <strong>This relay is out of date.</strong> {ver.version} is older than{' '}
+              {newerThan.map((w) => `${w.name} (${w.version})`).join(', ')} —{' '}
+              {newerThan.length === 1 ? 'it' : 'they'} {newerThan.length === 1 ? 'runs' : 'run'} a
+              newer version. Update this server.
+            </div>
+          )}
+        </div>
         <div className="content">
           {/* Route-level boundary (ticket #41): one page's render crash
               shows the fallback in the content area only — the sidebar,
