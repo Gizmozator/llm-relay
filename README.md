@@ -368,8 +368,14 @@ serving left the per-user fairness table silent. An admin can now set an
 **Owner** on any backend (the **Backends** page, or `owner_user_id` on the
 backends API): usage that backend's own hardware serves to a peer is credited to
 that user's *served* total — the hub-side mirror of a spoke's capacity crediting
-its peer owner. A backend with no owner behaves exactly as before (hub-hardware
-usage stays uncredited), and a spoke's own crediting is unchanged.
+its peer owner. Leaving the owner empty means the **server itself** owns the
+backend — the selector reads **"Server — free to downstream"** — and that
+capacity is **free within the server's own federation family**: the hub's users
+pay nothing for it, and a spoke consuming a hub server-owned model is charged
+nothing either (the flag rides the catalog frame; old peers keep today's
+billing). Usage crossing *into* the family from upstream — another spoke's
+models relayed by the hub, even server-owned ones — is metered normally and
+earns the fairness credit.
 
 **The spoke sees its own fairness too**: a spoke's Federation page carries the
 same per-user fairness table. Your users' spending on hub-hosted models counts
@@ -385,7 +391,8 @@ served and consumed row — so a debt to one hub never hides inside another's
 black ink; rows from before per-connection stamping fold into the plain
 **Federation** bucket.
 Summed over the table, served equals consumed: the ledger
-balances exactly when every serving backend has a fairness owner.
+balances exactly when every serving backend has a fairness owner — server-owned
+backends keep the balance by being free on both sides inside their own family.
 
 **Everyone sees their own fairness**: every user gets a **My fairness** page —
 their own ledger row (what their hosted models and owned backends served to

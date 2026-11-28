@@ -95,7 +95,8 @@ export function BackendFormModal({
   const [baseUrl, setBaseUrl] = useState(backend?.base_url ?? '');
   const [apiKey, setApiKey] = useState('');
   const [clearKey, setClearKey] = useState(false);
-  // Fairness-credit owner (ticket #12): '' = no owner, else the user id.
+  // Fairness-credit owner (ticket #12, renamed to Server-owned in #47):
+  // '' = the server itself owns the backend, else the user id.
   const [owner, setOwner] = useState<string>(backend?.owner_user_id != null ? String(backend.owner_user_id) : '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -155,7 +156,7 @@ export function BackendFormModal({
           <>
             <Field label="Owner">
               <select className="input" value={owner} onChange={(e) => setOwner(e.target.value)}>
-                <option value="">No owner (usage uncredited)</option>
+                <option value="">Server — free to downstream</option>
                 {users.map((u) => (
                   <option key={u.id} value={u.id}>
                     {u.display_name || u.username}
@@ -165,9 +166,11 @@ export function BackendFormModal({
             </Field>
             {usersNote && <Banner kind="info">{usersNote}</Banner>}
             <p className="dim">
-              The owner is credited in the federation fairness ledger when this backend’s own
-              hardware serves a peer — the hub-side mirror of a spoke’s capacity crediting its
-              peer owner.
+              Every backend has an owner: a user, or the server itself. A user owner is credited
+              in the federation fairness ledger when this backend’s own hardware serves a peer —
+              the hub-side mirror of a spoke’s capacity crediting its peer owner. Server-owned is
+              free for this relay’s own users and, on a hub, for every spoke — usage arriving
+              from upstream or from peered orgs is metered normally and earns fairness credit.
             </p>
           </>
         )}
@@ -287,7 +290,7 @@ export function RemoteRenameModal({
           <>
             <Field label="Owner">
               <select className="input" value={owner} onChange={(e) => setOwner(e.target.value)}>
-                <option value="">No owner (usage uncredited)</option>
+                <option value="">Server — free to downstream</option>
                 {users.map((u) => (
                   <option key={u.id} value={u.id}>
                     {u.display_name || u.username}
@@ -297,9 +300,11 @@ export function RemoteRenameModal({
             </Field>
             {usersNote && <Banner kind="info">{usersNote}</Banner>}
             <p className="dim">
-              The owner is credited in the federation fairness ledger when this remote box’s own
-              hardware serves a peer — the hub-side mirror of a spoke’s capacity crediting its
-              peer owner.
+              Every backend has an owner: a user, or the server itself. A user owner is credited
+              in the federation fairness ledger when this remote box’s own hardware serves a peer
+              — the hub-side mirror of a spoke’s capacity crediting its peer owner. Server-owned
+              is free for this relay’s own users and, on a hub, for every spoke — usage arriving
+              from upstream or from peered orgs is metered normally and earns fairness credit.
             </p>
           </>
         )}

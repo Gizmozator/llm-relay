@@ -138,6 +138,15 @@ type CatalogModel struct {
 	FastpassSchedule string `json:"fastpass_schedule,omitempty"`
 	FastpassLimit    int64  `json:"fastpass_limit,omitempty"`
 	FastpassSlots    int64  `json:"fastpass_slots,omitempty"`
+	// ServerOwned (ticket #47) marks a model the advertising relay itself
+	// owns — its backend has no fairness owner. Such a model is free within
+	// the provider's own federation family: a spoke receiving it on a hub
+	// frame zeroes its local fairness charge for the row (and the hub skips
+	// the consume stamp on peer traffic for its own server-owned models).
+	// Optional and backward-compatible: an old receiver ignores the unknown
+	// field and keeps today's billing, and a frame from an old sender never
+	// sets it — absent = not server-owned, unchanged behaviour.
+	ServerOwned bool `json:"server_owned,omitempty"`
 }
 
 // CatalogGroupMember is one group member by MODEL NAME (ids are local to

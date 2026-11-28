@@ -455,7 +455,9 @@ type Backend struct {
 	ModelCount     int     `json:"model_count"`
 	// OwnerUserID is the fairness-credit owner (ticket #12): the user credited
 	// in the federation ledger when this backend's own hardware serves. nil =
-	// no owner (hub-hardware usage stays uncredited, the pre-#12 behaviour).
+	// the SERVER owns the backend (ticket #47): free for this relay's own
+	// users and, on a hub, for the whole federation family — usage arriving
+	// from upstream is metered normally and earns the peer-owner credit.
 	OwnerUserID *int64 `json:"owner_user_id"`
 	APIKey      string `json:"-"`
 }

@@ -160,7 +160,8 @@ export interface Backend {
   created_at: string;
   model_count: number;
   /** Fairness-credit owner (ticket #12): the user credited in the federation
-   *  ledger when this backend's own hardware serves. null = uncredited. */
+   *  ledger when this backend's own hardware serves. null = server-owned:
+   *  free within this relay's federation family (#47). */
   owner_user_id: number | null;
 }
 

@@ -17,7 +17,7 @@ function usersFeedError(error: string): string {
 
 /** The modal variant of the feed problem (#41): sequential ifs, not a
  *  ternary chain; the flow word is honest for each modal — Add has no
- *  stored owner (the backend would land uncredited), Edit keeps the
+ *  stored owner (the backend would land server-owned), Edit keeps the
  *  current one (the seeded select value rides the PATCH unchanged). */
 function usersFeedNote(
   error: string | null,
@@ -26,7 +26,7 @@ function usersFeedNote(
   flow: 'add' | 'edit',
 ): string | undefined {
   if (error)
-    return `${usersFeedError(error)} Close this dialog and retry; saving now leaves the owner ${flow === 'edit' ? 'unchanged' : 'unset'}.`;
+    return `${usersFeedError(error)} Close this dialog and retry; saving now leaves the owner ${flow === 'edit' ? 'unchanged' : 'server-owned'}.`;
   if (loading && !hasData) return 'The user list is still loading — the owner selector may be incomplete.';
   return undefined;
 }
@@ -203,10 +203,16 @@ export default function BackendsPage() {
                           {fmtDateTime(b.last_probe_at)}
                         </td>
                         <td className="num">{b.model_count}</td>
-                        <td title="Federation fairness credit: usage this backend's own hardware serves is credited to this user">
+                        <td
+                          title={
+                            b.owner_user_id != null
+                              ? 'Federation fairness credit: usage this backend’s own hardware serves is credited to this user'
+                              : 'Server-owned: free for this relay’s own users and, on a hub, for every spoke — usage crossing into the family from upstream is metered normally and earns fairness credit'
+                          }
+                        >
                           {b.owner_user_id != null
                             ? userNames.get(b.owner_user_id) ?? `user #${b.owner_user_id}`
-                            : '—'}
+                            : 'Server'}
                         </td>
                         <td className="actions">
                           {/* Synthetic backends expose nothing editable: sync

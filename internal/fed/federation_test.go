@@ -552,9 +552,9 @@ func TestNotSharedAbsentAndForbidden(t *testing.T) {
 
 	// The positive twin: a genuinely shared hub model materializes on the
 	// spoke over hub://, is served by the hub, and the hub meters it on
-	// the synthetic federation key against the peer's owner user, stamped
-	// consumed with fed_peer_id NULL (hub hardware served — no peer to
-	// credit; the spender is the row's user).
+	// the synthetic federation key against the peer's owner user. The
+	// model lives on an unowned (server-owned) hub backend, so #47's free
+	// rule applies: the row lands plain, unstamped (see below).
 	hub.shareLocal("open", "hub")
 	// Ticket #24: the row is namespaced (<slug>/<owner>/open) on the
 	// connection-scoped hub://c<conn> backend, and keeps the hub's plain
@@ -567,11 +567,21 @@ func TestNotSharedAbsentAndForbidden(t *testing.T) {
 	if resp.StatusCode != 200 || !strings.Contains(string(body), "from-hub") {
 		t.Fatalf("spoke→hub chat = %d %s", resp.StatusCode, body)
 	}
-	poll(t, "hub metered the federation key", func() bool {
+	// Ticket #47 changed what the hub stamps here: "open" lives on an
+	// UNOWNED hub backend = server-owned, and a server-owned model is free
+	// for the whole federation family — so the hub meters the peer's
+	// request as a PLAIN row (nominal cost kept as info, federation key,
+	// no consumed stamp, no credit: nobody pays). The consumed stamp stays
+	// reserved for user-owned hub hardware (the hub-owner pass credits it).
+	poll(t, "hub metered the federation key (plain: server-owned free)", func() bool {
 		return countRows(hub.db, `SELECT COUNT(*) FROM usage_log
 			WHERE api_key_id=0 AND model_requested='open'
-			AND fed_direction='consumed' AND fed_peer_id IS NULL`) == 1
+			AND fed_direction='' AND fed_peer_id IS NULL`) == 1
 	})
+	if n := countRows(hub.db, `SELECT COUNT(*) FROM usage_log
+		WHERE model_requested='open' AND fed_direction='consumed'`); n != 0 {
+		t.Errorf("hub stamped %d consumed rows for its own server-owned model, want 0 (#47 free rule)", n)
+	}
 	// The spoke meters its own local user on the hub:// model as plain
 	// local traffic (the consumed-slice is identified by the backend
 	// scheme, not by fed columns — no double-stamping).

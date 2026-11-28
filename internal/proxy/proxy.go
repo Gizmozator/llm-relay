@@ -412,33 +412,7 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	// Transit never reaches this path — the hub pumps those frames outside
 	// the pipeline and writes its own pair (meterTransit) — so the two
 	// cannot double-write.
-	fedOf := func() *fedAttrib {
-		kind, hostPeer, syn := store.SyntheticBaseURL(backend.BaseURL)
-		syn = syn && kind == store.FedSchemePeer
-		if fs != nil {
-			if fs.FedDirection == "" {
-				return nil
-			}
-			a := &fedAttrib{direction: fs.FedDirection, user: fs.FedUser, connID: fs.FedConnID}
-			if fs.FedDirection == FedConsumed && syn {
-				// Uniform convention: a consumed row names the peer whose
-				// hardware SERVED (the resolved member's host); hub
-				// hardware has no peer row, so a spoke→hub-local serve
-				// leaves fed_peer_id NULL — the spender is already the
-				// row's user.
-				p := hostPeer
-				a.peerID = &p
-				a.mirror = &fedMirror{hostPeer: hostPeer, originPeer: fs.OriginPeer}
-			}
-			return a
-		}
-		if h.Fed != nil && h.Fed.IsHub() && syn {
-			p := hostPeer
-			return &fedAttrib{direction: FedConsumed, peerID: &p,
-				mirror: &fedMirror{hostPeer: hostPeer, consumer: user.Username}}
-		}
-		return nil
-	}
+	fedOf := func() *fedAttrib { return h.fedAttribFor(backend, fs, user.Username) }
 
 	// Drain gate: a draining backend refuses NEW sessions so the engine's
 	// server can be shut down gracefully, but sessions that are currently
@@ -829,6 +803,51 @@ func (h *Handler) copyStream(w http.ResponseWriter, body io.Reader, acc *sseAccu
 			return statusClientClosed
 		}
 	}
+}
+
+// fedAttribFor computes one usage row's federation attribution for the
+// member that actually served (backend follows the retry walk; fs is the
+// injected tunnel identity or nil for local traffic; consumer names the
+// local user for the hub-side mirror of a hub-direct request). nil = plain
+// local traffic (fed columns stay at their empty defaults).
+func (h *Handler) fedAttribFor(backend *store.Backend, fs *FedServe, consumer string) *fedAttrib {
+	kind, hostPeer, syn := store.SyntheticBaseURL(backend.BaseURL)
+	syn = syn && kind == store.FedSchemePeer
+	if fs != nil {
+		if fs.FedDirection == "" {
+			return nil
+		}
+		// Server-owned free rule (ticket #47): a hub serving its OWN
+		// server-owned model (backend with no fairness owner) to a peer
+		// answers from the family's shared capacity — nobody pays, so the
+		// ledger stays silent on the consume side: no consumed stamp (the
+		// row lands plain, invisible to every ledger pass: pass 3 needs an
+		// owner, pass 4 a synthetic backend), and no credit accrues either.
+		// The usage row itself still records the nominal cost as info.
+		// User-owned hub backends keep the consumed stamp (as today), and
+		// spoke-hosted members (syn) keep theirs + the peer-owner mirror.
+		if fs.FedDirection == FedConsumed && !syn && backend.OwnerUserID == nil {
+			return nil
+		}
+		a := &fedAttrib{direction: fs.FedDirection, user: fs.FedUser, connID: fs.FedConnID}
+		if fs.FedDirection == FedConsumed && syn {
+			// Uniform convention: a consumed row names the peer whose
+			// hardware SERVED (the resolved member's host); hub
+			// hardware has no peer row, so a spoke→hub-local serve
+			// leaves fed_peer_id NULL — the spender is already the
+			// row's user.
+			p := hostPeer
+			a.peerID = &p
+			a.mirror = &fedMirror{hostPeer: hostPeer, originPeer: fs.OriginPeer}
+		}
+		return a
+	}
+	if h.Fed != nil && h.Fed.IsHub() && syn {
+		p := hostPeer
+		return &fedAttrib{direction: FedConsumed, peerID: &p,
+			mirror: &fedMirror{hostPeer: hostPeer, consumer: consumer}}
+	}
+	return nil
 }
 
 // fedAttrib is one usage row's federation attribution (nil = plain local

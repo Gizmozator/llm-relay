@@ -136,7 +136,7 @@ function NoFedActivityNote({
   if (variant === 'personal') {
     return (
       <p className="dim">
-        You only used models on backends you own or without a fairness owner —{' '}
+        You only used models on backends you own or the server itself owns —{' '}
         {hasSummary
           ? 'what you ran on local hardware is shown below.'
           : 'that usage is on the Usage page.'}
@@ -145,8 +145,8 @@ function NoFedActivityNote({
   }
   return (
     <p className="dim">
-      {localOnly.map(localOnlyLabel).join(', ')} only used models on backends they own or
-      without a fairness owner —{' '}
+      {localOnly.map(localOnlyLabel).join(', ')} only used models on backends they own or the
+      server itself owns —{' '}
       {hasSummary
         ? 'what they ran on local hardware is shown below.'
         : 'that usage is on the Usage page.'}
@@ -171,7 +171,7 @@ function LocalOnlyFootnote({
 }) {
   return (
     <p className="dim footnote">
-      Not in this table — nothing attributable to them this window (own or unowned-backend usage
+      Not in this table — nothing attributable to them this window (own or server-owned usage
       only): {localOnly.map(localOnlyLabel).join(', ')}.{' '}
       {hasSummary
         ? 'What they ran on local hardware is in the Local summary below; the rest is on the Usage page.'

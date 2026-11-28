@@ -409,6 +409,12 @@ type FedModelInput struct {
 	FastpassSchedule string
 	FastpassLimit    int64
 	FastpassSlots    int64
+	// ServerOwned (ticket #47): the provider declared this model server-owned
+	// (its backend has no fairness owner). Persisted onto the materialized
+	// row (models.server_owned) so the spoke-side fairness pass can zero the
+	// local consume charge for hub-owned rows. A frame from a pre-#47 peer
+	// carries no flag → false → today's billing, unchanged.
+	ServerOwned bool
 }
 
 // UpsertFedModel inserts or updates one materialized model row. With no
@@ -488,11 +494,13 @@ func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
 			price_cache_read=?, price_cache_write=?, context_length=?, bench_tok_per_s=?,
 			concurrency_limit=?, busy_threshold_pct=?, max_tokens_cap=?, max_tokens_default=?,
 			enabled=1, alias=?,
-			fastpass_mode=?, fastpass_schedule=?, fastpass_limit=?, fastpass_slots=? WHERE id=?`,
+			fastpass_mode=?, fastpass_schedule=?, fastpass_limit=?, fastpass_slots=?,
+			server_owned=? WHERE id=?`,
 			in.Name, in.UpstreamModel, in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite,
 			in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit, in.BusyThresholdPct,
 			capV, defV,
-			nullable(wantAlias), fpMode, fpSchedule, fpLimit, fpSlots, rowID); err != nil {
+			nullable(wantAlias), fpMode, fpSchedule, fpLimit, fpSlots,
+			b2i(in.ServerOwned), rowID); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -501,13 +509,13 @@ func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
 	_, err = tx.Exec(`INSERT INTO models(backend_id, upstream_model, name, visibility,
 		enabled, price_in, price_out, price_cache_read, price_cache_write, context_length,
 		bench_tok_per_s, concurrency_limit, busy_threshold_pct, max_tokens_cap, max_tokens_default,
-		alias, fastpass_mode, fastpass_schedule, fastpass_limit, fastpass_slots)
-		VALUES(?,?,?,'public',1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		alias, fastpass_mode, fastpass_schedule, fastpass_limit, fastpass_slots, server_owned)
+		VALUES(?,?,?,'public',1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		backendID, in.UpstreamModel, in.Name, in.PriceIn, in.PriceOut, in.PriceCacheRead,
 		in.PriceCacheWrite, in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit,
 		orDefault(in.BusyThresholdPct, 80), capV, defV,
 		nullable(wantAlias),
-		fpMode, fpSchedule, fpLimit, fpSlots)
+		fpMode, fpSchedule, fpLimit, fpSlots, b2i(in.ServerOwned))
 	if err != nil {
 		return err
 	}
@@ -1043,20 +1051,32 @@ type CatalogShareableModel struct {
 	// <slug>/<owner>/<model> name; an ownerless model sends nothing and the
 	// spoke falls back to the two-segment name.
 	Owner string `json:"owner"`
+	// ServerOwned (ticket #47) marks a model the PROVIDER's relay itself
+	// owns — its backend has no fairness owner (owner_user_id IS NULL). Such
+	// a model is free within the provider's own federation family: a spoke
+	// zeroes its local fairness charge for hub-owned rows carrying the flag
+	// (the hub-side mirror of the hub skipping the consume stamp on peer
+	// traffic). Derived from the backend row, never stored on local rows —
+	// it only persists on materialized rows (models.server_owned).
+	ServerOwned bool `json:"server_owned"`
 }
 
 const catalogModelCols = `m.name, m.upstream_model, m.price_in, m.price_out,
 	m.price_cache_read, m.price_cache_write, m.context_length, m.bench_tok_per_s,
 	m.concurrency_limit, m.busy_threshold_pct, m.max_tokens_cap, m.max_tokens_default,
 	m.backend_id, COALESCE(o.username,''),
-	m.fastpass_mode, m.fastpass_schedule, m.fastpass_limit, m.fastpass_slots`
+	m.fastpass_mode, m.fastpass_schedule, m.fastpass_limit, m.fastpass_slots,
+	(b.owner_user_id IS NULL)`
 
 func scanCatalogModel(row interface{ Scan(...any) error }) (CatalogShareableModel, error) {
 	var c CatalogShareableModel
+	var serverOwned int
 	err := row.Scan(&c.Name, &c.UpstreamModel, &c.PriceIn, &c.PriceOut, &c.PriceCacheRead,
 		&c.PriceCacheWrite, &c.ContextLength, &c.BenchTokPerS, &c.ConcurrencyLimit,
 		&c.BusyThresholdPct, &c.MaxTokensCap, &c.MaxTokensDefault, &c.BackendID, &c.Owner,
-		&c.FastpassMode, &c.FastpassSchedule, &c.FastpassLimit, &c.FastpassSlots)
+		&c.FastpassMode, &c.FastpassSchedule, &c.FastpassLimit, &c.FastpassSlots,
+		&serverOwned)
+	c.ServerOwned = serverOwned != 0
 	return c, err
 }
 
