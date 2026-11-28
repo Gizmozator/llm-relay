@@ -115,7 +115,7 @@ One-time signup codes. Same token discipline as keys/peer tokens: the code (`inv
 - `POST /api/admin/invites/{id}/revoke` → `204` (idempotent — re-revoking is also `204`) · `404` unknown id · `409` the code was already used (revocation is not an undo — the account it created stands).
 
 ### Admin — backends
-- `GET /api/admin/backends` → `{"backends":[{"id":1,"name":"halogen","base_url":"http://llm-host:8731","has_key":false,"enabled":true,"draining":false,"online":true,"health_error":"","last_probe_at":"...|null","last_probe_error":"...|null","server_version":"...|null","created_at":"...","model_count":2,"owner_user_id":2|null}]}` — `online` is the **live** reachability verdict (shared health cache, re-probed at most once per minute per backend; disabled backends are offline without a probe) and `health_error` explains a live `false`; `last_probe_*` are the stored result of the last manual Probe only; `owner_user_id` is the fairness-credit owner (ticket #12) — the user credited in the federation ledger when this backend's own hardware serves, `null` when unowned. On a synthetic `peer://<id>` backend it resolves through the **peer's owner** (the row itself carries none — federated hardware is owned via the peers table), so the Owner column names the account behind the spoke; `hub://` rows and ownerless peers stay `null`
+- `GET /api/admin/backends` → `{"backends":[{"id":1,"name":"halogen","base_url":"http://llm-host:8731","has_key":false,"enabled":true,"draining":false,"online":true,"health_error":"","last_probe_at":"...|null","last_probe_error":"...|null","server_version":"...|null","created_at":"...","model_count":2,"owner_user_id":2|null}]}` — `online` is the **live** reachability verdict (shared health cache, re-probed at most once per minute per backend; disabled backends are offline without a probe) and `health_error` explains a live `false`; `last_probe_*` are the stored result of the last manual Probe only; `owner_user_id` is the fairness-credit owner (ticket #12) — the user credited in the federation ledger when this backend's own hardware serves; `null` means the **server itself** owns the backend (ticket #47, "Server — free to downstream"): free for this relay's own users and, on a hub, for the whole federation family. On a synthetic `peer://<id>` backend it resolves through the **peer's owner** (the row itself carries none — federated hardware is owned via the peers table), so the Owner column names the account behind the spoke; `hub://` rows and ownerless peers stay `null`
 - `POST /api/admin/backends` — `{"name","base_url","api_key"?,"owner_user_id"?}` → `201` backend object. `owner_user_id` (ticket #12) sets the fairness-credit owner up front; a non-existent user id → `400`
 - `POST /api/admin/backends/remote` — `{"name"}` → `201 {"backend":{...},"token":"rb-..."}`: creates a **remote backend** (plan 2026-11-24-remote-backend-v1) — a backend row with `base_url = remote://<id>` and a fresh connect token shown **once** (only its SHA-256 hash is stored). `400` missing name · `409` name taken (one namespace with plain backends)
 - `POST /api/admin/backends/{id}/remote/rotate` — replaces a remote backend's connect token (the old one dies with the call, and the live connector channel is dropped) → `200 {"token":"rb-..."}`. `404` unknown id · `400` not a remote backend
@@ -258,7 +258,9 @@ all-time windows).
     user's account as consumed — so "account A's hosted models being used by
     account B" appears in the ledger whether B dialed the hub directly or
     arrived via B's spoke. Unpairable rows stay out: self-use (owner ==
-    consumer), ownerless backends, and anonymous rows (`user_id` NULL/0).
+    consumer), server-owned backends (`owner_user_id` NULL — the relay itself
+    owns that capacity, free within its federation family, ticket #47), and
+    anonymous rows (`user_id` NULL/0).
     All attribution is a query-time join (`usage_log → models →
     backends.owner_user_id`), so it covers historical rows the moment an
     owner is set; the local pass is disjoint from the fed passes by
@@ -282,7 +284,9 @@ all-time windows).
     "counts":{…}}],"local":[{"user_id":4,"user":"alice","counts":{…}}]}` — the spoke's own fairness ledger (plan
     2026-11-25-spoke-fairness): per local user, `consumed` is their local
     cross-user spending **plus** their spending on hub-hosted (synthetic
-    backend) models, `served` is their owned backends serving other local
+    backend) models — except hub server-owned rows (ticket #47: the frame
+    flagged `server_owned`, the hub's own capacity is free for the family,
+    neither side moves), `served` is their owned backends serving other local
     accounts or the incoming hub traffic they host. The **Federation**
     virtual account (`user_id -1`, never a real user) carries the remote
     side: its `served` is what the hub served to this box's users, its
@@ -298,7 +302,9 @@ all-time windows).
     (served rows carry `usage_log.fed_conn_id`); rows that predate
     per-connection stamping (`user_id -1`) keep the single bucket.
     The ledger balances exactly when
-    every serving backend has a fairness owner. The two box-level panels
+    every serving backend has a fairness owner — server-owned backends (#47)
+    keep the balance by being free on both sides inside their own family.
+    The two box-level panels
     stay: what this box served to which hub-stamped identity
     (`served_by_source`), and what local users spent on federated models
     (`consumed`). `local` is the display-only **Local** column, box-scoped
@@ -479,7 +485,14 @@ Remote-backend channel (relay port, `rb-` tokens, plan
   spoke-origin frames — uniquify suffixes included — and every spoke
   materializes that string **verbatim**, so one federated model has one
   name on every box; absent = an older hub, and the receiver builds the
-  name locally); a group entry carries `name` plus members
+  name locally); an optional `server_owned` (ticket #47: `true` = the
+  provider's relay itself owns the model — its backend has no fairness
+  owner — so it is free within the provider's federation family; a spoke
+  persists it on the materialized row and zeroes its local fairness
+  charge for flagged `hub://` rows, and the hub skips the consume stamp
+  on peer traffic for its own server-owned models; absent = not
+  server-owned — an old peer keeps today's billing); a group entry carries
+  `name` plus members
   as `{model_name,weight}` — **names only, ids never cross the wire**.
 - A spoke pushes its catalog right after `hello_ack` and after every
   debounced (**500 ms**) local change to model sharing/enabled, backend

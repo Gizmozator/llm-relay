@@ -517,6 +517,11 @@ func catalogModels(rows []store.CatalogShareableModel) []CatalogModel {
 			// two-segment while its group member looked three-segment, so
 			// every owned model silently fell out of its federated group.
 			Owner: r.Owner,
+			// ServerOwned rides the wire (ticket #47): the receiver persists
+			// it on the materialized row so a spoke can zero its local
+			// fairness charge for hub-owned models (free within the hub's
+			// family). An old sender never sets it: absent = false = billed.
+			ServerOwned: r.ServerOwned,
 		})
 	}
 	return out

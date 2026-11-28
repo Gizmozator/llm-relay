@@ -84,6 +84,11 @@ func SpokePublishSet(db *sql.DB) (models []CatalogShareableModel, problems []str
 				MaxTokensCap: g.minCap, MaxTokensDefault: g.minDefault,
 				FastpassMode: g.mode, FastpassSchedule: g.schedule,
 				FastpassLimit: g.minLimit, FastpassSlots: g.minSlots,
+				// Server-owned fold (#47): the merged entry may only claim
+				// the whole pool is the relay's own if EVERY shareable
+				// member is — one owned member would bill the hub's
+				// consumer for capacity whose owner earns nothing.
+				ServerOwned: g.serverOwned,
 			},
 		})
 	}
@@ -182,6 +187,11 @@ type spokeShareableGroup struct {
 	scheduleOK bool // every member stated the same schedule
 	minLimit   int64
 	minSlots   int64
+	// serverOwned folds AND over the shareable members (#47): the merged
+	// entry claims "the relay itself owns this pool" only when every member
+	// lives on an unowned backend — a single owned member would make the
+	// free claim a lie for the traffic that member serves.
+	serverOwned bool
 }
 
 // spokeShareableGroups lists the spoke's groups that have at least one
@@ -193,7 +203,8 @@ func spokeShareableGroups(db *sql.DB) ([]spokeShareableGroup, error) {
 	rows, err := db.Query(`SELECT g.id, g.name, m.price_in, m.price_out,
 		m.price_cache_read, m.price_cache_write, m.context_length, m.bench_tok_per_s,
 		m.concurrency_limit, m.busy_threshold_pct, m.max_tokens_cap, m.max_tokens_default,
-		m.fastpass_mode, m.fastpass_schedule, m.fastpass_limit, m.fastpass_slots
+		m.fastpass_mode, m.fastpass_schedule, m.fastpass_limit, m.fastpass_slots,
+		(b.owner_user_id IS NULL)
 		FROM model_groups g
 		JOIN model_group_members gm ON gm.group_id=g.id
 		JOIN models m ON m.id=gm.model_id
@@ -215,9 +226,10 @@ func spokeShareableGroups(db *sql.DB) ([]spokeShareableGroup, error) {
 		var capV, defV int64
 		var fpMode, fpSchedule string
 		var fpLimit, fpSlots int64
+		var serverOwned int
 		if err := rows.Scan(&id, &name, &priceIn, &priceOut, &cacheRe, &cacheWr,
 			&ctx, &bench, &conc, &busy, &capV, &defV,
-			&fpMode, &fpSchedule, &fpLimit, &fpSlots); err != nil {
+			&fpMode, &fpSchedule, &fpLimit, &fpSlots, &serverOwned); err != nil {
 			return nil, err
 		}
 		if busy == 0 {
@@ -237,10 +249,14 @@ func spokeShareableGroups(db *sql.DB) ([]spokeShareableGroup, error) {
 				mode: representableMode(fpMode), schedule: fpSchedule,
 				scheduleOK: true,
 				minLimit:   fpLimit, minSlots: fpSlots,
+				serverOwned: serverOwned != 0,
 			})
 			continue
 		}
 		e := &out[g]
+		if serverOwned == 0 {
+			e.serverOwned = false // AND-fold: one owned member kills the claim
+		}
 		if priceIn != e.priceIn || priceOut != e.priceOut ||
 			cacheRe != e.priceCacheRe || cacheWr != e.priceCacheWr {
 			e.priceUniform = false

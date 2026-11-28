@@ -84,8 +84,8 @@ function PersonalLocalNote({ role }: { role: FairnessRole }) {
   }
   return (
     <>
-      Your own usage on hardware you own shows under <b>Local</b>; usage on backends with no
-      fairness owner is on the Usage page.
+      Your own usage on hardware you own shows under <b>Local</b>; usage on server-owned
+      backends is on the Usage page.
     </>
   );
 }
@@ -117,8 +117,8 @@ function VariantIntro({ variant, role }: { variant: FairnessVariant; role: Fairn
     <>
       Every request on a model hosted by another account counts as served for its host and
       consumed for the spender — local traffic and connected-server traffic alike. Using your own
-      models is not part of that balance — it shows under <b>Local</b>; backends with no fairness
-      owner are not listed.
+      models is not part of that balance — it shows under <b>Local</b>; server-owned backends
+      (the relay's own capacity, free inside the family) are not listed.
     </>
   );
 }
@@ -136,7 +136,7 @@ function NoFedActivityNote({
   if (variant === 'personal') {
     return (
       <p className="dim">
-        You only used models on backends you own or without a fairness owner —{' '}
+        You only used models on backends you own or the server itself owns —{' '}
         {hasSummary
           ? 'what you ran on local hardware is shown below.'
           : 'that usage is on the Usage page.'}
@@ -145,8 +145,8 @@ function NoFedActivityNote({
   }
   return (
     <p className="dim">
-      {localOnly.map(localOnlyLabel).join(', ')} only used models on backends they own or
-      without a fairness owner —{' '}
+      {localOnly.map(localOnlyLabel).join(', ')} only used models on backends they own or the
+      server itself owns —{' '}
       {hasSummary
         ? 'what they ran on local hardware is shown below.'
         : 'that usage is on the Usage page.'}
@@ -171,7 +171,7 @@ function LocalOnlyFootnote({
 }) {
   return (
     <p className="dim footnote">
-      Not in this table — nothing attributable to them this window (own or unowned-backend usage
+      Not in this table — nothing attributable to them this window (own or server-owned usage
       only): {localOnly.map(localOnlyLabel).join(', ')}.{' '}
       {hasSummary
         ? 'What they ran on local hardware is in the Local summary below; the rest is on the Usage page.'

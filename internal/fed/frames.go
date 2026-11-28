@@ -138,6 +138,31 @@ type CatalogModel struct {
 	FastpassSchedule string `json:"fastpass_schedule,omitempty"`
 	FastpassLimit    int64  `json:"fastpass_limit,omitempty"`
 	FastpassSlots    int64  `json:"fastpass_slots,omitempty"`
+	// ServerOwned (ticket #47) marks a model the advertising relay itself
+	// owns — its backend has no fairness owner. Such a model is free within
+	// the provider's own federation family: a spoke receiving it on a hub
+	// frame zeroes its local fairness charge for the row (and the hub skips
+	// the consume stamp on peer traffic for its own server-owned models).
+	// Optional and backward-compatible: an old receiver ignores the unknown
+	// field and keeps today's billing, and a frame from an old sender never
+	// sets it — absent = not server-owned, unchanged behaviour.
+	//
+	// Rollout caveat (mixed-version window): the two halves gate
+	// differently. The spoke-side exemption is SENDER-gated — an old hub
+	// never sets the flag, so an upgraded spoke keeps billing exactly as
+	// before. The hub-side skip is UNCONDITIONAL: it keys on the local
+	// backend's owner, not on the peer's version. So a hub upgraded AHEAD
+	// of its spokes stops consumed-stamping its server-owned models while
+	// old spokes still charge their own users for them (they ignore the
+	// flag) — the pre-#47 status quo persists there, nobody is worse off
+	// than today, and the asymmetry self-heals when the spoke upgrades and
+	// the rows roll out of the window. Honest rollout order: UPGRADE SPOKES
+	// BEFORE HUBS for the free rule to take effect. (A peer-version gate on
+	// the hub-side skip was considered and rejected: version reporting is
+	// best-effort — dev builds and pre-handshake peers read "unknown" — and
+	// the state it would protect is "old billing persists", not corruption;
+	// the complexity is not bought for that.)
+	ServerOwned bool `json:"server_owned,omitempty"`
 }
 
 // CatalogGroupMember is one group member by MODEL NAME (ids are local to

@@ -1,0 +1,13 @@
+-- 0026: server-owned flag on materialized rows (#47).
+-- An unowned local backend IS server-owned (the relay itself owns it): free
+-- for its own users and, on a hub, for the whole federation family. A
+-- MATERIALIZED row cannot derive that from a local backends row (the
+-- synthetic backend has no owner of its own), so the catalog frame's
+-- server_owned flag lands here: 1 = the PROVIDER declared the model
+-- server-owned. The spoke-side fairness pass zeroes the consume charge for
+-- hub:// rows carrying it (free within the hub's family); peer:// rows keep
+-- being billed (crossing to another spoke is a boundary crossing).
+-- Local rows never read this column (their owner_user_id IS NULL is the
+-- truth), so the default 0 keeps every pre-#47 row byte-identical in
+-- behaviour.
+ALTER TABLE models ADD COLUMN server_owned INTEGER NOT NULL DEFAULT 0;
