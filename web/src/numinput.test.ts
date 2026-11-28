@@ -31,6 +31,18 @@ test('parseNumInput rejects anything a parseFloat would truncate', () => {
   assert.equal(parseNumInput('9'.repeat(400)), null); // would be Infinity
 });
 
+test('parseNumInput refuses values a double cannot carry exactly (#50)', () => {
+  // Underflow: a non-zero decimal that rounds to 0 would commit as a free
+  // price in the price editors.
+  assert.equal(parseNumInput(`0.${'0'.repeat(320)}1`), null);
+  assert.equal(parseNumInput('0.000001'), 0.000001); // a real 1-micro price still parses
+  // Beyond 15 significant digits the committed number is a rounded
+  // neighbour of the digits on screen — reject instead.
+  assert.equal(parseNumInput('123456789012345678901'), null);
+  assert.equal(parseNumInput('123456789012345'), 123456789012345); // 15 digits: exact
+  assert.equal(parseNumInput('9'.repeat(300)), null); // finite, but not representable
+});
+
 test('posNumInput keeps only strict numbers > 0', () => {
   assert.equal(posNumInput('500'), 500);
   assert.equal(posNumInput('0.1'), 0.1);

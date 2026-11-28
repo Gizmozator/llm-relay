@@ -30,3 +30,11 @@ test('non-positive page size cannot disable the clamp (#41 ocr round)', () => {
   assert.equal(clampPage(9, 120, -1), 1);
   assert.equal(clampPage(Number.NaN, 120, 50), 1);
 });
+
+test('a non-finite total cannot NaN the pager (#50)', () => {
+  // Every caller's total is a Go int today; a field that went optional must
+  // not turn the clamp into a no-op or the pager into "1 / NaN".
+  assert.equal(pageCount(Number.NaN, 50), 1);
+  assert.equal(pageCount(Number.POSITIVE_INFINITY, 50), 1);
+  assert.equal(clampPage(9, Number.NaN, 50), 1);
+});

@@ -10,7 +10,9 @@ export type StatsWindow =
   | { kind: 'week'; yw: string } // "YYYY-Www" (UTC ISO week)
   | { kind: 'all' }; // the retained ledger (usage retention purges old rows)
 
-/** The query pair the stats endpoints take (days XOR month XOR week XOR all). */
+/** The query pair the stats endpoints take (days XOR month XOR week XOR all).
+ *  Every kind is an explicit case (#50): a fifth kind must fail to compile
+ *  here rather than be silently sent as `all` (the widest window). */
 export function windowToQuery(w: StatsWindow): {
   days?: number;
   month?: string;
@@ -24,7 +26,7 @@ export function windowToQuery(w: StatsWindow): {
       return { month: w.ym };
     case 'week':
       return { week: w.yw };
-    default:
+    case 'all':
       return { all: 1 };
   }
 }
@@ -52,7 +54,8 @@ export function weekOffset(utcNow: Date, offset: number): string {
   return isoWeekOf(d);
 }
 
-/** Human label for the window, used in the panel headings. */
+/** Human label for the window, used in the panel headings. Exhaustive over
+ *  the union (#50) — same reason as windowToQuery. */
 export function windowLabel(w: StatsWindow): string {
   switch (w.kind) {
     case 'days':
@@ -61,7 +64,7 @@ export function windowLabel(w: StatsWindow): string {
       return `ISO week ${w.yw}`;
     case 'all':
       return 'all time (retained ledger)';
-    default: {
+    case 'month': {
       const [y, m] = w.ym.split('-').map(Number);
       return new Date(Date.UTC(y, m - 1, 1)).toLocaleDateString('en-US', {
         month: 'long',

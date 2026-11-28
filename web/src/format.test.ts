@@ -6,7 +6,7 @@ process.env.TZ = 'Asia/Tokyo'; // UTC+9, no DST
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fmtBytes, fmtDurationSec, fmtHourMinuteUTC, fmtLatencyMs, utf8ByteLen } from './format.ts';
+import { fmtBytes, fmtDateTime, fmtDurationSec, fmtHourMinuteUTC, fmtInt, fmtLatencyMs, utf8ByteLen } from './format.ts';
 
 test('utf8ByteLen counts UTF-8 bytes, not UTF-16 units (scan2 #9)', () => {
   assert.equal(utf8ByteLen(''), 0);
@@ -49,6 +49,24 @@ test('an explicit offset is honoured, not corrupted by the Z append', () => {
 
 test('unparseable input falls back to the raw HH:MM slice', () => {
   assert.equal(fmtHourMinuteUTC('not a timestamp'), 'tamp');
+});
+
+test('fmtInt: thousands separators, and a non-number renders the em-dash (#50)', () => {
+  assert.equal(fmtInt(0), '0');
+  assert.equal(fmtInt(1234567), '1,234,567');
+  // A nullable counter reaching a table cell must not throw and blank the
+  // page — the guard turns contract drift into a visible dash.
+  assert.equal(fmtInt(Number.NaN), '—');
+  assert.equal(fmtInt(null as unknown as number), '—');
+  assert.equal(fmtInt(Number.POSITIVE_INFINITY), '—');
+});
+
+test('fmtDateTime: midnight prints 00:00, never 24:00 (#50)', () => {
+  // Under the file's fixed TZ (Tokyo, UTC+9) this instant is local midnight:
+  // the hour12:false form could print "24:00" on some engines; h23 pins it.
+  assert.equal(fmtDateTime('2026-11-28T15:00:00Z'), '29/11/2026 00:00:00');
+  assert.equal(fmtDateTime('2026-11-28T15:59:00Z'), '29/11/2026 00:59:00');
+  assert.equal(fmtDateTime(null), '—');
 });
 
 test('fmtBytes: 1024 steps, plain B below the first step', () => {
