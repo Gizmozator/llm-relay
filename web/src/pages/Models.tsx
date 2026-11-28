@@ -1,6 +1,7 @@
 import { api } from '../api';
 import type { MemberRange } from '../api';
 import { fmtDateTime, fmtInt, fmtMoney } from '../format';
+import { groupSpeedLabel } from '../groupSpeed';
 import { useLoad } from '../useLoad';
 import { Banner, Empty, Loading } from '../components/ui';
 
@@ -113,12 +114,12 @@ export default function ModelsPage() {
                       <td className="num">{num(m.context_length, (v) => `${fmtInt(v)} tokens`)}</td>
                       <td className="num" title={m.bench_at ? fmtDateTime(m.bench_at) : undefined}>
                         {isGroup
-                          ? range(r?.bench_tok_per_s, (v) => `${v.toFixed(1)} tok/s`)
+                          ? groupSpeedLabel(r?.bench_tok_per_s, r?.count, (v) => `${v.toFixed(1)} tok/s`)
                           : num(m.bench_tok_per_s, (v) => `${v.toFixed(1)} tok/s`)}
                       </td>
                       <td className="num" title={m.bench_at ? fmtDateTime(m.bench_at) : undefined}>
                         {isGroup
-                          ? range(r?.bench_pp_tok_per_s, (v) => `${v.toFixed(0)} tok/s`)
+                          ? groupSpeedLabel(r?.bench_pp_tok_per_s, r?.count, (v) => `${v.toFixed(0)} tok/s`)
                           : num(m.bench_pp_tok_per_s, (v) => `${v.toFixed(0)} tok/s`)}
                       </td>
                       <td className="num">{num(m.concurrency_limit, fmtInt)}</td>

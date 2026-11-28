@@ -35,20 +35,23 @@ export default function KeysPage() {
 
   const [credType, setCredType] = useState<CredType>('key');
   const [name, setName] = useState('');
-  const [busy, setBusy] = useState(false);
-  // Row actions in flight, keyed per action+id: a second click while a
-  // rotate/revoke/delete round-trip is still running would double-submit
-  // (rotate mints a second token, delete 404s noisily).
-  const [pending, setPending] = useState<Record<string, boolean>>({});
+  // Actions in flight, keyed per ROW (create has its own tag): a second
+  // click while any action's round-trip is still running would double-submit
+  // (rotate mints a second token, delete 404s noisily) — and a per-action
+  // key would let Rotate and Delete→Confirm on one row interleave: the
+  // delete lands first and the secret modal still pops a token for a
+  // server that no longer exists (scan2 #55). The map records which action
+  // holds the row (for button labels); the create form shares the guard.
+  const [pending, setPending] = useState<Record<string, string>>({});
   // The check-then-set must be synchronous (ticket #41): `pending` here is
   // the render's closure, so two clicks in one frame both read the old map
   // and both pass. The ref is the truth; the state only mirrors it for
   // rendering (labels, disabled buttons).
   const pendingRef = useRef(new Set<string>());
-  const begin = (tag: string) => {
+  const begin = (tag: string, action: string) => {
     if (pendingRef.current.has(tag)) return false;
     pendingRef.current.add(tag);
-    setPending((p) => ({ ...p, [tag]: true }));
+    setPending((p) => ({ ...p, [tag]: action }));
     return true;
   };
   const end = (tag: string) => {
@@ -62,8 +65,9 @@ export default function KeysPage() {
   const [copied, setCopied] = useState(false);
 
   const effectiveType: CredType = isHub ? credType : 'key';
+  const creating = pending.create !== undefined;
   const submitLabel =
-    busy
+    creating
       ? 'Creating…'
       : effectiveType === 'peer'
         ? 'Create server token'
@@ -73,7 +77,10 @@ export default function KeysPage() {
     e.preventDefault();
     const trimmed = name.trim();
     if (!trimmed) return;
-    setBusy(true);
+    // The same synchronous ref guard as the row actions (scan2 #55): busy
+    // state alone lets two same-frame submits through — the check-then-set
+    // on it is not synchronous, which is why the rows use the ref.
+    if (!begin('create', 'create')) return;
     try {
       if (effectiveType === 'peer') {
         const r = await api.createPeer(trimmed);
@@ -89,12 +96,12 @@ export default function KeysPage() {
     } catch (err: unknown) {
       toast.push('error', errMsg(err));
     } finally {
-      setBusy(false);
+      end('create');
     }
   };
 
   const revoke = async (id: number) => {
-    if (!begin(`revoke-${id}`)) return;
+    if (!begin(`key-${id}`, 'revoke')) return;
     try {
       await api.deleteKey(id);
       toast.push('success', 'Key revoked.');
@@ -102,12 +109,14 @@ export default function KeysPage() {
     } catch (err: unknown) {
       toast.push('error', errMsg(err));
     } finally {
-      end(`revoke-${id}`);
+      end(`key-${id}`);
     }
   };
 
   const rotatePeer = async (id: number, peerName: string) => {
-    if (!begin(`rotate-${id}`)) return;
+    // Row-level tag: while a rotate round-trip runs, Delete on this row is
+    // refused too (#55 — per-action keys let the two interleave).
+    if (!begin(`peer-${id}`, 'rotate')) return;
     try {
       const r = await api.rotateMyPeer(id);
       setShown({ title: `Token rotated — ${peerName}`, secret: r.token });
@@ -116,12 +125,12 @@ export default function KeysPage() {
     } catch (err: unknown) {
       toast.push('error', errMsg(err));
     } finally {
-      end(`rotate-${id}`);
+      end(`peer-${id}`);
     }
   };
 
   const deletePeer = async (id: number) => {
-    if (!begin(`delete-${id}`)) return;
+    if (!begin(`peer-${id}`, 'delete')) return;
     try {
       await api.deleteMyPeer(id);
       toast.push('success', 'Server removed.');
@@ -129,7 +138,7 @@ export default function KeysPage() {
     } catch (err: unknown) {
       toast.push('error', errMsg(err));
     } finally {
-      end(`delete-${id}`);
+      end(`peer-${id}`);
     }
   };
 
@@ -191,7 +200,7 @@ export default function KeysPage() {
             onChange={(e) => setName(e.target.value)}
           />
         </Field>
-        <button className="btn primary" type="submit" disabled={busy || !name.trim()}>
+        <button className="btn primary" type="submit" disabled={creating || !name.trim()}>
           {submitLabel}
         </button>
       </form>
@@ -242,7 +251,7 @@ export default function KeysPage() {
                       {!k.revoked_at && (
                         <ConfirmButton
                           label="Revoke"
-                          disabled={Boolean(pending[`revoke-${k.id}`])}
+                          disabled={pending[`key-${k.id}`] !== undefined}
                           onConfirm={() => revoke(k.id)}
                         />
                       )}
@@ -292,16 +301,19 @@ export default function KeysPage() {
                         )}
                       </td>
                       <td className="actions">
+                        {/* One row-level guard covers both actions: while
+                            either holds the row, both buttons go inert and
+                            begin() refuses the other (#55). */}
                         <button
                           className="btn small"
-                          disabled={Boolean(pending[`rotate-${p.id}`])}
+                          disabled={pending[`peer-${p.id}`] !== undefined}
                           onClick={() => rotatePeer(p.id, p.name)}
                         >
-                          {pending[`rotate-${p.id}`] ? 'Rotating…' : 'Rotate token'}
+                          {pending[`peer-${p.id}`] === 'rotate' ? 'Rotating…' : 'Rotate token'}
                         </button>
                         <ConfirmButton
                           label="Delete"
-                          disabled={Boolean(pending[`delete-${p.id}`])}
+                          disabled={pending[`peer-${p.id}`] !== undefined}
                           onConfirm={() => deletePeer(p.id)}
                         />
                       </td>

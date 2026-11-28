@@ -6,7 +6,19 @@ process.env.TZ = 'Asia/Tokyo'; // UTC+9, no DST
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fmtBytes, fmtDurationSec, fmtHourMinuteUTC, fmtLatencyMs } from './format.ts';
+import { fmtBytes, fmtDurationSec, fmtHourMinuteUTC, fmtLatencyMs, utf8ByteLen } from './format.ts';
+
+test('utf8ByteLen counts UTF-8 bytes, not UTF-16 units (scan2 #9)', () => {
+  assert.equal(utf8ByteLen(''), 0);
+  assert.equal(utf8ByteLen('ascii name'), 10);
+  assert.equal(utf8ByteLen('你好世界'), 12); // CJK: 3 bytes per char
+  assert.equal(utf8ByteLen('😀'), 4); // astral emoji: 4 bytes, 2 UTF-16 units
+  // The exact finding case: a 22-char CJK name is 66 bytes — legal by
+  // .length ≤ 64, rejected by the server's byte cap.
+  const cjk = '语'.repeat(22);
+  assert.equal(cjk.length, 22);
+  assert.equal(utf8ByteLen(cjk), 66);
+});
 
 test('empty input renders the em-dash placeholder', () => {
   assert.equal(fmtHourMinuteUTC(null), '—');

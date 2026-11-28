@@ -17,14 +17,25 @@ export function UserAllowlistPicker(props: {
   onCommit: (ids: number[]) => void;
 }) {
   const { label, title, ariaLabel, ids, users, loading, error, onCommit } = props;
+  const known = users ?? [];
+  // Ids the user list does not know: deleting a user never strips their id
+  // from a stored allowlist, so ghosts persist in fed_user_ids /
+  // fastpass_user_ids. An onChange that rebuilt the list from the visible
+  // selectedOptions alone silently dropped every id without an <option>,
+  // and the caller persisted the truncated list on the next edit (scan2
+  // #27). Rendering each ghost as a placeholder option keeps the committed
+  // list complete: ghosts stay visible and removable, and unrelated edits
+  // no longer lose them.
+  const knownIds = new Set(known.map((u) => u.id));
+  const ghosts = ids.filter((id) => !knownIds.has(id));
   return (
     <span className="metric" title={title}>
       <span className="metric-label">{label}</span>
       {error ? (
         <span className="tag err" title={error}>users unavailable</span>
-      ) : loading && (users ?? []).length === 0 ? (
+      ) : loading && known.length === 0 && ghosts.length === 0 ? (
         <span className="dim">loading…</span>
-      ) : (users ?? []).length === 0 ? (
+      ) : known.length === 0 && ghosts.length === 0 ? (
         <span className="dim">no users</span>
       ) : (
         <select
@@ -35,7 +46,12 @@ export function UserAllowlistPicker(props: {
           value={ids.map(String)}
           onChange={(e) => onCommit(Array.from(e.target.selectedOptions).map((o) => Number(o.value)))}
         >
-          {(users ?? []).map((u) => (
+          {ghosts.map((id) => (
+            <option key={`removed-${id}`} value={String(id)}>
+              {`removed user #${id}`}
+            </option>
+          ))}
+          {known.map((u) => (
             <option key={u.id} value={String(u.id)}>
               {u.display_name || u.username}
             </option>

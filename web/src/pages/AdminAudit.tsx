@@ -137,7 +137,15 @@ export default function AdminAuditPage() {
         ) : data.error && !data.data ? (
           <Banner>{data.error}</Banner>
         ) : !data.data || data.data.entries.length === 0 ? (
-          <Empty label="Nothing matches — the log only grows; every account, settings, backend, model or connection change lands here." />
+          <>
+            {/* A failed refresh that kept an empty last page must not read as
+                "Nothing matches" while the endpoint is down (scan2 #37): the
+                error banner lives here too, not only in the table branch. */}
+            {data.error && (
+              <Banner>Refresh failed — showing the last loaded page. {data.error}</Banner>
+            )}
+            <Empty label="Nothing matches — the log only grows; every account, settings, backend, model or connection change lands here." />
+          </>
         ) : (
           <>
             {data.error && <Banner>Refresh failed — showing the last loaded page. {data.error}</Banner>}

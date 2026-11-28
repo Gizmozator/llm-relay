@@ -48,8 +48,12 @@ export default function UsagePage({ admin }: { admin: boolean }) {
   useEffect(() => setPage(1), [from, to, userId, groupBy, modelFilter, keyFilter]);
 
   // ISO dates compare lexicographically: From after To is an empty range.
-  // Rejected up front — no query fires, and the filter bar says why.
-  const rangeInvalid = from !== '' && to !== '' && from > to;
+  // Rejected up front — no query fires, and the filter bar says why. A
+  // cleared bound is rejected too (scan2 #71): empty bounds are dropped
+  // from the query, the server defaults each side independently — a hidden
+  // last-30-days window the filter bar does not display, or a raw 400
+  // "from must not be after to" instead of this banner.
+  const rangeInvalid = from === '' || to === '' || from > to;
 
   const users = useLoad(
     () => (admin ? api.users().then((r) => r.users) : Promise.resolve([] as AdminUser[])),
@@ -290,7 +294,11 @@ export default function UsagePage({ admin }: { admin: boolean }) {
       </div>
 
       {rangeInvalid && (
-        <Banner>“From” must be on or before “To” — no query runs until the range is valid.</Banner>
+        <Banner>
+          {from === '' || to === ''
+            ? 'Both From and To must be set — an empty bound would silently fall back to the server’s default last-30-days window. No query runs until both dates are filled in.'
+            : '“From” must be on or before “To” — no query runs until the range is valid.'}
+        </Banner>
       )}
 
       {daySummary.loading && !daySummary.data ? (

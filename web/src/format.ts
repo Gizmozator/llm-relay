@@ -125,6 +125,13 @@ export function daysAgoISO(n: number): string {
   return isoDate(d);
 }
 
+/** UTF-8 byte length of a string — what the server counts for its 64-byte
+ *  display-name cap (scan2 #9); `.length` counts UTF-16 units, so a CJK or
+ *  emoji name can pass a character check and still be rejected server-side. */
+export function utf8ByteLen(s: string): number {
+  return new TextEncoder().encode(s).length;
+}
+
 export async function copyToClipboard(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);

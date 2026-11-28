@@ -219,7 +219,10 @@ function ShownCodeModal({
   onClose: () => void;
 }) {
   return (
-    <Modal title={label ? `Invite — ${label}` : 'Invite code'} onClose={onClose}>
+    // Not dismissable: this code is shown exactly once and cannot be
+    // recovered. An overlay click or a stray Escape on the way to Copy used
+    // to destroy it permanently (scan2 #53) — Done is the only exit.
+    <Modal title={label ? `Invite — ${label}` : 'Invite code'} onClose={onClose} dismissable={false}>
       <div className="form-stack">
         <Banner kind="info">
           Copy this code now — it is shown exactly once and cannot be recovered. If it is lost,

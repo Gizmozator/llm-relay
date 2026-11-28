@@ -47,7 +47,13 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
   }, [from, to, userId, keyId, modelFilter, sessionFilter]);
 
   // ISO dates compare lexicographically: From after To is an empty range.
-  const rangeInvalid = from !== '' && to !== '' && from > to;
+  // A cleared bound is rejected too (scan2 #50): empty bounds are dropped
+  // from the query and the server then silently substitutes its own
+  // last-30-days default — the table would show a window the filter bar
+  // does not display, and the export would match that hidden range. The
+  // page always starts with both bounds set, so requiring both costs no
+  // reachable state.
+  const rangeInvalid = from === '' || to === '' || from > to;
 
   // Viewer's minutes east of UTC (west-positive in JS), so the from/to day
   // bounds follow the viewer's clock like the Usage page does.
@@ -269,7 +275,11 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
       </div>
 
       {rangeInvalid && (
-        <Banner>“From” must be on or before “To” — no query runs until the range is valid.</Banner>
+        <Banner>
+          {from === '' || to === ''
+            ? 'Both From and To must be set — an empty bound would silently fall back to the server’s default last-30-days window. No query runs until both dates are filled in.'
+            : '“From” must be on or before “To” — no query runs until the range is valid.'}
+        </Banner>
       )}
       {exportNote && <Banner kind="info">{exportNote}</Banner>}
 

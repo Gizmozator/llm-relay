@@ -18,9 +18,9 @@ function loaded(over: Partial<Settings> = {}): Settings {
   };
 }
 
-test('no edits: only the required currency rides, plus the forced allow-private=false', () => {
+test('no edits: only the required currency rides', () => {
   const body = buildSettingsPut(loaded(), { currency: 'EUR' });
-  assert.deepEqual(body, { currency: 'EUR', user_backends_allow_private: false });
+  assert.deepEqual(body, { currency: 'EUR' });
 });
 
 test('unchanged optional fields are omitted (second-admin overwrite race)', () => {
@@ -49,27 +49,38 @@ test('changed fields ride with their new values', () => {
     currency: 'USD',
     retention_days: 365,
     version_warn: false,
-    user_backends_allow_private: false,
   });
 });
 
 test('allow-private cannot be armed while the master is off (the pre-disable race)', () => {
   // A client that somehow submits allow_private=true with the master off
-  // gets it forced false — the SSRF guard cannot be pre-disabled.
+  // gets it dropped — the SSRF guard cannot be pre-disabled from a page
+  // whose master toggle is off.
   const body = buildSettingsPut(loaded(), {
     currency: 'EUR',
     userBackends: false,
     userBackendsAllowPrivate: true,
   });
-  assert.equal(body.user_backends_allow_private, false);
+  assert.equal('user_backends_allow_private' in body, false);
 });
 
-test('master off with allow_private already stored true: every save re-pins it false', () => {
-  // Legacy state (or another client): the relaxation is on but the master is
-  // off. Any save from this page must clear it, even though the admin did
-  // not touch that checkbox.
+test('stale master-off snapshot does not pin allow_private (scan2 #58)', () => {
+  // A loaded the page while user_backends was off; B turned it on and armed
+  // allow_private. A now saves an unrelated field: the body must not pin
+  // allow_private false off A's stale snapshot — that silently reverted B's
+  // relaxation under a plain "Settings saved." toast.
+  const body = buildSettingsPut(loaded(), { currency: 'EUR', retentionDays: 90 });
+  assert.deepEqual(body, { currency: 'EUR', retention_days: 90 });
+});
+
+test('legacy armed flag with untouched master: left alone, not pinned', () => {
+  // The flip side of #58: the builder no longer re-pins on every save. An
+  // armed flag while the master is off is inert (the SSRF check only runs
+  // for user backends, which the master gates), and clearing it from a
+  // possibly-stale page is exactly the overwrite the fix removes. Turning
+  // the master off in a save still disarms it — see the next test.
   const body = buildSettingsPut(loaded({ user_backends_allow_private: true }), { currency: 'EUR' });
-  assert.equal(body.user_backends_allow_private, false);
+  assert.equal('user_backends_allow_private' in body, false);
 });
 
 test('turning the master off also forces allow_private off in the same save', () => {

@@ -42,9 +42,9 @@ export default function SettingsPage() {
   const currentUserBackends = userBackends ?? settings.data?.user_backends ?? false;
   const currentUbAllowPrivate = ubAllowPrivate ?? settings.data?.user_backends_allow_private ?? false;
   // allow_private is meaningless while the master toggle is off — the checkbox
-  // is disabled and shown off, and its edit never counts as dirty (the PUT
-  // builder additionally pins it false whenever the master is off, so a
-  // stale relaxation cannot survive any save).
+  // is disabled and shown off, and its edit never counts as dirty (a save
+  // that turns the master off additionally disarms the flag in the same PUT,
+  // so the relaxation cannot outlive the feature — see settingsPut.ts).
   const dirty =
     (currency !== null && currency !== (settings.data?.currency ?? '')) ||
     (retention !== null && retention !== (settings.data?.retention_days ?? 0)) ||
@@ -58,8 +58,12 @@ export default function SettingsPage() {
     e.preventDefault();
     if (!settings.data) return;
     const code = current.trim().toUpperCase();
-    if (!/^[A-Z]{3}$/.test(code)) {
-      toast.push('error', 'Currency must be a 3-letter ISO code, e.g. EUR.');
+    // The server accepts ^[A-Za-z]{2,5}$ (admin.go currencyRe). Forcing
+    // exactly 3 here made a stored 2/4/5-letter code (settable through the
+    // API) block every unrelated save on this page, with a toast naming a
+    // box the admin never touched (scan2 #69).
+    if (!/^[A-Z]{2,5}$/.test(code)) {
+      toast.push('error', 'Currency must be a 2–5 letter ISO code, e.g. EUR.');
       return;
     }
     setBusy(true);
@@ -127,7 +131,7 @@ export default function SettingsPage() {
             <Field label="Currency code (ISO 4217, shown with every cost)">
               <input
                 className="input"
-                maxLength={3}
+                maxLength={5}
                 value={current}
                 onChange={(e) => setCurrency(e.target.value.toUpperCase())}
               />
@@ -192,8 +196,8 @@ export default function SettingsPage() {
                   // Gated on the master toggle: while user registration is off
                   // this flag means nothing, and letting it be armed early
                   // would pre-disable the SSRF guard for the moment someone
-                  // enables the feature. Disabled + visually off; the save
-                  // pins it false too (see settingsPut.ts).
+                  // enables the feature. Disabled + visually off; a save that
+                  // turns the master off disarms it too (see settingsPut.ts).
                   checked={currentUserBackends && currentUbAllowPrivate}
                   disabled={!currentUserBackends}
                   title={

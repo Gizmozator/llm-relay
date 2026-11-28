@@ -77,10 +77,32 @@ export default function AdminModelsPage() {
     () => new Set(syntheticBackends.map((b) => b.name)),
     [syntheticBackends],
   );
+  const knownBackendIds = useMemo(
+    () => new Set((backends.data ?? []).map((b) => b.id)),
+    [backends.data],
+  );
   // FAIL CLOSED: until the backend list is in (or once it has failed), every
   // row is treated as synthetic-locked — rendering editable controls on a
   // possibly-materialized row is worse than locking a local one for a beat.
-  const isSynthetic = (m: CatalogModel) => backends.data === null || syntheticBackendIds.has(m.backend_id);
+  // A backend_id the list does not know is locked too (scan2 #41): a peer
+  // materialized after this page loaded is absent from the snapshot, and its
+  // rows must not flash fully editable while the revalidation below lands.
+  const isSynthetic = (m: CatalogModel) =>
+    backends.data === null ||
+    !knownBackendIds.has(m.backend_id) ||
+    syntheticBackendIds.has(m.backend_id);
+  // The lock is computed from the backend list, so the list must not go
+  // stale under the model table: any models.reload() can surface rows for
+  // backends created since the last snapshot. Revalidate the list whenever a
+  // fresh model list lands (scan2 #41 — the once-loaded snapshot left new
+  // synthetic rows editable forever). Skipped while the first backends load
+  // is still in flight or failed: that load (or the fail-closed lock) has
+  // it covered, and piling reloads onto a failing endpoint helps nobody.
+  useEffect(() => {
+    if (models.data === null || backends.data === null) return;
+    backends.reload();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [models.data]);
   const [showGroupAdd, setShowGroupAdd] = useState(false);
   // Id of the group whose member editor is open; the group itself is looked
   // up from the fresh list so a reload never edits a stale copy.
