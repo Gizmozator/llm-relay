@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -162,7 +163,12 @@ func Load() (*Config, error) {
 	// never binds the admin listener, so it never signs or parses a JWT and
 	// needs no secret at all; a full server must have a real one. When set in
 	// any mode it must clear the HS256 floor (RFC 7518: key ≥ hash output =
-	// 32 bytes) — a short secret is offline-bruteforceable.
+	// 32 bytes) — a short secret is offline-bruteforceable. Trim first: a
+	// padded value passes the length check and the padding silently joins
+	// the key (a trailing newline from an echo'd secret is the classic), and
+	// a whitespace-only value would become a zero-entropy HS256 key. Same
+	// normalization the headless block applies to its required vars.
+	c.JWTSecret = strings.TrimSpace(c.JWTSecret)
 	if c.JWTSecret != "" && len(c.JWTSecret) < 32 {
 		return nil, fmt.Errorf("config: JWT_SECRET must be at least 32 characters (openssl rand -hex 32)")
 	}
@@ -226,27 +232,75 @@ func Load() (*Config, error) {
 		// at boot on a box nobody can open a dashboard on.
 		c.ProxyListen = strings.TrimSpace(c.ProxyListen)
 	}
-	// A connector binds no listeners at all, so the clash rule is moot
-	// there — refusing boot over a stale server env file's identical
-	// addresses would be refusing for an irrelevant reason.
-	if !c.Headless && c.ListenAddr == c.AdminListenAddr {
-		return nil, fmt.Errorf("config: relay and admin listeners must not share an address (%s)", c.ListenAddr)
-	}
-	// TLS listener (server modes only): "0" disables; anything else must
-	// be a real port, checked at boot rather than at first handshake.
 	if !c.Headless {
+		// Fail fast on port shape (the rule TLS_PORT already applies): a
+		// typo like PORT=80800 must not surface as a late net.Listen
+		// failure after the relay half-started, and PORT=0 silently
+		// binding a random port is never what an operator meant. There is
+		// no disable sentinel for these two — 1-65535 or refuse boot.
+		for _, p := range []struct{ key, val string }{
+			{"PORT", c.Port}, {"ADMIN_PORT", c.AdminPort},
+		} {
+			if n, err := strconv.Atoi(p.val); err != nil || n < 1 || n > 65535 {
+				return nil, fmt.Errorf("config: %s must be a port number 1-65535 (got %q)", p.key, p.val)
+			}
+		}
+		// A connector binds no listeners at all, so the clash rule is moot
+		// there — refusing boot over a stale server env file's identical
+		// addresses would be refusing for an irrelevant reason.
+		// Comparison is NORMALIZED: 0.0.0.0:8080 and :8080 bind the same
+		// socket, and the exact-string check let that slip through into
+		// the async "address already in use" from the admin goroutine —
+		// the half-started state this rule exists to prevent.
+		if normalizeAddr(c.ListenAddr) == normalizeAddr(c.AdminListenAddr) {
+			return nil, fmt.Errorf("config: relay and admin listeners must not share an address (%s)", c.ListenAddr)
+		}
+		// bootstrapAdmin creates the admin account only when BOTH vars are
+		// set; a half-set pair boots a fully public server with no admin
+		// and no dashboard path to create one — refuse the typo at boot.
+		if (c.AdminUsername == "") != (c.AdminPassword == "") {
+			return nil, fmt.Errorf("config: ADMIN_USERNAME and ADMIN_PASSWORD must be set together (one is empty: no admin account would be created)")
+		}
+		// TLS listener (server modes only): "0" disables; anything else must
+		// be a real port, checked at boot rather than at first handshake.
 		if c.TLSListenAddr == "" {
 			c.TLSListenAddr = ":" + c.TLSPort
 		}
-		if c.TLSPort != "0" {
+		if c.TLSPort == "0" {
+			// The documented disable sentinel is TLS_PORT=0. Clear the
+			// derived address so no consumer can bind a leftover ":0"
+			// (a random port) while believing the listener is on.
+			c.TLSListenAddr = ""
+		} else {
+			if c.TLSListenAddr == "0" {
+				return nil, fmt.Errorf(`config: TLS_ADDR must not be "0" — disable the TLS listener with TLS_PORT=0`)
+			}
 			p, err := strconv.Atoi(c.TLSPort)
 			if err != nil || p < 1 || p > 65535 {
 				return nil, fmt.Errorf("config: TLS_PORT must be 0 (off) or a port number (got %q)", c.TLSPort)
 			}
-			if c.TLSListenAddr == c.ListenAddr || c.TLSListenAddr == c.AdminListenAddr {
+			tls := normalizeAddr(c.TLSListenAddr)
+			if tls == normalizeAddr(c.ListenAddr) || tls == normalizeAddr(c.AdminListenAddr) {
 				return nil, fmt.Errorf("config: TLS listener must not share an address (%s)", c.TLSListenAddr)
 			}
 		}
 	}
 	return c, nil
+}
+
+// normalizeAddr canonicalizes a host:port listen address for clash
+// detection: the wildcard hosts (empty, 0.0.0.0, ::) all bind every
+// interface, so "0.0.0.0:8080" and ":8080" name the SAME socket. An
+// address SplitHostPort cannot parse is returned verbatim (the later
+// net.Listen reports it honestly).
+func normalizeAddr(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	switch host {
+	case "", "0.0.0.0", "::", "[::]":
+		host = ""
+	}
+	return net.JoinHostPort(host, port)
 }
