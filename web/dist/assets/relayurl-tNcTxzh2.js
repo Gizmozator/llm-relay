@@ -1,0 +1,1 @@
+function e(e){return(e??``).replace(/\/+$/,``)}function t(t){let n=e(t);return n?`${n}/v1`:``}var n=`sk-YOUR_KEY`;export{t as n,e as r,n as t};
