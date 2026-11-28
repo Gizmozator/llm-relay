@@ -350,6 +350,18 @@ rolling last-N-days range, a UTC calendar month, a UTC ISO week or the whole
 retained ledger (this/last month and week, plus all-time, presets on the
 page).
 
+**How much more could we handle?**: the admin **Fed performance** page reads the same
+history back as routing headroom (ticket #45): per-peer concurrency against the
+16-per-channel cap (headline per peer: "peak used X% of the routing ceiling (N×
+headroom)"), per-peer request rate against the tier-3b sustained ceiling (50/s default
+= 3000/min), latency min/avg/p95/max with fed-served overlaid on local, and an estimated
+tunnel bandwidth series (tokens × 4 B + 33 % base64 overhead). Nothing new is recorded —
+each request's busy window `[ts − latency, ts]` is reconstructed from existing usage
+rows, so the view works retroactively. The page prints the caveat: for **streamed**
+requests latency is the full stream wall time including queue wait, so the fed-vs-local
+gap is effectively the WAN+tunnel cost. Hub-side only (a spoke's rows carry no per-peer
+attribution); engine occupancy stays on the **Dashboard**.
+
 **Crediting the hub's own hardware**: a spoke's served capacity is credited to
 its peer's owner user, but the hub's own backends had no such owner, so hub-local
 serving left the per-user fairness table silent. An admin can now set an

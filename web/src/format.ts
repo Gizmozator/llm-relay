@@ -72,6 +72,32 @@ export function fmtDurationSec(s: number): string {
   return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
 }
 
+/** fmtBytes renders a byte count (1024 steps, one decimal above B). */
+export function fmtBytes(n: number): string {
+  if (!Number.isFinite(n) || n < 0) return '—';
+  const units = ['B', 'kB', 'MB', 'GB', 'TB'];
+  let v = n;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return i === 0 ? `${Math.round(v)} ${units[i]}` : `${v.toFixed(1)} ${units[i]}`;
+}
+
+/**
+ * fmtLatencyMs renders a latency in ms compactly (chart-axis safe): plain ms
+ * under a second, one-decimal seconds under a minute, then the shared
+ * fmtDurationSec ladder ("1m 23s", "2h 05m", "3d 4h") — long streamed
+ * requests run to hours, so the tail must not print "1800 min 0 s" (ocr #45).
+ */
+export function fmtLatencyMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return '—';
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)} s`;
+  return fmtDurationSec(Math.round(ms / 1000));
+}
+
 /** Coarse "time ago" from an ISO timestamp: "just now", "45s ago", "3 min ago", "2 h ago", "5 d ago". */
 export function fmtAgo(iso: string | null | undefined): string {
   if (!iso) return '—';

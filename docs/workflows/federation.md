@@ -42,7 +42,7 @@ Accounting: hub serving peer → charged to peer's **owner user**, synthetic key
 
 ## Stats & versions
 
-`GET /api/admin/federation/stats` (hub: users/peers/local_only; spoke: users/local_only/served_by_source/consumed), `GET /api/federation/stats` (caller-scoped +currency), `GET /api/federation/role` (cheap role probe). Window params `?days=1..365` (def 30) | `month=` | `week=` | `all=1`, precedence all>week>month>days. Virtual accounts: `Federation` id −1; per-conn `Federation - <hub>` id `-1-connID`. hello/hello_ack carry versions; newer peer/backend → `VERSION WARNING` log + dashboard banner (`version_warn` setting, `version_state` on lists).
+`GET /api/admin/federation/stats` (hub: users/peers/local_only; spoke: users/local_only/served_by_source/consumed), `GET /api/federation/stats` (caller-scoped +currency), `GET /api/federation/role` (cheap role probe), `GET /api/admin/federation/perf` (hub-only routing headroom — per-peer concurrency vs `MaxInflight`, req/min vs the tier-3b ceiling, fed-vs-local latency, bandwidth estimate; reconstructed from usage rows, no new recording, ticket #45 — see the **Fed performance** admin page). Window params `?days=1..365` (def 30) | `month=` | `week=` | `all=1`, precedence all>week>month>days. Virtual accounts: `Federation` id −1; per-conn `Federation - <hub>` id `-1-connID`. hello/hello_ack carry versions; newer peer/backend → `VERSION WARNING` log + dashboard banner (`version_warn` setting, `version_state` on lists).
 
 ## Failure & recovery
 

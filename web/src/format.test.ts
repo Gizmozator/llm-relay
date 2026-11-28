@@ -6,7 +6,7 @@ process.env.TZ = 'Asia/Tokyo'; // UTC+9, no DST
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fmtHourMinuteUTC } from './format.ts';
+import { fmtBytes, fmtDurationSec, fmtHourMinuteUTC, fmtLatencyMs } from './format.ts';
 
 test('empty input renders the em-dash placeholder', () => {
   assert.equal(fmtHourMinuteUTC(null), '—');
@@ -37,4 +37,29 @@ test('an explicit offset is honoured, not corrupted by the Z append', () => {
 
 test('unparseable input falls back to the raw HH:MM slice', () => {
   assert.equal(fmtHourMinuteUTC('not a timestamp'), 'tamp');
+});
+
+test('fmtBytes: 1024 steps, plain B below the first step', () => {
+  assert.equal(fmtBytes(0), '0 B');
+  assert.equal(fmtBytes(533), '533 B');
+  assert.equal(fmtBytes(1024), '1.0 kB');
+  assert.equal(fmtBytes(1536), '1.5 kB');
+  assert.equal(fmtBytes(5 * 1024 * 1024), '5.0 MB');
+  assert.equal(fmtBytes(NaN), '—');
+  assert.equal(fmtBytes(-5), '—');
+});
+
+test('fmtLatencyMs: ms, then s, then the shared fmtDurationSec ladder (ocr #45)', () => {
+  assert.equal(fmtLatencyMs(0), '0 ms');
+  assert.equal(fmtLatencyMs(999), '999 ms');
+  assert.equal(fmtLatencyMs(1000), '1.0 s');
+  assert.equal(fmtLatencyMs(45_500), '45.5 s');
+  // Minute and beyond delegate to fmtDurationSec — long streamed requests
+  // must never print "1800 min 0 s".
+  assert.equal(fmtLatencyMs(60_000), fmtDurationSec(60)); // "1m 00s"
+  assert.equal(fmtLatencyMs(125_000), fmtDurationSec(125)); // "2m 05s"
+  assert.equal(fmtLatencyMs(7_200_000), fmtDurationSec(7200)); // "2h 00m"
+  assert.equal(fmtLatencyMs(108_000_000), fmtDurationSec(108000)); // "1d 6h"
+  assert.equal(fmtLatencyMs(NaN), '—');
+  assert.equal(fmtLatencyMs(-1), '—');
 });

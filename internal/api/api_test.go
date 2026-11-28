@@ -112,6 +112,7 @@ func newTestEnv(t *testing.T, upstream http.Handler) *testEnv {
 	mux.Handle("PATCH /api/admin/federation/connections/{id}", s.Admin(s.AdminUpdateHubConnection))
 	mux.Handle("DELETE /api/admin/federation/connections/{id}", s.Admin(s.AdminDeleteHubConnection))
 	mux.Handle("GET /api/admin/federation/stats", s.Admin(s.AdminFedStats))
+	mux.Handle("GET /api/admin/federation/perf", s.Admin(s.AdminFedPerf))
 	mux.Handle("GET /api/admin/federation/redlimit", s.Admin(s.AdminGetFedRedLimit))
 	mux.Handle("PUT /api/admin/federation/redlimit", s.Admin(s.AdminPutFedRedLimit))
 	mux.Handle("GET /api/federation/stats", s.Auth(s.FedStats))

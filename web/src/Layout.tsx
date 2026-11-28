@@ -150,6 +150,9 @@ export default function Layout() {
               <NavLink to="/admin/federation" className={navClass}>
                 Federation
               </NavLink>
+              <NavLink to="/admin/fedperf" className={navClass}>
+                Fed performance
+              </NavLink>
               <NavLink to="/admin/settings" className={navClass}>
                 Settings
               </NavLink>

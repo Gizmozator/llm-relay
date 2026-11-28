@@ -346,6 +346,8 @@ func run() error {
 	adminMux.Handle("PATCH /api/admin/federation/connections/{id}", apiSrv.Admin(apiSrv.AdminUpdateHubConnection))
 	adminMux.Handle("DELETE /api/admin/federation/connections/{id}", apiSrv.Admin(apiSrv.AdminDeleteHubConnection))
 	adminMux.Handle("GET /api/admin/federation/stats", apiSrv.Admin(apiSrv.AdminFedStats))
+	// Federation performance (ticket #45): routing headroom + latency, hub-side.
+	adminMux.Handle("GET /api/admin/federation/perf", apiSrv.Admin(apiSrv.AdminFedPerf))
 	// Fairness red limit (ticket #26): the global limit + unit + reset
 	// window block the proxy gates /v1 consumption on.
 	adminMux.Handle("GET /api/admin/federation/redlimit", apiSrv.Admin(apiSrv.AdminGetFedRedLimit))
