@@ -2,7 +2,7 @@ import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, errMsg } from '../api';
 import type { Invite } from '../api';
-import { fmtDateTime } from '../format';
+import { DISPLAY_NAME_MAX_BYTES, fmtDateTime, utf8ByteLen } from '../format';
 import { useLoad } from '../useLoad';
 import { useToast } from '../components/Toast';
 import { Banner, ConfirmButton, CopyField, Empty, Field, Loading, Modal } from '../components/ui';
@@ -147,6 +147,15 @@ function CreateInviteModal({
     e.preventDefault();
     setBusy(true);
     setError(null);
+    // The server caps the label at 64 UTF-8 BYTES (invites.go) — the same
+    // byte-vs-character trap scan2 #9 closed for display names: a 22-char
+    // CJK label is 66 bytes, maxLength-clean, and would die on the POST
+    // with a raw server error after the code was already minted.
+    if (utf8ByteLen(label.trim()) > DISPLAY_NAME_MAX_BYTES) {
+      setError(`Label must fit in ${DISPLAY_NAME_MAX_BYTES} bytes — CJK and emoji take up to 4 bytes each.`);
+      setBusy(false);
+      return;
+    }
     // datetime-local gives local wall-clock time; the API wants RFC3339.
     let iso: string | undefined;
     if (expiry) {
@@ -219,7 +228,10 @@ function ShownCodeModal({
   onClose: () => void;
 }) {
   return (
-    <Modal title={label ? `Invite — ${label}` : 'Invite code'} onClose={onClose}>
+    // Not dismissable: this code is shown exactly once and cannot be
+    // recovered. An overlay click or a stray Escape on the way to Copy used
+    // to destroy it permanently (scan2 #53) — Done is the only exit.
+    <Modal title={label ? `Invite — ${label}` : 'Invite code'} onClose={onClose} dismissable={false}>
       <div className="form-stack">
         <Banner kind="info">
           Copy this code now — it is shown exactly once and cannot be recovered. If it is lost,

@@ -10,8 +10,10 @@ import {
   BENCHMARK_TIMEOUT_MS,
   DEFAULT_REQUEST_TIMEOUT_MS,
   EXPORT_TIMEOUT_MS,
+  api,
   request,
 } from './api.ts';
+import { buildSettingsPut } from './settingsPut.ts';
 
 const store = new Map<string, string>();
 (globalThis as Record<string, unknown>).localStorage = {
@@ -110,4 +112,76 @@ test('long server budgets outlast their handlers (#41 ocr round, HIGH)', () => {
   // The CSV export streams up to 50k rows: bounded, but far above the
   // ordinary default.
   assert.ok(EXPORT_TIMEOUT_MS > DEFAULT_REQUEST_TIMEOUT_MS);
+});
+
+test('putSettings ships the built body verbatim — every changed field reaches the wire (scan2 ocr HIGH)', async () => {
+  // buildSettingsPut returns the snake_case WIRE body; putSettings used to
+  // declare camelCase options and re-map them itself, so feeding it the
+  // pre-built body silently shipped {"currency":...} alone while the page
+  // toasted "Settings saved.". This test is the shape agreement pin: if
+  // either side drifts back, the captured body loses keys and this dies.
+  let sent: Record<string, unknown> | null = null;
+  globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
+    sent = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    return new Response(JSON.stringify({}), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as unknown as typeof fetch;
+
+  const body = buildSettingsPut(
+    {
+      currency: 'EUR',
+      retention_days: 0,
+      version_warn: true,
+      user_backends: false,
+      user_backends_allow_private: false,
+    },
+    {
+      currency: 'USD',
+      retentionDays: 90,
+      versionWarn: false,
+      userBackends: true,
+      userBackendsAllowPrivate: true,
+    },
+  );
+  await api.putSettings(body);
+  assert.ok(sent, 'the PUT must reach fetch');
+  // Snake_case on the wire, all five fields present (every edit moved).
+  assert.deepEqual(sent, {
+    currency: 'USD',
+    retention_days: 90,
+    version_warn: false,
+    user_backends: true,
+    user_backends_allow_private: true,
+  });
+});
+
+test('putSettings drops untouched fields — the tri-state reaches the wire', async () => {
+  // Rule 1 end-to-end: an untouched optional field must be ABSENT from the
+  // emitted JSON (undefined is dropped by JSON.stringify), so the server
+  // leaves it alone instead of taking a stale value.
+  let sent: Record<string, unknown> | null = null;
+  globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
+    sent = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    return new Response(JSON.stringify({}), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as unknown as typeof fetch;
+
+  await api.putSettings(
+    buildSettingsPut(
+      {
+        currency: 'EUR',
+        retention_days: 90,
+        version_warn: true,
+        user_backends: true,
+        user_backends_allow_private: false,
+      },
+      { currency: 'EUR', retentionDays: 90, versionWarn: false },
+    ),
+  );
+  assert.ok(sent, 'the PUT must reach fetch');
+  assert.deepEqual(sent, { currency: 'EUR', version_warn: false });
 });

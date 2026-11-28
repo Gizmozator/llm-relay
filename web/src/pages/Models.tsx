@@ -1,6 +1,7 @@
 import { api } from '../api';
 import type { MemberRange } from '../api';
 import { fmtDateTime, fmtInt, fmtMoney } from '../format';
+import { groupSpeedLabel, spanLabel } from '../groupSpeed';
 import { useLoad } from '../useLoad';
 import { Banner, Empty, Loading } from '../components/ui';
 
@@ -76,12 +77,11 @@ export default function ModelsPage() {
                   // Dash only when NOTHING was counted (count 0): a free
                   // pool (count > 0, all prices 0) renders 0.00, not a
                   // dash (ticket #31 review).
+                  // Same dash + min–max rule as the speed cells (shared
+                  // spanLabel), only without the "0 means unbenchmarked"
+                  // arm — 0 is a real price (ticket #31 review).
                   const range = (r: MemberRange | undefined, fmt: (n: number) => string) =>
-                    !r || m.ranges?.count === 0
-                      ? '—'
-                      : r.min === r.max
-                        ? fmt(r.min)
-                        : `${fmt(r.min)}–${fmt(r.max)}`;
+                    spanLabel(r, m.ranges?.count, fmt);
                   // One place for the "no value" rule: unset values on model
                   // rows render an em dash, so a future column cannot forget
                   // the guard.
@@ -113,12 +113,12 @@ export default function ModelsPage() {
                       <td className="num">{num(m.context_length, (v) => `${fmtInt(v)} tokens`)}</td>
                       <td className="num" title={m.bench_at ? fmtDateTime(m.bench_at) : undefined}>
                         {isGroup
-                          ? range(r?.bench_tok_per_s, (v) => `${v.toFixed(1)} tok/s`)
+                          ? groupSpeedLabel(r?.bench_tok_per_s, r?.count, (v) => `${v.toFixed(1)} tok/s`)
                           : num(m.bench_tok_per_s, (v) => `${v.toFixed(1)} tok/s`)}
                       </td>
                       <td className="num" title={m.bench_at ? fmtDateTime(m.bench_at) : undefined}>
                         {isGroup
-                          ? range(r?.bench_pp_tok_per_s, (v) => `${v.toFixed(0)} tok/s`)
+                          ? groupSpeedLabel(r?.bench_pp_tok_per_s, r?.count, (v) => `${v.toFixed(0)} tok/s`)
                           : num(m.bench_pp_tok_per_s, (v) => `${v.toFixed(0)} tok/s`)}
                       </td>
                       <td className="num">{num(m.concurrency_limit, fmtInt)}</td>

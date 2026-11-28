@@ -85,6 +85,13 @@ export default function AdminAuditPage() {
     if (clamped !== page) setPage(clamped);
   }, [data.data, page]);
 
+  // One copy of the failed-refresh banner, rendered in both the empty and
+  // the table branch — a wording change must not fix one and miss the
+  // other (scan2 ocr round).
+  const refreshFailed = data.error ? (
+    <Banner>Refresh failed — showing the last loaded page. {data.error}</Banner>
+  ) : null;
+
   return (
     <div className="page">
       <div className="page-head">
@@ -137,10 +144,16 @@ export default function AdminAuditPage() {
         ) : data.error && !data.data ? (
           <Banner>{data.error}</Banner>
         ) : !data.data || data.data.entries.length === 0 ? (
-          <Empty label="Nothing matches — the log only grows; every account, settings, backend, model or connection change lands here." />
+          <>
+            {/* A failed refresh that kept an empty last page must not read as
+                "Nothing matches" while the endpoint is down (scan2 #37): the
+                error banner lives here too, not only in the table branch. */}
+            {refreshFailed}
+            <Empty label="Nothing matches — the log only grows; every account, settings, backend, model or connection change lands here." />
+          </>
         ) : (
           <>
-            {data.error && <Banner>Refresh failed — showing the last loaded page. {data.error}</Banner>}
+            {refreshFailed}
             <div className="table-scroll">
               <table>
                 <thead>

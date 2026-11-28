@@ -407,6 +407,21 @@ export interface Settings {
   user_backends_allow_private: boolean;
 }
 
+/** The PUT /api/admin/settings wire body, built by buildSettingsPut
+ *  (settingsPut.ts): snake_case on the wire, an absent optional field means
+ *  "leave alone" server-side — the tri-state that lets the page send only
+ *  what changed. The builder and putSettings below MUST share this one
+ *  shape: putSettings used to declare camelCase options and re-map them
+ *  itself, so feeding it the pre-built body silently dropped every field
+ *  but currency (scan2 ocr round, HIGH). */
+export interface SettingsPutBody {
+  currency: string;
+  retention_days?: number;
+  version_warn?: boolean;
+  user_backends?: boolean;
+  user_backends_allow_private?: boolean;
+}
+
 /** One connected instance running a different version than this server
  *  (plan 2026-11-25-version-awareness). state is relative to THIS build:
  *  "older" = they need the update, "newer" = this server does. */
@@ -1188,28 +1203,12 @@ export const api = {
 
   // admin — settings
   settings: () => request<Settings>('GET', '/api/admin/settings'),
-  /** Options object (not positional args): five positional params — three
-   *  of them optional booleans — were unreadable at every call site and made
-   *  an argument-order bug silent. Undefined fields are dropped from the
-   *  JSON body, and the server treats an absent field as "leave alone" —
-   *  that tri-state is what lets the page send only what changed (see
-   *  settingsPut.ts). */
-  putSettings: (opts: {
-    currency: string;
-    retentionDays?: number;
-    versionWarn?: boolean;
-    userBackends?: boolean;
-    userBackendsAllowPrivate?: boolean;
-  }) =>
-    request<Settings>('PUT', '/api/admin/settings', {
-      body: {
-        currency: opts.currency,
-        retention_days: opts.retentionDays,
-        version_warn: opts.versionWarn,
-        user_backends: opts.userBackends,
-        user_backends_allow_private: opts.userBackendsAllowPrivate,
-      },
-    }),
+  /** Takes the wire body BUILT by buildSettingsPut (settingsPut.ts) — see
+   *  SettingsPutBody for why the builder and this call must agree on the
+   *  snake_case wire shape. Undefined fields are dropped by JSON.stringify,
+   *  and the server treats an absent field as "leave alone". */
+  putSettings: (body: SettingsPutBody) =>
+    request<Settings>('PUT', '/api/admin/settings', { body }),
 
   // build version (session auth, any user) — topbar chip + red banner
   version: () => request<VersionInfo>('GET', '/api/version'),

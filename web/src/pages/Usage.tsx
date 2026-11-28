@@ -6,6 +6,7 @@ import { formatMetricValue, USAGE_METRICS } from '../metrics';
 import type { Metric } from '../metrics';
 import { useLoad } from '../useLoad';
 import { clampPage, pageCount } from '../pagination';
+import { dateRangeBanner, dateRangeProblem } from '../dateRange';
 import {
   keyAfterUserChange,
   keyDropdownDisabled,
@@ -47,9 +48,13 @@ export default function UsagePage({ admin }: { admin: boolean }) {
 
   useEffect(() => setPage(1), [from, to, userId, groupBy, modelFilter, keyFilter]);
 
-  // ISO dates compare lexicographically: From after To is an empty range.
-  // Rejected up front — no query fires, and the filter bar says why.
-  const rangeInvalid = from !== '' && to !== '' && from > to;
+  // ISO dates compare lexicographically; the shared rule (dateRange.ts)
+  // rejects inverted ranges AND cleared bounds — an empty bound would drop
+  // out of the query, the server would default each side independently, and
+  // a hidden last-30-days window (or a raw 400) would replace what the
+  // filter bar shows (scan2 #71).
+  const rangeProblem = dateRangeProblem(from, to);
+  const rangeInvalid = rangeProblem !== null;
 
   const users = useLoad(
     () => (admin ? api.users().then((r) => r.users) : Promise.resolve([] as AdminUser[])),
@@ -289,10 +294,13 @@ export default function UsagePage({ admin }: { admin: boolean }) {
         </label>
       </div>
 
-      {rangeInvalid && (
-        <Banner>“From” must be on or before “To” — no query runs until the range is valid.</Banner>
-      )}
+      {rangeProblem && <Banner>{dateRangeBanner(rangeProblem)}</Banner>}
 
+      {/* While the range is blocked no query runs, so the data panels are
+          hidden — zero-filled cards and "No usage in this range." would
+          claim an absence no query measured (scan2 ocr round). */}
+      {!rangeInvalid && (
+        <>
       {daySummary.loading && !daySummary.data ? (
         <Loading />
       ) : daySummary.error ? (
@@ -499,6 +507,8 @@ export default function UsagePage({ admin }: { admin: boolean }) {
           </div>
         )}
       </section>
+        </>
+      )}
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, errMsg, MIN_PASSWORD_LEN, passwordTooShort } from '../api';
+import { DISPLAY_NAME_MAX_BYTES, utf8ByteLen } from '../format';
 import { useAuth } from '../auth';
 import { useToast } from './Toast';
 import { Banner, Field, Modal } from './ui';
@@ -18,8 +19,14 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
   const saveName = async (e: FormEvent) => {
     e.preventDefault();
     const next = displayName.trim();
-    if (next.length > 64) {
-      setNameError('Display name must be at most 64 characters.');
+    // The server caps the name at 64 UTF-8 BYTES (api.go), not 64
+    // characters: a 22-char CJK name is 66 bytes, passed the old character
+    // check, then died on the PATCH with a raw server error the user could
+    // not reason about (scan2 #9). Count what the server counts.
+    if (utf8ByteLen(next) > DISPLAY_NAME_MAX_BYTES) {
+      setNameError(
+        `Display name must fit in ${DISPLAY_NAME_MAX_BYTES} bytes — CJK and emoji take up to 4 bytes each.`,
+      );
       return;
     }
     setNameBusy(true);
@@ -81,7 +88,10 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
         <Field label="Shown in the dashboard">
           <input
             className="input"
-            maxLength={64}
+            // Character cap: a loose first gate in UTF-16 units — the real
+            // rule is the byte check in saveName (the units differ on
+            // purpose; the number is shared, the semantics are not).
+            maxLength={DISPLAY_NAME_MAX_BYTES}
             value={displayName}
             placeholder={user?.username ?? ''}
             onChange={(e) => setDisplayName(e.target.value)}

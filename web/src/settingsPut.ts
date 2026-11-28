@@ -8,13 +8,23 @@
 //    from the loaded value. `currency` is the exception: the server requires
 //    it on every PUT.
 //
-// 2. allow_private can never be armed while the master toggle is off.
-//    user_backends_allow_private only means something once users can register
-//    servers at all — pre-setting it while user_backends is off would
+// 2. allow_private can never be ARMED by a save whose effective master is
+//    off, and a save that TURNS the master off disarms the flag in the same
+//    write. user_backends_allow_private only means something once users can
+//    register servers at all — pre-setting it while the master is off would
 //    silently pre-disable the SSRF guard for the moment someone flips the
-//    master on. So whenever the EFFECTIVE master (this save's value, else the
-//    loaded one) is off, the body pins the flag false, changed or not.
-import type { Settings } from './api';
+//    master on. The pin is keyed on THIS save moving the master, never on
+//    the loaded snapshot alone: a stale "master off" page that pins false
+//    while the real master is on silently reverts a second admin's armed
+//    relaxation (scan2 #58).
+//    RESIDUAL RACE, client-side best effort (scan2 ocr round): the arming
+//    path can only see THIS PAGE's master snapshot. A stale master-on page
+//    can still arm the flag after another admin turned the master off —
+//    the tri-state PUT cannot express "the server's master is off" from a
+//    stale client, and AdminPutSettings has no cross-field check. The real
+//    close is server-side: force the flag false whenever the effective
+//    master is off. Until then this builder is honest about its limit.
+import type { Settings, SettingsPutBody } from './api';
 
 export interface SettingsEdits {
   /** Always sent: the server requires a valid code on every PUT. */
@@ -23,14 +33,6 @@ export interface SettingsEdits {
   versionWarn?: boolean;
   userBackends?: boolean;
   userBackendsAllowPrivate?: boolean;
-}
-
-export interface SettingsPutBody {
-  currency: string;
-  retention_days?: number;
-  version_warn?: boolean;
-  user_backends?: boolean;
-  user_backends_allow_private?: boolean;
 }
 
 export function buildSettingsPut(loaded: Settings, edits: SettingsEdits): SettingsPutBody {
@@ -46,11 +48,15 @@ export function buildSettingsPut(loaded: Settings, edits: SettingsEdits): Settin
   }
   // The effective master: what this save leaves the toggle at.
   const master = edits.userBackends ?? loaded.user_backends;
-  if (!master) {
-    // Master off: pin the relaxation off too, even when untouched — that is
-    // the point (rule 2). Writing false over a stored false is idempotent.
+  if (body.user_backends === false) {
+    // THIS save turns the master off: disarm the relaxation in the same
+    // write — that is the point (rule 2). The pin rides only when the save
+    // itself moves the master to off; pinning off an untouched-but-stale
+    // "master off" snapshot silently reverted a second admin's armed
+    // relaxation (scan2 #58).
     body.user_backends_allow_private = false;
   } else if (
+    master &&
     edits.userBackendsAllowPrivate !== undefined &&
     edits.userBackendsAllowPrivate !== loaded.user_backends_allow_private
   ) {

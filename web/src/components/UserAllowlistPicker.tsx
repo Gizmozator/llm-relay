@@ -17,30 +17,62 @@ export function UserAllowlistPicker(props: {
   onCommit: (ids: number[]) => void;
 }) {
   const { label, title, ariaLabel, ids, users, loading, error, onCommit } = props;
+  const known = users ?? [];
+  const knownIds = new Set(known.map((u) => u.id));
+  // Ids the user list does not know: deleting a user never strips their id
+  // from a stored allowlist, so ghosts persist in fed_user_ids /
+  // fastpass_user_ids. They are rendered as removable placeholders so the
+  // editor sees the full stored state (scan2 #27 honesty layer) — but the
+  // server REJECTS any list containing an unresolvable id, so ghosts are
+  // stripped at commit: keeping them would make the row unsaveable with a
+  // raw 400 (ocr round). Pruning them from the payload is the cleanup the
+  // server can never do to itself.
+  // Ghosts are only computed once the user list has actually arrived:
+  // while it is in flight every real id would be "unknown" and every row
+  // would mislabel as removed (ocr round — the #36 loading-lie inverted).
+  const ghosts = users ? ids.filter((id) => !knownIds.has(id)) : [];
   return (
     <span className="metric" title={title}>
       <span className="metric-label">{label}</span>
       {error ? (
         <span className="tag err" title={error}>users unavailable</span>
-      ) : loading && (users ?? []).length === 0 ? (
+      ) : loading && known.length === 0 ? (
         <span className="dim">loading…</span>
-      ) : (users ?? []).length === 0 ? (
+      ) : known.length === 0 && ghosts.length === 0 ? (
         <span className="dim">no users</span>
       ) : (
-        <select
-          className="input fed-user-select"
-          multiple
-          size={3}
-          aria-label={ariaLabel}
-          value={ids.map(String)}
-          onChange={(e) => onCommit(Array.from(e.target.selectedOptions).map((o) => Number(o.value)))}
-        >
-          {(users ?? []).map((u) => (
-            <option key={u.id} value={String(u.id)}>
-              {u.display_name || u.username}
-            </option>
-          ))}
-        </select>
+        <>
+          <select
+            className="input fed-user-select"
+            multiple
+            size={3}
+            aria-label={ariaLabel}
+            value={ids.map(String)}
+            onChange={(e) =>
+              // Ghosts never ride the commit (see above): the payload only
+              // carries ids the server can still resolve.
+              onCommit(
+                Array.from(e.target.selectedOptions)
+                  .map((o) => Number(o.value))
+                  .filter((id) => knownIds.has(id)),
+              )
+            }
+          >
+            {ghosts.map((id) => (
+              <option key={`removed-${id}`} value={String(id)}>
+                {`removed user #${id}`}
+              </option>
+            ))}
+            {known.map((u) => (
+              <option key={u.id} value={String(u.id)}>
+                {u.display_name || u.username}
+              </option>
+            ))}
+          </select>
+          {ghosts.length > 0 && (
+            <span className="dim">removed users are pruned on save</span>
+          )}
+        </>
       )}
     </span>
   );

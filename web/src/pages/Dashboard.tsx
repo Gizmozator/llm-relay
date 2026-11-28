@@ -8,6 +8,7 @@ import type { Metric } from '../metrics';
 import { Banner, Card, Empty, Loading } from '../components/ui';
 import LineChart from '../components/LineChart';
 import { splitConnections } from './dashboardConnections';
+import { utilAxisMax } from '../utilaxis';
 
 const POLL_MS = 5000;
 const WINDOW_MIN = 60;
@@ -148,17 +149,15 @@ export default function DashboardPage() {
 
   // Utilization graph: one line per model with traffic in the window. The
   // axis tops out at the widest concurrency_limit × 100 % (4 slots → 400 %),
-  // auto-scaling when no model has a limit set.
+  // raised to the highest plotted value when traffic exceeds every limit —
+  // unlimited models (and busy time reconstructed above a lowered limit)
+  // legitimately plot above the cap and must not be clipped (scan2 #49;
+  // the pure rule lives in utilaxis.ts, same fix as AdminFedPerf's concYMax).
   const utilSeries = useMemo(
     () => (data?.util ?? []).map((u) => ({ label: u.model, values: u.values })),
     [data],
   );
-  const utilYMax = useMemo(() => {
-    const limits = (data?.util ?? [])
-      .map((u) => u.concurrency_limit * 100)
-      .filter((v) => v > 0);
-    return limits.length ? Math.max(...limits) : undefined;
-  }, [data]);
+  const utilAxis = useMemo(() => utilAxisMax(data?.util ?? []), [data]);
 
   if (!data && !error) return <Loading label="Loading live data…" />;
 
@@ -237,8 +236,12 @@ export default function DashboardPage() {
         <div className="panel-head">
           <h3>Utilization by model</h3>
           <span className="dim">
-            {utilYMax
-              ? `busy time per minute · axis max ${utilYMax} % = ${utilYMax / 100} parallel streams`
+            {utilAxis.max
+              ? `busy time per minute · axis max ${utilAxis.max} %${
+                  utilAxis.isPeak
+                    ? ' — above every limit line: an unlimited model (or a lowered limit) ran here'
+                    : ` = ${utilAxis.max / 100} parallel streams`
+                }`
               : 'busy time per minute · over 100 % means parallel streams'}
           </span>
         </div>
@@ -252,7 +255,7 @@ export default function DashboardPage() {
             format={(v) => `${Math.round(v)}%`}
             series={utilSeries}
             legend
-            yMax={utilYMax}
+            yMax={utilAxis.max}
           />
         )}
       </section>
