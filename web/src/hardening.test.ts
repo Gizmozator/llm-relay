@@ -402,8 +402,22 @@ test('#50[44]/[45]/[51]/[52]/[68]/[72]/[73]/[74]/[75]/[76]/[77] list pages', () 
   assert.match(src('./pages/SetupGuide.tsx'), /one-shot \(#50 verdict on stale\)/);
 });
 
-test('#50[61] dev server exposes only the template dirs it imports', () => {
-  const cfg = src('../vite.config.ts');
+test('#50[11]/[34] session and mount guards', () => {
+  // A sign-in reply is validated before it is persisted: request() resolves
+  // null for a 200 that was not JSON, and saving that would write a
+  // half-session with an empty bearer.
+  const auth = src('./auth.tsx');
+  assert.match(auth, /const requireSession = /);
+  assert.match(auth, /requireSession\(await api\.login/);
+  assert.match(auth, /requireSession\(await api\.signup/);
+  // The mount call itself is guarded, so a createRoot/render throw leaves a
+  // message on screen instead of a blank page.
+  const main = src('./main.tsx');
+  assert.match(main, /try \{\n\s+createRoot\(rootEl\)/);
+  assert.match(main, /catch \(e: unknown\) \{/);
+});
+
+test('#50[61] dev server exposes only the template dirs it imports', () => {  const cfg = src('../vite.config.ts');
   // The ?raw imports reach above web/, so fs.allow must exist — but it names
   // the two template directories instead of the whole repo root.
   assert.match(
