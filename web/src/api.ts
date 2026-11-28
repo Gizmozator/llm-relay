@@ -633,6 +633,47 @@ export type FedAdminStats =
   | { role: 'spoke'; since: string; until: string; users: FedUserTotals[]; local_only: FedLocalOnlyEntry[]; served_by_source: FedSourceEntry[]; consumed: FedConsumedEntry[]; local: FedLocalUsageEntry[] }
   | { role: 'standalone' };
 
+/** One bucket's latency distribution on the fed performance page (ticket
+ *  #45). p95 is nearest-rank over the bucket's rows (Go-side, SQLite has no
+ *  percentile). */
+export interface FedPerfLatency {
+  min: number;
+  avg: number;
+  p95: number;
+  max: number;
+  n: number;
+}
+
+/** One peer's aligned performance series (ticket #45). Every array matches
+ *  FedPerfStats' `buckets` axis; latency entries are null for empty buckets. */
+export interface FedPerfPeer {
+  peer_id: number;
+  peer: string;
+  requests: number;
+  peak_concurrency: number;
+  concurrency: number[];
+  req_per_min: number[];
+  bandwidth_bytes: number[];
+  latency: (FedPerfLatency | null)[];
+}
+
+/** GET /api/admin/federation/perf (ticket #45): hub-side routing headroom.
+ *  `bucket` is the adaptive width (minute ≤ 1 day, hour beyond); the two
+ *  ceilings are policy (MaxInflight per channel, tier-3b 50/s × 60). */
+export type FedPerfStats =
+  | {
+      role: 'hub';
+      since: string;
+      until: string;
+      bucket: 'minute' | 'hour';
+      max_inflight: number;
+      req_per_min_ceiling: number;
+      buckets: string[];
+      peers: FedPerfPeer[];
+      local_latency: (FedPerfLatency | null)[];
+    }
+  | { role: 'spoke' | 'standalone' };
+
 export type FedMyStats =
   | { role: 'hub'; since: string; until: string; totals: FedUserTotals[]; local_only: FedLocalOnlyEntry[]; local: FedLocalUsageEntry[]; currency: string }
   | { role: 'spoke'; since: string; until: string; totals: FedUserTotals[]; local_only: FedLocalOnlyEntry[]; consumed: FedConsumedEntry[]; local: FedLocalUsageEntry[]; currency: string }
@@ -1225,6 +1266,9 @@ export const api = {
   adminDeletePeer: (id: number) => request<void>('DELETE', `/api/admin/peers/${id}`),
   fedAdminStats: (q: { days?: number; month?: string; week?: string; all?: number }) =>
     request<FedAdminStats>('GET', '/api/admin/federation/stats', { query: q }),
+  // Federation performance (ticket #45): same window grammar as the stats.
+  fedAdminPerf: (q: { days?: number; month?: string; week?: string; all?: number }) =>
+    request<FedPerfStats>('GET', '/api/admin/federation/perf', { query: q }),
 
   // fairness red limit (ticket #26): the global block the proxy gates /v1
   // consumption on. Public config: GET echoes, PUT replaces + audits.

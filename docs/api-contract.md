@@ -308,6 +308,47 @@ all-time windows).
   - standalone: `{"role":"standalone"}`.
   - Every `{…}` counts bucket is `{"requests","prompt_tokens",
     "completion_tokens","cached_tokens","cache_write_tokens","cost_micro"}`.
+- `GET /api/admin/federation/perf` (JWT, admin) — federation performance,
+  **hub-side** (ticket #45): how close real tunnel traffic runs to the
+  configured routing ceilings. Same window grammar, precedence and
+  `since`/`until` echo as the stats route. Non-hub roles answer the role-only
+  payload `{"role":"spoke"|"standalone"}` (the view reads the hub's peer
+  channels; a spoke's rows carry no `fed_peer_id` to group by). Hub payload:
+  `{"role":"hub","since":…,"until":…,"bucket":"minute"|"hour","max_inflight":16,`
+  `"req_per_min_ceiling":3000,"buckets":["2026-11-28T10:04",…],`
+  `"peers":[{"peer_id":3,"peer":"spoke-a","requests":42,"peak_concurrency":5,`
+  `"concurrency":[…],"req_per_min":[…],"bandwidth_bytes":[…],`
+  `"latency":[{"min":…,"avg":…,"p95":…,"max":…,"n":…}|null,…]}],`
+  `"local_latency":[{…}|null,…]}`.
+  - **Adaptive buckets**: windows up to 24 h use `minute` buckets, longer
+    windows `hour` buckets. The axis spans exactly the buckets that carry
+    data — an idle window returns empty arrays, not a long zero-filled
+    series. Every per-peer series array is aligned with `buckets`; `latency`
+    and `local_latency` entries are `null` for buckets with no completions.
+  - **Row selection**: exactly one row per peer-hosted request —
+    `fed_direction='served' AND fed_peer_id > 0`. The double-entry
+    `consumed` twin carries the same ts/latency/peer, so summing both
+    directions would double-count every request; requests a peer sent that
+    the hub's own hardware served keep `fed_peer_id` NULL and stay out (they
+    belong to no peer channel).
+  - `concurrency` is the peak **simultaneous** in-flight count per bucket,
+    reconstructed from each request's busy window `[ts − latency_ms, ts]`
+    (same technique as the dashboard's busy series); `peak_concurrency` is
+    its max over the window — read against `max_inflight`, the per-channel
+    `MaxInflight` semaphore (a compile-time constant). `req_per_min` is
+    completed requests ÷ bucket minutes (hour buckets show the hour's
+    average) — read against `req_per_min_ceiling` = 3000, the tier-3b
+    default 50/s × 60 s: a policy number, not a live reading of
+    `RATELIMIT_V1_KEY_RATE`.
+  - `latency` is the per-bucket min/avg/p95/max over requests completing in
+    it; **p95 is nearest-rank, computed Go-side** (SQLite has no percentile
+    aggregate and the rows are already in memory for the overlap sweep).
+    `local_latency` overlays plain (`fed_direction=''`) rows on the same
+    buckets. **Caveat**: for streamed requests `latency_ms` is the full
+    stream wall time **including queue wait** — the fed-vs-local p95 gap is
+    effectively the WAN+tunnel cost, not tunnel overhead alone.
+  - `bandwidth_bytes` is an **estimate**, not a wire counter: total tokens
+    (prompt + completion) × 4 B × 4/3 (≈33 % base64 tunnel overhead).
 - `GET /api/federation/stats` (JWT, any user) — the caller's own fairness
   totals, always scoped to the caller (admins included). Both role payloads carry
   `"currency"` (the display currency, EUR default) so the personal **My

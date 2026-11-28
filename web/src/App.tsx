@@ -18,6 +18,7 @@ import ModelsPage from './pages/Models';
 import AdminModelsPage from './pages/AdminModels';
 import AdminAuditPage from './pages/AdminAudit';
 import AdminFederationPage from './pages/AdminFederation';
+import AdminFedPerfPage from './pages/AdminFedPerf';
 import UsersPage from './pages/Users';
 import InvitesPage from './pages/Invites';
 import SettingsPage from './pages/Settings';
@@ -102,6 +103,17 @@ export default function App() {
                   element={
                     <RequireAdmin>
                       <AdminFederationPage />
+                    </RequireAdmin>
+                  }
+                />
+                {/* Federation performance (ticket #45): routing headroom +
+                    latency, hub-side; separate route so the Federation nav
+                    entry does not double-light. */}
+                <Route
+                  path="admin/fedperf"
+                  element={
+                    <RequireAdmin>
+                      <AdminFedPerfPage />
                     </RequireAdmin>
                   }
                 />

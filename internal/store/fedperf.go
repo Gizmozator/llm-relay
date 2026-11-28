@@ -1,0 +1,353 @@
+// Federation performance reconstruction (ticket #45): how close real fed
+// traffic runs to the configured routing ceilings — MaxInflight concurrent
+// requests per channel and the tier-3b sustained rate per peer — plus the
+// latency and bandwidth the tunnels cost. Everything here is derived from
+// existing usage_log rows, so it works retroactively with no new recording:
+//
+//   - busy window per request: [ts − latency_ms, ts], the same reconstruction
+//     BusyByModel (usage.go) uses; the overlap COUNT per bucket is the
+//     number of requests concurrently in flight on that peer's channel;
+//   - request rate: rows completed per bucket;
+//   - latency distribution: latency_ms per bucket (fed-served vs local);
+//   - bandwidth estimate: total tokens × 4 B × 4/3 (≈33 % base64 tunnel
+//     overhead), the same total-token definition the red limit's tokens unit
+//     uses (prompt already contains the cached/cache-write buckets).
+//
+// Row selection: fed_direction = 'served' AND fed_peer_id > 0 — exactly ONE
+// row per request hosted by that peer. The hub's double entry
+// writes a 'consumed' row and a mirrored 'served' row for every peer-hosted
+// request (proxy.fedMirrorRow, fed.transitMeter) carrying the SAME ts,
+// latency_ms and fed_peer_id, so summing both directions would double-count
+// every request. The served mirror names the hosting peer (the uniform
+// convention), i.e. the channel whose MaxInflight semaphore gated the
+// request. Requests a peer sent that the hub's OWN hardware served leave
+// fed_peer_id NULL and belong to no peer channel — they stay out by design
+// (the ledger attributes them at owner level, which cannot be split per peer
+// when one owner runs several peers).
+//
+// p95 is computed Go-side: SQLite has no percentile aggregate, and the rows
+// are already in memory for the overlap sweep, so a per-bucket sort beats
+// any SQL approximation. Nearest-rank method: sort ascending, take index
+// ceil(0.95·n) − 1.
+//
+// Window bounds follow the fed stats convention (fedstats.go): `since` is
+// the inclusive UTC RFC3339 lower bound, `until` the optional exclusive
+// upper bound ("" = open-ended). The bucket width is the caller's choice
+// (the API uses minute buckets for windows ≤ 1 day, hour buckets beyond);
+// the bucket axis spans exactly the buckets that carry data, so an idle
+// window costs nothing on the wire.
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"sort"
+	"time"
+)
+
+// fedPerfMaxBuckets bounds the reconstructed axis (a memory guard against a
+// pathological all-time window with rows spread over years; normal retention
+// keeps this far below the cap).
+const fedPerfMaxBuckets = 200_000
+
+// FedPerfLatency is one bucket's latency distribution over the rows that
+// completed in it. P95 is nearest-rank (see package comment).
+type FedPerfLatency struct {
+	Min int64 `json:"min"`
+	Avg int64 `json:"avg"`
+	P95 int64 `json:"p95"`
+	Max int64 `json:"max"`
+	N   int64 `json:"n"`
+}
+
+// FedPerfPeer is one peer's performance series set. Every slice is aligned
+// with FedPerfData.Buckets (same length, same order); Latency entries are
+// nil for buckets with no completed request.
+type FedPerfPeer struct {
+	PeerID   int64  `json:"peer_id"`
+	Peer     string `json:"peer"`
+	Requests int64  `json:"requests"`
+	// Peak is the highest simultaneous in-flight count seen in any bucket —
+	// the number to read against the per-channel MaxInflight ceiling.
+	Peak        int64             `json:"peak_concurrency"`
+	Concurrency []int64           `json:"concurrency"`
+	ReqPerMin   []float64         `json:"req_per_min"`
+	Bandwidth   []int64           `json:"bandwidth_bytes"`
+	Latency     []*FedPerfLatency `json:"latency"`
+}
+
+// FedPerfData is the reconstructed window: the bucket axis (UTC labels
+// "YYYY-MM-DDTHH:MM", bucket-aligned), one entry per peer that carried
+// traffic, and the local-traffic latency overlay (fed_direction = ”).
+type FedPerfData struct {
+	Buckets      []string          `json:"buckets"`
+	Peers        []FedPerfPeer     `json:"peers"`
+	LocalLatency []*FedPerfLatency `json:"local_latency"`
+}
+
+// fedPerfRow is one reconstructed request: its busy window and payload.
+type fedPerfRow struct {
+	start, end time.Time
+	latency    int64
+	tokens     int64
+}
+
+// fedPerfPeerAcc accumulates one peer's rows before the series are built.
+type fedPerfPeerAcc struct {
+	name string
+	rows []fedPerfRow
+}
+
+// FedPerf reconstructs the per-peer performance series over [since, until).
+// bucketMinutes is the bucket width in minutes (≥1). An empty window yields
+// empty slices, not nil — the UI renders that as "no fed traffic".
+func FedPerf(db *sql.DB, since, until string, bucketMinutes int) (*FedPerfData, error) {
+	if bucketMinutes < 1 {
+		bucketMinutes = 1
+	}
+	// since comes from fedWindow and always parses; a foreign caller's junk
+	// is an error, not a silent full scan.
+	sinceT, err := time.Parse(time.RFC3339, since)
+	if err != nil {
+		return nil, err
+	}
+	sinceT = sinceT.UTC()
+	bucketDur := time.Duration(bucketMinutes) * time.Minute
+	bucketSecs := int64(bucketDur / time.Second)
+	idx := func(t time.Time) int64 { return t.Truncate(bucketDur).Unix() / bucketSecs }
+	label := func(i int64) string {
+		return time.Unix(i*bucketSecs, 0).UTC().Format("2006-01-02T15:04")
+	}
+
+	axisMin, axisMax := int64(0), int64(-1) // empty until first row
+	grow := func(i int64) {
+		if axisMax < axisMin || i < axisMin {
+			axisMin = i
+		}
+		if i > axisMax {
+			axisMax = i
+		}
+	}
+
+	// ---- fed rows: one per peer-hosted request (see package comment) ----
+	// fed_peer_id > 0: NULL is the documented "hub hardware served" state and
+	// 0 is its defensive twin (no peer row has id 0) — neither names a peer.
+	where := `u.fed_direction = 'served' AND u.fed_peer_id > 0 AND u.ts >= ?`
+	args := []any{since}
+	uClause, uArgs := untilBound("u.ts", until)
+	where += uClause
+	args = append(args, uArgs...)
+	rows, err := db.Query(`SELECT u.ts, u.latency_ms, u.fed_peer_id, COALESCE(p.name,'(deleted peer)'),
+			u.prompt_tokens + u.completion_tokens
+		FROM usage_log u LEFT JOIN peers p ON p.id = u.fed_peer_id
+		WHERE `+where+` ORDER BY u.fed_peer_id, u.ts`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	byPeer := map[int64]*fedPerfPeerAcc{}
+	for rows.Next() {
+		var tsStr, name string
+		var peerID, latency, tokens int64
+		if err := rows.Scan(&tsStr, &latency, &peerID, &name, &tokens); err != nil {
+			return nil, err
+		}
+		end, perr := time.Parse(time.RFC3339, tsStr)
+		if perr != nil {
+			continue // malformed row: nothing sensible to place (BusyByModel idiom)
+		}
+		end = end.UTC()
+		if latency < 0 {
+			latency = 0
+		}
+		start := end.Add(-time.Duration(latency) * time.Millisecond)
+		if start.Before(sinceT) {
+			start = sinceT // a row can only overlap the window if it completed inside it
+		}
+		acc, ok := byPeer[peerID]
+		if !ok {
+			acc = &fedPerfPeerAcc{name: name}
+			byPeer[peerID] = acc
+		}
+		acc.rows = append(acc.rows, fedPerfRow{start: start, end: end, latency: latency, tokens: tokens})
+		grow(idx(end))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// ---- local overlay: plain rows' latency distribution ----
+	lWhere := `fed_direction = '' AND ts >= ?`
+	lArgs := []any{since}
+	luClause, luArgs := untilBound("ts", until)
+	lWhere += luClause
+	lArgs = append(lArgs, luArgs...)
+	lrows, err := db.Query(`SELECT ts, latency_ms FROM usage_log WHERE `+lWhere, lArgs...)
+	if err != nil {
+		return nil, err
+	}
+	defer lrows.Close()
+	localVals := map[int64][]int64{}
+	for lrows.Next() {
+		var tsStr string
+		var latency int64
+		if err := lrows.Scan(&tsStr, &latency); err != nil {
+			return nil, err
+		}
+		end, perr := time.Parse(time.RFC3339, tsStr)
+		if perr != nil {
+			continue
+		}
+		end = end.UTC()
+		if latency < 0 {
+			latency = 0
+		}
+		i := idx(end)
+		localVals[i] = append(localVals[i], latency)
+		grow(i)
+	}
+	if err := lrows.Err(); err != nil {
+		return nil, err
+	}
+
+	out := &FedPerfData{Buckets: []string{}, Peers: []FedPerfPeer{}, LocalLatency: []*FedPerfLatency{}}
+	if axisMax < axisMin {
+		return out, nil // nothing in the window: empty axis
+	}
+	if axisMax-axisMin+1 > fedPerfMaxBuckets {
+		return nil, errors.New("fed perf window too large to reconstruct")
+	}
+	n := int(axisMax-axisMin) + 1
+	out.Buckets = make([]string, n)
+	for i := 0; i < n; i++ {
+		out.Buckets[i] = label(axisMin + int64(i))
+	}
+	out.LocalLatency = make([]*FedPerfLatency, n)
+	for i, vals := range localVals {
+		out.LocalLatency[int(i-axisMin)] = fedPerfLatencyStats(vals)
+	}
+
+	// ---- per-peer series ----
+	ids := make([]int64, 0, len(byPeer))
+	for id := range byPeer {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		acc := byPeer[id]
+		peer := FedPerfPeer{
+			PeerID:      id,
+			Peer:        acc.name,
+			Requests:    int64(len(acc.rows)),
+			Concurrency: make([]int64, n),
+			ReqPerMin:   make([]float64, n),
+			Bandwidth:   make([]int64, n),
+			Latency:     make([]*FedPerfLatency, n),
+		}
+		reqs := map[int64]int64{}
+		bw := map[int64]int64{}
+		latVals := map[int64][]int64{}
+		for _, r := range acc.rows {
+			i := idx(r.end)
+			reqs[i]++
+			bw[i] += r.tokens * 16 / 3 // 4 B/token × 4/3 base64 overhead
+			latVals[i] = append(latVals[i], r.latency)
+		}
+		for i, c := range reqs {
+			peer.ReqPerMin[int(i-axisMin)] = float64(c) / float64(bucketMinutes)
+		}
+		for i, b := range bw {
+			peer.Bandwidth[int(i-axisMin)] = b
+		}
+		for i, vals := range latVals {
+			peer.Latency[int(i-axisMin)] = fedPerfLatencyStats(vals)
+		}
+		peer.Concurrency, peer.Peak = fedPerfConcurrency(acc.rows, axisMin, bucketDur, n)
+		out.Peers = append(out.Peers, peer)
+	}
+	return out, nil
+}
+
+// fedPerfConcurrency sweeps the requests' start/end events and returns the
+// peak SIMULTANEOUS in-flight count per bucket (axis-aligned, length n) plus
+// the overall peak. A count-based peak is the honest comparison against the
+// per-channel MaxInflight semaphore (which counts requests, not busy time);
+// summing overlap durations would only give a bucket-average that hides
+// short bursts under the cap. Zero-latency rows contribute no busy window
+// (BusyByModel idiom). Events at the same instant process ends before starts
+// — a completing request frees its slot for the next one.
+func fedPerfConcurrency(rows []fedPerfRow, axisMin int64, bucketDur time.Duration, n int) ([]int64, int64) {
+	type event struct {
+		t time.Time
+		d int
+	}
+	evs := make([]event, 0, len(rows)*2)
+	for _, r := range rows {
+		if r.latency <= 0 {
+			continue
+		}
+		evs = append(evs, event{r.start, +1}, event{r.end, -1})
+	}
+	sort.SliceStable(evs, func(i, j int) bool {
+		if !evs[i].t.Equal(evs[j].t) {
+			return evs[i].t.Before(evs[j].t)
+		}
+		return evs[i].d < evs[j].d // ends (-1) before starts (+1)
+	})
+	series := make([]int64, n)
+	var running, peak, lastIdx int64
+	haveLast := false
+	for _, e := range evs {
+		b := e.t.Truncate(bucketDur).Unix() / int64(bucketDur/time.Second)
+		if b < axisMin {
+			b = axisMin // busy window clipped before the axis start
+		}
+		if haveLast && b > lastIdx && running > 0 {
+			// the count held across every empty bucket in between
+			for k := lastIdx + 1; k < b; k++ {
+				if i := int(k - axisMin); running > series[i] {
+					series[i] = running
+				}
+			}
+		}
+		i := int(b - axisMin)
+		if running > series[i] {
+			series[i] = running
+		}
+		running += int64(e.d)
+		if running > series[i] {
+			series[i] = running
+		}
+		if running > peak {
+			peak = running
+		}
+		lastIdx, haveLast = b, true
+	}
+	return series, peak
+}
+
+// fedPerfLatencyStats folds one bucket's latency values into the summary.
+// P95 is nearest-rank: sort ascending, take index ceil(0.95·n) − 1 (SQLite
+// has no percentile aggregate — see the package comment for why the sort
+// lives here instead of in SQL). Avg rounds to nearest millisecond.
+func fedPerfLatencyStats(vals []int64) *FedPerfLatency {
+	if len(vals) == 0 {
+		return nil
+	}
+	sort.Slice(vals, func(i, j int) bool { return vals[i] < vals[j] })
+	var sum int64
+	for _, v := range vals {
+		sum += v
+	}
+	k := (95*int64(len(vals)) + 99) / 100 // ceil(0.95·n), ≥ 1 for n ≥ 1
+	if k < 1 {
+		k = 1
+	}
+	return &FedPerfLatency{
+		Min: vals[0],
+		Avg: (sum + int64(len(vals))/2) / int64(len(vals)),
+		P95: vals[k-1],
+		Max: vals[len(vals)-1],
+		N:   int64(len(vals)),
+	}
+}
