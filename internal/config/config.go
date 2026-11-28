@@ -153,11 +153,32 @@ func Load() (*Config, error) {
 	if err := env.Parse(c); err != nil {
 		return nil, fmt.Errorf("config: %w", err)
 	}
+	// The effective listen address: LISTEN_ADDR/ADMIN_ADDR override
+	// PORT/ADMIN_PORT entirely, so only the value that is actually used
+	// gets the fail-fast shape check — a stale non-numeric PORT left in an
+	// env file behind an override is dead config and must not refuse boot
+	// (ocr #48-low3). The override itself is checked too: a typo there
+	// (":0", "80800") would otherwise fail late in ListenAndServe after
+	// the relay listener already bound.
 	if c.ListenAddr == "" {
 		c.ListenAddr = ":" + c.Port
+		if !c.Headless && !validPort(c.Port) {
+			return nil, fmt.Errorf("config: PORT must be a port number 1-65535 (got %q)", c.Port)
+		}
+	} else if !c.Headless {
+		if err := checkAddrShape("LISTEN_ADDR", c.ListenAddr); err != nil {
+			return nil, err
+		}
 	}
 	if c.AdminListenAddr == "" {
 		c.AdminListenAddr = ":" + c.AdminPort
+		if !c.Headless && !validPort(c.AdminPort) {
+			return nil, fmt.Errorf("config: ADMIN_PORT must be a port number 1-65535 (got %q)", c.AdminPort)
+		}
+	} else if !c.Headless {
+		if err := checkAddrShape("ADMIN_ADDR", c.AdminListenAddr); err != nil {
+			return nil, err
+		}
 	}
 	// JWT_SECRET signs the dashboard/admin session tokens. A headless box
 	// never binds the admin listener, so it never signs or parses a JWT and
@@ -233,34 +254,26 @@ func Load() (*Config, error) {
 		c.ProxyListen = strings.TrimSpace(c.ProxyListen)
 	}
 	if !c.Headless {
-		// Fail fast on port shape (the rule TLS_PORT already applies): a
-		// typo like PORT=80800 must not surface as a late net.Listen
-		// failure after the relay half-started, and PORT=0 silently
-		// binding a random port is never what an operator meant. There is
-		// no disable sentinel for these two — 1-65535 or refuse boot.
-		for _, p := range []struct{ key, val string }{
-			{"PORT", c.Port}, {"ADMIN_PORT", c.AdminPort},
-		} {
-			if n, err := strconv.Atoi(p.val); err != nil || n < 1 || n > 65535 {
-				return nil, fmt.Errorf("config: %s must be a port number 1-65535 (got %q)", p.key, p.val)
-			}
-		}
 		// A connector binds no listeners at all, so the clash rule is moot
 		// there — refusing boot over a stale server env file's identical
 		// addresses would be refusing for an irrelevant reason.
-		// Comparison is NORMALIZED: 0.0.0.0:8080 and :8080 bind the same
-		// socket, and the exact-string check let that slip through into
-		// the async "address already in use" from the admin goroutine —
-		// the half-started state this rule exists to prevent.
-		if normalizeAddr(c.ListenAddr) == normalizeAddr(c.AdminListenAddr) {
-			return nil, fmt.Errorf("config: relay and admin listeners must not share an address (%s)", c.ListenAddr)
+		// Comparison models what net.Listen actually conflicts on, not
+		// spelling equality: same port with either side a wildcard host
+		// (or the same host) cannot both bind, and the old normalized-equal
+		// check let 0.0.0.0:8080 + 127.0.0.1:8080 slip through into the
+		// async "address already in use" from the admin goroutine — the
+		// half-started state this rule exists to prevent (ocr #48-low5).
+		if addrClash(c.ListenAddr, c.AdminListenAddr) {
+			return nil, fmt.Errorf("config: relay and admin listeners must not share an address (%s vs %s)", c.ListenAddr, c.AdminListenAddr)
 		}
-		// bootstrapAdmin creates the admin account only when BOTH vars are
-		// set; a half-set pair boots a fully public server with no admin
-		// and no dashboard path to create one — refuse the typo at boot.
-		if (c.AdminUsername == "") != (c.AdminPassword == "") {
-			return nil, fmt.Errorf("config: ADMIN_USERNAME and ADMIN_PASSWORD must be set together (one is empty: no admin account would be created)")
-		}
+		// The bootstrap pair, trimmed like JWT_SECRET: a whitespace-only
+		// value is the classic env-file typo and must not count as "set" —
+		// bootstrapAdmin only tests empty, so untrimmed it would create an
+		// admin literally named " " (ocr #48-low4). The half-set RULE lives
+		// in bootstrapAdmin: it only matters while the users table is empty
+		// (#48-low6), which config.Load cannot see.
+		c.AdminUsername = strings.TrimSpace(c.AdminUsername)
+		c.AdminPassword = strings.TrimSpace(c.AdminPassword)
 		// TLS listener (server modes only): "0" disables; anything else must
 		// be a real port, checked at boot rather than at first handshake.
 		if c.TLSListenAddr == "" {
@@ -279,8 +292,8 @@ func Load() (*Config, error) {
 			if err != nil || p < 1 || p > 65535 {
 				return nil, fmt.Errorf("config: TLS_PORT must be 0 (off) or a port number (got %q)", c.TLSPort)
 			}
-			tls := normalizeAddr(c.TLSListenAddr)
-			if tls == normalizeAddr(c.ListenAddr) || tls == normalizeAddr(c.AdminListenAddr) {
+			tls := c.TLSListenAddr
+			if addrClash(tls, c.ListenAddr) || addrClash(tls, c.AdminListenAddr) {
 				return nil, fmt.Errorf("config: TLS listener must not share an address (%s)", c.TLSListenAddr)
 			}
 		}
@@ -288,19 +301,54 @@ func Load() (*Config, error) {
 	return c, nil
 }
 
-// normalizeAddr canonicalizes a host:port listen address for clash
-// detection: the wildcard hosts (empty, 0.0.0.0, ::) all bind every
-// interface, so "0.0.0.0:8080" and ":8080" name the SAME socket. An
-// address SplitHostPort cannot parse is returned verbatim (the later
-// net.Listen reports it honestly).
-func normalizeAddr(addr string) string {
-	host, port, err := net.SplitHostPort(addr)
+// validPort reports whether s is a plain port number 1-65535 (the shape
+// required of PORT/ADMIN_PORT when they actually build the listen address:
+// there is no disable sentinel for these two — 0 silently binds a random
+// port, which is never what an operator meant).
+func validPort(s string) bool {
+	n, err := strconv.Atoi(s)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+// checkAddrShape validates an explicit LISTEN_ADDR/ADMIN_ADDR override: it
+// must parse as host:port, and a NUMERIC port must be 1-65535 (":0" silently
+// binds a random port, "80800" fails late in ListenAndServe after the relay
+// already bound — the half-started state the boot checks exist to prevent).
+// A non-numeric port is a service name (":http"), which net.Listen resolves
+// via the services database — deliberately left alone.
+func checkAddrShape(key, addr string) error {
+	_, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return addr
+		return fmt.Errorf("config: %s must be host:port (got %q)", key, addr)
 	}
-	switch host {
+	if n, err := strconv.Atoi(port); err == nil && (n < 1 || n > 65535) {
+		return fmt.Errorf("config: %s must use a port 1-65535 (got %q)", key, addr)
+	}
+	return nil
+}
+
+// isWildcardHost reports the hosts that bind every interface: the empty
+// host (":8080"), IPv4 INADDR_ANY and IPv6 ANY (both bracket spellings as
+// SplitHostPort returns them included).
+func isWildcardHost(h string) bool {
+	switch h {
 	case "", "0.0.0.0", "::", "[::]":
-		host = ""
+		return true
 	}
-	return net.JoinHostPort(host, port)
+	return false
+}
+
+// addrClash reports two addresses that cannot both be bound: the same port
+// with either the same host or a wildcard host on one side — after
+// 0.0.0.0:8080 holds the port, binding 127.0.0.1:8080 returns EADDRINUSE.
+// Distinct specific hosts on one port (127.0.0.1 vs 127.0.0.2) are distinct
+// sockets and must NOT clash. An address SplitHostPort cannot parse clashes
+// only with its exact string (net.Listen reports it honestly later).
+func addrClash(a, b string) bool {
+	ha, pa, ea := net.SplitHostPort(a)
+	hb, pb, eb := net.SplitHostPort(b)
+	if ea != nil || eb != nil {
+		return a == b
+	}
+	return pa == pb && (ha == hb || isWildcardHost(ha) || isWildcardHost(hb))
 }

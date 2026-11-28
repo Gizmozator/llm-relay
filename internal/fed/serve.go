@@ -489,8 +489,17 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 	// reconnect swaps a fresh open channel into the registry, and a
 	// per-iteration re-resolve would watch the NEW channel — the death
 	// branch would stop firing and the target would keep generating into
-	// nobody until its own timeout.
-	fromDone := m.hub.connDone(fromPeer)
+	// nobody until its own timeout. And taken from the SAME Conn as `from`
+	// (ocr #48-low7): a second registry lookup could land on a reconnect
+	// that slipped in between the two, pairing the dying `from` with the
+	// NEW channel's open Done — the death branch would then never fire and
+	// the pump would park until the target's own timeout.
+	var fromDone <-chan struct{}
+	if from != nil {
+		fromDone = from.Done()
+	} else {
+		fromDone = m.hub.connDone(fromPeer) // requester already gone: already closed
+	}
 	go m.pumpTransit(from, fromPeer, req, ch, targetDone, fromDone, mt, release)
 }
 

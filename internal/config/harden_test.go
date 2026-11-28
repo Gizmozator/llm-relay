@@ -44,6 +44,77 @@ func TestLoadHeadlessIgnoresPortShape(t *testing.T) {
 	}
 }
 
+// [ocr #48-low3] PORT/ADMIN_PORT are dead config once LISTEN_ADDR/ADMIN_ADDR
+// override them: a stale non-numeric value behind an override must not
+// refuse boot (it has no effect), while the OVERRIDE itself gets the
+// fail-fast check (":0" / "80800" would otherwise fail late in
+// ListenAndServe after the relay already bound). A service-name port
+// (":http") stays legal — net.Listen resolves it.
+func TestLoadPortShapeScopesToUsedValue(t *testing.T) {
+	t.Setenv("JWT_SECRET", hardenSecret)
+	t.Run("dead PORT behind an override", func(t *testing.T) {
+		t.Setenv("PORT", "80800")
+		t.Setenv("ADMIN_PORT", "abc")
+		t.Setenv("LISTEN_ADDR", ":9000")
+		t.Setenv("ADMIN_ADDR", ":9001")
+		if _, err := Load(); err != nil {
+			t.Fatalf("unused out-of-range ports refused: %v", err)
+		}
+	})
+	t.Run("override typo refused", func(t *testing.T) {
+		t.Setenv("ADMIN_ADDR", ":0")
+		if _, err := Load(); err == nil {
+			t.Fatal(`ADMIN_ADDR=":0" (random port) must be refused at boot`)
+		}
+	})
+	t.Run("override out-of-range refused", func(t *testing.T) {
+		t.Setenv("LISTEN_ADDR", ":80800")
+		if _, err := Load(); err == nil {
+			t.Fatal("LISTEN_ADDR with an out-of-range port must be refused")
+		}
+	})
+	t.Run("override not host:port refused", func(t *testing.T) {
+		t.Setenv("LISTEN_ADDR", "80800")
+		if _, err := Load(); err == nil {
+			t.Fatal(`LISTEN_ADDR="80800" (no host part) must be refused`)
+		}
+	})
+	t.Run("service name allowed", func(t *testing.T) {
+		t.Setenv("LISTEN_ADDR", ":http-alt")
+		t.Setenv("ADMIN_ADDR", ":http")
+		if _, err := Load(); err != nil {
+			t.Fatalf("service-name ports (net.Listen resolves these) refused: %v", err)
+		}
+	})
+}
+
+// [ocr #48-low5] The clash rule models what net.Listen conflicts on, not
+// spelling equality: a wildcard host and a specific host on one port name
+// the same socket (binding 127.0.0.1:8080 after 0.0.0.0:8080 is EADDRINUSE).
+func TestLoadClashWildcardVsSpecific(t *testing.T) {
+	t.Setenv("JWT_SECRET", hardenSecret)
+	for _, tc := range []struct{ listen, admin string }{
+		{"0.0.0.0:8080", "127.0.0.1:8080"},
+		{"127.0.0.1:8080", "0.0.0.0:8080"},
+		{"[::]:8080", "127.0.0.1:8080"},
+	} {
+		t.Run(tc.listen+"~"+tc.admin, func(t *testing.T) {
+			t.Setenv("LISTEN_ADDR", tc.listen)
+			t.Setenv("ADMIN_ADDR", tc.admin)
+			if _, err := Load(); err == nil {
+				t.Fatalf("%s + %s cannot both bind and must be refused", tc.listen, tc.admin)
+			}
+		})
+	}
+	// The TLS clash check has the same rule.
+	t.Setenv("LISTEN_ADDR", "127.0.0.1:8443")
+	t.Setenv("ADMIN_ADDR", ":8081")
+	t.Setenv("TLS_ADDR", "0.0.0.0:8443")
+	if _, err := Load(); err == nil {
+		t.Fatal("TLS wildcard over the relay's specific host must be refused")
+	}
+}
+
 // [24] The clash rule compares NORMALIZED addresses: LISTEN_ADDR=0.0.0.0:8080
 // and ADMIN_PORT=8080 bind the same socket, and the exact-string check let
 // that through into the async "address already in use" the rule exists to
@@ -103,20 +174,35 @@ func TestLoadTrimsJWTSecret(t *testing.T) {
 	}
 }
 
-// [26] bootstrapAdmin creates the admin only when BOTH vars are set; a
-// half-set pair boots a fully public server with no admin and no dashboard
-// path to create one. Refuse the typo at boot.
-func TestLoadRejectsHalfSetAdmin(t *testing.T) {
+// [26 → ocr #48-low4/6] config.Load TRIMS the admin pair (a whitespace-only
+// value is the classic env-file typo and must not count as "set") but no
+// longer enforces the pair itself: that rule only matters while the users
+// table is empty, which only bootstrapAdmin can see (TestBootstrapAdmin…
+// in the main package covers the enforcement).
+func TestLoadTrimsAdminPair(t *testing.T) {
 	t.Setenv("JWT_SECRET", hardenSecret)
 	t.Setenv("ADMIN_USERNAME", "root")
 	t.Setenv("ADMIN_PASSWORD", "")
-	if _, err := Load(); err == nil {
-		t.Fatal("ADMIN_USERNAME without ADMIN_PASSWORD must be refused")
+	if _, err := Load(); err != nil {
+		t.Fatalf("half-set pair must boot (bootstrapAdmin decides): %v", err)
 	}
-	t.Setenv("ADMIN_USERNAME", "")
+	t.Setenv("ADMIN_USERNAME", " \t ")
 	t.Setenv("ADMIN_PASSWORD", "hunter2hunter2")
-	if _, err := Load(); err == nil {
-		t.Fatal("ADMIN_PASSWORD without ADMIN_USERNAME must be refused")
+	c, err := Load()
+	if err != nil {
+		t.Fatalf("whitespace username rejected: %v", err)
+	}
+	if c.AdminUsername != "" {
+		t.Errorf("ADMIN_USERNAME not trimmed: %q", c.AdminUsername)
+	}
+	t.Setenv("ADMIN_USERNAME", "root")
+	t.Setenv("ADMIN_PASSWORD", "  ")
+	c, err = Load()
+	if err != nil {
+		t.Fatalf("whitespace password rejected: %v", err)
+	}
+	if c.AdminPassword != "" {
+		t.Errorf("ADMIN_PASSWORD not trimmed: %q", c.AdminPassword)
 	}
 	t.Setenv("ADMIN_USERNAME", "root")
 	t.Setenv("ADMIN_PASSWORD", "hunter2hunter2")
@@ -129,7 +215,7 @@ func TestLoadRejectsHalfSetAdmin(t *testing.T) {
 	if _, err := Load(); err != nil {
 		t.Fatalf("empty admin pair (no bootstrap) refused: %v", err)
 	}
-	// A connector never bootstraps an admin: the pair rule is moot there.
+	// A connector never bootstraps an admin: the pair is moot there.
 	headlessEnv(t)
 	t.Setenv("ADMIN_USERNAME", "root")
 	if _, err := Load(); err != nil {

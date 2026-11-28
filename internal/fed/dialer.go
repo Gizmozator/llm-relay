@@ -41,6 +41,12 @@ type dialer struct {
 	// pinErr holds a pin-parse failure surfaced per dial. The store validates
 	// hub_pin on write, so this is nil in practice.
 	pinErr error
+	// wg tracks the post-connect catalog push goroutines: stop() must not
+	// return while one is still inside SpokePublishSet or a bounded Send
+	// (ocr #48-low8) — Manager.Close's teardown guarantee is that no DB
+	// access outlives it, and a push that escaped would race the sql.DB
+	// close (and arm a retry timer into a dead manager).
+	wg sync.WaitGroup
 	// mu guards the start/stop handshake (ticket #39): ConnStop can be
 	// handed a dialer that Reload created but has not started yet (it
 	// stops outside m.mu while Reload's start loop is still ahead), and
@@ -108,6 +114,10 @@ func (d *dialer) stop() {
 
 func (d *dialer) run() {
 	defer close(d.done)
+	// LIFO: the push goroutines land before done closes, so stop()'s wait on
+	// d.done is also a wait on them (each push is bounded: pushMu is held
+	// only across bounded work, SendTimeout caps the queue wait).
+	defer d.wg.Wait()
 	backoff := d.opts.BackoffMin
 	for {
 		started := time.Now()
@@ -220,8 +230,13 @@ func (d *dialer) dialOnce() error {
 	// catalog (its own entries + the other spokes' relayed ones). Off the
 	// dialer goroutine (scan-2 #29): a slow hub must not delay the read
 	// pump's start — the push is queue-bounded (pushSendBudget), but even
-	// that bound belongs off the path that brings the pump up.
-	go d.mgr.cats.pushSpokeCatalog(d.connID)
+	// that bound belongs off the path that brings the pump up. Tracked on
+	// d.wg so run()'s exit (and stop()'s wait) covers it (#48-low8).
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		d.mgr.cats.pushSpokeCatalog(d.connID)
+	}()
 	return conn.Serve(d.ctx)
 }
 

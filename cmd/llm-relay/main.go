@@ -689,6 +689,20 @@ func bootstrapAdmin(d *sql.DB, cfg *config.Config) error {
 	if err != nil {
 		return fmt.Errorf("startup: user count: %w", err)
 	}
+	// The half-set pair rule is a FIRST-BOOT rule: it protects the empty-DB
+	// case, where a half-set pair would leave the server with no admin and
+	// no dashboard path to create one. Once users exist the pair is dead
+	// config (bootstrap is a no-op for them), and refusing boot then would
+	// brick a working server over an env file cleaned up after setup —
+	// warn instead (ocr #48-low6; config.Load cannot see the DB, so the
+	// rule lives here, where it can).
+	if (cfg.AdminUsername == "") != (cfg.AdminPassword == "") {
+		if n == 0 {
+			return fmt.Errorf("startup: ADMIN_USERNAME and ADMIN_PASSWORD must be set together (one is empty: no admin account would be created)")
+		}
+		log.Printf("warning: ADMIN_USERNAME/ADMIN_PASSWORD half-set (one empty) — ignored: users already exist, nothing to bootstrap")
+		return nil
+	}
 	if n > 0 || cfg.AdminUsername == "" || cfg.AdminPassword == "" {
 		return nil
 	}

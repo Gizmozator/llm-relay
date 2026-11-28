@@ -34,6 +34,10 @@ type catalogCtl struct {
 	// timerGen counts debounce arms: a fired callback may clear cc.timer
 	// only if it still owns the current arm (see fire). Guarded by mu.
 	timerGen uint64
+	// retry is the current failure-backoff delay (0 = no streak): consecutive
+	// failed pushes double it up to pushRetryMax, a fully delivered push
+	// clears it (see rearmAfterFailure). Guarded by mu.
+	retry time.Duration
 
 	// pushMu serializes push runs: two interleaved pushAll bodies (the
 	// debounce timer, the dialer's post-connect push) could otherwise
@@ -74,7 +78,12 @@ func (cc *catalogCtl) others(except int64) map[int64][]CatalogModel {
 // changed schedules a debounced re-push (the FedController hook: model
 // fed_visibility/enabled, backend-enabled and spoke group edits all route
 // here through the API layer).
-func (cc *catalogCtl) changed() {
+func (cc *catalogCtl) changed() { cc.changedAfter(cc.debounce) }
+
+// changedAfter arms the debounce push d from now (changed() = the ordinary
+// edit-coalescing interval; rearmAfterFailure uses a longer one while a
+// failure streak is being backed off).
+func (cc *catalogCtl) changedAfter(d time.Duration) {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
 	if cc.timer != nil {
@@ -82,7 +91,7 @@ func (cc *catalogCtl) changed() {
 	}
 	cc.timerGen++
 	gen := cc.timerGen
-	cc.timer = time.AfterFunc(cc.debounce, func() { cc.fire(gen) })
+	cc.timer = time.AfterFunc(d, func() { cc.fire(gen) })
 }
 
 // fire is the debounce callback. It clears cc.timer only when its own arm
@@ -116,6 +125,7 @@ func (cc *catalogCtl) pushAll() {
 	case store.FedRoleHub:
 		peers := cc.mgr.hub.Peers()
 		if len(peers) == 0 {
+			cc.pushSucceeded() // nothing failed: end any failure streak
 			return
 		}
 		// Per-push hoist (ticket #39): the relay origins' owner names and
@@ -133,23 +143,45 @@ func (cc *catalogCtl) pushAll() {
 		}
 		if failed {
 			cc.rearmAfterFailure()
+		} else {
+			cc.pushSucceeded()
 		}
 	case store.FedRoleSpoke:
 		if !cc.pushSpokeLocked() {
 			cc.rearmAfterFailure()
+		} else {
+			cc.pushSucceeded()
 		}
 	}
 }
 
-// rearmAfterFailure re-schedules a debounced retry after a push that could
-// not deliver everything (a groups/models read failed, a Send failed or
-// timed out): without this the receivers keep the previous catalog until
-// some UNRELATED change triggers a push — and a transient DB blip or a
-// briefly stalled peer would leave the catalog wrong forever. The retry is
-// debounced like every other trigger, so a persistent failure costs one
-// retry per debounce window, not a hot loop.
+// rearmAfterFailure re-schedules a retry after a push that could not deliver
+// everything (a groups/models read failed, a Send failed or timed out):
+// without this the receivers keep the previous catalog until some UNRELATED
+// change triggers a push — and a transient DB blip or a briefly stalled peer
+// would leave the catalog wrong forever. A persistent failure must not turn
+// the edit-coalescing interval into a permanent retry cadence (a lasting
+// groups-read error would mean ~2 full pushes per second, every push paying
+// its full query fan-out): consecutive failures double the delay from the
+// debounce up to pushRetryMax; pushSucceeded clears the streak, so the next
+// isolated failure starts coalescing at the debounce again.
 func (cc *catalogCtl) rearmAfterFailure() {
-	cc.changed()
+	cc.mu.Lock()
+	delay := cc.debounce
+	if cc.retry > delay {
+		delay = cc.retry
+	}
+	cc.retry = min(delay*2, pushRetryMax)
+	cc.mu.Unlock()
+	cc.changedAfter(delay)
+}
+
+// pushSucceeded ends the failure streak after a push that delivered
+// everything (see rearmAfterFailure).
+func (cc *catalogCtl) pushSucceeded() {
+	cc.mu.Lock()
+	cc.retry = 0
+	cc.mu.Unlock()
 }
 
 // hubPushData is the per-push hoisted read set for the hub side (see
@@ -251,8 +283,13 @@ func (cc *catalogCtl) pushHubCatalog(peerID int64, pre hubPushData) bool {
 		// the naming authority); a frame that raced materialization relays
 		// without it and the next push corrects.
 		relayed := make([]CatalogModel, 0, len(models))
-		owner, ok := pre.owners[origin]
-		if !ok {
+		// NOTE: the lookup flag must NOT be named `ok` — an earlier `owner,
+		// ok :=` re-declared ok in the loop body (owner was new), shadowing
+		// pushHubCatalog's accumulator, so a failed relay Send below wrote
+		// to the dead inner copy and pushAll skipped the failure re-arm
+		// (ocr #48-high).
+		owner, known := pre.owners[origin]
+		if !known {
 			// The origin landed AFTER the snapshot (a catalog frame from a
 			// peer that connected mid-push — cc.others is re-read per
 			// destination, the snapshot is not): lazy-fill its entry with
@@ -355,6 +392,11 @@ func memberVisible(mem store.FedGroupMember, peerID int64, allow map[int64]bool)
 // next window.
 const pushSendBudget = 5 * time.Second
 
+// pushRetryMax caps the failure backoff of rearmAfterFailure: a persistent
+// failure must keep retrying (the catalog must eventually heal on its own)
+// but at a cadence that is background noise, not a query storm.
+const pushRetryMax = 60 * time.Second
+
 // pushSpokeCatalog sends the spoke's own catalog to ONE hub (the dialer's
 // post-connect push). Serialized with every other push via pushMu.
 func (cc *catalogCtl) pushSpokeCatalog(connID int64) {
@@ -362,6 +404,8 @@ func (cc *catalogCtl) pushSpokeCatalog(connID int64) {
 	defer cc.pushMu.Unlock()
 	if !cc.pushSpokeConn(connID) {
 		cc.rearmAfterFailure()
+	} else {
+		cc.pushSucceeded()
 	}
 }
 

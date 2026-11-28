@@ -12,6 +12,10 @@ import (
 	"errors"
 	"io"
 	"log"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +24,7 @@ import (
 	"github.com/coder/websocket"
 
 	"llm-relay/internal/store"
+	"llm-relay/internal/tlscert"
 )
 
 func hardenOpts() Options {
@@ -487,5 +492,299 @@ func TestSetPeerOnlineSerializesWithMaterialization(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("setPeerOnline never completed after the lock was released")
+	}
+}
+
+// [ocr #48-high] A failed RELAYED-origin Send must report through
+// pushHubCatalog's accumulator (the shadowed-ok bug made it a silent no-op,
+// so pushAll skipped the re-arm for exactly this path). The lever: origin 5
+// advertises a model the JSON encoder cannot render (NaN bench), so the
+// relayed frame's Send fails while the destination channel itself stays
+// healthy and the hub's own frame still delivers — the partial-push case.
+func TestCatalogRelaySendFailureRearms(t *testing.T) {
+	d := scanDB(t)
+	mgr := NewManager(d, &Options{Log: log.New(io.Discard, "", 0),
+		PingInterval: time.Hour, PongTimeout: time.Hour, CatalogDebounce: time.Hour})
+	defer mgr.Close()
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	// Destination peer 6: a live channel whose writer forwards to a wsPair
+	// client the test reads (no Serve needed — Send only queues, the writer
+	// drains).
+	srv, client := wsPair(t)
+	dest := NewConn(srv, hardenOpts())
+	mgr.hub.register(&entry{conn: dest, info: PeerInfo{PeerID: 6}})
+	mgr.cats.mu.Lock()
+	mgr.cats.spoke[5] = []CatalogModel{{Name: "m", BenchTokPerS: math.NaN()}}
+	armed := mgr.cats.timer != nil
+	mgr.cats.mu.Unlock()
+	if armed {
+		t.Fatal("debounce already armed before the push")
+	}
+	mgr.cats.pushAll()
+	mgr.cats.mu.Lock()
+	armed = mgr.cats.timer != nil
+	mgr.cats.mu.Unlock()
+	if !armed {
+		t.Fatal("failed relayed send did not re-arm the debounce (shadowed ok?)")
+	}
+	// The hub's own frame still went out (partial push, not abort) and it is
+	// the ONLY frame: the relayed one failed at encode, before the wire.
+	deadline := time.Now().Add(10 * time.Second)
+	for got := false; !got; {
+		if time.Now().After(deadline) {
+			t.Fatal("hub's own frame never arrived")
+		}
+		rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, data, err := client.Read(rctx)
+		rcancel()
+		if err != nil {
+			continue
+		}
+		f, err := Decode(data)
+		if err != nil {
+			continue
+		}
+		cat, ok := f.(*Catalog)
+		if !ok {
+			continue
+		}
+		if cat.Origin != 0 {
+			t.Fatalf("relayed frame reached the wire: origin %d", cat.Origin)
+		}
+		got = true
+	}
+}
+
+// [ocr #48-medium] Consecutive failed pushes double the retry delay from the
+// debounce up to pushRetryMax (a persistent failure must not retry at the
+// edit-coalescing cadence forever); a fully delivered push ends the streak.
+func TestCatalogFailureBackoffGrowsAndResets(t *testing.T) {
+	d := scanDB(t)
+	mgr := NewManager(d, &Options{Log: log.New(io.Discard, "", 0),
+		PingInterval: time.Hour, PongTimeout: time.Hour, CatalogDebounce: 100 * time.Millisecond})
+	defer mgr.Close()
+	cc := mgr.cats
+	want := 200 * time.Millisecond
+	for i := 0; i < 5; i++ {
+		cc.rearmAfterFailure()
+		cc.mu.Lock()
+		got := cc.retry
+		cc.mu.Unlock()
+		if got != want {
+			t.Fatalf("backoff step %d: retry=%v, want %v", i, got, want)
+		}
+		want *= 2
+	}
+	// Capped: a streak longer than the cap never exceeds it.
+	cc.mu.Lock()
+	cc.retry = 40 * time.Second
+	cc.mu.Unlock()
+	cc.rearmAfterFailure()
+	cc.mu.Lock()
+	capped := cc.retry
+	cc.mu.Unlock()
+	if capped != pushRetryMax {
+		t.Fatalf("backoff cap: retry=%v, want %v", capped, pushRetryMax)
+	}
+	// A fully delivered push (hub role, nobody online = nothing failed)
+	// clears the streak: the next isolated failure starts at the debounce.
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	cc.pushAll()
+	cc.mu.Lock()
+	after := cc.retry
+	cc.mu.Unlock()
+	if after != 0 {
+		t.Fatalf("successful push did not reset the backoff: retry=%v", after)
+	}
+}
+
+// [ocr #48-low7] The transit pump's requester-death handle must come from
+// the SAME Conn it sends to: a second registry lookup can land on a
+// reconnect that slipped in between, pairing the dying channel with the NEW
+// channel's open Done — the death branch would never fire.
+func TestFromDonePairsWithCapturedConn(t *testing.T) {
+	hub := NewHub(nil, hardenOpts(), "hub", "v")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	wsA, _ := wsPair(t)
+	a := NewConn(wsA, hardenOpts())
+	go a.Serve(ctx)
+	hub.register(&entry{conn: a, info: PeerInfo{PeerID: 9}})
+	from := hub.connFor(9)
+	if from != a {
+		t.Fatal("connFor did not return the registered Conn")
+	}
+	done := from.Done()
+	// The requester reconnects: the registry now holds a fresh channel…
+	wsB, _ := wsPair(t)
+	b := NewConn(wsB, hardenOpts())
+	go b.Serve(ctx)
+	hub.register(&entry{conn: b, info: PeerInfo{PeerID: 9}})
+	// …and the ORIGINAL channel dies. The captured Done observes it; the
+	// registry re-resolves to the live replacement (the two-lookup window).
+	a.Close(websocket.StatusNormalClosure, "gone")
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("captured Done did not fire when its own Conn died")
+	}
+	select {
+	case <-hub.connDone(9):
+		t.Fatal("registry lookup resolved to the replacement — a second lookup would miss the death")
+	default:
+	}
+}
+
+// [ocr #48-low8] The dialer's post-connect push goroutine must be covered by
+// stop(): Manager.Close's teardown guarantee is that no DB access outlives
+// it, and an escaped push races the sql.DB close. Lever: hold pushMu so the
+// redial's push parks at its first line; Close must then block until the
+// push is released.
+func TestDialerStopWaitsForCatalogPush(t *testing.T) {
+	drop := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.Handle("GET /federation/v1/connect", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		ctx := context.Background()
+		if _, _, err := c.Read(ctx); err != nil { // hello
+			return
+		}
+		ack, _ := Encode(&HelloAck{T: THelloAck, Proto: Protocol, Name: "h", Version: "v"})
+		if err := c.Write(ctx, websocket.MessageText, ack); err != nil {
+			return
+		}
+		<-drop
+		_ = c.Close(websocket.StatusGoingAway, "bye")
+	}))
+	srv := httptest.NewTLSServer(mux)
+	defer srv.Close()
+	d := scanDB(t)
+	if err := store.PutFederationSettings(d, store.FederationSettings{
+		Role: store.FedRoleSpoke, HubURL: srv.URL, HubToken: "tok",
+		HubPin: tlscert.Fingerprint(srv.Certificate().Raw),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(d, &Options{Log: log.New(io.Discard, "", 0),
+		PingInterval: time.Hour, PongTimeout: time.Hour,
+		BackoffMin: 50 * time.Millisecond, BackoffMax: 200 * time.Millisecond})
+	defer mgr.Close()
+	if err := mgr.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	waitConnected := func(what string, holdsPush bool) {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for connected, _, _ := mgr.SpokeStatus(); !connected; {
+			if time.Now().After(deadline) {
+				if holdsPush {
+					mgr.cats.pushMu.Unlock() // else the deferred Close wedges
+				}
+				t.Fatalf("spoke channel never came up (%s)", what)
+			}
+			time.Sleep(20 * time.Millisecond)
+			connected, _, _ = mgr.SpokeStatus()
+		}
+	}
+	waitConnected("baseline", false)
+	// Hold pushMu: every post-connect push now parks before touching the DB
+	// or the channel. Drop the live channel: the redial's push parks.
+	mgr.cats.pushMu.Lock()
+	close(drop)
+	waitConnected("redial", true)
+	// setSpokeConn (what SpokeStatus reports) runs synchronously before the
+	// push goroutine is launched, so "connected" means the parked push
+	// exists; the margin covers the goroutine reaching pushMu.
+	time.Sleep(150 * time.Millisecond)
+	closed := make(chan struct{})
+	go func() { mgr.Close(); close(closed) }()
+	select {
+	case <-closed:
+		mgr.cats.pushMu.Unlock()
+		t.Fatal("Manager.Close returned while the post-connect catalog push was still in flight (untracked goroutine)")
+	case <-time.After(300 * time.Millisecond):
+	}
+	mgr.cats.pushMu.Unlock()
+	select {
+	case <-closed:
+	case <-time.After(20 * time.Second):
+		t.Fatal("Close never returned after the push was released")
+	}
+}
+
+// Leak scan (ocr #48 round): the SPOKE lifecycle — dialer, its tracked
+// post-connect push (#48-low8), hub pumps — must not leave goroutines
+// behind across connect/Close cycles.
+func TestHarden48LeakScanSpoke(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.Handle("GET /federation/v1/connect", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		ctx := context.Background()
+		if _, _, err := c.Read(ctx); err != nil { // hello
+			return
+		}
+		ack, _ := Encode(&HelloAck{T: THelloAck, Proto: Protocol, Name: "h", Version: "v"})
+		if err := c.Write(ctx, websocket.MessageText, ack); err != nil {
+			return
+		}
+		for { // hold until the spoke closes its side
+			if _, _, err := c.Read(ctx); err != nil {
+				return
+			}
+		}
+	}))
+	srv := httptest.NewTLSServer(mux)
+	defer srv.Close()
+	time.Sleep(300 * time.Millisecond) // let stragglers from earlier tests die
+	base := runtime.NumGoroutine()
+	for i := 0; i < 3; i++ {
+		d := scanDB(t)
+		if err := store.PutFederationSettings(d, store.FederationSettings{
+			Role: store.FedRoleSpoke, HubURL: srv.URL, HubToken: "tok",
+			HubPin: tlscert.Fingerprint(srv.Certificate().Raw),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		mgr := NewManager(d, &Options{Log: log.New(io.Discard, "", 0),
+			PingInterval: time.Hour, PongTimeout: time.Hour,
+			BackoffMin: 50 * time.Millisecond, BackoffMax: 100 * time.Millisecond})
+		if err := mgr.Reload(); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(15 * time.Second)
+		for connected, _, _ := mgr.SpokeStatus(); !connected; {
+			if time.Now().After(deadline) {
+				t.Fatal("spoke never connected")
+			}
+			time.Sleep(20 * time.Millisecond)
+			connected, _, _ = mgr.SpokeStatus()
+		}
+		mgr.Close()
+		_ = d.Close()
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for runtime.NumGoroutine() > base+2 && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if n := runtime.NumGoroutine(); n > base+2 {
+		buf := make([]byte, 1<<16)
+		buf = buf[:runtime.Stack(buf, true)]
+		t.Fatalf("goroutine leak: baseline %d, after 3 spoke lifecycles %d\n%s", base, n, buf)
 	}
 }
