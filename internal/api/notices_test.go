@@ -134,6 +134,28 @@ func TestNoticesAdminCRUDFlow(t *testing.T) {
 		t.Fatalf("second delete status %d", resp.StatusCode)
 	}
 	resp.Body.Close()
+
+	// The delete audit line NAMES the removed notice (0027 keeps no
+	// archive — the audit row is the only surviving record; a bare "#id"
+	// resolves to nothing after the row is gone, #51 ocr).
+	resp = e.do(t, "GET", "/api/admin/audit?category=notice", "", admin)
+	var delAudit struct {
+		Entries []struct {
+			Action string `json:"action"`
+			Target string `json:"target"`
+		} `json:"entries"`
+	}
+	json.NewDecoder(resp.Body).Decode(&delAudit)
+	resp.Body.Close()
+	var named bool
+	for _, en := range delAudit.Entries {
+		if en.Action == "notice.delete" && en.Target == "Maintenance Friday" {
+			named = true
+		}
+	}
+	if !named {
+		t.Fatalf("notice.delete audit does not name the removed notice: %+v", delAudit.Entries)
+	}
 }
 
 func TestNoticesAuthScoping(t *testing.T) {

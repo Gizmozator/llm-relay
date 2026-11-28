@@ -33,30 +33,16 @@ func (s *Server) noticesChanged() {
 	}
 }
 
-// noticeJSON is the wire shape of one notice (both admin and user reads).
-// ExpiresAt is null when the notice never expires; `source` is "local" or
-// "hub"; `key` is the stable dismissal identity ("local:<id>" /
-// "hub:<conn>:<hub id>") — dismissal is per-browser localStorage, keyed
-// on this string (see web/src/notices.ts).
-func noticeJSON(n store.Notice) map[string]any {
-	var exp any
-	if n.ExpiresAt != "" {
-		exp = n.ExpiresAt
-	}
-	return map[string]any{
-		"id": n.ID, "title": n.Title, "body": n.Body, "severity": n.Severity,
-		"created_at": n.CreatedAt, "expires_at": exp,
-		"source": n.Source, "key": n.Key,
-	}
-}
+// noticeJSON / noticesJSON are thin aliases over store.NoticeJSON: the wire
+// shape is defined ONCE next to the model so the admin API, the user API
+// and /v1/notices can never drift apart (#51 ocr). ExpiresAt is null when
+// the notice never expires; `source` is "local" or "hub"; `key` is the
+// stable dismissal identity ("local:<id>" / "hub:<conn>:<hub id>") —
+// dismissal is per-browser localStorage, keyed on this string
+// (see web/src/notices.ts).
+func noticeJSON(n store.Notice) map[string]any { return store.NoticeJSON(n) }
 
-func noticesJSON(ns []store.Notice) []map[string]any {
-	out := make([]map[string]any, 0, len(ns))
-	for _, n := range ns {
-		out = append(out, noticeJSON(n))
-	}
-	return out
-}
+func noticesJSON(ns []store.Notice) []map[string]any { return store.NoticesJSON(ns) }
 
 // parseNoticeExpiry validates and normalizes an expires_at input: "" (or
 // absent, handled by the caller) = never; a parseable RFC3339 is stored as
@@ -246,6 +232,11 @@ func (s *Server) AdminDeleteNotice(w http.ResponseWriter, r *http.Request, c *au
 		writeErr(w, http.StatusBadRequest, "bad id")
 		return
 	}
+	// Pre-read so the audit line can NAME what was removed: 0027 keeps no
+	// archive, so after the delete the bare id resolves to nothing (#51
+	// ocr). Best-effort — the delete below answers 404/409 for anything
+	// this read could not see.
+	victim, _ := store.GetNotice(s.DB, id)
 	err = store.DeleteNotice(s.DB, id)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
@@ -255,7 +246,11 @@ func (s *Server) AdminDeleteNotice(w http.ResponseWriter, r *http.Request, c *au
 	case err != nil:
 		writeErr(w, http.StatusInternalServerError, "notice delete failed")
 	default:
-		s.audit(c, "notice.delete", "#"+strconv.FormatInt(id, 10), "")
+		target := "#" + strconv.FormatInt(id, 10)
+		if victim != nil {
+			target = victim.Title
+		}
+		s.audit(c, "notice.delete", target, "")
 		s.noticesChanged()
 		w.WriteHeader(http.StatusNoContent)
 	}

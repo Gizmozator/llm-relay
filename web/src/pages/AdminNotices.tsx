@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
-import { api, errMsg } from '../api';
+import { api, errMsg, NOTICE_CAP } from '../api';
 import type { Notice } from '../api';
 import { fmtDateTime } from '../format';
 import { useLoad } from '../useLoad';
@@ -55,9 +55,10 @@ export default function AdminNoticesPage() {
       </div>
       <p className="dim">
         Announcements every user sees as dashboard banners: maintenance windows, incidents, model
-        changes. Active until deleted or expired; at most 10 stay active — posting an 11th retires
-        the oldest. On a hub these reach every spoke's users; on a spoke they are for this server's
-        users only. Notices posted by a hub are managed at the hub and are not listed here.
+        changes. Active until deleted or expired; at most {NOTICE_CAP} stay active — posting one
+        more retires the oldest. On a hub these reach every spoke's users; on a spoke they are for
+        this server's users only. Notices posted by a hub are managed at the hub and are not listed
+        here.
       </p>
 
       <section className="panel">
@@ -180,7 +181,7 @@ function NoticeModal({
       });
       onSaved(
         r.retired
-          ? `Notice posted — retired the oldest notice "${r.retired.title}" to stay under the 10-active cap.`
+          ? `Notice posted — retired the oldest notice "${r.retired.title}" to stay under the ${NOTICE_CAP}-active cap.`
           : 'Notice posted.',
       );
     } catch (err: unknown) {

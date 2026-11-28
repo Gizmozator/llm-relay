@@ -17,6 +17,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // Notice severities (the enum the CHECK constraint and the API validation
@@ -69,6 +70,11 @@ func ValidNoticeSeverity(s string) bool {
 // "local:<id>" for own rows, "hub:<conn>:<hub id>" for cache rows — two
 // hubs may both have a notice id 5, so the conn segment keeps the
 // dismissal namespaces apart.
+//
+// The JSON tags below are the model's shape only; the wire contract every
+// notice surface serves is NoticeJSON (one definition, shared by the admin
+// API, the user API and /v1/notices, so a field added here appears on all
+// three at once).
 type Notice struct {
 	ID          int64  `json:"id"`
 	Title       string `json:"title"`
@@ -105,6 +111,32 @@ func NoticeKey(source string, connID, hubID, localID int64) string {
 	return fmt.Sprintf("local:%d", localID)
 }
 
+// NoticeJSON is THE wire shape of one notice row: every surface that
+// serves notices (admin API, user API, /v1/notices) marshals this, so the
+// contract documented in docs/api-contract.md and the agent guide is
+// defined exactly once. ExpiresAt is null when the notice never expires.
+func NoticeJSON(n Notice) map[string]any {
+	var exp any
+	if n.ExpiresAt != "" {
+		exp = n.ExpiresAt
+	}
+	return map[string]any{
+		"id": n.ID, "title": n.Title, "body": n.Body, "severity": n.Severity,
+		"created_at": n.CreatedAt, "expires_at": exp,
+		"source": n.Source, "key": n.Key,
+	}
+}
+
+// NoticesJSON maps a whole set through NoticeJSON (never nil: an empty set
+// serves as []).
+func NoticesJSON(ns []Notice) []map[string]any {
+	out := make([]map[string]any, 0, len(ns))
+	for _, n := range ns {
+		out = append(out, NoticeJSON(n))
+	}
+	return out
+}
+
 // activeWhere is the whole activity rule: unexpired. The string compare is
 // chronological because both sides are UTC RFC3339 (see the file comment).
 const activeWhere = `(expires_at IS NULL OR expires_at > ?)`
@@ -116,16 +148,16 @@ const activeWhere = `(expires_at IS NULL OR expires_at > ?)`
 // merged, which is exactly what makes the spoke work while the hub is
 // offline — the cache is just rows here.
 func ListActiveNotices(db *sql.DB) ([]Notice, error) {
-	return listNotices(db, activeWhere, "")
+	return listNotices(db, activeWhere)
 }
 
 // ListLocalActiveNotices is the admin-facing list (what THIS server can
 // manage) and the hub's push payload.
 func ListLocalActiveNotices(db *sql.DB) ([]Notice, error) {
-	return listNotices(db, activeWhere+` AND source='local'`, "")
+	return listNotices(db, activeWhere+` AND source='local'`)
 }
 
-func listNotices(db *sql.DB, where, _ string) ([]Notice, error) {
+func listNotices(db *sql.DB, where string) ([]Notice, error) {
 	rows, err := db.Query(`SELECT `+noticeCols+` FROM notices
 		WHERE `+where+` ORDER BY created_at DESC, id DESC`, now())
 	if err != nil {
@@ -204,43 +236,96 @@ func CreateNotice(db *sql.DB, title, body, severity, expiresAt string) (*Notice,
 		Key: NoticeKey(NoticeSourceLocal, 0, 0, id)}, retired, nil
 }
 
-// UpdateNotice patches a LOCAL row: a nil pointer leaves the field alone,
-// ClearExpiresAt clears the expiry. A hub-cache row (or a missing id) is
-// refused — ErrNoticeHubRow / ErrNotFound.
+// UpdateNotice patches a LOCAL row with ONE UPDATE: each provided field
+// contributes exactly one column to the SET list (a nil pointer leaves its
+// column out of the statement entirely), so there is no read-modify-write
+// window for concurrent PATCHes on different fields to clobber each other
+// (#51 ocr: the old snapshot-rewrite lost updates exactly like the
+// previously-fixed PutFederationSettings). The DSN's _txlock=immediate
+// serializes writers, and the RowsAffected check makes a row that vanished
+// mid-flight (cap auto-retire, expiry sweep) an honest ErrNotFound instead
+// of a 200 for a notice that no longer exists. clearExpires clears the
+// expiry; expiresAt sets it (nil = leave alone). A hub-cache row (or a
+// missing id) is refused — ErrNoticeHubRow / ErrNotFound.
 func UpdateNotice(db *sql.DB, id int64, title, body, severity *string, expiresAt *string, clearExpires bool) (*Notice, error) {
-	cur, err := scanNotice(db.QueryRow(`SELECT `+noticeCols+` FROM notices WHERE id=?`, id))
+	sets := []string{}
+	args := []any{}
+	if title != nil {
+		sets = append(sets, "title=?")
+		args = append(args, *title)
+	}
+	if body != nil {
+		sets = append(sets, "body=?")
+		args = append(args, *body)
+	}
+	if severity != nil {
+		sets = append(sets, "severity=?")
+		args = append(args, *severity)
+	}
+	switch {
+	case clearExpires:
+		sets = append(sets, "expires_at=NULL")
+	case expiresAt != nil:
+		sets = append(sets, "expires_at=?")
+		args = append(args, *expiresAt)
+	}
+	if len(sets) == 0 {
+		return nil, errors.New("no fields to update")
+	}
+	// One tx (BEGIN IMMEDIATE via the DSN): the UPDATE, the disambiguation
+	// read and the read-back share a snapshot — no other writer can slip
+	// between them, so the returned row is exactly what this UPDATE wrote.
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	args = append(args, id)
+	res, err := tx.Exec(`UPDATE notices SET `+strings.Join(sets, ", ")+`
+		WHERE id=? AND source='local'`, args...)
+	if err != nil {
+		return nil, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		// Nothing matched: no such row, or a hub-cache row — the same
+		// honest disambiguation DeleteNotice does.
+		var source string
+		err := tx.QueryRow(`SELECT source FROM notices WHERE id=?`, id).Scan(&source)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		return nil, ErrNoticeHubRow
+	}
+	cur, err := scanNotice(tx.QueryRow(`SELECT `+noticeCols+` FROM notices WHERE id=?`, id))
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &cur, nil
+}
+
+// GetNotice returns one row by id (either source), ErrNotFound when absent.
+// The delete handler pre-reads with it so its audit line can name what was
+// removed: after the delete there is nothing left to resolve the id to
+// (0027 keeps no archive — the audit row is the surviving record).
+func GetNotice(db *sql.DB, id int64) (*Notice, error) {
+	n, err := scanNotice(db.QueryRow(`SELECT `+noticeCols+` FROM notices WHERE id=?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	if cur.Source != NoticeSourceLocal {
-		return nil, ErrNoticeHubRow
-	}
-	if title != nil {
-		cur.Title = *title
-	}
-	if body != nil {
-		cur.Body = *body
-	}
-	if severity != nil {
-		cur.Severity = *severity
-	}
-	if clearExpires {
-		cur.ExpiresAt = ""
-	} else if expiresAt != nil {
-		cur.ExpiresAt = *expiresAt
-	}
-	var exp any
-	if cur.ExpiresAt != "" {
-		exp = cur.ExpiresAt
-	}
-	if _, err := db.Exec(`UPDATE notices SET title=?, body=?, severity=?, expires_at=? WHERE id=? AND source='local'`,
-		cur.Title, cur.Body, cur.Severity, exp, id); err != nil {
-		return nil, err
-	}
-	return &cur, nil
+	return &n, nil
 }
 
 // DeleteNotice removes a LOCAL row (an expired-but-unswept row is still
@@ -295,7 +380,24 @@ func ReplaceHubNotices(db *sql.DB, connID int64, items []HubNoticeItem) error {
 	if _, err := tx.Exec(`DELETE FROM notices WHERE source='hub' AND hub_conn_id=?`, connID); err != nil {
 		return err
 	}
+	// A buggy or hostile frame can repeat an id or carry a non-positive
+	// one; both break the identity contract (one dismissal key per notice)
+	// and the tightened 0028 CHECK would reject the whole transaction.
+	// The guard lives HERE, not only in the fed normalizer, so no caller
+	// can install a colliding cache. Last entry per id wins.
+	dedup := make(map[int64]HubNoticeItem, len(items))
+	order := make([]int64, 0, len(items))
 	for _, it := range items {
+		if it.ID <= 0 {
+			continue
+		}
+		if _, seen := dedup[it.ID]; !seen {
+			order = append(order, it.ID)
+		}
+		dedup[it.ID] = it
+	}
+	for _, id := range order {
+		it := dedup[id]
 		var exp any
 		if it.ExpiresAt != "" {
 			exp = it.ExpiresAt
@@ -314,6 +416,17 @@ func ReplaceHubNotices(db *sql.DB, connID int64, items []HubNoticeItem) error {
 // as the materializer's conn cleanup).
 func DeleteHubNoticesForConn(db *sql.DB, connID int64) error {
 	_, err := db.Exec(`DELETE FROM notices WHERE source='hub' AND hub_conn_id=?`, connID)
+	return err
+}
+
+// DeleteAllHubNotices drops EVERY hub-cache row regardless of connection.
+// The role-change path uses it: a box that stops being a spoke has no
+// dialer left whose frames could clear the cache, and the merged read
+// would serve a former hub's banners forever — the same rule PurgeSynthetic
+// enforces for materialized models (anything left across a role change is
+// stale by definition).
+func DeleteAllHubNotices(db *sql.DB) error {
+	_, err := db.Exec(`DELETE FROM notices WHERE source='hub'`)
 	return err
 }
 

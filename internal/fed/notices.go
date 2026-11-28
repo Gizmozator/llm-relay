@@ -169,13 +169,27 @@ func (m *Manager) onNotices(c *Conn, connID int64, f Frame) {
 		nf.Notices = nf.Notices[:noticesWireMax]
 	}
 	items := make([]store.HubNoticeItem, 0, len(nf.Notices))
+	seen := make(map[int64]bool, len(nf.Notices))
 	for _, n := range nf.Notices {
 		it, ok := normalizeHubNotice(n)
 		if !ok {
-			m.opts.Log.Printf("fed: notices frame (conn %d): dropped entry %d (unusable timestamps)",
+			m.opts.Log.Printf("fed: notices frame (conn %d): dropped entry %d (bad id or unusable timestamps)",
 				connID, n.ID)
 			continue
 		}
+		// One id, one row: a frame repeating an id would install duplicate
+		// cache rows sharing a dismissal key (dismissing one hides all).
+		// Last occurrence wins.
+		if seen[it.ID] {
+			for i := range items {
+				if items[i].ID == it.ID {
+					items[i] = it
+					break
+				}
+			}
+			continue
+		}
+		seen[it.ID] = true
 		items = append(items, it)
 	}
 	if err := store.ReplaceHubNotices(m.db, connID, items); err != nil {
@@ -185,15 +199,20 @@ func (m *Manager) onNotices(c *Conn, connID int64, f Frame) {
 	}
 }
 
-// normalizeHubNotice defends the local store against hub-supplied text:
-// severity falls back to info (the CHECK constraint would reject the row
-// wholesale otherwise), text is rune-truncated to the same bounds the API
-// enforces locally, and timestamps are re-stamped as UTC RFC3339 — a
-// hostile or broken expires_at that never compares as expired would
-// otherwise poison the cache with a permanent row. created_at unreadable
-// → now (order degrades, content survives); expires_at unreadable → the
-// entry is dropped (its lifetime claim is untrustworthy).
+// normalizeHubNotice defends the local store against hub-supplied entries:
+// a non-positive id is dropped (it would collapse onto the hub:<conn>:0
+// dismissal key and the 0028 CHECK rejects the row anyway), severity falls
+// back to info (the CHECK constraint would reject the row wholesale
+// otherwise), text is rune-truncated to the same bounds the API enforces
+// locally, and timestamps are re-stamped as UTC RFC3339 — a hostile or
+// broken expires_at that never compares as expired would otherwise poison
+// the cache with a permanent row. created_at unreadable → now (order
+// degrades, content survives); expires_at unreadable → the entry is
+// dropped (its lifetime claim is untrustworthy).
 func normalizeHubNotice(n Notice) (store.HubNoticeItem, bool) {
+	if n.ID <= 0 {
+		return store.HubNoticeItem{}, false
+	}
 	it := store.HubNoticeItem{ID: n.ID, Severity: n.Severity, Title: n.Title, Body: n.Body}
 	if !store.ValidNoticeSeverity(it.Severity) {
 		it.Severity = store.NoticeInfo

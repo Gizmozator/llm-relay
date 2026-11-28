@@ -12,6 +12,7 @@
 package proxy
 
 import (
+	"log"
 	"net/http"
 
 	"llm-relay/internal/store"
@@ -24,30 +25,14 @@ func (h *Handler) Notices(w http.ResponseWriter, r *http.Request) {
 	}
 	ns, err := store.ListActiveNotices(h.DB)
 	if err != nil {
+		// Same convention as /v1/utilization: a failing read must leave a
+		// trace, or "notices table unreadable" is indistinguishable from
+		// "nothing announced".
+		log.Printf("relay: /v1/notices failed: %v", err)
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	type noticeJSON struct {
-		ID        int64   `json:"id"`
-		Title     string  `json:"title"`
-		Body      string  `json:"body"`
-		Severity  string  `json:"severity"`
-		CreatedAt string  `json:"created_at"`
-		ExpiresAt *string `json:"expires_at"`
-		Source    string  `json:"source"`
-		Key       string  `json:"key"`
-	}
-	out := make([]noticeJSON, 0, len(ns))
-	for _, n := range ns {
-		var exp *string
-		if n.ExpiresAt != "" {
-			e := n.ExpiresAt
-			exp = &e
-		}
-		out = append(out, noticeJSON{
-			ID: n.ID, Title: n.Title, Body: n.Body, Severity: n.Severity,
-			CreatedAt: n.CreatedAt, ExpiresAt: exp, Source: n.Source, Key: n.Key,
-		})
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"notices": out})
+	// store.NoticesJSON is the single wire shape shared with /api/notices
+	// (#51 ocr: one definition, no hand-copied twin).
+	writeJSON(w, http.StatusOK, map[string]any{"notices": store.NoticesJSON(ns)})
 }

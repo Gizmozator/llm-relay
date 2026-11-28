@@ -306,3 +306,125 @@ func TestNoticeSeverityEnum(t *testing.T) {
 		t.Fatal("CHECK accepted a hub row without conn/notice tags")
 	}
 }
+
+// TestUpdateNoticeAtomic pins the single-UPDATE semantics of UpdateNotice
+// (#51 ocr M1): concurrent PATCHes on different fields must never lose an
+// update, and a row that vanished before the UPDATE is an honest not-found,
+// not a success for a notice that no longer exists.
+func TestUpdateNoticeAtomic(t *testing.T) {
+	d := migratedDB(t)
+
+	// Delete-mid-patch: the old read-modify-write happily "succeeded" on a
+	// row a cap auto-retire or the expiry sweep had already deleted (the
+	// UPDATE matched 0 rows and nobody looked). One UPDATE + RowsAffected
+	// reports it honestly.
+	gone := mustCreate(t, d, "doomed", store.NoticeInfo, "")
+	if err := store.DeleteNotice(d, gone.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateNotice(d, gone.ID, ptr("too late"), nil, nil, nil, false); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("update after delete: want ErrNotFound, got %v", err)
+	}
+
+	// Lost update: two PATCHes touching DIFFERENT fields race. Each UPDATE
+	// names only its own columns, so both changes survive every
+	// interleaving; the loop gives the scheduler many attempts at the
+	// window the old snapshot-rewrite opened.
+	for i := 0; i < 50; i++ {
+		n := mustCreate(t, d, fmt.Sprintf("race %d", i), store.NoticeInfo, "")
+		title := fmt.Sprintf("title by A %d", i)
+		body := fmt.Sprintf("body by B %d", i)
+		sev := store.NoticeError
+		errs := make(chan error, 2)
+		go func() {
+			_, err := store.UpdateNotice(d, n.ID, &title, nil, nil, nil, false)
+			errs <- err
+		}()
+		go func() {
+			_, err := store.UpdateNotice(d, n.ID, nil, &body, &sev, nil, false)
+			errs <- err
+		}()
+		for j := 0; j < 2; j++ {
+			if err := <-errs; err != nil {
+				t.Fatalf("round %d: concurrent patch: %v", i, err)
+			}
+		}
+		back, err := store.GetNotice(d, n.ID)
+		if err != nil {
+			t.Fatalf("round %d: read-back: %v", i, err)
+		}
+		if back.Title != title || back.Body != body || back.Severity != sev {
+			t.Fatalf("round %d: lost update — one PATCH's field was clobbered: %+v", i, back)
+		}
+		if err := store.DeleteNotice(d, n.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestNoticeTagCheck pins the tightened 0028 CHECK. The 0027 formulation
+// short-circuited past the hub half: a hub row with a zero tag satisfied
+// it, collapsing every such row onto one dismissal key (hub:<conn>:0).
+func TestNoticeTagCheck(t *testing.T) {
+	d := migratedDB(t)
+	// Each zero half of the hub tags is refused on its own.
+	if _, err := d.Exec(`INSERT INTO notices(title, created_at, source, hub_conn_id, hub_notice_id)
+		VALUES('t','2026-01-01T00:00:00Z','hub',3,0)`); err == nil {
+		t.Fatal("CHECK accepted a hub row with hub_notice_id=0")
+	}
+	if _, err := d.Exec(`INSERT INTO notices(title, created_at, source, hub_conn_id, hub_notice_id)
+		VALUES('t','2026-01-01T00:00:00Z','hub',0,5)`); err == nil {
+		t.Fatal("CHECK accepted a hub row with hub_conn_id=0")
+	}
+	// Negative tags are just as identity-less as zero ones.
+	if _, err := d.Exec(`INSERT INTO notices(title, created_at, source, hub_conn_id, hub_notice_id)
+		VALUES('t','2026-01-01T00:00:00Z','hub',-1,-1)`); err == nil {
+		t.Fatal("CHECK accepted negative hub tags")
+	}
+	// The local half keeps its both-tags-zero rule.
+	if _, err := d.Exec(`INSERT INTO notices(title, created_at, source, hub_notice_id)
+		VALUES('t','2026-01-01T00:00:00Z','local',5)`); err == nil {
+		t.Fatal("CHECK accepted a local row carrying a hub tag")
+	}
+	// Honest rows of both kinds still fit.
+	if err := store.ReplaceHubNotices(d, 3, []store.HubNoticeItem{
+		{ID: 1, Title: "ok", Severity: store.NoticeInfo, CreatedAt: "2026-01-01T00:00:00Z"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mustCreate(t, d, "local ok", store.NoticeInfo, "")
+}
+
+// TestReplaceHubNoticesDedup: a buggy or hostile frame repeating an id, or
+// carrying a non-positive one, must not install duplicate cache rows (one
+// dismissal key hiding several banners) or identity-less rows. The guard
+// lives in the store, independent of which caller produced the items; the
+// last entry per id wins.
+func TestReplaceHubNoticesDedup(t *testing.T) {
+	d := migratedDB(t)
+	item := func(id int64, title string) store.HubNoticeItem {
+		return store.HubNoticeItem{ID: id, Title: title, Severity: store.NoticeInfo,
+			CreatedAt: "2026-01-01T00:00:00Z"}
+	}
+	if err := store.ReplaceHubNotices(d, 1, []store.HubNoticeItem{
+		item(5, "first five"), item(0, "no identity"), item(-2, "negative"),
+		item(5, "last five"), item(6, "six"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	all, err := store.ListActiveNotices(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := titles(all)
+	if len(got) != 2 {
+		t.Fatalf("dedup failed, rows: %v", got)
+	}
+	joined := strings.Join(got, ",")
+	if !strings.Contains(joined, "last five") || strings.Contains(joined, "first five") {
+		t.Fatalf("last entry per id must win: %v", got)
+	}
+	if !strings.Contains(joined, "six") {
+		t.Fatalf("clean row lost: %v", got)
+	}
+}

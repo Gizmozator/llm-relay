@@ -256,6 +256,17 @@ func (m *Manager) Reload() error {
 		if err := store.PurgeSynthetic(m.db); err != nil {
 			return fmt.Errorf("fed: purge synthetic backends: %w", err)
 		}
+		// The hub notice cache is materialized data too (#51): a box that
+		// is not a spoke has no dialer left whose frames could clear it,
+		// so hub-tagged rows surviving a role change would serve a former
+		// hub's banners forever. Purge whenever the committed role is not
+		// spoke — this also sweeps up rows an older binary left behind
+		// across a role change made while the relay was down.
+		if f.Role != store.FedRoleSpoke {
+			if err := store.DeleteAllHubNotices(m.db); err != nil {
+				return fmt.Errorf("fed: purge hub notices: %w", err)
+			}
+		}
 		m.roleKnown = true
 	}
 

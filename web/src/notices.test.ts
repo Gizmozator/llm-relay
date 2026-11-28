@@ -7,6 +7,7 @@ import {
   DISMISS_STORE_CAP,
   filterActive,
   filterDismissed,
+  nextExpiryDelay,
   NOTICE_VISIBLE_CAP,
   parseDismissed,
   serializeDismissed,
@@ -62,6 +63,28 @@ test('filterDismissed removes by key, not by id', () => {
     filterDismissed(items, ['hub:1:5']).map((n) => n.id),
     [1],
   );
+});
+
+test('nextExpiryDelay points at the earliest FUTURE expiry', () => {
+  const items = [
+    notice(1, { expires_at: null }),
+    notice(2, { expires_at: '2026-06-01T13:00:00Z' }),
+    notice(3, { expires_at: '2026-06-01T12:30:00Z' }),
+    notice(4, { expires_at: '2026-06-01T11:00:00Z' }), // already expired — ignored
+  ];
+  // NOW = 12:00 → the 12:30 row is the wake-up, 30 minutes out.
+  assert.equal(nextExpiryDelay(items, NOW), 30 * 60 * 1000);
+});
+
+test('nextExpiryDelay is null when nothing has a future expiry', () => {
+  assert.equal(nextExpiryDelay([], NOW), null);
+  assert.equal(
+    nextExpiryDelay([notice(1), notice(2, { expires_at: '2026-05-01T00:00:00Z' })], NOW),
+    null,
+  );
+  // A malformed timestamp is ignored, never scheduled (and never NaN-fed
+  // into a setTimeout).
+  assert.equal(nextExpiryDelay([notice(1, { expires_at: 'not a date' })], NOW), null);
 });
 
 test('capVisible caps at 3 and names the hidden count', () => {

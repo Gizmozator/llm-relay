@@ -239,3 +239,82 @@ func TestNoticesNullFrameKeepsCache(t *testing.T) {
 	}
 	waitForNotices(t, spoke, 0)
 }
+
+// A spoke that stops being one has no dialer left whose frames could clear
+// its hub cache — the rows would serve a former hub's banners forever. The
+// Reload role-transition sweep must drop them, same rule as PurgeSynthetic
+// for materialized models (#51 ocr M2).
+func TestNoticesPurgedOnRoleChange(t *testing.T) {
+	hub := newRelay(t, "hub")
+	hub.becomeHub()
+	hub.serveConnect()
+	spoke := newRelay(t, "spoke")
+	_, tok := hub.enroll("spoke")
+	spoke.becomeSpoke(hub, tok)
+
+	if _, _, err := store.CreateNotice(hub.db, "from hub", "b", store.NoticeInfo, ""); err != nil {
+		t.Fatal(err)
+	}
+	hub.mgr.NoticesChanged()
+	waitForNotices(t, spoke, 1)
+	// The spoke's OWN notice must survive the purge — only hub-tagged rows
+	// are materialized data.
+	if _, _, err := store.CreateNotice(spoke.db, "spoke own", "b", store.NoticeInfo, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.PutFederationSettings(spoke.db, store.FederationSettings{Role: store.FedRoleStandalone}); err != nil {
+		t.Fatal(err)
+	}
+	if err := spoke.mgr.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	ns, err := store.ListActiveNotices(spoke.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ns) != 1 || ns[0].Title != "spoke own" || ns[0].Source != "local" {
+		t.Fatalf("role change did not purge the hub cache (or ate local rows): %+v", ns)
+	}
+}
+
+// A frame repeating an id, or carrying a non-positive one, must install one
+// row per honest id (last occurrence wins) and nothing else: duplicate rows
+// share a dismissal key, so dismissing one banner would silently hide the
+// others (#51 ocr).
+func TestNoticesFrameDedupAndBadIDs(t *testing.T) {
+	hub := newRelay(t, "hub")
+	hub.becomeHub()
+	hub.serveConnect()
+	spoke := newRelay(t, "spoke")
+	p, tok := hub.enroll("spoke")
+	spoke.becomeSpoke(hub, tok)
+
+	// Settle the channel through the normal push path first: the debounced
+	// channel-up push must not still be in flight when the manual frame
+	// lands, or the two set-replaces race each other.
+	anchor, _, err := store.CreateNotice(hub.db, "anchor", "b", store.NoticeInfo, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub.mgr.NoticesChanged()
+	waitForNotices(t, spoke, 1)
+	if err := store.DeleteNotice(hub.db, anchor.ID); err != nil {
+		t.Fatal(err)
+	}
+	hub.mgr.NoticesChanged()
+	waitForNotices(t, spoke, 0)
+
+	if err := hub.mgr.Send(p.ID, &fed.Notices{T: fed.TNotices, Notices: []fed.Notice{
+		{ID: 5, Title: "first five", Severity: "info", CreatedAt: "2026-01-01T00:00:00Z"},
+		{ID: 0, Title: "no identity", Severity: "info", CreatedAt: "2026-01-01T00:00:00Z"},
+		{ID: -2, Title: "negative", Severity: "info", CreatedAt: "2026-01-01T00:00:00Z"},
+		{ID: 5, Title: "last five", Severity: "warn", CreatedAt: "2026-01-01T00:00:00Z"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	ns := waitForNotices(t, spoke, 1)
+	if ns[0].Title != "last five" || ns[0].HubNoticeID != 5 {
+		t.Fatalf("dedup/last-wins broken: %+v", ns[0])
+	}
+}

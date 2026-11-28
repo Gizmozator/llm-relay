@@ -53,4 +53,14 @@ func TestNormalizeHubNotice(t *testing.T) {
 		CreatedAt: "2026-01-01T00:00:00Z", ExpiresAt: "never"}); ok {
 		t.Fatal("unparseable expires_at must drop the entry")
 	}
+	// Non-positive ids drop too: hub:<conn>:0 is a dismissal-key collision
+	// (every zero-id entry shares it) and the 0028 CHECK rejects the row.
+	if _, ok := normalizeHubNotice(Notice{ID: 0, Title: "t", Severity: "info",
+		CreatedAt: "2026-01-01T00:00:00Z"}); ok {
+		t.Fatal("id=0 must drop the entry")
+	}
+	if _, ok := normalizeHubNotice(Notice{ID: -3, Title: "t", Severity: "info",
+		CreatedAt: "2026-01-01T00:00:00Z"}); ok {
+		t.Fatal("negative id must drop the entry")
+	}
 }

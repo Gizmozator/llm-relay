@@ -5,11 +5,11 @@ import { useLoad } from '../useLoad';
 import {
   addDismissed,
   DISMISS_STORAGE_KEY,
+  nextExpiryDelay,
   parseDismissed,
   serializeDismissed,
   visibleNotices,
 } from '../notices';
-import type { NoticeItem } from '../notices';
 
 /** localStorage is wrapped: private-mode / quota throws must not take the
  *  shell down — a browser that cannot store dismissals simply re-shows
@@ -43,6 +43,11 @@ export default function NoticeStack() {
   const { data, error } = useLoad(() => api.notices().then((r) => r.notices), []);
   const [dismissed, setDismissed] = useState<string[]>(readDismissed);
   const [expanded, setExpanded] = useState(false);
+  // The clock the expiry filter reads. Render-time Date.now() alone never
+  // re-renders, so an expiring notice would sit visible for hours on an
+  // idle tab (#51 ocr); the effect below advances this state exactly when
+  // the earliest active expiry passes, and re-arms for the next one.
+  const [now, setNow] = useState(() => Date.now());
 
   // A failed notices read is not a user-facing banner (the stack is an
   // announcement surface, not a status one) — but it must not fail silent.
@@ -50,13 +55,24 @@ export default function NoticeStack() {
     if (error) console.warn('notices unavailable:', error);
   }, [error]);
 
+  // Wake up at the earliest upcoming expires_at (nextExpiryDelay owns the
+  // math). Clamped under the setTimeout ceiling (~24.8 days) so a far
+  // expiry fires early, re-arms from the fresh `now`, and converges —
+  // an unclamped overflow would wrap negative and spin.
+  useEffect(() => {
+    if (!data) return;
+    const delay = nextExpiryDelay(data, now);
+    if (delay === null) return;
+    const t = setTimeout(() => setNow(Date.now()), Math.min(delay, 2 ** 31 - 1));
+    return () => clearTimeout(t);
+  }, [data, now]);
+
   if (!data || data.length === 0) return null;
-  const items = data as NoticeItem[];
   const { shown, hiddenCount } = visibleNotices(
-    items,
+    data,
     dismissed,
-    Date.now(),
-    expanded ? items.length : undefined,
+    now,
+    expanded ? data.length : undefined,
   );
   if (shown.length === 0) return null;
 

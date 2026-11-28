@@ -466,6 +466,12 @@ export interface VersionInfo {
   warn_enabled: boolean;
 }
 
+/** Active-notice cap the server enforces — mirrors store.NoticeCap (the
+ *  same pairing as DISPLAY_NAME_MAX_BYTES): posting at the cap auto-retires
+ *  the oldest. Kept here so the admin copy quotes the real number instead
+ *  of hard-coding it (#51 ocr). */
+export const NOTICE_CAP = 10;
+
 /** One active notice (ticket #51), mirrors store.Notice. `source` tags
  *  where it came from ("local" = this server, "hub" = the hub-cache every
  *  hub member keeps); `key` is the stable dismissal identity

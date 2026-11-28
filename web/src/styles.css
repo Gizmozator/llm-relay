@@ -861,18 +861,21 @@ tr.sub-row > td {
   margin: 12px 16px 0;
 }
 
-/* Notice banner stack (ticket #51): shares the version-banner slot —
-   the slot owns the outer margin, the banners inside stack tightly. */
+/* Notice banner stack (ticket #51): shares the version-banner slot. The
+   slot itself carries NO margin — it renders even when both children are
+   absent, and a margin on an empty flex child would push a permanent gap
+   under the topbar (#51 ocr). Each banner carries its own outer margin
+   instead, so nothing shows when nothing is announced, and the version
+   banner's top margin spaces the two groups when both are present. */
 .banner-slot {
-  margin: 12px 16px 0;
-}
-.banner-slot .version-banner {
-  margin: 0;
+  display: flex;
+  flex-direction: column;
 }
 .notice-stack {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  margin: 12px 16px 0;
 }
 .notice-banner {
   margin-bottom: 0;
@@ -888,6 +891,11 @@ tr.sub-row > td {
   background: rgba(245, 158, 11, 0.1);
   border-color: rgba(245, 158, 11, 0.45);
   color: #fcd34d;
+}
+.notice-sev-error {
+  background: rgba(244, 63, 94, 0.1);
+  border-color: rgba(244, 63, 94, 0.4);
+  color: #fda4af;
 }
 .notice-row {
   display: flex;

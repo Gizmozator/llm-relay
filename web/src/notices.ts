@@ -52,6 +52,24 @@ export function filterActive(items: NoticeItem[], nowMs: number): NoticeItem[] {
   return items.filter((n) => n.expires_at === null || n.expires_at > now);
 }
 
+/** Milliseconds until the EARLIEST future expiry among items — the
+ *  wake-up the banner stack schedules so a notice whose expires_at passes
+ *  while the tab idles disappears without a reload. Without such a caller
+ *  the client-side expiry filter would only ever run at load (render-time
+ *  Date.now() alone never re-renders). Already-expired items are ignored
+ *  (filterActive drops them at the same pass); null when nothing carries a
+ *  future expiry, i.e. no timer to arm. nowMs is injected for testability. */
+export function nextExpiryDelay(items: NoticeItem[], nowMs: number): number | null {
+  let earliest: number | null = null;
+  for (const n of items) {
+    if (n.expires_at === null) continue;
+    const t = Date.parse(n.expires_at);
+    if (Number.isNaN(t) || t <= nowMs) continue;
+    if (earliest === null || t < earliest) earliest = t;
+  }
+  return earliest === null ? null : earliest - nowMs;
+}
+
 /** Drop the keys the browser has dismissed. */
 export function filterDismissed(items: NoticeItem[], dismissed: Iterable<string>): NoticeItem[] {
   const set = new Set(dismissed);
