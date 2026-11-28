@@ -110,6 +110,18 @@ func (o *Options) withDefaults() Options {
 // it short (task 3's handlers hand work to other goroutines).
 type Handler func(c *Conn, f Frame)
 
+// inflightRoute is one registered request stream: the frame channel the
+// consumer drains, plus a gone signal closed when the consumer deregisters
+// (the release func from OpenRequest). routeInflight's bounded delivery
+// selects on gone so an ABANDONED stream (consumer unwound, e.g. the
+// transit pump after the requester died) drops the frame instead of
+// parking on the full channel until the grace fires and tears down the
+// SHARED channel every other stream rides.
+type inflightRoute struct {
+	ch   chan Frame
+	gone chan struct{}
+}
+
 // Conn wraps a websocket connection with the writer goroutine, read pump,
 // pinger and the request-id multiplexing registry.
 type Conn struct {
@@ -120,7 +132,7 @@ type Conn struct {
 
 	mu       sync.Mutex
 	handlers map[string]Handler
-	inflight map[string]chan Frame
+	inflight map[string]*inflightRoute
 	sem      chan struct{}
 
 	lastInbound atomic.Int64 // unix nanos of the last inbound frame
@@ -149,7 +161,7 @@ func NewConn(ws *websocket.Conn, opts Options) *Conn {
 		opts:     o,
 		out:      make(chan rawFrame, 64),
 		handlers: map[string]Handler{},
-		inflight: map[string]chan Frame{},
+		inflight: map[string]*inflightRoute{},
 		sem:      make(chan struct{}, MaxInflight),
 		closed:   make(chan struct{}),
 		dead:     make(chan struct{}),
@@ -390,13 +402,14 @@ func (c *Conn) OpenRequest(id string) (<-chan Frame, func(), error) {
 		return nil, nil, ErrTooManyInflight
 	}
 	ch := make(chan Frame, 32)
+	route := &inflightRoute{ch: ch, gone: make(chan struct{})}
 	c.mu.Lock()
 	if _, dup := c.inflight[id]; dup {
 		c.mu.Unlock()
 		<-c.sem
 		return nil, nil, errors.New("fed duplicate request id")
 	}
-	c.inflight[id] = ch
+	c.inflight[id] = route
 	c.mu.Unlock()
 	var once sync.Once
 	done := func() {
@@ -404,6 +417,10 @@ func (c *Conn) OpenRequest(id string) (<-chan Frame, func(), error) {
 			c.mu.Lock()
 			delete(c.inflight, id)
 			c.mu.Unlock()
+			// Signal any routeInflight grace wait that this id has no
+			// consumer anymore: a frame parked on the full channel must
+			// unwind as "consumer gone", never as "peer stalled".
+			close(route.gone)
 			<-c.sem
 		})
 	}
@@ -425,7 +442,7 @@ func (c *Conn) OpenRequest(id string) (<-chan Frame, func(), error) {
 // requires selecting on it, so no consumer hangs).
 func (c *Conn) routeInflight(id, typ string, data []byte) bool {
 	c.mu.Lock()
-	ch, ok := c.inflight[id]
+	route, ok := c.inflight[id]
 	c.mu.Unlock()
 	if !ok {
 		return false
@@ -444,19 +461,26 @@ func (c *Conn) routeInflight(id, typ string, data []byte) bool {
 		return true
 	}
 	select {
-	case ch <- f:
+	case route.ch <- f:
 		return true
 	case <-c.closed:
 		return true
 	default:
 	}
 	// The consumer's buffer is full: give it PongTimeout (the same budget a
-	// silent peer gets) to take a frame before the channel is dropped.
+	// silent peer gets) to take a frame before the channel is dropped. The
+	// gone arm unwinds an ABANDONED stream: the consumer deregistered
+	// (release ran) while this frame waited for buffer space, so nobody
+	// will ever drain ch again — the request is over, the frame is moot,
+	// and the SHARED channel is healthy: dropping the frame must never
+	// tear down the channel every other stream on this peer rides.
 	grace := time.NewTimer(c.opts.PongTimeout)
 	defer grace.Stop()
 	select {
-	case ch <- f:
+	case route.ch <- f:
 	case <-c.closed:
+	case <-route.gone:
+		c.opts.Log.Printf("fed: request %s: consumer gone — dropping the frame, not the channel", id)
 	case <-grace.C:
 		c.opts.Log.Printf("fed: request %s: consumer drained nothing within %v — dropping the channel, not blaming the peer", id, c.opts.PongTimeout)
 		c.Close(websocket.StatusInternalError, "request consumer stalled")
