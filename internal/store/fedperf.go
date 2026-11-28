@@ -59,10 +59,21 @@ const fedPerfMaxBuckets = 200_000
 // any guard applied. The per-peer concurrency sweep genuinely needs the
 // per-row busy windows (no SQL formulation for peak simultaneous overlap),
 // so the fed leg keeps streaming and this guard aborts with the same
-// honest "window too large" error before memory runs away. The local
-// overlay needs no such guard: it is fully SQL-aggregated (see FedPerf).
-// A var so tests can shrink the bound.
-var fedPerfMaxRows = 1_000_000
+// honest "window too large" error before memory runs away. Budget honesty
+// (ocr round): peak heap at the cap is roughly 3× the row count — acc.rows
+// (~64 B/row), fedPerfConcurrency's event slice (2 events/row), and the
+// per-bucket latency values all coexist — so the cap sits at 200k rows
+// (~150 MB worst case, still far above any real per-window fed volume)
+// rather than 1 M (~750 MB). The local overlay needs no such guard: it is
+// fully SQL-aggregated (see FedPerf). A var so tests can shrink the bound.
+var fedPerfMaxRows = 200_000
+
+// ErrFedPerfWindow is the honest "window too large" refusal (ocr round):
+// a client-caused condition (window too wide for the ledger behind it), so
+// the API layer maps it to a 4xx with an actionable message instead of an
+// opaque logged-500. Returned by both the row guard and the bucket-axis
+// guard.
+var ErrFedPerfWindow = errors.New("fed perf window too large to reconstruct")
 
 // FedPerfLatency is one bucket's latency distribution over the rows that
 // completed in it. P95 is nearest-rank (see package comment).
@@ -173,7 +184,7 @@ func FedPerf(db *sql.DB, since, until string, bucketMinutes int) (*FedPerfData, 
 		}
 		scanned++
 		if scanned > fedPerfMaxRows {
-			return nil, errors.New("fed perf window too large to reconstruct")
+			return nil, ErrFedPerfWindow
 		}
 		end = end.UTC()
 		if latency < 0 {
@@ -254,7 +265,7 @@ func FedPerf(db *sql.DB, since, until string, bucketMinutes int) (*FedPerfData, 
 		return out, nil // nothing in the window: empty axis
 	}
 	if axisMax-axisMin+1 > fedPerfMaxBuckets {
-		return nil, errors.New("fed perf window too large to reconstruct")
+		return nil, ErrFedPerfWindow
 	}
 	n := int(axisMax-axisMin) + 1
 	out.Buckets = make([]string, n)
