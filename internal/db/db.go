@@ -58,10 +58,36 @@ func Open(path string) (*sql.DB, error) {
 	// they get the same owner-only mode. They may not exist yet on a fresh
 	// database — that is not an error; the FIRST write (Migrate) creates
 	// them, inheriting the process umask, so callers must run ChmodSidecars
-	// again after Migrate (HardenSidecars).
+	// again after Migrate — or just call OpenAndMigrate, which owns the
+	// whole ordering.
 	if err := ChmodSidecars(path); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("db chmod %s: %w", path, err)
+		// ChmodSidecars already names the failing path (the sidecar, not
+		// the main file) — wrapping it with the same prefix again would
+		// double the message and blame the wrong file.
+		return nil, err
+	}
+	return db, nil
+}
+
+// OpenAndMigrate owns the full open ritual: Open → Migrate → ChmodSidecars.
+// Migrate's first write creates the WAL sidecars AFTER Open's chmod loop,
+// inheriting the process umask — a caller that runs Migrate without the
+// follow-up chmod ships a group/world-readable -wal holding hashes and API
+// keys for the process's whole life. Entrypoints must use this (or repeat
+// the chmod themselves) rather than hand-assembling the sequence.
+func OpenAndMigrate(path string) (*sql.DB, error) {
+	db, err := Open(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := Migrate(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := ChmodSidecars(path); err != nil {
+		db.Close()
+		return nil, err
 	}
 	return db, nil
 }

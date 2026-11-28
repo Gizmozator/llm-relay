@@ -30,4 +30,17 @@ func TestScan2SourceIPTrailingCommaFallsBack(t *testing.T) {
 	if got := SourceIP(mk(" , "), true); got != "192.0.2.7" {
 		t.Errorf("blank XFF: got %q, want the peer", got)
 	}
+	// [ocr 6] Junk in the rightmost entry ("unknown", "x") must fall
+	// through too: any constant non-IP token minted by a header would
+	// otherwise collapse every client sending it onto ONE bucket key —
+	// the identical failure the empty-entry fallback removes.
+	for _, xff := range []string{"unknown", "x", "1.2.3.4, unknown", "203.0.113.9, 999.1.1.1"} {
+		if got := SourceIP(mk(xff), true); got != "192.0.2.7" {
+			t.Errorf("junk XFF %q: got %q, want the peer", xff, got)
+		}
+	}
+	// A real rightmost IP still wins (the trust rule itself is intact).
+	if got := SourceIP(mk("203.0.113.9, 198.51.100.4"), true); got != "198.51.100.4" {
+		t.Errorf("valid XFF regressed: got %q", got)
+	}
 }

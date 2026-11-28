@@ -477,7 +477,12 @@ func (s *Server) AdminUpdateBackend(w http.ResponseWriter, r *http.Request, c *a
 		// fed_red_limit convention): the audit must not claim a change that
 		// SetBackendOwner failed to apply.
 		if ownerErr != nil {
-			changed = append(changed, "owner=FAILED")
+			// The id stays in the trail: "FAILED" alone does not say which
+			// owner was attempted, and SetBackendOwner's failure can come
+			// from its post-update re-read rather than the UPDATE itself —
+			// the marker keeps the honest "not confirmed" claim while the
+			// auditor still sees the intent (ocr round).
+			changed = append(changed, fmt.Sprintf("owner=%d FAILED", *in.OwnerUserID))
 		} else {
 			changed = append(changed, fmt.Sprintf("owner=%d", *in.OwnerUserID))
 		}

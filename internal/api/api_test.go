@@ -86,6 +86,7 @@ func newTestEnv(t *testing.T, upstream http.Handler) *testEnv {
 	mux.Handle("POST /api/admin/invites/{id}/revoke", s.Admin(s.AdminRevokeInvite))
 	mux.Handle("POST /api/signup", s.RateLimitLogin(s.Signup))
 	mux.Handle("GET /api/admin/usage/detail", s.Admin(s.UsageDetail))
+	mux.Handle("GET /api/admin/live", s.Admin(s.Live))
 	mux.Handle("GET /api/admin/usage/requests", s.Admin(s.UsageRequests))
 	mux.Handle("GET /api/admin/usage/requests/export", s.Admin(s.UsageRequestsExport))
 	mux.Handle("GET /api/admin/backends", s.Admin(s.AdminListBackends))

@@ -466,22 +466,37 @@ func (s *Shed) Middleware(next http.Handler) http.Handler {
 // binds its own TLS listener for machine channels. Requiring !SelfTLS here
 // would silently collapse every proxied client onto the proxy's IP, which
 // is exactly the mass-lockout the flag exists to prevent.
+// RightmostXFF applies the trust-proxy identity rule to the collected
+// X-Forwarded-For header lines (pass r.Header.Values(...)): the RIGHTMOST
+// entry of the LAST line is the address our own reverse proxy appended
+// (Go's ReverseProxy appends via Add — a SEPARATE header line — so Get
+// would return the client's own first line instead). Returns "" when no
+// line carries a usable address: an empty rightmost entry (trailing comma)
+// or a non-IP token ("unknown", junk) must NOT become a shared identity —
+// every client sending it would collapse onto one bucket key / one
+// metering row — so callers fall back to the socket address. The rule
+// lives here, in one place, because ratelimit.SourceIP and the proxy's
+// metering must never drift (#scan2 ocr round).
+func RightmostXFF(lines []string) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	parts := strings.Split(lines[len(lines)-1], ",")
+	ip := strings.TrimSpace(parts[len(parts)-1])
+	if net.ParseIP(ip) == nil {
+		return ""
+	}
+	return ip
+}
+
 func SourceIP(r *http.Request, trust bool) string {
 	if trust {
-		if lines := r.Header.Values("X-Forwarded-For"); len(lines) > 0 {
-			if xf := lines[len(lines)-1]; xf != "" {
-				parts := strings.Split(xf, ",")
-				if ip := strings.TrimSpace(parts[len(parts)-1]); ip != "" {
-					return ip
-				}
-				// A trailing comma ("1.2.3.4," or "1.2.3.4, ") leaves the
-				// rightmost entry EMPTY: returning "" would key every
-				// client that sends such a header onto ONE bucket and one
-				// lockout pair — cross-client 429/lockout interference
-				// driven by a request header. Fall through to the socket
-				// address instead.
-			}
+		if ip := RightmostXFF(r.Header.Values("X-Forwarded-For")); ip != "" {
+			return ip
 		}
+		// No usable XFF address: fall through to the socket peer. A header
+		// must never mint the shared "" identity (cross-client 429/lockout
+		// interference driven by a request header).
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {

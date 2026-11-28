@@ -698,6 +698,26 @@ func usageFilter(r *http.Request, scopeUserID int64) (*store.UsageFilter, error)
 	return f, nil
 }
 
+// adminUserIDFilter parses the admin-scope user_id drill-down with the
+// exact rule key_id has in usageFilter (one rule, one place — the #44
+// sibling): a present value must be a POSITIVE id. 0 is the store's
+// no-filter sentinel — accepting it silently widens the admin view to ALL
+// users while the query looks filtered — and a negative matches no row
+// (the derived Federation buckets are never stored), so both are refused
+// at the boundary instead of answering an honest-looking empty/wide
+// result (#scan2 ocr round).
+func adminUserIDFilter(r *http.Request) (int64, error) {
+	v := r.URL.Query().Get("user_id")
+	if v == "" {
+		return 0, nil
+	}
+	id, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, errors.New("bad user_id")
+	}
+	return id, nil
+}
+
 // The key_id ownership check has two failure classes and they must not share
 // a wire shape (ocr #44 round): a foreign/unknown id is a bad filter (400,
 // honest message), a store failure behind the check is a server fault (500,
@@ -772,14 +792,12 @@ func (s *Server) UsageSummary(w http.ResponseWriter, r *http.Request, c *auth.Cl
 		return
 	}
 	if scope == 0 {
-		if v := r.URL.Query().Get("user_id"); v != "" {
-			id, err := strconv.ParseInt(v, 10, 64)
-			if err != nil {
-				writeErr(w, http.StatusBadRequest, "bad user_id")
-				return
-			}
-			f.UserID = id
+		id, err := adminUserIDFilter(r)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
 		}
+		f.UserID = id
 	}
 	groupBy := r.URL.Query().Get("group_by")
 	if groupBy == "" {
@@ -816,14 +834,12 @@ func (s *Server) UsageDetail(w http.ResponseWriter, r *http.Request, c *auth.Cla
 		return
 	}
 	if scope == 0 {
-		if v := r.URL.Query().Get("user_id"); v != "" {
-			id, err := strconv.ParseInt(v, 10, 64)
-			if err != nil {
-				writeErr(w, http.StatusBadRequest, "bad user_id")
-				return
-			}
-			f.UserID = id
+		id, err := adminUserIDFilter(r)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
 		}
+		f.UserID = id
 	}
 	page, err := strconv.Atoi(r.URL.Query().Get("page"))
 	if err != nil && r.URL.Query().Get("page") != "" {

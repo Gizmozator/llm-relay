@@ -41,3 +41,27 @@ func TestChmodSidecarsAfterMigrate(t *testing.T) {
 		t.Fatalf("wal sidecar mode = %04o after ChmodSidecars, want owner-only", fi.Mode().Perm())
 	}
 }
+
+// [ocr 11] OpenAndMigrate owns the whole ritual so no entrypoint can forget
+// the post-Migrate chmod: under a permissive umask the sidecars Migrate's
+// first write creates must come back owner-only from the call alone.
+func TestOpenAndMigrateChmodsSidecars(t *testing.T) {
+	old := syscall.Umask(0o022)
+	defer syscall.Umask(old)
+
+	path := t.TempDir() + "/x.db"
+	d, err := OpenAndMigrate(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	for _, p := range []string{path + "-wal", path + "-shm"} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("%s must exist after OpenAndMigrate: %v", p, err)
+		}
+		if fi.Mode().Perm()&0o077 != 0 {
+			t.Fatalf("%s mode = %04o after OpenAndMigrate, want owner-only", p, fi.Mode().Perm())
+		}
+	}
+}

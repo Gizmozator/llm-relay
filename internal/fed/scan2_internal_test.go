@@ -299,3 +299,56 @@ func TestCloseAllAndWaitCoversBusyTimeout(t *testing.T) {
 		t.Fatal("CloseAllAndWait returned while the pump was still materializing")
 	}
 }
+
+// [ocr 9] connRemoved is the sibling teardown of removePeer and carries the
+// identical orphan race: a spoke pump stalled between
+// EnsureSyntheticBackend(HubBackendURL(connID)) and its upserts can
+// re-create the hub://c<conn> row right after the delete — an orphan with
+// no hub_connections row left to ever prune it. It must serialize with
+// materialization on the same mutex.
+func TestScan2ConnRemovedSerializesWithMaterialization(t *testing.T) {
+	d := scanDB(t)
+	m := &materializer{db: d, logf: func(string, ...any) {}}
+	if _, err := store.EnsureSyntheticBackend(d, "federation: hub1", store.HubBackendURL(7)); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	done := make(chan struct{})
+	go func() {
+		m.connRemoved(7)
+		close(done)
+	}()
+	select {
+	case <-done:
+		m.mu.Unlock()
+		t.Fatal("connRemoved ran without the materializer lock")
+	case <-time.After(100 * time.Millisecond):
+	}
+	m.mu.Unlock()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("connRemoved never completed after the lock was released")
+	}
+	if _, err := store.BackendByBaseURL(d, store.HubBackendURL(7)); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("conn synthetic backend survived connRemoved: %v", err)
+	}
+}
+
+// [ocr 8] A Cancel that lands while transitFrame is still in its DB reads
+// must MARK the route (the target drops a Cancel for a request it has not
+// seen yet — the post-send re-check re-forwards in order). Before the fix
+// the route did not exist yet at that point and the cancel was dropped.
+func TestScan2TransitCancelMarksRoute(t *testing.T) {
+	hub := NewHub(nil, Options{}, "hub", "v")
+	m := &Manager{hub: hub, served: map[string]context.CancelFunc{}, transit: map[string]*transitRoute{}}
+	route := m.registerTransit("r1", 7)
+	// Peer 7 is not connected: the forward fails and is ignored — what
+	// matters is the flag the re-check after the Send reads.
+	m.onCancel(&Cancel{T: TCancel, ID: "r1"})
+	if !route.canceled.Load() {
+		t.Fatal("onCancel did not mark the transit route canceled")
+	}
+	// Unknown ids stay dropped (no panic, no route).
+	m.onCancel(&Cancel{T: TCancel, ID: "nope"})
+}

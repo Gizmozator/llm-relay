@@ -84,10 +84,37 @@ func scheduleEnd(s string, now time.Time) (time.Time, bool) {
 	// repeated hour — the pathology armTimerLocked already guards for the
 	// tail deadline. Build both arms from the wall-clock fields instead.
 	endT := time.Date(now.Year(), now.Month(), now.Day(), end/60, end%60, 0, 0, now.Location())
+	// resolveEnd hands back the day's wall-clock end only if it is still
+	// ahead of now. Inside a fall-back's REPEATED hour the wall-clock
+	// minutes say "in window" while time.Date has picked the FIRST
+	// (pre-transition) occurrence, which is already past ("00:00-01:30" on
+	// an America/New_York switch day, now = 01:15 EST — the second 01:15).
+	// Handing back a past instant arms d=0 → immediate fire → timerFired
+	// re-evaluates unchanged state → re-arm d=0: the spin armTimerLocked
+	// already guards for the tail deadline. Step to the SECOND occurrence:
+	// the location's UTC offset dropped across the transition, and an hour
+	// past the first occurrence is already on the post-transition side
+	// (every real fall-back is ≤ 1 h), so the offset delta names the gap
+	// between the two occurrences of the same wall time. If even that is
+	// past, say "no end timer" rather than hand back a past instant — the
+	// caller's consider() skips zero times.
+	resolveEnd := func(t time.Time) (time.Time, bool) {
+		if t.After(now) {
+			return t, true
+		}
+		_, off1 := t.Zone()
+		if _, off2 := t.Add(time.Hour).Zone(); off2 < off1 {
+			t = t.Add(time.Duration(off1-off2) * time.Second)
+		}
+		if t.After(now) {
+			return t, true
+		}
+		return time.Time{}, false
+	}
 	switch {
 	case start < end:
 		if m >= start && m < end {
-			return endT, true
+			return resolveEnd(endT)
 		}
 		return time.Time{}, false
 	default: // wraps: evening arm ends tomorrow, morning arm ends today
@@ -97,7 +124,7 @@ func scheduleEnd(s string, now time.Time) (time.Time, bool) {
 				end/60, end%60, 0, 0, now.Location()), true
 		}
 		if m < end {
-			return endT, true
+			return resolveEnd(endT)
 		}
 		return time.Time{}, false
 	}

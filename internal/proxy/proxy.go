@@ -24,6 +24,7 @@ import (
 	"llm-relay/internal/admission"
 	"llm-relay/internal/auth"
 	"llm-relay/internal/pricing"
+	"llm-relay/internal/ratelimit"
 	"llm-relay/internal/store"
 	"llm-relay/internal/usage"
 )
@@ -986,14 +987,12 @@ func (h *Handler) clientIP(r *http.Request) string {
 		// Values, not Get: our own ReverseProxy appends via Add, which
 		// creates a SEPARATE header line — Get returns only the first, so
 		// a client-supplied XFF line would win and the metered IP would be
-		// attacker-chosen. The LAST line is the one our proxy appended; its
-		// rightmost entry is the address it saw (same rule as
-		// ratelimit.SourceIP).
-		if lines := r.Header.Values("X-Forwarded-For"); len(lines) > 0 {
-			if xf := lines[len(lines)-1]; xf != "" {
-				parts := strings.Split(xf, ",")
-				return strings.TrimSpace(parts[len(parts)-1])
-			}
+		// attacker-chosen. One rule with ratelimit.SourceIP, one helper:
+		// the last line's rightmost entry, empty/junk entries falling back
+		// to the socket address so no header can collapse every such
+		// client onto one "" ClientIP in the metering rows.
+		if ip := ratelimit.RightmostXFF(r.Header.Values("X-Forwarded-For")); ip != "" {
+			return ip
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)

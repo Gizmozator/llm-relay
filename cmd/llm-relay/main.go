@@ -123,20 +123,16 @@ func run() error {
 		return nil
 	}
 
-	d, err := db.Open(cfg.DBPath)
+	// OpenAndMigrate owns the whole ritual (Open → Migrate → ChmodSidecars):
+	// Migrate's first write creates the WAL sidecars after Open's chmod,
+	// inheriting the umask — the package re-applies the owner-only mode
+	// itself so no entrypoint can forget the step and ship a world-readable
+	// -wal.
+	d, err := db.OpenAndMigrate(cfg.DBPath)
 	if err != nil {
-		log.Fatalf("startup: %v", err)
+		return startupFail(fmt.Errorf("startup: %w", err))
 	}
 	defer d.Close()
-	if err := db.Migrate(d); err != nil {
-		return startupFail(fmt.Errorf("startup: %w", err))
-	}
-	// Migrate's first write creates the WAL sidecars (after db.Open's
-	// chmod), inheriting the umask — re-apply the owner-only mode before
-	// anything secret can land in them.
-	if err := db.ChmodSidecars(cfg.DBPath); err != nil {
-		return startupFail(fmt.Errorf("startup: %w", err))
-	}
 	if err := bootstrapAdmin(d, cfg); err != nil {
 		return startupFail(err)
 	}

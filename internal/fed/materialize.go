@@ -466,8 +466,14 @@ func (m *materializer) connOnline(connID int64) {
 }
 
 // connRemoved deletes every materialized row riding ONE hub connection (the
-// connection was deleted: nothing will re-materialize it).
+// connection was deleted: nothing will re-materialize it). Like removePeer it
+// takes the materializer mutex: a spoke pump stalled inside hubFrame between
+// EnsureSyntheticBackend(HubBackendURL(connID)) and its upserts can re-create
+// the hub://c<conn> backend right after this delete — an orphan with no
+// hub_connections row left to ever prune it, reserving the namespace.
 func (m *materializer) connRemoved(connID int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if err := store.DeleteConnSynthetic(m.db, connID); err != nil {
 		m.logf("fed: remove conn %d synthetic rows: %v", connID, err)
 	}

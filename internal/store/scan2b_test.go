@@ -10,11 +10,14 @@ import (
 	"llm-relay/internal/store"
 )
 
-// [69] A fed consumed row with fed_peer_id NULL (hub hardware served) whose
-// serving backend is owned by the CONSUMING user (same account owns the
-// peer AND the hub backend) was folded served by the hub-owner pass AND
-// consumed by the consumer pass — gross Served/Consumed inflated for pure
-// self-use, exactly what pass 4's self-use guard prevents for local rows.
+// [69 + ocr] A fed consumed row with fed_peer_id NULL (hub hardware served)
+// whose serving backend is owned by the CONSUMING user (same account owns
+// the peer AND the hub backend) is SELF-USE and must be invisible on both
+// sides of the double entry: crediting served inflated both gross columns
+// (the original finding), but excluding only the served half left the
+// consumed half alone and drove Net negative — FedRedCheck cuts users off
+// on that Net, so self-hosting alone could land an account in the red.
+// Both passes now carry the same guard.
 func TestScan2FedTotalsHubOwnerSelfUse(t *testing.T) {
 	d := migratedDB(t)
 	solo := fedUser(t, d, "solo")
@@ -39,11 +42,36 @@ func TestScan2FedTotalsHubOwnerSelfUse(t *testing.T) {
 		byName[e.User] = e
 	}
 	s := byName["solo"]
-	if s.Consumed.Requests != 1 {
-		t.Fatalf("self-use row must still count consumed once: %+v", s)
-	}
+	// Self-use is invisible on BOTH sides (pass 3's convention): the row
+	// moves neither gross column, so Net stays 0 — FedRedCheck computes
+	// its cutoff from that Net, and a one-sided exclusion would push the
+	// self-hosting account into the red for serving itself (ocr round).
 	if s.Served.Requests != 0 || s.Served.Prompt != 0 {
-		t.Fatalf("self-use row must not credit served (serving yourself is neither contribution nor consumption): %+v", s)
+		t.Fatalf("self-use row must not credit served: %+v", s)
+	}
+	if s.Consumed.Requests != 0 || s.Consumed.Prompt != 0 {
+		t.Fatalf("self-use row must not charge consumed either (net must stay 0): %+v", s)
+	}
+	// Control: a DIFFERENT user consuming the owned backend still books
+	// the double entry (consumed on the spender, served on the owner).
+	stranger := fedUser(t, d, "stranger")
+	insertFed(t, d, &store.UsageEvent{UserID: stranger, ModelID: m.ID,
+		FedDirection: "consumed", Prompt: 10, Completion: 5, CostTotal: 100})
+	all, err = store.FedUserTotals(d, ago(30*24*time.Hour), "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName = map[string]store.FedUserTotal{}
+	for _, e := range all {
+		byName[e.User] = e
+	}
+	st := byName["stranger"]
+	if st.Consumed.Requests != 1 {
+		t.Fatalf("cross-user consumed lost: %+v", st)
+	}
+	so := byName["solo"]
+	if so.Served.Requests != 1 || so.Served.Prompt != 10 {
+		t.Fatalf("cross-user served credit lost: %+v", so)
 	}
 }
 

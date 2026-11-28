@@ -10,7 +10,6 @@ package api
 import (
 	"bytes"
 	"encoding/csv"
-	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -36,20 +35,14 @@ func (s *Server) requestsFilter(r *http.Request, c *auth.Claims) (f *store.Usage
 		return nil, scope, err
 	}
 	if scope == 0 {
-		if v := r.URL.Query().Get("user_id"); v != "" {
-			id, perr := strconv.ParseInt(v, 10, 64)
-			if perr != nil {
-				return nil, scope, errors.New("bad user_id")
-			}
-			if id == 0 {
-				// 0 is the store's no-filter sentinel (where() drops the
-				// predicate): accepting it would silently widen the export
-				// to ALL users while looking filtered — the key_id=0 rule
-				// (#44) applied to user_id.
-				return nil, scope, errors.New("bad user_id")
-			}
-			f.UserID = id
+		// One rule with the key_id guard in usageFilter and the summary/
+		// detail/live siblings: adminUserIDFilter (0 is the store's
+		// no-filter sentinel, negatives match nothing — both refused).
+		id, err := adminUserIDFilter(r)
+		if err != nil {
+			return nil, scope, err
 		}
+		f.UserID = id
 	}
 	f.Session = r.URL.Query().Get("session")
 	return f, scope, nil

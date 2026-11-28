@@ -5,8 +5,10 @@
 package api_test
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -137,5 +139,124 @@ func TestScan2UserPatchCatalogGuard(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("base_url echo = %d, want 200", resp.StatusCode)
+	}
+}
+
+// [ocr 2] The audit-before-echo fix records the EFFECTIVE persisted state,
+// not the raw body: the store drops fed_name for every non-hub role (the
+// UI keeps the name input filled when the role select moves off hub and the
+// PUT echoes it back), and hub_url is only persisted for the spoke role.
+// The trail must not claim a fed_name that was just cleared.
+func TestScan2FederationAuditRecordsEffectiveState(t *testing.T) {
+	e := newTestEnv(t, nil)
+	admin := login(t, e)
+	resp := e.do(t, "PUT", "/api/admin/federation",
+		`{"role":"standalone","fed_name":"My Federation","hub_url":"https://old.example"}`, admin)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT standalone = %d, want 200", resp.StatusCode)
+	}
+	entries, n, err := store.QueryAudit(context.Background(), e.db, store.AuditFilter{Q: "federation.update"})
+	if err != nil || n == 0 {
+		t.Fatalf("audit read: n=%d err=%v", n, err)
+	}
+	var detail string
+	for _, en := range entries {
+		if en.Action == "federation.update" {
+			detail = en.Detail
+			break
+		}
+	}
+	if detail == "" {
+		t.Fatal("no federation.update audit entry found")
+	}
+	if strings.Contains(detail, "My Federation") {
+		t.Fatalf("audit claims a fed_name the store dropped for a non-hub role: %q", detail)
+	}
+	if !strings.Contains(detail, `fed_name=""`) || !strings.Contains(detail, `hub_url=""`) {
+		t.Fatalf("audit must show the cleared effective values: %q", detail)
+	}
+	if !strings.Contains(detail, "role=standalone") {
+		t.Fatalf("audit lost the role: %q", detail)
+	}
+}
+
+// [ocr 5] The user_id sentinel rule is one rule across the whole admin
+// surface (summary, detail, live drill-down, requests): 0 is the store's
+// no-filter sentinel (silently widens to ALL users while looking filtered)
+// and a negative matches nothing — both refused at the boundary, exactly
+// like key_id.
+func TestScan2UserIDSentinelEverywhere(t *testing.T) {
+	e := newTestEnv(t, nil)
+	admin := login(t, e)
+	for _, route := range []string{
+		"/api/admin/usage/summary", "/api/admin/usage/detail", "/api/admin/live",
+		"/api/admin/usage/requests",
+	} {
+		for _, bad := range []string{"0", "-3"} {
+			resp := e.do(t, "GET", route+"?user_id="+bad, "", admin)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Errorf("%s user_id=%s = %d, want 400", route, bad, resp.StatusCode)
+			}
+		}
+		resp := e.do(t, "GET", route+"?user_id=1", "", admin)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("%s user_id=1 = %d, want 200", route, resp.StatusCode)
+		}
+	}
+}
+
+// [ocr 12] An enabled:false ECHO on an already-disabled row is not a
+// disable: the admin path has no catalog guard, so "disabled + catalog
+// models" is a reachable state, and a full-object PATCH round-trip (rename
+// on a row the admin switched off) must not 409 — same round-trip
+// tolerance base_url already has.
+func TestScan2UserPatchDisabledEchoAllowed(t *testing.T) {
+	up := httptest.NewServer(ubUpstream())
+	defer up.Close()
+	e := newTestEnv(t, ubUpstream())
+	ubOn(t, e)
+	alice, _ := ubUser(t, e, "alice")
+	resp := e.do(t, "POST", "/api/backends", `{"name":"ub","base_url":"`+up.URL+`","api_key":"k"}`, alice)
+	var b store.Backend
+	ubDecode(t, resp, &b)
+	idPath := pathf("/api/backends/%d", b.ID)
+	resp = e.do(t, "POST", idPath+"/models", `{"model_ids":["model-a"]}`, alice)
+	resp.Body.Close()
+
+	// Admin disables the row (no catalog guard on the admin path).
+	resp = e.do(t, "PATCH", pathf("/api/admin/backends/%d", b.ID), `{"enabled":false}`, login(t, e))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("admin disable = %d, want 200", resp.StatusCode)
+	}
+	// Owner round-trips the whole object back: the enabled:false echo must
+	// pass (no transition), the rename included.
+	resp = e.do(t, "PATCH", idPath, `{"enabled":false,"name":"renamed"}`, alice)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("disabled echo PATCH = %d, want 200", resp.StatusCode)
+	}
+	// A real re-enable→disable transition still 409s.
+	resp = e.do(t, "PATCH", pathf("/api/admin/backends/%d", b.ID), `{"enabled":true}`, login(t, e))
+	resp.Body.Close()
+	resp = e.do(t, "PATCH", idPath, `{"enabled":false}`, alice)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("real disable = %d, want 409", resp.StatusCode)
+	}
+}
+
+// [ocr 13] The margin fix must not over-reject: an expiry a couple of
+// seconds out survives truncation strictly ahead of the current second.
+func TestScan2InviteNextSecondAccepted(t *testing.T) {
+	e := newTestEnv(t, nil)
+	exp := time.Now().UTC().Add(2 * time.Second).Format(time.RFC3339)
+	resp := e.do(t, "POST", "/api/admin/invites", `{"label":"soon","expires_at":"`+exp+`"}`, login(t, e))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("invite expiring in 2s = %d, want 201", resp.StatusCode)
 	}
 }

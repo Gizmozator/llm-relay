@@ -2,7 +2,11 @@
 // tolerant streaming/non-streaming text stats (#47, #54).
 package proxy
 
-import "testing"
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
 
 // [54] A compat upstream streaming delta content as a content-part ARRAY
 // must not fail the frame unmarshal: the early return happens BEFORE the
@@ -48,5 +52,56 @@ func TestScan2CompletionTextStatsTolerantShapes(t *testing.T) {
 	chars, _ = completionTextStats(EpResponses, []byte(`{"output_text":["one ","two"]}`))
 	if chars != 7 {
 		t.Fatalf("responses stats with array output_text = %d chars, want 7", chars)
+	}
+	// [ocr 1] The `output` fallback keys on "output_text contributed no
+	// text", not on the raw JSON being empty bytes: null, [] and "" all
+	// carry raw bytes yet add nothing — the text lives in `output` and the
+	// fallback must run (0 stats would bill a text response at ~0).
+	fb := `{"output_text":null,"output":[{"content":[{"text":"real"}]}]}`
+	if chars, _ = completionTextStats(EpResponses, []byte(fb)); chars != 4 {
+		t.Fatalf("null output_text must fall back to output, got %d chars", chars)
+	}
+	fb = `{"output_text":[],"output":[{"content":[{"text":"real"}]}]}`
+	if chars, _ = completionTextStats(EpResponses, []byte(fb)); chars != 4 {
+		t.Fatalf("empty-array output_text must fall back to output, got %d chars", chars)
+	}
+	fb = `{"output_text":"","output":[{"content":[{"text":"real"}]}]}`
+	if chars, _ = completionTextStats(EpResponses, []byte(fb)); chars != 4 {
+		t.Fatalf("empty-string output_text must fall back to output, got %d chars", chars)
+	}
+	// A non-empty output_text still SUPPRESSES the output scan (no double
+	// count) — the property the old len()==0 guard provided.
+	fb = `{"output_text":"x","output":[{"content":[{"text":"real"}]}]}`
+	if chars, _ = completionTextStats(EpResponses, []byte(fb)); chars != 1 {
+		t.Fatalf("non-empty output_text must suppress the output scan, got %d chars", chars)
+	}
+}
+
+// [ocr 7] clientIP shares the ratelimit XFF rule: an empty or junk
+// rightmost entry must fall back to the socket address, not stamp "" as
+// the ClientIP of every client that sends a trailing-comma header (the
+// metering rows and access log would collapse them onto one identity).
+func TestScan2ClientIPFallsBackLikeSourceIP(t *testing.T) {
+	h := &Handler{TrustProxyHeaders: true}
+	mk := func(xff string) *http.Request {
+		r := httptest.NewRequest("POST", "/v1/chat/completions", nil)
+		r.RemoteAddr = "192.0.2.7:52100"
+		if xff != "" {
+			r.Header.Set("X-Forwarded-For", xff)
+		}
+		return r
+	}
+	for _, xff := range []string{"1.2.3.4,", "1.2.3.4, ", "unknown", " , "} {
+		if got := h.clientIP(mk(xff)); got != "192.0.2.7" {
+			t.Errorf("XFF %q: clientIP = %q, want the peer 192.0.2.7", xff, got)
+		}
+	}
+	if got := h.clientIP(mk("203.0.113.9, 198.51.100.4")); got != "198.51.100.4" {
+		t.Errorf("valid XFF regressed: got %q", got)
+	}
+	// Trust off: the header never speaks.
+	h.TrustProxyHeaders = false
+	if got := h.clientIP(mk("203.0.113.9")); got != "192.0.2.7" {
+		t.Errorf("trust off: got %q, want the peer", got)
 	}
 }

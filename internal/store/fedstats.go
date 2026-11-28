@@ -136,7 +136,20 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 	// served rows — box-level traffic handled by the incoming pass below,
 	// not a user's. Folding them here would mint a "(deleted user)" entry
 	// out of a user id that never existed.
-	where := `u.fed_direction != '' AND u.user_id IS NOT NULL AND u.user_id > 0 AND u.ts >= ?`
+	//
+	// SELF-USE is invisible on BOTH sides of the double entry, exactly as
+	// the local pass below does: a fed consumed row whose serving backend
+	// (fed_peer_id NULL — hub hardware served) is owned by the consuming
+	// user is dropped here AND from the hub-owner pass, so it moves neither
+	// gross column. Dropping it only from the served side would fold the
+	// consumed half alone and drive Net negative — FedRedCheck computes the
+	// cutoff from that Net, so the account that owns both the peer and the
+	// hub backend could be cut off /v1 purely for serving itself.
+	selfUse := `NOT (u.fed_peer_id IS NULL AND EXISTS (
+		SELECT 1 FROM models m JOIN backends b ON b.id = m.backend_id
+		WHERE m.id = u.model_id AND b.owner_user_id = u.user_id))`
+	where := `u.fed_direction != '' AND u.user_id IS NOT NULL AND u.user_id > 0 AND u.ts >= ?
+		AND ` + selfUse
 	args := []any{since}
 	uClause, uArgs := untilBound("u.ts", until)
 	where += uClause
@@ -186,12 +199,15 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 	// nothing (the join requires owner_user_id NOT NULL), so their ledger is
 	// byte-identical to before; peer-hosted rows carry fed_peer_id NOT NULL
 	// and are never seen here, so spoke crediting is unchanged. SELF-USE is
-	// excluded exactly as pass 4 does: a consumed row whose serving backend
+	// excluded exactly as the local pass does: a row whose serving backend
 	// is owned by the consuming user (same account owns the peer AND the
-	// hub backend) is already folded consumed by pass 1 — folding it served
-	// here too inflates both gross columns for serving yourself. The guard
-	// stays NULL-safe: spoke incoming rows carry no local consumer and must
-	// still credit the owner.
+	// hub backend) is dropped from BOTH sides — pass 1 skips it via the
+	// same-shape guard, so neither gross column moves and Net stays 0.
+	// Folding only the served half here (or only the consumed half in
+	// pass 1) would push the self-hosting account's Net negative and let
+	// FedRedCheck punish serving yourself. The guard stays NULL-safe:
+	// spoke incoming rows carry no local consumer and must still credit
+	// the owner.
 	ownerWhere := `u.fed_direction != '' AND u.fed_peer_id IS NULL AND b.owner_user_id IS NOT NULL AND u.ts >= ?
 			AND (u.user_id IS NULL OR u.user_id != b.owner_user_id)`
 	ownerArgs := []any{since}

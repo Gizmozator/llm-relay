@@ -85,4 +85,36 @@ func TestScheduleEndWallClockAcrossDST(t *testing.T) {
 	if !end2.After(now2) || end2.Day() != 2 || end2.Hour() != 6 {
 		t.Fatalf("wrap end = %v, want Nov 2 06:00 EST", end2)
 	}
+	// The end inside the REPEATED hour (ocr round): at 01:15 EST — the
+	// second occurrence of 01:15 — the wall-clock minutes still say
+	// "in window" but time.Date resolves 01:30 to the FIRST (EDT)
+	// occurrence, an hour in the past. Handing that back arms d=0 and
+	// spins for the rest of the repeated hour; scheduleEnd must step to
+	// the second occurrence instead.
+	first := time.Date(2026, 11, 1, 1, 15, 0, 0, ny) // 01:15 EDT
+	second := first.Add(time.Hour)                   // 01:15 EST (same wall)
+	if _, off := second.Zone(); off == func() int { _, o := first.Zone(); return o }() {
+		t.Fatal("expected the fall-back to give two zones for 01:15")
+	}
+	end3, ok := scheduleEnd("00:00-01:30", second)
+	if !ok {
+		t.Fatal("01:15 EST (m=75) is inside 00:00-01:30 (m<90)")
+	}
+	if !end3.After(second) {
+		t.Fatalf("end %v must be after now %v (past deadline = d=0 spin)", end3, second)
+	}
+	if want := time.Date(2026, 11, 1, 1, 30, 0, 0, ny).Add(time.Hour); !end3.Equal(want) {
+		t.Fatalf("end = %v, want the SECOND 01:30 (EST) = %v", end3, want)
+	}
+	// Wrap window, morning arm, same repeated-hour end ("22:00-01:30").
+	end4, ok := scheduleEnd("22:00-01:30", second)
+	if !ok || !end4.Equal(time.Date(2026, 11, 1, 1, 30, 0, 0, ny).Add(time.Hour)) {
+		t.Fatalf("wrap morning arm = %v ok=%v, want the second 01:30 EST", end4, ok)
+	}
+	// Both occurrences past while still "in window" is impossible for a
+	// valid schedule, but a past-unambiguous end must never be handed
+	// back either: outside the window the answer is simply "no timer".
+	if _, ok := scheduleEnd("08:00-17:00", time.Date(2026, 11, 1, 7, 0, 0, 0, ny)); ok {
+		t.Fatal("07:00 is outside 08:00-17:00")
+	}
 }

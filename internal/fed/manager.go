@@ -61,7 +61,7 @@ type Manager struct {
 	spokes  atomic.Pointer[map[int64]*spokeState]
 	spokeMu sync.Mutex                    // serializes the snapshot copy-modify-swap only
 	served  map[string]context.CancelFunc // tunneled requests being served
-	transit map[string]int64              // hub transit: request id → target peer
+	transit map[string]*transitRoute      // hub transit: request id → in-flight route
 
 	// events carries hub registry connect/die events to the single
 	// ordered worker (see peerEvent). eventMu guards the send/close race:
@@ -129,7 +129,7 @@ func NewManager(db *sql.DB, opts *Options) *Manager {
 		hub:        NewHub(db, o, o.InstanceName, o.Version),
 		dialers:    map[int64]*dialer{},
 		served:     map[string]context.CancelFunc{},
-		transit:    map[string]int64{},
+		transit:    map[string]*transitRoute{},
 		events:     make(chan peerEventMsg, peerEventQueue),
 		eventsDone: make(chan struct{})}
 	empty := map[int64]*spokeState{}
