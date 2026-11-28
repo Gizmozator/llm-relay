@@ -147,6 +147,25 @@ test-js: ## run web unit tests (node --test on *.test.ts)
 	@find web/src -name '*.test.ts' | grep -q . || { echo "test-js: no web tests"; exit 0; }
 	cd web && node --test "src/**/*.test.ts"
 
+# scan2 #1: web/dist is COMMITTED (go:embed needs it on a fresh clone), so a
+# dashboard change that skips `make web` ships a stale bundle silently — the
+# binary embeds the old UI and nothing goes red. This gate fails when the
+# working tree touches web SOURCES (web/src/**, the html shell, the npm
+# manifests, the vite/ts config) without touching web/dist. It is a
+# pre-commit gate by design: `make ci` runs before the commit, exactly when
+# the forgotten rebuild is still cheap to fix. A tree with no git checkout
+# (tarball build) or no commits yet has nothing to compare — it passes.
+web-fresh: ## fail if web sources changed without rebuilding the committed web/dist
+	@set -eu; \
+	git rev-parse --git-dir >/dev/null 2>&1 || exit 0; \
+	git rev-parse HEAD >/dev/null 2>&1 || exit 0; \
+	changed=$$( { git diff --name-only HEAD; git ls-files --others --exclude-standard; } | sort -u); \
+	src=$$(printf '%s\n' "$$changed" | grep -E '^web/(src/|index\.html|package[^/]*\.json|vite\.config\.|tsconfig)' || true); \
+	[ -n "$$src" ] || exit 0; \
+	printf '%s\n' "$$changed" | grep -q '^web/dist/' && exit 0; \
+	echo "web-fresh: web sources changed but web/dist was not rebuilt — run 'make web' and commit the bundle:"; \
+	printf '  %s\n' $$src; exit 1
+
 vet: ## go vet
 	go vet ./...
 
@@ -164,8 +183,8 @@ run: build ## run locally: relay on :$(PORT), dashboard on :$(ADMIN_PORT)
 watch: build ## rebuild+restart on change (needs air: go install github.com/air-verse/air@latest)
 	air
 
-ci: fmt-check vet test test-js ## everything a commit must pass (selective -race)
-ci-full-race: fmt-check vet test-full-race test-js ## full -race sweep of every package (nightly / pre-release)
+ci: fmt-check vet web-fresh test test-js ## everything a commit must pass (selective -race)
+ci-full-race: fmt-check vet web-fresh test-full-race test-js ## full -race sweep of every package (nightly / pre-release)
 
 clean: ## remove build artifacts
 	rm -f $(BIN)
