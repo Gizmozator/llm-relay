@@ -166,10 +166,6 @@ func (s *Store) evictLocked(now time.Time) {
 		target = s.max - 1
 	}
 	if over := len(s.buckets) - target; over > 0 {
-		all := make([]string, 0, len(s.buckets))
-		for k := range s.buckets {
-			all = append(all, k)
-		}
 		// Evict the FULLEST-credit buckets first (scan2 #58). Evicting a
 		// near-full bucket is semantically a no-op — a recreated bucket
 		// starts at full burst anyway — while evicting a drained one hands
@@ -178,23 +174,32 @@ func (s *Store) evictLocked(now time.Time) {
 		// than the fresh flood keys) evicted so its owner refilled forever;
 		// fullest-first makes the flood churn its OWN full buckets instead
 		// and the victim's drained state survives. Ties break to the old
-		// least-recently-seen order.
-		credit := func(b *bucket) float64 {
+		// least-recently-seen order. Credit is fixed for the duration of
+		// the sort (same `now` throughout), so it is computed ONCE per key
+		// (ocr round): the comparator runs ~N·log N times under s.mu, and
+		// recomputing the refill math per comparison doubled the sweep's
+		// constant factor for no reason.
+		type keyed struct {
+			key    string
+			credit float64
+			last   time.Time
+		}
+		all := make([]keyed, 0, len(s.buckets))
+		for k, b := range s.buckets {
 			c := b.tokens + now.Sub(b.last).Seconds()*s.rate
 			if c > s.burst {
-				return s.burst
+				c = s.burst
 			}
-			return c
+			all = append(all, keyed{k, c, b.last})
 		}
 		sort.Slice(all, func(i, j int) bool {
-			ci, cj := credit(s.buckets[all[i]]), credit(s.buckets[all[j]])
-			if ci != cj {
-				return ci > cj
+			if all[i].credit != all[j].credit {
+				return all[i].credit > all[j].credit
 			}
-			return s.buckets[all[i]].last.Before(s.buckets[all[j]].last)
+			return all[i].last.Before(all[j].last)
 		})
 		for _, k := range all[:over] {
-			delete(s.buckets, k)
+			delete(s.buckets, k.key)
 		}
 	}
 }
