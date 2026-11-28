@@ -157,7 +157,7 @@ export default function DashboardPage() {
     () => (data?.util ?? []).map((u) => ({ label: u.model, values: u.values })),
     [data],
   );
-  const utilYMax = useMemo(() => utilAxisMax(data?.util ?? []), [data]);
+  const utilAxis = useMemo(() => utilAxisMax(data?.util ?? []), [data]);
 
   if (!data && !error) return <Loading label="Loading live data…" />;
 
@@ -236,11 +236,11 @@ export default function DashboardPage() {
         <div className="panel-head">
           <h3>Utilization by model</h3>
           <span className="dim">
-            {utilYMax
-              ? `busy time per minute · axis max ${utilYMax} %${
-                  utilYMax % 100 === 0
-                    ? ` = ${utilYMax / 100} parallel streams`
-                    : ' — above every limit line: an unlimited model (or a lowered limit) ran here'
+            {utilAxis.max
+              ? `busy time per minute · axis max ${utilAxis.max} %${
+                  utilAxis.isPeak
+                    ? ' — above every limit line: an unlimited model (or a lowered limit) ran here'
+                    : ` = ${utilAxis.max / 100} parallel streams`
                 }`
               : 'busy time per minute · over 100 % means parallel streams'}
           </span>
@@ -255,7 +255,7 @@ export default function DashboardPage() {
             format={(v) => `${Math.round(v)}%`}
             series={utilSeries}
             legend
-            yMax={utilYMax}
+            yMax={utilAxis.max}
           />
         )}
       </section>

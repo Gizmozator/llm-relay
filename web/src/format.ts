@@ -132,6 +132,12 @@ export function utf8ByteLen(s: string): number {
   return new TextEncoder().encode(s).length;
 }
 
+/** The server's display-name cap in UTF-8 BYTES (api.go: len(name) > 64) —
+ *  the same 64-byte cap also gates invite labels (invites.go). Paired with
+ *  utf8ByteLen so the number tracks the server in exactly one place; note
+ *  an input's maxLength counts UTF-16 characters, a different unit. */
+export const DISPLAY_NAME_MAX_BYTES = 64;
+
 export async function copyToClipboard(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);

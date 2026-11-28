@@ -81,25 +81,33 @@ export default function AdminModelsPage() {
     () => new Set((backends.data ?? []).map((b) => b.id)),
     [backends.data],
   );
-  // FAIL CLOSED: until the backend list is in (or once it has failed), every
-  // row is treated as synthetic-locked — rendering editable controls on a
-  // possibly-materialized row is worse than locking a local one for a beat.
-  // A backend_id the list does not know is locked too (scan2 #41): a peer
-  // materialized after this page loaded is absent from the snapshot, and its
-  // rows must not flash fully editable while the revalidation below lands.
-  const isSynthetic = (m: CatalogModel) =>
-    backends.data === null ||
-    !knownBackendIds.has(m.backend_id) ||
-    syntheticBackendIds.has(m.backend_id);
+  // Two predicates, kept apart (scan2 ocr round): isSynthetic is the truth
+  // about the backend (drives the `federation` badge and the "managed by
+  // the peer" copy — a local backend the snapshot has never seen must not
+  // be labelled federation). isLocked is the fail-closed EDIT gate: until
+  // the backend list is in (or once it has failed outright), every row is
+  // locked, and a backend_id the list does not know is locked too — a peer
+  // materialized after this page loaded is absent from the snapshot, and
+  // its rows must not flash fully editable while the revalidation below
+  // lands (scan2 #41). Locking a local row for a beat is the safe error.
+  const isSynthetic = (m: CatalogModel) => syntheticBackendIds.has(m.backend_id);
+  const isLocked = (m: CatalogModel) =>
+    backends.data === null || !knownBackendIds.has(m.backend_id) || isSynthetic(m);
+  // Honest read-only copy: only true synthetic rows are peer-managed; an
+  // unknown-backend lock says what it actually is.
+  const lockTitle = (m: CatalogModel) =>
+    isSynthetic(m)
+      ? 'Managed by the peer — to stop serving this model, disable the peer in the Servers section'
+      : 'Backend not in the loaded list — editing stays locked until the backend list catches up';
   // The lock is computed from the backend list, so the list must not go
   // stale under the model table: any models.reload() can surface rows for
-  // backends created since the last snapshot. Revalidate the list whenever a
-  // fresh model list lands (scan2 #41 — the once-loaded snapshot left new
-  // synthetic rows editable forever). Skipped while the first backends load
-  // is still in flight or failed: that load (or the fail-closed lock) has
-  // it covered, and piling reloads onto a failing endpoint helps nobody.
+  // backends created since the last snapshot. Revalidate — but only when a
+  // row actually references an unknown backend (scan2 ocr round): the
+  // first model list lands right after the backends load, so an
+  // unconditional reload just duplicates that request on every mount.
   useEffect(() => {
     if (models.data === null || backends.data === null) return;
+    if (models.data.every((m) => knownBackendIds.has(m.backend_id))) return;
     backends.reload();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [models.data]);
@@ -247,12 +255,29 @@ export default function AdminModelsPage() {
       </p>
 
       {/* Auxiliary loads fail visibly, and each degrades honestly: no
-          backend list → every row stays synthetic-locked; no role → Share
+          backend list → every row stays locked; no role → Share
           controls hidden; no users → the allowlist picker shows the error
           instead of an empty list. */}
-      {backends.error && (
-        <Banner>Backend list unavailable — model rows stay locked (federation state unknown): {backends.error}</Banner>
-      )}
+      {backends.error ? (
+        backends.data ? (
+          // The background revalidation can fail while the old snapshot is
+          // still on screen: the lock follows that snapshot, so say so —
+          // "federation state unknown / rows locked" would promise a
+          // fail-closed state that is not in effect (scan2 ocr round, the
+          // #41 two-case pattern). Retry affordance so the stale state is
+          // escapable before the next models.reload().
+          <Banner kind="info">
+            Backend list refresh failed — locks follow the last loaded list. {backends.error}{' '}
+            <button className="btn small" onClick={() => backends.reload()}>
+              Retry
+            </button>
+          </Banner>
+        ) : (
+          <Banner>Backend list unavailable — model rows stay locked (federation state unknown): {backends.error}</Banner>
+        )
+      ) : backends.stale ? (
+        <p className="dim">Refreshing backend list…</p>
+      ) : null}
       {fedRole.error && (
         <Banner>Federation role unavailable — Share controls hidden: {fedRole.error}</Banner>
       )}
@@ -295,7 +320,7 @@ export default function AdminModelsPage() {
                   <Fragment key={m.id}>
                     <tr className="model-main">
                       <td>
-                        {isSynthetic(m) ? (
+                        {isLocked(m) ? (
                           <span className="mono">{m.name}</span>
                         ) : (
                           <EditableText
@@ -321,8 +346,10 @@ export default function AdminModelsPage() {
                       <td>{m.backend_name}</td>
                       <td className="mono">{m.upstream_model}</td>
                       <td>
-                        {isSynthetic(m) ? (
-                          <span title="Set by the peer’s catalog">{m.visibility}</span>
+                        {isLocked(m) ? (
+                          <span title={isSynthetic(m) ? 'Set by the peer’s catalog' : lockTitle(m)}>
+                            {m.visibility}
+                          </span>
                         ) : (
                           <select
                             className="input input-inline"
@@ -344,8 +371,8 @@ export default function AdminModelsPage() {
                         )}
                       </td>
                       <td>
-                        {isSynthetic(m) ? (
-                          <span title="Managed by the peer — to stop serving this model, disable the peer in the Servers section">
+                        {isLocked(m) ? (
+                          <span title={lockTitle(m)}>
                             {m.enabled ? 'on' : 'off'}
                           </span>
                         ) : (
@@ -353,7 +380,7 @@ export default function AdminModelsPage() {
                         )}
                       </td>
                       <td className="num">
-                        {isSynthetic(m) ? (
+                        {isLocked(m) ? (
                           String(m.concurrency_limit)
                         ) : (
                           <EditableNumber
@@ -364,7 +391,7 @@ export default function AdminModelsPage() {
                         )}
                       </td>
                       <td className="num">
-                        {isSynthetic(m) ? (
+                        {isLocked(m) ? (
                           String(m.busy_threshold_pct)
                         ) : (
                           <EditableNumber
@@ -376,7 +403,7 @@ export default function AdminModelsPage() {
                         )}
                       </td>
                       <td className="actions">
-                        {!isSynthetic(m) && (
+                        {!isLocked(m) && (
                           <>
                             <button className="btn small" onClick={() => setCalcFor(m)}>
                               Calc prices
@@ -401,7 +428,7 @@ export default function AdminModelsPage() {
                               summary; expanded, the editable inputs appear.
                               Synthetic rows have nothing editable, so they
                               never get the toggle and stay summarized. */}
-                          {!isSynthetic(m) && (
+                          {!isLocked(m) && (
                             <button
                               className="btn small metrics-toggle"
                               aria-expanded={openRows.has(m.id)}
@@ -411,7 +438,7 @@ export default function AdminModelsPage() {
                               {openRows.has(m.id) ? '▾' : '▸'} details
                             </button>
                           )}
-                          {isSynthetic(m) || !openRows.has(m.id) ? (
+                          {isLocked(m) || !openRows.has(m.id) ? (
                             <span
                               className="model-summary"
                               title={`${currency ? `${currency}/1M` : 'Prices per 1M'} · context in tokens · speeds in tok/s · ${m.bench_at ? `benchmarked ${fmtDateTime(m.bench_at)}` : 'speeds set manually'}`}
@@ -453,10 +480,10 @@ export default function AdminModelsPage() {
                               server ignores fed_visibility there — the
                               materialization scheme decides sharing) and
                               while the role is unknown (degrade quietly). */}
-                          {fedRole.data && !isSynthetic(m) && (
+                          {fedRole.data && !isLocked(m) && (
                             <ShareCell m={m} patch={patch} shareTitle={fedShareTitle(fedRole.data?.role)} />
                           )}
-                          {openRows.has(m.id) && !isSynthetic(m) && m.fed_visibility === 'allowlist' && (
+                          {openRows.has(m.id) && !isLocked(m) && m.fed_visibility === 'allowlist' && (
                             <UserAllowlistPicker
                               label="Users"
                               title="Ctrl/⌘-click to select the users whose relays may use this model"
@@ -468,7 +495,7 @@ export default function AdminModelsPage() {
                               onCommit={(ids) => void patch(m.id, { fed_visibility: 'allowlist', fed_user_ids: ids })}
                             />
                           )}
-                          {openRows.has(m.id) && !isSynthetic(m) && m.fastpass_mode === 'allowlist' && (
+                          {openRows.has(m.id) && !isLocked(m) && m.fastpass_mode === 'allowlist' && (
                             <UserAllowlistPicker
                               label="FP users"
                               title="Ctrl/⌘-click to select the users whose requests jump this model's queue (the backend owner is always first)"

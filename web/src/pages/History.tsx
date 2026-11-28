@@ -9,6 +9,7 @@ import type { AdminUser, UsageDetail, UsageRequestQuery } from '../api';
 import { daysAgoISO, fmtDateTime, fmtInt, fmtMoney, inNewTokens } from '../format';
 import { useLoad } from '../useLoad';
 import { clampPage, pageCount } from '../pagination';
+import { dateRangeBanner, dateRangeProblem } from '../dateRange';
 import {
   keyAfterUserChange,
   keyDropdownDisabled,
@@ -46,14 +47,12 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
     setExportNote(null);
   }, [from, to, userId, keyId, modelFilter, sessionFilter]);
 
-  // ISO dates compare lexicographically: From after To is an empty range.
-  // A cleared bound is rejected too (scan2 #50): empty bounds are dropped
-  // from the query and the server then silently substitutes its own
-  // last-30-days default — the table would show a window the filter bar
-  // does not display, and the export would match that hidden range. The
-  // page always starts with both bounds set, so requiring both costs no
-  // reachable state.
-  const rangeInvalid = from === '' || to === '' || from > to;
+  // ISO dates compare lexicographically; the shared rule (dateRange.ts)
+  // rejects inverted ranges AND cleared bounds — an empty bound would drop
+  // out of the query and the server's hidden last-30-days default would
+  // replace what the filter bar shows (scan2 #50).
+  const rangeProblem = dateRangeProblem(from, to);
+  const rangeInvalid = rangeProblem !== null;
 
   // Viewer's minutes east of UTC (west-positive in JS), so the from/to day
   // bounds follow the viewer's clock like the Usage page does.
@@ -274,15 +273,14 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
         )}
       </div>
 
-      {rangeInvalid && (
-        <Banner>
-          {from === '' || to === ''
-            ? 'Both From and To must be set — an empty bound would silently fall back to the server’s default last-30-days window. No query runs until both dates are filled in.'
-            : '“From” must be on or before “To” — no query runs until the range is valid.'}
-        </Banner>
-      )}
+      {rangeProblem && <Banner>{dateRangeBanner(rangeProblem)}</Banner>}
       {exportNote && <Banner kind="info">{exportNote}</Banner>}
 
+      {/* While the range is blocked no query runs, so the panel is hidden
+          rather than showing "No requests in this range." — copy that
+          claims a query measured an absence it never measured (scan2 ocr
+          round). The banner above says what to fix. */}
+      {!rangeInvalid && (
       <section className="panel">
         <div className="panel-head">
           <h3>Requests</h3>
@@ -408,6 +406,7 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
           </div>
         )}
       </section>
+      )}
     </div>
   );
 }

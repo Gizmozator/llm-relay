@@ -17,7 +17,14 @@
 //    the loaded snapshot alone: a stale "master off" page that pins false
 //    while the real master is on silently reverts a second admin's armed
 //    relaxation (scan2 #58).
-import type { Settings } from './api';
+//    RESIDUAL RACE, client-side best effort (scan2 ocr round): the arming
+//    path can only see THIS PAGE's master snapshot. A stale master-on page
+//    can still arm the flag after another admin turned the master off —
+//    the tri-state PUT cannot express "the server's master is off" from a
+//    stale client, and AdminPutSettings has no cross-field check. The real
+//    close is server-side: force the flag false whenever the effective
+//    master is off. Until then this builder is honest about its limit.
+import type { Settings, SettingsPutBody } from './api';
 
 export interface SettingsEdits {
   /** Always sent: the server requires a valid code on every PUT. */
@@ -26,14 +33,6 @@ export interface SettingsEdits {
   versionWarn?: boolean;
   userBackends?: boolean;
   userBackendsAllowPrivate?: boolean;
-}
-
-export interface SettingsPutBody {
-  currency: string;
-  retention_days?: number;
-  version_warn?: boolean;
-  user_backends?: boolean;
-  user_backends_allow_private?: boolean;
 }
 
 export function buildSettingsPut(loaded: Settings, edits: SettingsEdits): SettingsPutBody {

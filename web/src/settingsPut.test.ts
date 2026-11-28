@@ -109,3 +109,18 @@ test('master turned on in the same save: allow_private may ride', () => {
   assert.equal(body.user_backends, true);
   assert.equal(body.user_backends_allow_private, true);
 });
+
+test('residual race (documented): a stale master-on page can still arm', () => {
+  // The client cannot know the server's CURRENT master from a stale page:
+  // an untouched master-on snapshot lets the arming ride, so a page that
+  // missed B turning the master off can still pre-arm the relaxation.
+  // Closing this fully needs a server-side cross-field check (see the
+  // settingsPut.ts header); the builder is best-effort and this test pins
+  // the documented client-side limit, not an endorsement.
+  const body = buildSettingsPut(loaded({ user_backends: true }), {
+    currency: 'EUR',
+    userBackendsAllowPrivate: true,
+  });
+  assert.equal(body.user_backends_allow_private, true);
+  assert.equal('user_backends' in body, false);
+});

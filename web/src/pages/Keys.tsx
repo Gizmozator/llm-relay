@@ -23,6 +23,11 @@ interface ShownSecret {
 
 type CredType = 'key' | 'peer';
 
+/** Which action holds a guard tag — a union, not a bare string: a typo at
+ *  a begin() call site would still block the row but silently break the
+ *  in-flight button label (scan2 ocr round). */
+type PendingAction = 'create' | 'revoke' | 'rotate' | 'delete';
+
 export default function KeysPage() {
   const toast = useToast();
   const keys = useLoad(() => api.keys().then((r) => r.keys), []);
@@ -42,13 +47,13 @@ export default function KeysPage() {
   // delete lands first and the secret modal still pops a token for a
   // server that no longer exists (scan2 #55). The map records which action
   // holds the row (for button labels); the create form shares the guard.
-  const [pending, setPending] = useState<Record<string, string>>({});
+  const [pending, setPending] = useState<Record<string, PendingAction>>({});
   // The check-then-set must be synchronous (ticket #41): `pending` here is
   // the render's closure, so two clicks in one frame both read the old map
   // and both pass. The ref is the truth; the state only mirrors it for
   // rendering (labels, disabled buttons).
   const pendingRef = useRef(new Set<string>());
-  const begin = (tag: string, action: string) => {
+  const begin = (tag: string, action: PendingAction) => {
     if (pendingRef.current.has(tag)) return false;
     pendingRef.current.add(tag);
     setPending((p) => ({ ...p, [tag]: action }));
@@ -249,7 +254,11 @@ export default function KeysPage() {
                     </td>
                     <td className="actions">
                       {!k.revoked_at && (
+                        // key: remount on guard-state change clears a stale
+                        // arm — an armed Revoke that went disabled mid-arm
+                        // must not come back armed when the guard lifts.
                         <ConfirmButton
+                          key={pending[`key-${k.id}`] ?? 'idle'}
                           label="Revoke"
                           disabled={pending[`key-${k.id}`] !== undefined}
                           onConfirm={() => revoke(k.id)}
@@ -303,15 +312,24 @@ export default function KeysPage() {
                       <td className="actions">
                         {/* One row-level guard covers both actions: while
                             either holds the row, both buttons go inert and
-                            begin() refuses the other (#55). */}
+                            begin() refuses the other (#55). The Delete
+                            ConfirmButton remounts on guard change (key):
+                            an arm made before the guard landed must not
+                            survive it (scan2 ocr round — disabled clears
+                            the button, not the arm). */}
                         <button
                           className="btn small"
                           disabled={pending[`peer-${p.id}`] !== undefined}
                           onClick={() => rotatePeer(p.id, p.name)}
                         >
-                          {pending[`peer-${p.id}`] === 'rotate' ? 'Rotating…' : 'Rotate token'}
+                          {pending[`peer-${p.id}`] === 'rotate'
+                            ? 'Rotating…'
+                            : pending[`peer-${p.id}`] === 'delete'
+                              ? 'Deleting…'
+                              : 'Rotate token'}
                         </button>
                         <ConfirmButton
+                          key={pending[`peer-${p.id}`] ?? 'idle'}
                           label="Delete"
                           disabled={pending[`peer-${p.id}`] !== undefined}
                           onConfirm={() => deletePeer(p.id)}
@@ -327,7 +345,11 @@ export default function KeysPage() {
       )}
 
       {shown && (
-        <Modal title={shown.title} onClose={() => setShown(null)}>
+        // Not dismissable: this secret is shown exactly once and cannot be
+        // recovered — the same hazard scan2 #53 closed for invite codes
+        // (stray overlay click / Escape on the way to Copy destroys it).
+        // Done is the only exit (scan2 ocr round).
+        <Modal title={shown.title} onClose={() => setShown(null)} dismissable={false}>
           <Banner kind="info">
             This is the only time the full value is shown. Copy it now and store it
             safely.
