@@ -6,7 +6,7 @@ process.env.TZ = 'Asia/Tokyo'; // UTC+9, no DST
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fmtBytes, fmtDateTime, fmtDurationSec, fmtHourMinuteUTC, fmtInt, fmtLatencyMs, utf8ByteLen } from './format.ts';
+import { fmtBytes, fmtDateTime, fmtDurationSec, fmtHourMinuteUTC, fmtInt, fmtLatencyMs, fmtMoney, utf8ByteLen } from './format.ts';
 
 test('utf8ByteLen counts UTF-8 bytes, not UTF-16 units (scan2 #9)', () => {
   assert.equal(utf8ByteLen(''), 0);
@@ -92,4 +92,10 @@ test('fmtLatencyMs: ms, then s, then the shared fmtDurationSec ladder (ocr #45)'
   assert.equal(fmtLatencyMs(108_000_000), fmtDurationSec(108000)); // "1d 6h"
   assert.equal(fmtLatencyMs(NaN), '—');
   assert.equal(fmtLatencyMs(-1), '—');
+});
+
+test('fmtMoney degrades to the em-dash like every other formatter (#50 ocr)', () => {
+  assert.equal(fmtMoney(NaN, 'EUR'), '—');
+  assert.equal(fmtMoney(Infinity, 'EUR'), '—');
+  assert.equal(fmtMoney(0, 'EUR'), '0.0000 EUR');
 });

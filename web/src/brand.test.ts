@@ -15,3 +15,12 @@ test('dev and address hosts fall back to the project name (#50)', () => {
     assert.equal(brandForHost(h), 'llm-relay');
   }
 });
+
+test('bracketed IPv6 literals are dev hosts too (#50 ocr)', () => {
+  // WHATWG serializes an IPv6 host with brackets, so a browser on loopback v6
+  // reports "[::1]" — the unbracketed test alone never exercised that.
+  for (const h of ['[::1]', '[::]', '[::ffff:127.0.0.1]']) {
+    assert.ok(isDevHost(h), `${h} must read as a dev host`);
+    assert.equal(brandForHost(h), 'llm-relay');
+  }
+});

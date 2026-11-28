@@ -12,8 +12,14 @@
  * worth marking stale, and `error !== null` would treat the empty string —
  * "no error" — as a failure.
  */
-export function isStale<T>(s: { data: T | null; loading: boolean; error: string | null }): boolean {
+export function isStale<T>(s: {
+  data: T | null | undefined;
+  loading: boolean;
+  error: string | null | undefined;
+}): boolean {
   const hasData = s.data !== null && s.data !== undefined;
-  const hasError = s.error !== null && s.error !== '';
+  // Same defence as hasData: an endpoint that stopped sending `error` must not
+  // mark retained rows stale (#50 ocr).
+  const hasError = s.error !== null && s.error !== undefined && s.error !== '';
   return hasData && (s.loading || hasError);
 }

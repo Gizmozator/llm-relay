@@ -60,3 +60,20 @@ test('parsePriceFields parses the whole set or nothing', () => {
   assert.equal(parsePriceFields(['0.7', '', '0', '2']), null); // empty is invalid
   assert.deepEqual(parsePriceFields([]), []);
 });
+
+test('a decimal that underflows to exactly 0 is rejected, not free (#50 ocr)', () => {
+  // Below the smallest subnormal Number() gives 0; the old `n !== 0` guard
+  // let it through and a price field committed "free".
+  assert.equal(parseNumInput('0.' + '0'.repeat(400) + '1'), null);
+  assert.equal(parseNumInput('0.' + '0'.repeat(320) + '1'), null); // subnormal
+  assert.equal(parseNumInput('0'), 0); // a real zero still parses
+  assert.equal(parseNumInput('0.000'), 0);
+});
+
+test('trailing fractional zeros are not significant digits (#50 ocr)', () => {
+  // A double carries these exactly, so the 15-digit rule must not count them.
+  assert.equal(parseNumInput('1.0000000000000000'), 1);
+  assert.equal(parseNumInput('1234.0000000000000'), 1234);
+  // Still rejects what a double cannot hold exactly.
+  assert.equal(parseNumInput('1.2345678901234567'), null);
+});

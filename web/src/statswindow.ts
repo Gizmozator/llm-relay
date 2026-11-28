@@ -2,6 +2,9 @@
 // `node --test` can exercise the ISO-week math; ui.tsx re-exports it all
 // and renders the select). Windows mirror the fedWindow contract in
 // internal/api/federation.go: days XOR month XOR week XOR all.
+// The `.ts` specifier is what lets node --test load this module directly.
+import { DATE_LOCALE } from './format.ts';
+
 export const STATS_DAY_CHOICES = [7, 30, 90, 365];
 
 export type StatsWindow =
@@ -66,7 +69,7 @@ export function windowLabel(w: StatsWindow): string {
       return 'all time (retained ledger)';
     case 'month': {
       const [y, m] = w.ym.split('-').map(Number);
-      return new Date(Date.UTC(y, m - 1, 1)).toLocaleDateString('en-US', {
+      return new Date(Date.UTC(y, m - 1, 1)).toLocaleDateString(DATE_LOCALE, {
         month: 'long',
         year: 'numeric',
         timeZone: 'UTC',

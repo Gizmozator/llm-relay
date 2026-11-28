@@ -41,3 +41,7 @@ test('undefined payload is not data (#50)', () => {
 test('an empty error string is no error (#50)', () => {
   assert.equal(isStale({ data: 'rows', loading: false, error: '' }), false);
 });
+
+test('an undefined error field is no error (#50 ocr)', () => {
+  assert.equal(isStale({ data: 'rows', loading: false, error: undefined }), false);
+});

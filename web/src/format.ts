@@ -2,8 +2,8 @@
 
 /** The one display locale (en-US for numbers, en-GB for dates) — every
  *  formatter here reads it, so a future locale switch is one line (#50). */
-const NUM_LOCALE = 'en-US';
-const DATE_LOCALE = 'en-GB';
+export const NUM_LOCALE = 'en-US';
+export const DATE_LOCALE = 'en-GB';
 
 export function fmtInt(n: number): string {
   // Contract guard: every counter the server marshals is a Go int, but a
@@ -29,6 +29,9 @@ export function inNewTokens(t: {
 
 /** Money from micro-units: 2 decimals at >=1, 4 below. */
 export function fmtMoney(micro: number, currency: string): string {
+  // Same em-dash contract as fmtInt: a missing cost field renders as a dash,
+  // not "NaN EUR" beside a dashed token count (#50 ocr).
+  if (!Number.isFinite(micro)) return '—';
   const v = micro / 1e6;
   const digits = Math.abs(v) >= 1 ? 2 : 4;
   const s = v.toLocaleString(NUM_LOCALE, {
