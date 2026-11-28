@@ -359,3 +359,78 @@ func TestCertCacheWaiterDeadline(t *testing.T) {
 		t.Errorf("get after the leader landed = %v/%v, want the stored cert", cert, err)
 	}
 }
+
+// ocr round on #3: the deadline must bound the LEADER, not just the
+// waiters. RemoteTLSGet now takes a ctx; with the pool exhausted (sole
+// conn held by a transaction) the leader's read must fail at certLoadWait
+// and clear the single-flight slot — an unbounded leader parks forever,
+// c.loading is never cleared, and every later handshake burns the full
+// wait with no self-healing until a connection frees.
+func TestCertCacheLeaderBounded(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/leader.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	// Wedge the pool: one conn allowed, held open — the cert read can
+	// never get a connection (conn acquisition is where busy_timeout
+	// does NOT help; only the ctx does).
+	d.SetMaxOpenConns(1)
+	tx, err := d.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`SELECT 1`); err != nil {
+		t.Fatal(err)
+	}
+
+	old := certLoadWait
+	certLoadWait = 150 * time.Millisecond
+	defer func() {
+		certLoadWait = old
+		tx.Rollback()
+		d.SetMaxOpenConns(4)
+	}()
+
+	c := &certCache{db: d}
+	// Bounded get: a mutation that removes the leader deadline must make
+	// this FAIL in seconds, not hang the suite until the go-test timeout.
+	getBounded := func() (time.Duration, error) {
+		start := time.Now()
+		done := make(chan error, 1)
+		go func() { _, err := c.get(nil); done <- err }()
+		select {
+		case err := <-done:
+			return time.Since(start), err
+		case <-time.After(3 * time.Second):
+			t.Fatal("certCache.get did not return — the leader load is not bounded")
+			return 0, nil
+		}
+	}
+	el, err := getBounded()
+	if err == nil {
+		t.Fatal("leader over an exhausted pool must fail, not serve")
+	}
+	if el > 2*time.Second {
+		t.Fatalf("leader took %v — the load itself is not bounded", el)
+	}
+	c.mu.Lock()
+	loading := c.loading
+	c.mu.Unlock()
+	if loading != nil {
+		t.Error("single-flight slot not cleared after the bounded load — later handshakes would park on a dead leader")
+	}
+	// Slot cleared: the next call retries (bounded again) instead of
+	// parking on the wedged leader. Forcing have=false simulates the TTL
+	// expiry that would follow in production.
+	c.mu.Lock()
+	c.have = false
+	c.mu.Unlock()
+	if _, err := getBounded(); err == nil {
+		t.Fatal("retry over the still-exhausted pool must also fail")
+	}
+}

@@ -533,12 +533,14 @@ var certCacheTTL = 5 * time.Second
 // real store load — call-counting / stall / panic injection.
 var certLoadProbe func()
 
-// certLoadWait bounds how long a waiter parks on the in-flight leader
-// (scan2 #3). The load itself is bounded by the SQLite busy timeout (5 s),
-// so 10 s sits above any honest read: a leader whose query is truly wedged
-// (pool exhaustion — the same wedge class #40 bounded for the load itself)
-// releases the handshakes queued behind it with an honest error instead of
-// parking them forever. A var so tests can shrink it.
+// certLoadWait bounds both sides of the single-flight load (scan2 #3, ocr
+// round): how long a waiter parks on the in-flight leader, and — since the
+// leader's store read runs under this deadline (RemoteTLSGetContext) — how
+// long that read may take at all. The busy timeout bounds write contention
+// only, not conn acquisition, so the bound must be explicit: a wedged pool
+// releases both the queued handshakes and the leader (slot cleared) with an
+// honest error instead of parking them forever. A var so tests can shrink
+// it.
 var certLoadWait = 10 * time.Second
 
 func (c *certCache) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -583,7 +585,15 @@ func (c *certCache) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	if certLoadProbe != nil {
 		certLoadProbe()
 	}
-	cert, err := loadStoredCert(c.db)
+	// The leader's own read runs under the same deadline (ocr round on #3):
+	// the SQLite busy timeout bounds write contention only, NOT conn
+	// acquisition — under pool exhaustion an unbounded QueryRow parks the
+	// leader forever and c.loading is never cleared, so every later
+	// handshake burns the full certLoadWait and fails with no self-healing.
+	// Bounded, the single-flight slot always clears (the defer above).
+	lctx, lcancel := context.WithTimeout(context.Background(), certLoadWait)
+	cert, err := loadStoredCert(lctx, c.db)
+	lcancel()
 	c.mu.Lock()
 	c.cert, c.err, c.have, c.at = cert, err, true, time.Now()
 	published = true
@@ -593,8 +603,8 @@ func (c *certCache) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 
 // loadStoredCert reads and parses the stored TLS row once. Errors are
 // pre-wrapped so the cache can store and re-serve them verbatim.
-func loadStoredCert(d *sql.DB) (*tls.Certificate, error) {
-	t, err := store.RemoteTLSGet(d)
+func loadStoredCert(ctx context.Context, d *sql.DB) (*tls.Certificate, error) {
+	t, err := store.RemoteTLSGetContext(ctx, d)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, fmt.Errorf("no TLS certificate configured (generate one on the Settings page)")
 	}
@@ -619,11 +629,18 @@ func retentionLoop(ctx context.Context, d *sql.DB) {
 	for {
 		n, more, err := store.PurgeByRetention(ctx, d, store.RetentionPassBatches)
 		if err != nil {
-			log.Printf("retention: purge failed: %v", err)
+			// A signal landing mid-drain cancels the pass between batches
+			// (ocr round on #73): nothing failed, so do not cry wolf in the
+			// log — the select below ends the loop quietly.
+			if !errors.Is(err, context.Canceled) {
+				log.Printf("retention: purge failed: %v", err)
+			}
 		} else if n > 0 {
 			log.Printf("retention: purged %d usage rows", n)
 			if more {
-				log.Printf("retention: backlog remains, the next daily pass continues")
+				// Same wording as the settings-PUT pass and the retention
+				// workflow doc (ocr round): one condition, one phrase.
+				log.Printf("retention: backlog remains, the daily pass will continue")
 			}
 		}
 		timer := time.NewTimer(24 * time.Hour)
