@@ -513,16 +513,19 @@ func (s *Server) AdminPutFederation(w http.ResponseWriter, r *http.Request, c *a
 	// pattern — a landed change never goes unaudited). The token never
 	// enters the trail (ticket #22: role, hub address and the federation
 	// name are what the admin changed). But the trail records the EFFECTIVE
-	// persisted state, not the raw body: the store drops fed_name for every
-	// non-hub role (the UI keeps the name input filled while the role
-	// select moves off hub, and the PUT echoes it back), and hub_url is
-	// only persisted for the spoke role (hub/standalone delete the
-	// connection list and ignore the field). Auditing the raw body would
-	// claim a fed_name that was just cleared and a hub_url never stored.
+	// persisted state, not the raw body: the store trims fed_name and drops
+	// it for every non-hub role (the UI keeps the name input filled while
+	// the role select moves off hub, and the PUT echoes it back), and
+	// hub_url is normalized (trim, trailing slash) and only persisted for
+	// the spoke role (hub/standalone delete the connection list and ignore
+	// the field). Auditing the raw body would claim a fed_name that was
+	// just cleared and a hub_url never stored.
 	audited := in
+	audited.FedName = strings.TrimSpace(audited.FedName)
 	if audited.Role != store.FedRoleHub {
 		audited.FedName = ""
 	}
+	audited.HubURL = strings.TrimRight(strings.TrimSpace(audited.HubURL), "/")
 	if audited.Role != store.FedRoleSpoke {
 		audited.HubURL = ""
 	}
