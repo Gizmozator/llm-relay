@@ -59,14 +59,14 @@ func TestUsageKeyIDFilter(t *testing.T) {
 	seed(bob.ID, work.ID, "m1", 4)
 
 	// SummarizeUsage totals: the KeyID narrows the scoped user's rows.
-	totals, _, err := store.SummarizeUsage(d, &store.UsageFilter{UserID: alice.ID}, "day")
+	totals, _, _, err := store.SummarizeUsage(context.Background(), d, &store.UsageFilter{UserID: alice.ID}, "day")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if totals.Requests != 4 || totals.Prompt != 20 {
 		t.Fatalf("alice unfiltered = %+v, want 4 reqs / 20 prompt (incl. the fed row)", totals)
 	}
-	totals, _, err = store.SummarizeUsage(d, &store.UsageFilter{UserID: alice.ID, KeyID: laptop.ID}, "day")
+	totals, _, _, err = store.SummarizeUsage(context.Background(), d, &store.UsageFilter{UserID: alice.ID, KeyID: laptop.ID}, "day")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +75,7 @@ func TestUsageKeyIDFilter(t *testing.T) {
 	}
 	// A foreign key under a user scope matches nothing (the API rejects the
 	// combination earlier; the store just composes the AND).
-	totals, _, err = store.SummarizeUsage(d, &store.UsageFilter{UserID: alice.ID, KeyID: work.ID}, "day")
+	totals, _, _, err = store.SummarizeUsage(context.Background(), d, &store.UsageFilter{UserID: alice.ID, KeyID: work.ID}, "day")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +83,7 @@ func TestUsageKeyIDFilter(t *testing.T) {
 		t.Errorf("alice key=bob's = %+v, want empty", totals)
 	}
 	// AllUsers + KeyID = the admin cross-user key filter.
-	totals, _, err = store.SummarizeUsage(d, &store.UsageFilter{AllUsers: true, KeyID: work.ID}, "day")
+	totals, _, _, err = store.SummarizeUsage(context.Background(), d, &store.UsageFilter{AllUsers: true, KeyID: work.ID}, "day")
 	if err != nil {
 		t.Fatal(err)
 	}

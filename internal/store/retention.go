@@ -8,6 +8,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"strconv"
@@ -31,6 +32,15 @@ const (
 // statement stays milliseconds even on weak hardware, large enough that a
 // big backlog drains in seconds.
 const purgeBatch = 1000
+
+// RetentionPassBatches caps one startup/daily drain pass (scan2 #73):
+// an uncapped drain of a multi-million-row backlog is thousands of
+// back-to-back write transactions — it starves the single SQLite write
+// lock from live traffic for as long as it runs. A capped pass leaves the
+// remainder to the next daily loop (the `more` flag says so in the log);
+// 1000 batches = 1 M rows per pass, far above any honest daily drift and
+// far below a disaster backlog.
+const RetentionPassBatches = 1000
 
 // ValidRetentionDays reports whether days is an accepted retention value.
 func ValidRetentionDays(days int) bool {
@@ -95,13 +105,18 @@ func RetentionCutoff(now time.Time, days int) string {
 // purgeBatch rows, each DELETE its own transaction. maxBatches caps the
 // work per call (0 = drain everything). It reports the rows deleted and
 // whether the cutoff still matches rows (more == the next pass has work
-// left). An empty cutoff deletes nothing.
-func PurgeOldUsage(db *sql.DB, cutoff string, maxBatches int) (deleted int64, more bool, err error) {
+// left). An empty cutoff deletes nothing. ctx cancels BETWEEN batches
+// (scan2 #73): a wedged shutdown must not sit through a full drain, and
+// each DELETE itself stays bounded by the SQLite busy timeout.
+func PurgeOldUsage(ctx context.Context, db *sql.DB, cutoff string, maxBatches int) (deleted int64, more bool, err error) {
 	if cutoff == "" {
 		return 0, false, nil
 	}
 	for batch := 0; maxBatches == 0 || batch < maxBatches; batch++ {
-		res, err := db.Exec(`DELETE FROM usage_log WHERE id IN
+		if err := ctx.Err(); err != nil {
+			return deleted, true, err
+		}
+		res, err := db.ExecContext(ctx, `DELETE FROM usage_log WHERE id IN
 			(SELECT id FROM usage_log WHERE ts < ? LIMIT ?)`, cutoff, purgeBatch)
 		if err != nil {
 			return deleted, true, err
@@ -122,10 +137,10 @@ func PurgeOldUsage(db *sql.DB, cutoff string, maxBatches int) (deleted int64, mo
 // PurgeByRetention reads the retention setting and purges accordingly;
 // the whole enforcement point, shared by the daily loop and the settings
 // PUT. Returns rows deleted (0 when retention is forever).
-func PurgeByRetention(db *sql.DB, maxBatches int) (int64, bool, error) {
+func PurgeByRetention(ctx context.Context, db *sql.DB, maxBatches int) (int64, bool, error) {
 	days, err := RetentionDays(db)
 	if err != nil {
 		return 0, false, err
 	}
-	return PurgeOldUsage(db, RetentionCutoff(time.Now(), days), maxBatches)
+	return PurgeOldUsage(ctx, db, RetentionCutoff(time.Now(), days), maxBatches)
 }

@@ -151,7 +151,28 @@ func PutFederationSettings(db *sql.DB, in FederationSettings) error {
 				return fmt.Errorf("%w: spoke requires an https:// hub_url — federation connections require TLS", ErrFedConfig)
 			}
 		} else {
-			hubURL, token, pin, err := validateHubDial(in.HubURL, in.HubToken, in.HubPin)
+			token, pin := in.HubToken, in.HubPin
+			if strings.TrimSpace(token) == "" {
+				// Patch semantics for the token (scan2 #12), mirroring
+				// UpdateHubConnection: the settings view never echoes the
+				// stored token (#24), so a GET→edit→PUT round-trip always
+				// carries an empty token — and a PUT that re-sends the URL
+				// with an empty token means "same credential", not "wipe
+				// it". Keep the stored primary's token when one exists;
+				// with no connection at all the honest error below stands
+				// (a spoke cannot dial without a token). The PIN is NOT
+				// patched: unlike the token it IS echoed by the view, so
+				// an empty pin is a representable intent (CA-issued cert).
+				var stored string
+				err := tx.QueryRow(`SELECT fed_token FROM hub_connections ORDER BY id LIMIT 1`).Scan(&stored)
+				switch {
+				case err == nil && stored != "":
+					token = stored
+				case err != nil && !errors.Is(err, sql.ErrNoRows):
+					return err
+				}
+			}
+			hubURL, token, pin, err := validateHubDial(in.HubURL, token, pin)
 			if err != nil {
 				return err
 			}
@@ -186,9 +207,9 @@ func PutFederationSettings(db *sql.DB, in FederationSettings) error {
 // Runs on the caller's executor (PutFederationSettings' tx).
 func upsertPrimaryConnection(q dbExec, hubURL, token, pin string) error {
 	var id int64
-	var oldURL, oldName, label string
-	err := q.QueryRow(`SELECT id, hub_url, hub_name, label FROM hub_connections
-		ORDER BY id LIMIT 1`).Scan(&id, &oldURL, &oldName, &label)
+	var oldURL, oldName, label, curSlug string
+	err := q.QueryRow(`SELECT id, hub_url, hub_name, label, slug FROM hub_connections
+		ORDER BY id LIMIT 1`).Scan(&id, &oldURL, &oldName, &label, &curSlug)
 	if errors.Is(err, sql.ErrNoRows) {
 		_, err := insertHubConnection(q, "Primary hub", hubURL, token, pin, true)
 		return err
@@ -218,7 +239,18 @@ func upsertPrimaryConnection(q dbExec, hubURL, token, pin string) error {
 	} else if n == 0 {
 		return fmt.Errorf("%w: primary connection vanished mid-write", ErrNotFound)
 	}
-	slug, err := uniqueSlug(q, id, slugSource(hubURL, label, newName))
+	// The slug follows the identity inputs — but with the SAME stability
+	// rule as UpdateHubConnection and EnsureConnectionSlugs (#40, scan2 #64):
+	// re-derive only when the row's own slug stopped being a variant of its
+	// own base (identity moved) or was never set. Re-deriving unconditionally
+	// let a legacy token-only PUT re-mint a `hub-2` primary back onto a base
+	// a sibling had freed — namespace churn for every materialized name,
+	// reachable through the untouched-row path this rule exists to guard.
+	base := slugSource(hubURL, label, newName)
+	if curSlug != "" && slugIsOwnVariant(curSlug, base) {
+		return nil
+	}
+	slug, err := uniqueSlug(q, id, base)
 	if err != nil {
 		return err
 	}

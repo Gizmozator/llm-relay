@@ -4,6 +4,7 @@
 package api_test
 
 import (
+	"context"
 	"net/http"
 	"testing"
 	"time"
@@ -106,7 +107,7 @@ func TestSettingsPutPurgesOldRows(t *testing.T) {
 	if resp := e.do(t, "PUT", "/api/admin/settings", `{"currency":"EUR","retention_days":0}`, tok); resp.StatusCode != 200 {
 		t.Fatalf("PUT forever = %d", resp.StatusCode)
 	}
-	if n, _, err := store.PurgeByRetention(e.db, 0); err != nil || n != 0 {
+	if n, _, err := store.PurgeByRetention(context.Background(), e.db, 0); err != nil || n != 0 {
 		t.Fatalf("forever purge = %d, %v; want 0, nil", n, err)
 	}
 }

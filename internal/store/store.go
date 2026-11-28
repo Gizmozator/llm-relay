@@ -3,6 +3,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -430,7 +431,13 @@ func RevokeKey(db *sql.DB, id, userID int64) error {
 }
 
 func TouchKey(db *sql.DB, id int64, ts string) error {
-	_, err := db.Exec(`UPDATE api_keys SET last_used_at=? WHERE id=?`, ts, id)
+	return TouchKeyContext(context.Background(), db, id, ts)
+}
+
+// TouchKeyContext is TouchKey with a caller context (scan2 #76, same
+// rationale as InsertUsageContext).
+func TouchKeyContext(ctx context.Context, db *sql.DB, id int64, ts string) error {
+	_, err := db.ExecContext(ctx, `UPDATE api_keys SET last_used_at=? WHERE id=?`, ts, id)
 	return err
 }
 

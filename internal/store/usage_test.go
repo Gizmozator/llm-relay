@@ -42,7 +42,7 @@ func TestLiveBucketsFixedClock(t *testing.T) {
 	seed("2026-11-21T14:03:59Z", 7, 2, 50)   // last bucket
 	seed("2026-11-21T14:04:00Z", 9, 9, 9)    // future minute, outside labels
 
-	buckets, err := store.LiveBuckets(d, &store.UsageFilter{AllUsers: true}, now, 5)
+	buckets, err := store.LiveBuckets(context.Background(), d, &store.UsageFilter{AllUsers: true}, now, 5)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestBusyByModelFixedClock(t *testing.T) {
 	seed("2026-11-21T14:01:00Z", 0, "m-a")       // zero latency contributes nothing
 	seed("2026-11-21T14:02:30Z", 30_000, "m-b")  // fully inside 14:02
 
-	busy, err := store.BusyByModel(d, &store.UsageFilter{AllUsers: true}, now, 5)
+	busy, err := store.BusyByModel(context.Background(), d, &store.UsageFilter{AllUsers: true}, now, 5)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +152,7 @@ func TestBusyByModelScoping(t *testing.T) {
 	insert(u1.ID, "mine")
 	insert(u2.ID, "theirs")
 
-	busy, err := store.BusyByModel(d, &store.UsageFilter{UserID: u1.ID}, now, 5)
+	busy, err := store.BusyByModel(context.Background(), d, &store.UsageFilter{UserID: u1.ID}, now, 5)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +192,7 @@ func TestLiveBucketsScoping(t *testing.T) {
 	insert(u1.ID)
 	insert(u2.ID)
 
-	buckets, err := store.LiveBuckets(d, &store.UsageFilter{UserID: u1.ID}, now, 5)
+	buckets, err := store.LiveBuckets(context.Background(), d, &store.UsageFilter{UserID: u1.ID}, now, 5)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +237,7 @@ func TestSummarizeUsageModelGroupRollup(t *testing.T) {
 	seed(11, "pool", "qwen:slow", 50, 5)
 	seed(12, "solo", "other:1", 7, 7)
 
-	totals, groups, err := store.SummarizeUsage(d, &store.UsageFilter{AllUsers: true}, "model")
+	totals, groups, _, err := store.SummarizeUsage(context.Background(), d, &store.UsageFilter{AllUsers: true}, "model")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +310,7 @@ func TestSummarizeUsageDayLocalMidnight(t *testing.T) {
 
 	byKey := func(f *store.UsageFilter) map[string]int64 {
 		t.Helper()
-		_, groups, err := store.SummarizeUsage(d, f, "day")
+		_, groups, _, err := store.SummarizeUsage(context.Background(), d, f, "day")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -428,7 +428,7 @@ func TestSummarizeUsageKeyGroupOrigins(t *testing.T) {
 	defer d.Close()
 	peerName := fedSeed(t, d)
 
-	_, groups, err := store.SummarizeUsage(d, &store.UsageFilter{AllUsers: true}, "key")
+	_, groups, _, err := store.SummarizeUsage(context.Background(), d, &store.UsageFilter{AllUsers: true}, "key")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -474,7 +474,7 @@ func TestSummarizeUsageKeyGroupScopedNoPeerName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, groups, err := store.SummarizeUsage(d, &store.UsageFilter{UserID: alice.ID}, "key")
+	_, groups, _, err := store.SummarizeUsage(context.Background(), d, &store.UsageFilter{UserID: alice.ID}, "key")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -588,7 +588,7 @@ func TestSummarizeUsageAliasFold(t *testing.T) {
 	seed("ranta/alice/llama") // new client, canonical
 
 	// Admin all-users view: ONE merged bucket under the canonical name.
-	_, groups, err := store.SummarizeUsage(d, &store.UsageFilter{AllUsers: true}, "model")
+	_, groups, _, err := store.SummarizeUsage(context.Background(), d, &store.UsageFilter{AllUsers: true}, "model")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -597,7 +597,7 @@ func TestSummarizeUsageAliasFold(t *testing.T) {
 		t.Fatalf("admin by-model = %+v, want one ranta/alice/llama bucket of 2/20", groups)
 	}
 	// Self view (same aggregation, user-scoped filter): same single bucket.
-	_, mine, err := store.SummarizeUsage(d, &store.UsageFilter{UserID: u.ID}, "model")
+	_, mine, _, err := store.SummarizeUsage(context.Background(), d, &store.UsageFilter{UserID: u.ID}, "model")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -627,7 +627,7 @@ func TestSummarizeUsageAliasFold(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	_, groups, err = store.SummarizeUsage(d, &store.UsageFilter{AllUsers: true}, "model")
+	_, groups, _, err = store.SummarizeUsage(context.Background(), d, &store.UsageFilter{AllUsers: true}, "model")
 	if err != nil {
 		t.Fatal(err)
 	}

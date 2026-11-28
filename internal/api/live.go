@@ -156,12 +156,12 @@ func (s *Server) Live(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	}
 	// One clock for the whole response: buckets and busy windows must align.
 	now := time.Now()
-	buckets, err := store.LiveBuckets(s.DB, f, now, minutes)
+	buckets, err := store.LiveBuckets(r.Context(), s.DB, f, now, minutes)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	busy, err := store.BusyByModel(s.DB, f, now, minutes)
+	busy, err := store.BusyByModel(r.Context(), s.DB, f, now, minutes)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
@@ -578,7 +578,7 @@ func (s *Server) Live(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 			return conns[i].Stream.Start.Before(conns[j].Stream.Start)
 		})
 		resp["connections"] = conns
-		lastUsed, err := store.LastUsedByUser(s.DB, now.Add(-24*time.Hour))
+		lastUsed, err := store.LastUsedByUser(r.Context(), s.DB, now.Add(-24*time.Hour))
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
