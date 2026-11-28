@@ -157,6 +157,41 @@ keep prompt + `max_tokens_cap` inside `context_length`): above the cap the
 engine errors or truncates. The relay passes your `max_tokens` through
 untouched — the fields are advisory, so read them once per model and cache.
 
+### Check announcements
+
+The operator may post active notices — maintenance windows, incidents, model
+changes. Check them before a long run so you can explain an outage instead of
+retrying into it:
+
+```
+curl -s {{RELAY_URL}}/v1/notices \
+  -H "Authorization: Bearer sk-YOUR_KEY"
+```
+
+Response (active set, newest first; empty list = nothing announced):
+
+```json
+{
+  "notices": [
+    {
+      "id": 3,
+      "title": "Maintenance Friday",
+      "body": "relay down 18:00-20:00 UTC",
+      "severity": "warn",
+      "created_at": "2026-12-01T09:00:00Z",
+      "expires_at": "2026-12-01T20:00:00Z",
+      "source": "local",
+      "key": "local:3"
+    }
+  ]
+}
+```
+
+`severity` is `info` | `warn` | `error`; `expires_at` is `null` while the
+notice stays until deleted; `body` is plain text. Treat `error` as
+do-not-delegate and `warn` as expect-degradation, same as a `busy`/`offline`
+utilization verdict.
+
 ### Generate
 
 `POST /v1/chat/completions` (chat) and `POST /v1/completions` (text) take the

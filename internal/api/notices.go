@@ -181,9 +181,9 @@ func (s *Server) AdminUpdateNotice(w http.ResponseWriter, r *http.Request, c *au
 		return
 	}
 	var in struct {
-		Title     *string  `json:"title"`
-		Body      *string  `json:"body"`
-		Severity  *string  `json:"severity"`
+		Title     *string          `json:"title"`
+		Body      *string          `json:"body"`
+		Severity  *string          `json:"severity"`
 		ExpiresAt *json.RawMessage `json:"expires_at"`
 	}
 	if err := decode(r, &in); err != nil {

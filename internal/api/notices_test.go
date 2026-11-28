@@ -25,7 +25,7 @@ type noticeRow struct {
 }
 
 type createResp struct {
-	Notice noticeRow `json:"notice"`
+	Notice  noticeRow `json:"notice"`
 	Retired *struct {
 		ID    int64  `json:"id"`
 		Title string `json:"title"`
