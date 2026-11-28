@@ -289,3 +289,18 @@ test('#50[14]/[15]/[16]/[17]/[18]/[19]/[22]/[23] panel, cells and chart hygiene'
   // A dead users feed still shows the stored allowlist (#23).
   assert.match(src('./components/UserAllowlistPicker.tsx'), /stored: \{ids\.map/);
 });
+
+test('#50[24]/[25]/[26] dialog focus set, copy timer, confirm backstop', () => {
+  const ui = src('./components/ui.tsx');
+  // The Tab set excludes controls that cannot take focus.
+  assert.match(ui, /button:not\(\[disabled\]\):not\(\[type="hidden"\]/);
+  assert.match(ui, /closest\('\[hidden\]'\)/);
+  // One copy hook owns its timer: cleared on re-click and on unmount, and a
+  // failed copy is visible.
+  assert.match(ui, /function useCopyButton/);
+  assert.match(ui, /Copy failed/);
+  assert.match(ui, /if \(timer\.current !== null\) window\.clearTimeout\(timer\.current\);/);
+  assert.doesNotMatch(ui, /const \[copied, setCopied\] = useState/);
+  // A rejected confirm reaches the user, not only the console.
+  assert.match(ui, /toast\.push\('error', 'That action failed/);
+});
