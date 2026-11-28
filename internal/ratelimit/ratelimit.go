@@ -49,9 +49,10 @@ type bucket struct {
 // mirrors the login limiter it grew out of: on every call that finds the map
 // at or over cap, buckets idle past the full-refill window (they can no
 // longer hold credits, so deleting them is semantically identical to a
-// reset) go first, then least-recently-seen ones until the map fits one
-// more insert — making the cap a hard bound a unique-key flood cannot
-// outgrow.
+// reset) go first, then the fullest-credit ones (deleting a near-full
+// bucket is also ≈ a reset; a drained bucket's consumed quota is the last
+// thing eviction gives up — scan2 #58) until the map fits one more insert
+// — making the cap a hard bound a unique-key flood cannot outgrow.
 //
 // A single mutex guards the map. Every operation is O(1) amortized (the
 // sweep only runs while over cap), and the buckets live behind HTTP handlers
@@ -169,7 +170,27 @@ func (s *Store) evictLocked(now time.Time) {
 		for k := range s.buckets {
 			all = append(all, k)
 		}
+		// Evict the FULLEST-credit buckets first (scan2 #58). Evicting a
+		// near-full bucket is semantically a no-op — a recreated bucket
+		// starts at full burst anyway — while evicting a drained one hands
+		// its owner a free refill. Plain LRU let a key-space flood pin the
+		// store at the cap and keep a chosen drained victim (older `last`
+		// than the fresh flood keys) evicted so its owner refilled forever;
+		// fullest-first makes the flood churn its OWN full buckets instead
+		// and the victim's drained state survives. Ties break to the old
+		// least-recently-seen order.
+		credit := func(b *bucket) float64 {
+			c := b.tokens + now.Sub(b.last).Seconds()*s.rate
+			if c > s.burst {
+				return s.burst
+			}
+			return c
+		}
 		sort.Slice(all, func(i, j int) bool {
+			ci, cj := credit(s.buckets[all[i]]), credit(s.buckets[all[j]])
+			if ci != cj {
+				return ci > cj
+			}
 			return s.buckets[all[i]].last.Before(s.buckets[all[j]].last)
 		})
 		for _, k := range all[:over] {
@@ -218,6 +239,25 @@ func NewFailureTracker(cfg Lockout) *FailureTracker {
 	// MaxEntries falls back to the same bound the keyed stores use.
 	if cfg.MaxEntries <= 0 {
 		cfg.MaxEntries = StoreMax
+	}
+	// Same constructor-hardening for the two remaining shape fields
+	// (scan2 #60/#61) — exported-struct zero-value hazards the shipped
+	// wiring never hits but a programmatic caller can:
+	//   • Max <= 0 passes enabled() but clamps every lockout to zero
+	//     (dur > Max → dur = Max), so the tier silently never locks; a cap
+	//     below Base is the same nonsense (the escalation cap cannot sit
+	//     under the first lockout).
+	//   • IdleTTL <= 0 makes the idle-reset in Record fire on every
+	//     failure (fails resets to 1), so the threshold is unreachable.
+	def := DefaultConfig().Lockout
+	if cfg.Max <= 0 {
+		cfg.Max = def.Max
+	}
+	if cfg.Max < cfg.Base {
+		cfg.Max = cfg.Base
+	}
+	if cfg.IdleTTL <= 0 {
+		cfg.IdleTTL = def.IdleTTL
 	}
 	return &FailureTracker{m: make(map[string]*failEntry), cfg: cfg}
 }
@@ -318,16 +358,25 @@ func (f *FailureTracker) evictLocked(now time.Time) {
 		target = f.cfg.MaxEntries - 1
 	}
 	if over := len(f.m) - target; over > 0 {
-		// Still over the low-water mark after the TTL sweep: evict
-		// least-recently-seen regardless of lock state — the cap is the
-		// hard bound. A flood fast enough to evict live lockouts is itself
-		// throttled by the per-IP tier long before it reaches this many
-		// entries.
+		// Evict UNLOCKED entries first (scan2 #59): the TTL sweep already
+		// refuses to drop a live lockout, and the LRU pass undoing that let
+		// a distributed username-spray pinned at the cap keep evicting a
+		// victim pair's live lockout — the protection the sweep grants was
+		// worth nothing under spray. Only when the unlocked pool cannot
+		// cover the overage do live lockouts go (the cap stays the hard
+		// bound); within each class, least-recently-seen first.
 		all := make([]string, 0, len(f.m))
 		for k := range f.m {
 			all = append(all, k)
 		}
+		locked := func(e *failEntry) bool {
+			return !e.lockUntil.IsZero() && now.Before(e.lockUntil)
+		}
 		sort.Slice(all, func(i, j int) bool {
+			li, lj := locked(f.m[all[i]]), locked(f.m[all[j]])
+			if li != lj {
+				return !li
+			}
 			return f.m[all[i]].last.Before(f.m[all[j]].last)
 		})
 		for _, k := range all[:over] {
