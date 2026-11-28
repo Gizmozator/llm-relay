@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net"
 	"net/http"
@@ -94,25 +95,46 @@ func ProbeWith(ctx context.Context, client *http.Client, baseURL, apiKey string)
 	verCh := make(chan string, 1)
 	go func() {
 		defer hcancel()
+		// Exactly ONE value must land on verCh: the success path's
+		// `<-verCh` has no deadline of its own (ocr round). A panic here —
+		// client.Do runs arbitrary RoundTrippers, notably the tunneled
+		// remote.Registry.RoundTrip — would otherwise escape this
+		// goroutine (net/http only recovers on the handler's own
+		// goroutine) and kill the process, and no send would ever land,
+		// wedging the collector. Same containment as the healthcache
+		// fan-out (#51): degrade to "no version", log the panic.
+		sent := false
+		send := func(v string) {
+			if !sent {
+				sent = true
+				verCh <- v
+			}
+		}
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("discover: /health probe panicked for %s: %v", base, r)
+				send("")
+			}
+		}()
 		req, err := http.NewRequestWithContext(hctx, http.MethodGet, base+"/health", nil)
 		if err != nil {
-			verCh <- ""
+			send("")
 			return
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			verCh <- ""
+			send("")
 			return
 		}
 		defer resp.Body.Close()
 		// Only a successful answer is trusted: error pages can carry
 		// arbitrary JSON bodies.
 		if resp.StatusCode != http.StatusOK {
-			verCh <- ""
+			send("")
 			return
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		verCh <- healthVersion(body)
+		send(healthVersion(body))
 	}()
 
 	// 2. /v1/models — the actual model list, with its own full deadline.

@@ -108,17 +108,20 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 	// exceed 100 % (parallel streams stack); that is the intended
 	// semantics, so no clamp. Mirrors BusyByModel's window-start math.
 	now := time.Now()
-	// ONE window query (#40 ocr round); only the ROW-keyed view is read.
-	// The pool synthesis used to consume the name-keyed twin and split the
-	// group-name bucket equally across members, but that attribution is
-	// strictly weaker (scan2 #56): a group request's usage row carries the
-	// SERVING member's model_id, so the row-keyed map already attributes
-	// group traffic per member — and unlike the name-keyed bucket it does
-	// not fold duplicate-name members into one entry (their combined busy
-	// landed on the first twin while the rest sat at share/N, so allBusy
-	// could never fire for a same-name pool — a saturated pool reporting
-	// "free").
-	_, rowBusy, err := store.BusyWindows(ctx, h.DB, &store.UsageFilter{AllUsers: true}, now, utilWindowMinutes)
+	// ONE window query (#40 ocr round); only the ROW-keyed view is read —
+	// and via BusyByModelRows (ocr round), so busyBuckets skips building
+	// the name-keyed series entirely (the old BusyWindows call paid a
+	// per-name []int64 + sort per distinct requested name, discarded on
+	// return). The pool synthesis used to consume the name-keyed twin and
+	// split the group-name bucket equally across members, but that
+	// attribution is strictly weaker (scan2 #56): a group request's usage
+	// row carries the SERVING member's model_id, so the row-keyed map
+	// already attributes group traffic per member — and unlike the
+	// name-keyed bucket it does not fold duplicate-name members into one
+	// entry (their combined busy landed on the first twin while the rest
+	// sat at share/N, so allBusy could never fire for a same-name pool —
+	// a saturated pool reporting "free").
+	rowBusy, err := store.BusyByModelRows(ctx, h.DB, &store.UsageFilter{AllUsers: true}, now, utilWindowMinutes)
 	if err != nil {
 		return nil, err
 	}

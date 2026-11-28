@@ -501,12 +501,15 @@ func modelBusySeries(byModel map[string][]int64) []ModelBusy {
 }
 
 // BusyWindows computes BOTH busy views of the window in ONE pass over
-// usage_log: the name-keyed []ModelBusy (dashboard/pool synthesis) and the
-// row-keyed per-minute map (the per-row verdict, #40). Callers that need
+// usage_log: the name-keyed []ModelBusy (dashboard live view) and the
+// row-keyed per-minute map (the per-row verdict, #40). A caller that needs
 // both MUST use this instead of calling BusyByModel and BusyByModelRows
 // back-to-back — each of those runs the full window query, and the
 // utilization poll (every few seconds, the most expensive aggregate on the
-// hot path) was paying the scan twice (#40 ocr round).
+// hot path) was paying the scan twice (#40 ocr round). No production caller
+// needs both today (the utilization poll reads only the row view via
+// BusyByModelRows, ocr round); this stays as the both-views contract and
+// the store-level test surface for the pair.
 func BusyWindows(ctx context.Context, db *sql.DB, f *UsageFilter, now time.Time, minutes int) ([]ModelBusy, map[int64][]int64, error) {
 	byModel, byRow, err := busyBuckets(ctx, db, f, now, minutes)
 	if err != nil {

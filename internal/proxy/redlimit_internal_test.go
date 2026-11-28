@@ -489,4 +489,17 @@ func TestRedCheckUserPoolExhaustionFailsOpen(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("RedCheckUser parked on the exhausted pool — the bounded read is not working")
 	}
+
+	// ocr round: the next frame during the cooldown must fail open
+	// IMMEDIATELY — no fresh helper may park on the pool per transit frame
+	// (that abandoned queue is what replays against the pool exactly when
+	// it recovers). redStoreTimeout is 150 ms here, so any real attempt
+	// would measurably exceed the 50 ms budget.
+	start := time.Now()
+	if retry, blocked := h.RedCheckUser(u.ID); retry != 0 || blocked {
+		t.Errorf("cooled transit check = %v/%v, want fail-open (0,false)", retry, blocked)
+	}
+	if el := time.Since(start); el > 50*time.Millisecond {
+		t.Errorf("cooled transit check took %v — the cooldown did not skip the doomed query", el)
+	}
 }

@@ -103,24 +103,7 @@ func (hc *HealthCache) Status(ctx context.Context, backends []store.Backend) map
 	hc.mu.Unlock()
 
 	for _, b := range chans {
-		online := true
-		why := ""
-		if isSyntheticURL(b.BaseURL) {
-			if hc.Synthetic != nil {
-				online = hc.Synthetic(b)
-			}
-			why = "federation channel offline"
-		} else {
-			if hc.Remote != nil {
-				online = hc.Remote(b)
-			}
-			why = "remote backend not connected"
-		}
-		e := HealthEntry{Online: online, At: time.Now()}
-		if !online {
-			e.Err = why
-		}
-		out[b.ID] = e
+		out[b.ID] = hc.channelEntry(b)
 	}
 
 	// Stale backends are probed CONCURRENTLY (#40): the old sequential loop
@@ -197,26 +180,37 @@ func (hc *HealthCache) StatusCached(backends []store.Backend) map[int64]HealthEn
 	}
 	hc.mu.Unlock()
 	for _, b := range chans {
-		online := true
-		why := ""
-		if isSyntheticURL(b.BaseURL) {
-			if hc.Synthetic != nil {
-				online = hc.Synthetic(b)
-			}
-			why = "federation channel offline"
-		} else {
-			if hc.Remote != nil {
-				online = hc.Remote(b)
-			}
-			why = "remote backend not connected"
-		}
-		e := HealthEntry{Online: online, At: time.Now()}
-		if !online {
-			e.Err = why
-		}
-		out[b.ID] = e
+		out[b.ID] = hc.channelEntry(b)
 	}
 	return out
+}
+
+// channelEntry resolves one federation/remote backend's live verdict from
+// the registry callbacks (no HTTP probe exists for these schemes). MUST be
+// called outside hc.mu (scan2 #50): the callbacks take the fed/hub locks,
+// and invoking them under hc.mu creates an hc.mu→fed.mu order edge that
+// couples a stalled registry to every cache reader. Shared by Status and
+// StatusCached (ocr round) so the routing verdict and the listing verdict
+// can never drift on scheme handling or offline wording.
+func (hc *HealthCache) channelEntry(b store.Backend) HealthEntry {
+	online := true
+	why := ""
+	if isSyntheticURL(b.BaseURL) {
+		if hc.Synthetic != nil {
+			online = hc.Synthetic(b)
+		}
+		why = "federation channel offline"
+	} else {
+		if hc.Remote != nil {
+			online = hc.Remote(b)
+		}
+		why = "remote backend not connected"
+	}
+	e := HealthEntry{Online: online, At: time.Now()}
+	if !online {
+		e.Err = why
+	}
+	return e
 }
 
 // probe runs one backend reachability check outside hc.mu, deduplicated:

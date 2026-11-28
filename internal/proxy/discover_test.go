@@ -170,3 +170,39 @@ func TestProbeWedgedHealthDoesNotDelayModels(t *testing.T) {
 		t.Errorf("probe took %v — the health leg is delaying the models leg", elapsed)
 	}
 }
+
+// ocr round on #49: the health leg runs on its own goroutine, outside the
+// HTTP handler's recover, and client.Do runs arbitrary RoundTrippers (the
+// tunneled remote transport among them). A panic must be contained into
+// "no version" — and must still land a value on the channel, or the success
+// path's <-verCh blocks with no deadline of its own.
+type panicOnHealth struct{ inner http.RoundTripper }
+
+func (p panicOnHealth) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Path == "/health" {
+		panic("boom from a wedged round tripper")
+	}
+	return p.inner.RoundTrip(r)
+}
+
+func TestProbeHealthLegPanicContained(t *testing.T) {
+	up := probeBackend(t, `{"version":"v9"}`)
+	client := &http.Client{
+		Transport: panicOnHealth{inner: up.Client().Transport},
+		Timeout:   5 * time.Second,
+	}
+	done := make(chan ProbeResult, 1)
+	go func() { done <- ProbeWith(context.Background(), client, up.URL, "") }()
+	var res ProbeResult
+	select {
+	case res = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ProbeWith did not return — the panic escaped or the version wait wedged")
+	}
+	if !res.OK || len(res.Models) != 1 {
+		t.Fatalf("models leg must be unaffected by the health panic: %+v", res)
+	}
+	if res.Version != "" {
+		t.Errorf("version = %q, want empty (panicked leg degrades to no version)", res.Version)
+	}
+}
