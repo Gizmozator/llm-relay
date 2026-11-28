@@ -24,7 +24,7 @@ All `/api/*` except login require `Authorization: Bearer <jwt>`. The embedded SP
 - `GET /api/keys` → `{"keys":[{"id":1,"name":"laptop","prefix":"sk-abcd1234","created_at":"...","last_used_at":"...|null","revoked_at":"...|null"}]}`
 - `POST /api/keys` — body `{"name"}` → `201 {"id":2,"name":"phone","key":"sk-<40hex>","prefix":"sk-abcd1234"}` (full key shown ONLY here)
 - `DELETE /api/keys/{id}` → `204` (revokes; own keys only)
-- `GET /api/admin/keys?user_id=<id>` (admin, #44) → `{"keys":[ …same row shape as GET /api/keys… ]}` — one user's key rows (id + name + prefix, no secret). Feeds the cascading **Key** filter on the admin usage/history views: the caller picks a user, then lists that user's keys. `400` missing/invalid `user_id` · `404` unknown user · `403` non-admin
+- `GET /api/admin/keys?user_id=<id>` (admin, #44) → `{"keys":[{"id":1,"name":"laptop","revoked_at":null}]}` — one user's key rows, **minimal non-secret shape only** (id + name + revoked_at): the `prefix` on the own-keys list is a substring of the secret key and never rides a cross-user surface (review round). Feeds the cascading **Key** filter on the admin usage/history views: the caller picks a user, then lists that user's keys. `400` missing/invalid `user_id` · `404` unknown user · `403` non-admin
 
 ### Self-service backends (JWT, any user — the **My servers** page, ticket #35)
 Gated by the `user_backends` admin setting (see **Admin — settings**; default **off**).

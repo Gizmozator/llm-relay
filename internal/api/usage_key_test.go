@@ -171,7 +171,10 @@ func TestUsageKeyFilterOwnership(t *testing.T) {
 }
 
 // GET /api/admin/keys?user_id= — the cascading dropdown's option source:
-// the user's own key rows (id + name), admin-only, honest on bad input.
+// the user's own key rows (id + name + revoked_at), admin-only, honest on
+// bad input. The wire shape is pinned field-by-field: prefix is a literal
+// substring of the SECRET key, so no cross-user surface may ever carry it
+// (or any other key material / timestamp) — review round #44.
 func TestAdminKeysByUser(t *testing.T) {
 	e := newTestEnv(t, http.NotFoundHandler())
 	admin := login(t, e)
@@ -179,7 +182,7 @@ func TestAdminKeysByUser(t *testing.T) {
 
 	resp := e.do(t, "GET", fmt.Sprintf("/api/admin/keys?user_id=%d", f.aliceID), "", admin)
 	var d struct {
-		Keys []store.APIKey `json:"keys"`
+		Keys []map[string]any `json:"keys"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&d); err != nil {
 		t.Fatal(err)
@@ -191,9 +194,20 @@ func TestAdminKeysByUser(t *testing.T) {
 	if len(d.Keys) != 2 {
 		t.Fatalf("alice keys = %d, want 2: %+v", len(d.Keys), d.Keys)
 	}
+	// The whole pin: exactly these three fields, nothing else. A row that
+	// grows prefix/key_hash/key_prefix/created_at/last_used_at/user_id — or
+	// any other field — fails here before it can ship key material.
+	allowed := map[string]bool{"id": true, "name": true, "revoked_at": true}
 	names := map[int64]string{}
 	for _, k := range d.Keys {
-		names[k.ID] = k.Name
+		for field := range k {
+			if !allowed[field] {
+				t.Errorf("admin keys row leaks field %q: %v", field, k)
+			}
+		}
+		id, _ := k["id"].(float64)
+		name, _ := k["name"].(string)
+		names[int64(id)] = name
 	}
 	if names[f.aliceLaptop] != "laptop" || names[f.alicePhone] != "phone" {
 		t.Errorf("alice keys = %v, want laptop+phone", names)
@@ -204,7 +218,7 @@ func TestAdminKeysByUser(t *testing.T) {
 	d.Keys = nil
 	json.NewDecoder(resp.Body).Decode(&d)
 	resp.Body.Close()
-	if len(d.Keys) != 1 || d.Keys[0].Name != "work" {
+	if len(d.Keys) != 1 || d.Keys[0]["name"] != "work" {
 		t.Errorf("bob keys = %+v, want only work", d.Keys)
 	}
 

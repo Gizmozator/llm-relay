@@ -560,10 +560,21 @@ func (s *Server) ListKeys(w http.ResponseWriter, r *http.Request, c *auth.Claims
 	writeJSON(w, http.StatusOK, map[string]any{"keys": keys})
 }
 
+// adminKeyRow is the minimal non-secret projection of one key row for the
+// admin keys-by-user surface (#44 review round): the cascading dropdown
+// consumes exactly these three fields. store.APIKey.Prefix is a literal
+// substring of the SECRET key — it (and the timestamps) never leave the
+// own-keys surface, so the full row shape must not ride a cross-user one.
+type adminKeyRow struct {
+	ID        int64   `json:"id"`
+	Name      string  `json:"name"`
+	RevokedAt *string `json:"revoked_at"`
+}
+
 // AdminListUserKeys serves GET /api/admin/keys?user_id=N: one user's key
 // rows — the option list for the cascading Key filter on the admin
-// usage/history views (#44). The same row shape as the own-keys list (the
-// key hash never leaves the store, so nothing secret is on this surface).
+// usage/history views (#44). Rows are projected to adminKeyRow: id + name +
+// revoked_at, nothing that could be key material.
 func (s *Server) AdminListUserKeys(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	id, err := strconv.ParseInt(r.URL.Query().Get("user_id"), 10, 64)
 	if err != nil || id <= 0 {
@@ -583,7 +594,11 @@ func (s *Server) AdminListUserKeys(w http.ResponseWriter, r *http.Request, c *au
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"keys": keys})
+	out := []adminKeyRow{}
+	for _, k := range keys {
+		out = append(out, adminKeyRow{ID: k.ID, Name: k.Name, RevokedAt: k.RevokedAt})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"keys": out})
 }
 
 func (s *Server) CreateKey(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
