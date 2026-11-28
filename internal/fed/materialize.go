@@ -240,13 +240,43 @@ func (m *materializer) hubFrame(connID int64, slug string, cat *Catalog) {
 // hub-built global names verbatim, local namespacing as the fallback, the
 // frame's plain name kept as the alias wherever the upstream serves the row
 // under it.
+//
+// A hub-side frame whose stamping degraded (transient store failures leave
+// entries with no GlobalName — see stampGlobal) is NOT authoritative for
+// the prune: its plain names cannot name the rows already migrated to
+// their canonical names, so pruning on it would delete the migrated row
+// (breaking the usage refs its id carries) or, when the plain name collides
+// with a local model, delete it outright. Such entries instead keep their
+// existing row (found through the alias the migration left behind, never
+// duplicated by a plain insert) and the prune is skipped for the backend
+// this frame — the next frame migrates, as the stamping contract promises.
 func (m *materializer) applyModels(backendID int64, models []CatalogModel, slug string) {
 	if models == nil {
 		return
 	}
+	degraded := false
 	keep := make([]string, 0, len(models))
 	for _, cm := range models {
 		canonical, alias, legacy := frameNames(slug, cm)
+		if slug == "" && cm.GlobalName == "" {
+			// Hub side, unstamped entry: the plain name is a placeholder,
+			// not a claim. A row already migrated to its namespaced name
+			// carries this frame name as its alias — keep that row as-is
+			// (re-upserting the plain name would insert a duplicate the
+			// next frame's prune then churns) and mark the frame degraded
+			// so the sweep below leaves every other row alone too.
+			degraded = true
+			_, cur, found, err := store.PeerModelRowByName(m.db, backendID, cm.Name, cm.Name)
+			if err != nil {
+				m.logf("fed: degraded-frame row lookup for %q: %v (keeping previous row)", cm.Name, err)
+				keep = append(keep, canonical)
+				continue
+			}
+			if found && cur != cm.Name {
+				keep = append(keep, cur)
+				continue
+			}
+		}
 		reason, bad, cerr := store.FedModelCollision(m.db, canonical)
 		if cerr != nil {
 			// Transient failure: keep the existing row (add to keep) — a
@@ -281,6 +311,10 @@ func (m *materializer) applyModels(backendID int64, models []CatalogModel, slug 
 			continue
 		}
 		keep = append(keep, canonical)
+	}
+	if degraded {
+		m.logf("fed: backend %d frame carried unstamped entries — skipping the prune this frame", backendID)
+		return
 	}
 	if err := store.DeleteFedModelsNotIn(m.db, backendID, keep); err != nil {
 		m.logf("fed: prune backend %d models: %v", backendID, err)
