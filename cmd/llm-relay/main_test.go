@@ -11,6 +11,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"llm-relay/internal/auth"
+	"llm-relay/internal/config"
 	"llm-relay/internal/db"
 	"llm-relay/internal/store"
 	"llm-relay/internal/tlscert"
@@ -228,5 +229,55 @@ func TestCertCachePanicDoesNotWedge(t *testing.T) {
 	cert, err := c.get(nil)
 	if err != nil || cert == nil {
 		t.Errorf("get after panic = %v/%v, want the stored cert", cert, err)
+	}
+}
+
+// The half-set admin pair rule is a FIRST-BOOT rule (ocr #48-low6): it
+// protects the empty-DB case (no admin, no dashboard path to create one);
+// once users exist the pair is dead config and refusing boot would brick a
+// working server over a cleaned-up env file — warn instead.
+func TestBootstrapAdminHalfSetScopedToFirstBoot(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/boot.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	half := &config.Config{AdminUsername: "root", AdminPassword: ""}
+	if err := bootstrapAdmin(d, half); err == nil {
+		t.Fatal("half-set pair on an empty DB must refuse boot (no admin would exist)")
+	}
+	if _, err := store.CreateUser(d, "existing", "", "hash", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := bootstrapAdmin(d, half); err != nil {
+		t.Fatalf("half-set pair after bootstrap must only warn, not refuse: %v", err)
+	}
+	// The happy paths are untouched: complete pair on an empty DB creates
+	// the admin; on a populated DB it is a no-op.
+	d2, err := db.Open(t.TempDir() + "/boot2.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d2.Close()
+	if err := db.Migrate(d2); err != nil {
+		t.Fatal(err)
+	}
+	full := &config.Config{AdminUsername: "root", AdminPassword: "hunter2hunter2"}
+	if err := bootstrapAdmin(d2, full); err != nil {
+		t.Fatal(err)
+	}
+	n, err := store.UserCount(d2)
+	if err != nil || n != 1 {
+		t.Fatalf("complete pair must create exactly one admin: %d (%v)", n, err)
+	}
+	if err := bootstrapAdmin(d2, full); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := store.UserCount(d2); n != 1 {
+		t.Fatalf("bootstrap must be a no-op once users exist: %d", n)
 	}
 }

@@ -679,13 +679,13 @@ Environment (or `.env`, see `.env.example`):
 
 | var | default | meaning |
 |---|---|---|
-| `PORT` / `LISTEN_ADDR` | `8080` | relay API port (host mapping) |
-| `ADMIN_PORT` / `ADMIN_ADDR` | `8081` | dashboard + `/api/*` port |
+| `PORT` / `LISTEN_ADDR` | `8080` | relay API port (host mapping); must be a real port `1-65535` — checked at boot **only for the value actually used** (a stale `PORT` behind a `LISTEN_ADDR` override is dead config; a typo in the override itself, e.g. `:0`, is refused too; service names like `:http` are allowed) |
+| `ADMIN_PORT` / `ADMIN_ADDR` | `8081` | dashboard + `/api/*` port; same scoped `1-65535` boot check as `PORT` |
 | `DB_PATH` | `/data/llm-relay.db` | SQLite file (parent dir auto-created) |
-| `JWT_SECRET` | — **required** | dashboard JWT signing key (≥32 chars, HS256 floor; `openssl rand -hex 32`); **not needed when `HEADLESS=true`** — a connector has no dashboard to sign into |
-| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | — | bootstrap admin, first run on empty DB only |
+| `JWT_SECRET` | — **required** | dashboard JWT signing key (≥32 chars after trimming surrounding whitespace, HS256 floor; `openssl rand -hex 32`); **not needed when `HEADLESS=true`** — a connector has no dashboard to sign into |
+| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | — | bootstrap admin, first run on empty DB only (values are trimmed); **must be set together** — a half-set pair is refused **while the DB has no users** (it would leave the server with no admin); once users exist the pair is dead config and a half-set pair only logs a warning |
 | `TRUST_PROXY_HEADERS` | `false` | trust `X-Forwarded-For` on both listeners (set behind a reverse proxy): the proxy's metering and **every per-IP rate limit** key on the real client (rightmost XFF entry); without it all proxied clients share the proxy's bucket. **Also required for a TLS-terminating proxy**: with it on **and `TLS_PORT=0`**, `X-Forwarded-Proto: https` satisfies the machine-channel TLS gate (see **TLS for machine channels**) |
-| `TLS_PORT` / `TLS_ADDR` | `8443` | TLS listener for the machine channels (federation + remote-backend connect), serving the same relay mux with the dashboard-generated cert. `0` disables it (the TLS-terminating-proxy deployment, where the proxy holds the real cert) |
+| `TLS_PORT` / `TLS_ADDR` | `8443` | TLS listener for the machine channels (federation + remote-backend connect), serving the same relay mux with the dashboard-generated cert. `TLS_PORT=0` disables it (the TLS-terminating-proxy deployment, where the proxy holds the real cert); `TLS_ADDR="0"` is rejected — the sentinel is `TLS_PORT` |
 | `RATELIMIT_LOGIN_RATE` / `_BURST` | `0.2` / `10` | login per-source-IP token bucket (sustained req/s / burst). `0` on either disables the tier |
 | `RATELIMIT_LOGIN_LOCK_AFTER` / `_SECONDS` | `5` / `30` | consecutive failures per (IP, username) before lockout / initial lockout seconds (doubles per extra failure, capped 15 min). `0` disables the lockout |
 | `RATELIMIT_CONNECT_RATE` / `_BURST` | `0.2` / `10` | per-source-IP bucket on `/federation/v1/*` + `/remote/v1/connect`. `0` disables |

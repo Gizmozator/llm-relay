@@ -423,7 +423,14 @@ func (m *materializer) applyGroups(groups []CatalogGroup, slug string) {
 // channel came up / died; spoke side: a hub StatusFrame about a third
 // spoke). Rows are kept either way — model ids stay stable across a
 // reconnect; only visibility and routing flip.
+//
+// Under the materializer lock (scan-2 #37): the peer-event worker and a
+// catalog frame landing on a pump must not interleave — peerBackend's
+// trailing SetBackendEnabled(true) could re-enable a backend this call has
+// just disabled (the persisted flag/UI is what goes transiently wrong).
 func (m *materializer) setPeerOnline(peerID int64, online bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if err := store.SetPeerBackendEnabled(m.db, peerID, online); err != nil {
 		m.logf("fed: set peer %d backend online=%v: %v", peerID, online, err)
 	}
