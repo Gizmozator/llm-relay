@@ -23,11 +23,16 @@ import (
 // requestsFilter parses the shared usage window/filters (from/to/key_id/
 // model/tz_offset) plus the History extras: session (exact match) and, on
 // the admin scope only, user_id. scope is returned so callers keep the
-// admin-vs-personal distinction (wiring fields are zeroed for users).
-func requestsFilter(r *http.Request, c *auth.Claims) (f *store.UsageFilter, scope int64, err error) {
+// admin-vs-personal distinction (wiring fields are zeroed for users). A
+// personal-scope key_id must be the caller's own key (#44) — same rule and
+// error shape as the summary and detail routes.
+func (s *Server) requestsFilter(r *http.Request, c *auth.Claims) (f *store.UsageFilter, scope int64, err error) {
 	scope = usageScope(r, c)
 	f, err = usageFilter(r, scope)
 	if err != nil {
+		return nil, scope, err
+	}
+	if err := s.validateKeyScope(f, scope); err != nil {
 		return nil, scope, err
 	}
 	if scope == 0 {
@@ -47,7 +52,7 @@ func requestsFilter(r *http.Request, c *auth.Claims) (f *store.UsageFilter, scop
 // one page of per-request rows, newest first, plus the total count.
 // page_size defaults to 100 and is clamped to store.RequestsMaxPageSize.
 func (s *Server) UsageRequests(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
-	f, scope, err := requestsFilter(r, c)
+	f, scope, err := s.requestsFilter(r, c)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -163,7 +168,7 @@ func csvRow(r *store.UsageRow) []string {
 // would silently cut honest exports to shrink a bound that is already
 // bounded (#40 ocr round).
 func (s *Server) UsageRequestsExport(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
-	f, _, err := requestsFilter(r, c)
+	f, _, err := s.requestsFilter(r, c)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return

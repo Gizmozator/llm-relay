@@ -394,6 +394,22 @@ func ListKeys(db *sql.DB, userID int64) ([]APIKey, error) {
 	return out, rows.Err()
 }
 
+// KeyBelongsToUser reports whether the key row exists and is owned by
+// userID. The usage routes use it to reject a foreign key_id filter (#44)
+// before it reaches the ledger query. Revoked keys still count: their usage
+// rows remain readable, so their ids stay filterable.
+func KeyBelongsToUser(db *sql.DB, keyID, userID int64) (bool, error) {
+	var one int
+	err := db.QueryRow(`SELECT 1 FROM api_keys WHERE id=? AND user_id=?`, keyID, userID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func RevokeKey(db *sql.DB, id, userID int64) error {
 	res, err := db.Exec(`UPDATE api_keys SET revoked_at=? WHERE id=? AND user_id=? AND revoked_at IS NULL`, now(), id, userID)
 	if err != nil {

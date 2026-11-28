@@ -559,6 +559,32 @@ func (s *Server) ListKeys(w http.ResponseWriter, r *http.Request, c *auth.Claims
 	writeJSON(w, http.StatusOK, map[string]any{"keys": keys})
 }
 
+// AdminListUserKeys serves GET /api/admin/keys?user_id=N: one user's key
+// rows — the option list for the cascading Key filter on the admin
+// usage/history views (#44). The same row shape as the own-keys list (the
+// key hash never leaves the store, so nothing secret is on this surface).
+func (s *Server) AdminListUserKeys(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
+	id, err := strconv.ParseInt(r.URL.Query().Get("user_id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, "bad user_id")
+		return
+	}
+	if _, err := store.UserByID(s.DB, id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "user not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	keys, err := store.ListKeys(s.DB, id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"keys": keys})
+}
+
 func (s *Server) CreateKey(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	var in struct {
 		Name string `json:"name"`
@@ -652,6 +678,26 @@ func usageFilter(r *http.Request, scopeUserID int64) (*store.UsageFilter, error)
 	return f, nil
 }
 
+// validateKeyScope rejects a key_id the caller does not own on the personal
+// usage routes (#44): a foreign (or nonexistent) key id is answered with the
+// same 400 shape as every other bad filter, so the filter never doubles as a
+// probe for whether some other user holds a given key id. scope == 0 is the
+// admin all-users view, which may name any key; scope != 0 is the caller's
+// own id (admins included — the personal routes scope to self).
+func (s *Server) validateKeyScope(f *store.UsageFilter, scope int64) error {
+	if scope == 0 || f.KeyID == 0 {
+		return nil
+	}
+	ok, err := store.KeyBelongsToUser(s.DB, f.KeyID, scope)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("key not found")
+	}
+	return nil
+}
+
 // usageScope returns the user_id scope for a usage query: 0 means all users.
 // The all-users view is a property of the endpoint, not of the role: only the
 // /api/admin/* routes are unscoped for admins; the personal routes always show
@@ -670,6 +716,10 @@ func (s *Server) UsageSummary(w http.ResponseWriter, r *http.Request, c *auth.Cl
 	scope := usageScope(r, c)
 	f, err := usageFilter(r, scope)
 	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.validateKeyScope(f, scope); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -710,6 +760,10 @@ func (s *Server) UsageDetail(w http.ResponseWriter, r *http.Request, c *auth.Cla
 	scope := usageScope(r, c)
 	f, err := usageFilter(r, scope)
 	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.validateKeyScope(f, scope); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}

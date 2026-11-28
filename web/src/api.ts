@@ -1032,6 +1032,11 @@ export const api = {
   keys: () => request<{ keys: ApiKey[] }>('GET', '/api/keys'),
   createKey: (name: string) => request<CreatedKey>('POST', '/api/keys', { body: { name } }),
   deleteKey: (id: number) => request<void>('DELETE', `/api/keys/${id}`),
+  // admin — one user's keys (#44): the option list for the cascading Key
+  // filter on the admin usage/history views. Same row shape as own keys
+  // (the key hash never leaves the store).
+  adminKeys: (user_id: number) =>
+    request<{ keys: ApiKey[] }>('GET', '/api/admin/keys', { query: { user_id } }),
 
   // self-service backends (own, ticket #35 — the My servers page; the whole
   // surface 404s unless an admin turned the user_backends toggle on)

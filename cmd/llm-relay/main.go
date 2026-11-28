@@ -362,6 +362,7 @@ func run() error {
 	adminMux.Handle("GET /api/federation/role", apiSrv.Auth(apiSrv.FedRole))
 	adminMux.Handle("GET /api/version", apiSrv.Auth(apiSrv.ServeVersion))
 	adminMux.Handle("GET /api/admin/audit", apiSrv.Admin(apiSrv.AdminGetAudit))
+	adminMux.Handle("GET /api/admin/keys", apiSrv.Admin(apiSrv.AdminListUserKeys))
 	adminMux.Handle("GET /api/admin/usage/summary", apiSrv.Admin(apiSrv.UsageSummary))
 	adminMux.Handle("GET /api/admin/usage/detail", apiSrv.Admin(apiSrv.UsageDetail))
 	adminMux.Handle("GET /api/admin/usage/requests", apiSrv.Admin(apiSrv.UsageRequests))

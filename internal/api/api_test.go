@@ -70,6 +70,7 @@ func newTestEnv(t *testing.T, upstream http.Handler) *testEnv {
 	mux.Handle("GET /api/usage/detail", s.Auth(s.UsageDetail))
 	mux.Handle("GET /api/usage/requests", s.Auth(s.UsageRequests))
 	mux.Handle("GET /api/usage/requests/export", s.Auth(s.UsageRequestsExport))
+	mux.Handle("GET /api/admin/keys", s.Admin(s.AdminListUserKeys))
 	mux.Handle("GET /api/admin/usage/summary", s.Admin(s.UsageSummary))
 	mux.Handle("GET /api/admin/settings", s.Admin(s.AdminGetSettings))
 	mux.Handle("PUT /api/admin/settings", s.Admin(s.AdminPutSettings))
