@@ -401,3 +401,14 @@ test('#50[44]/[45]/[51]/[52]/[68]/[72]/[73]/[74]/[75]/[76]/[77] list pages', () 
   assert.match(src('./pages/MyServers.tsx'), /render-phase reset below is deliberate/);
   assert.match(src('./pages/SetupGuide.tsx'), /one-shot \(#50 verdict on stale\)/);
 });
+
+test('#50[61] dev server exposes only the template dirs it imports', () => {
+  const cfg = src('../vite.config.ts');
+  // The ?raw imports reach above web/, so fs.allow must exist — but it names
+  // the two template directories instead of the whole repo root.
+  assert.match(
+    cfg,
+    /allow: \['\.', '\.\.\/deploy\/remote-backend', '\.\.\/deploy\/full-server'\]/,
+  );
+  assert.doesNotMatch(cfg, /allow: \['\.\.'\]/);
+});
