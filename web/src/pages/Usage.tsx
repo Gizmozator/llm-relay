@@ -350,6 +350,15 @@ export default function UsagePage({ admin }: { admin: boolean }) {
 
           <section className="panel">
             <h3>Breakdown by {GROUP_OPTIONS.find((o) => o.value === groupBy)?.label.toLowerCase()}</h3>
+            {(groupBy === 'day' ? daySummary.data?.truncated : groupSummary.data?.truncated) && (
+              // The server capped the bucket list (#49): the cap cuts after
+              // key order, so hidden buckets can include cost-heavy ones —
+              // say so instead of letting the table read complete.
+              <Banner kind="info">
+                The bucket list hit the server cap — some buckets are not listed. The
+                totals above stay exact; narrow the range to see the rest.
+              </Banner>
+            )}
             {groupSummary.loading && !groupSummary.data ? (
               <Loading />
             ) : groupSummary.error ? (
