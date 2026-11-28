@@ -4,15 +4,19 @@
 package fed
 
 import (
+	"bytes"
+	"context"
 	"database/sql"
 	"errors"
 	"io"
 	"log"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
 
+	"llm-relay/internal/db"
 	"llm-relay/internal/store"
 )
 
@@ -214,5 +218,84 @@ func TestRemovePeerSerializesWithMaterialization(t *testing.T) {
 	}
 	if _, err := store.BackendByBaseURL(d, store.PeerBackendURL(p.ID)); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("peer backend survived removePeer: %v", err)
+	}
+}
+
+// [35] quiesceWait's 2s margin must cover the handler it waits for: a
+// materialization statement is bounded by the DSN's busy_timeout (5s), so
+// ONE contended write exceeds the whole margin — CloseAllAndWait declares a
+// HEALTHY pump stuck, and Reload's PurgeSynthetic then races the
+// materialization the quiesce was supposed to prove finished (resurrected
+// rows under a transition marked done). Reproduction: a pump parked on a
+// write whose lock is held ~3.8s — past the old 3s bound, inside the 5s
+// busy_timeout.
+func TestCloseAllAndWaitCoversBusyTimeout(t *testing.T) {
+	dir := t.TempDir()
+	d, err := db.Open(dir + "/q.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	d2, err := db.Open(dir + "/q.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d2.Close()
+	tx, err := d2.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`INSERT INTO settings(key, value) VALUES('hold', '1')`); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(3800 * time.Millisecond)
+		_ = tx.Rollback()
+	}()
+
+	var buf bytes.Buffer
+	server, client := wsPair(t)
+	h := NewHub(d, Options{Log: log.New(&buf, "", 0)}, "hub", "v")
+	c := NewConn(server, Options{})
+	inside := make(chan struct{})
+	doneWrite := make(chan error, 1)
+	c.On(TStatus, func(*Conn, Frame) {
+		close(inside)
+		_, err := d.Exec(`INSERT INTO settings(key, value) VALUES('pump', '1')`)
+		doneWrite <- err
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.Serve(ctx)
+	h.mu.Lock()
+	h.entries[7] = &entry{conn: c, info: PeerInfo{PeerID: 7}}
+	h.mu.Unlock()
+	data, err := Encode(&Status{T: TStatus, PeerID: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wctx, wcancel := context.WithTimeout(context.Background(), waitTimeout)
+	defer wcancel()
+	if err := client.Write(wctx, websocket.MessageText, data); err != nil {
+		t.Fatal(err)
+	}
+	<-inside
+	time.Sleep(150 * time.Millisecond) // the pump is now parked in the busy wait
+
+	start := time.Now()
+	h.CloseAllAndWait("test")
+	if err := <-doneWrite; err != nil {
+		t.Fatalf("pump write failed (lock release mistimed?): %v", err)
+	}
+	if el := time.Since(start); strings.Contains(buf.String(), "did not quiesce") {
+		t.Fatalf("healthy pump (one contended write, waited %v) declared stuck:\n%s", el, buf.String())
+	}
+	select {
+	case <-c.Done():
+	default:
+		t.Fatal("CloseAllAndWait returned while the pump was still materializing")
 	}
 }
