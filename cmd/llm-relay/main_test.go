@@ -281,3 +281,81 @@ func TestBootstrapAdminHalfSetScopedToFirstBoot(t *testing.T) {
 		t.Fatalf("bootstrap must be a no-op once users exist: %d", n)
 	}
 }
+
+// The env bootstrap must honor the same 8-char password floor every
+// dashboard path enforces (scan2 #26 residual): a one-character admin
+// password on a headless-boot box has no dashboard door to fix it later.
+func TestBootstrapAdminShortPassword(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/short.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	if err := bootstrapAdmin(d, &config.Config{AdminUsername: "root", AdminPassword: "short"}); err == nil {
+		t.Fatal("sub-8-char ADMIN_PASSWORD on first boot must refuse (dashboard enforces the same floor)")
+	}
+	if n, _ := store.UserCount(d); n != 0 {
+		t.Fatalf("refused bootstrap must create nothing: %d users", n)
+	}
+	// The floor is exactly the dashboard's: 8 chars passes.
+	if err := bootstrapAdmin(d, &config.Config{AdminUsername: "root", AdminPassword: "12345678"}); err != nil {
+		t.Fatalf("8-char password must pass the floor: %v", err)
+	}
+}
+
+// A wedged cert load must not park TLS handshakes behind it forever
+// (scan2 #3): the waiter branch has a deadline above the SQLite busy
+// timeout, so handshakes queue with an honest error instead of piling up
+// on a leader that will never publish.
+func TestCertCacheWaiterDeadline(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/wd.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	oldTTL, oldWait := certCacheTTL, certLoadWait
+	certCacheTTL = time.Hour
+	certLoadWait = 80 * time.Millisecond
+	defer func() { certCacheTTL, certLoadWait = oldTTL, oldWait }()
+	gen, err := tlscert.Generate([]string{"relay.example.fi"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RemoteTLSPut(d, &store.RemoteTLS{
+		CertPEM: gen.CertPEM, KeyPEM: gen.KeyPEM, Fingerprint: gen.Fingerprint,
+		SANs: strings.Join(gen.SANs, ","), NotAfter: gen.NotAfter,
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	gate := make(chan struct{})
+	certLoadProbe = func() { <-gate } // leader never publishes until the test ends
+	defer func() { certLoadProbe = nil }()
+
+	c := &certCache{db: d}
+	leaderDone := make(chan struct{})
+	go func() { defer close(leaderDone); _, _ = c.get(nil) }()
+	time.Sleep(30 * time.Millisecond) // let the leader claim the slot
+
+	start := time.Now()
+	cert, err := c.get(nil)
+	if err == nil || cert != nil {
+		t.Fatalf("waiter on a wedged leader = %v/%v, want an honest error", cert, err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("waiter parked %v — the deadline did not bite", d)
+	}
+	close(gate)
+	<-leaderDone
+	// After the leader lands, a fresh get serves normally (no poison).
+	if cert, err := c.get(nil); err != nil || cert == nil {
+		t.Errorf("get after the leader landed = %v/%v, want the stored cert", cert, err)
+	}
+}
