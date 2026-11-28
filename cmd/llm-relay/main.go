@@ -229,6 +229,9 @@ func run() error {
 	relayMux.HandleFunc("POST /v1/messages", ph.Messages)
 	relayMux.HandleFunc("POST /v1/embeddings", ph.Embeddings)
 	relayMux.HandleFunc("GET /v1/models", ph.Models)
+	// Active admin notices for harnesses/agents (ticket #51): sk-key auth,
+	// same set the dashboard banner stack shows.
+	relayMux.HandleFunc("GET /v1/notices", ph.Notices)
 	relayMux.HandleFunc("GET /v1/agent-guide", ph.AgentGuide)
 	relayMux.HandleFunc("GET /v1/utilization", ph.UtilizationREST)
 	// Federation channel (plan 2026-11-22-relay-federation): server-token
@@ -284,6 +287,13 @@ func run() error {
 	adminMux.Handle("GET /api/usage/requests", apiSrv.Auth(apiSrv.UsageRequests))
 	adminMux.Handle("GET /api/usage/requests/export", apiSrv.Auth(apiSrv.UsageRequestsExport))
 	adminMux.Handle("GET /api/live", apiSrv.Auth(apiSrv.Live))
+	// Notices (ticket #51): the merged active set for the banner stack
+	// (any user) and the admin CRUD for this server's own notices.
+	adminMux.Handle("GET /api/notices", apiSrv.Auth(apiSrv.ListNotices))
+	adminMux.Handle("GET /api/admin/notices", apiSrv.Admin(apiSrv.AdminListNotices))
+	adminMux.Handle("POST /api/admin/notices", apiSrv.Admin(apiSrv.AdminCreateNotice))
+	adminMux.Handle("PATCH /api/admin/notices/{id}", apiSrv.Admin(apiSrv.AdminUpdateNotice))
+	adminMux.Handle("DELETE /api/admin/notices/{id}", apiSrv.Admin(apiSrv.AdminDeleteNotice))
 
 	// Self-service backends (ticket #35): user-owned registration behind
 	// the user_backends admin setting. Registered always, gated per request
@@ -481,6 +491,14 @@ func run() error {
 	// by the settings PUT itself).
 	go retentionLoop(ctx, d)
 
+	// Notice expiry sweep (ticket #51): expired rows are never SERVED (the
+	// read filter does that lazily, on every box including stale spoke
+	// caches); this loop deletes them for hygiene and — on a hub — fires the
+	// set re-push, so an expiring notice disappears from spoke users'
+	// banners within one sweep interval without waiting for an unrelated
+	// admin edit.
+	go noticesSweepLoop(ctx, d, fedMgr)
+
 	var fatal error
 	select {
 	case <-ctx.Done():
@@ -644,6 +662,32 @@ func retentionLoop(ctx context.Context, d *sql.DB) {
 			}
 		}
 		timer := time.NewTimer(24 * time.Hour)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+// noticesSweepInterval bounds how long an expired notice can linger in the
+// table after it stopped being served. A var so tests can shrink it.
+var noticesSweepInterval = time.Minute
+
+// noticesSweepLoop runs one sweep at startup, then one per interval until
+// shutdown (same shape as retentionLoop: bounded work per pass, quiet on
+// the shutdown signal).
+func noticesSweepLoop(ctx context.Context, d *sql.DB, fedMgr *fed.Manager) {
+	for {
+		n, err := store.SweepExpiredNotices(d)
+		if err != nil {
+			log.Printf("notices: expiry sweep failed: %v", err)
+		} else if n > 0 {
+			log.Printf("notices: retired %d expired notices", n)
+			fedMgr.NoticesChanged()
+		}
+		timer := time.NewTimer(noticesSweepInterval)
 		select {
 		case <-ctx.Done():
 			timer.Stop()

@@ -34,6 +34,12 @@ const (
 	TCancel   = "cancel"
 	TPing     = "ping"
 	TPong     = "pong"
+	// TNotices (ticket #51): the hub's full active notice set, pushed to
+	// every spoke on channel-up and on any create/delete/expiry. PUSH-ONLY
+	// hub→spoke: there is no pull, because the set-sync push already
+	// converges on every event and on reconnect — a scheduled pull would
+	// re-deliver a set that cannot have drifted in between.
+	TNotices = "notices"
 )
 
 // MaxBody caps the raw bytes of one tunneled body frame: a request body
@@ -289,6 +295,32 @@ type Pong struct {
 	T string `json:"t"`
 }
 
+// Notice is one entry of the hub's active notice set (ticket #51). IDs are
+// the HUB's local row ids — the receiving spoke namespaces them with its
+// own connection id (hub:<conn>:<id>), so two hubs' id spaces never
+// collide. Timestamps are UTC RFC3339 strings, exactly as stored at the
+// hub; ExpiresAt is omitted when the notice never expires.
+type Notice struct {
+	ID        int64  `json:"id"`
+	Title     string `json:"title"`
+	Body      string `json:"body,omitempty"`
+	Severity  string `json:"severity"`
+	CreatedAt string `json:"created_at"`
+	ExpiresAt string `json:"expires_at,omitempty"`
+}
+
+// Notices carries the hub's FULL active set — a snapshot, not a delta.
+// Like Catalog, the slice deliberately carries NO omitempty: JSON null
+// means "this frame carries no data" (malformed — the spoke must keep its
+// cache), while [] is a legitimate "nothing to announce" and DOES clear
+// the cache. That distinction is what makes deletions propagate for free:
+// the hub never sends a frame it could not build completely (a failed read
+// aborts the push and re-arms), so a delivered frame is always the truth.
+type Notices struct {
+	T       string   `json:"t"`
+	Notices []Notice `json:"notices"`
+}
+
 func (Hello) FrameType() string    { return THello }
 func (HelloAck) FrameType() string { return THelloAck }
 func (Catalog) FrameType() string  { return TCatalog }
@@ -300,6 +332,7 @@ func (ResEnd) FrameType() string   { return TResEnd }
 func (Cancel) FrameType() string   { return TCancel }
 func (Ping) FrameType() string     { return TPing }
 func (Pong) FrameType() string     { return TPong }
+func (Notices) FrameType() string  { return TNotices }
 
 // frameFactories is the decode registry: every wire type maps to a fresh
 // pointer of its Go type. Task 3's handlers dispatch off the same map.
@@ -315,6 +348,7 @@ var frameFactories = map[string]func() Frame{
 	TCancel:   func() Frame { return &Cancel{} },
 	TPing:     func() Frame { return &Ping{} },
 	TPong:     func() Frame { return &Pong{} },
+	TNotices:  func() Frame { return &Notices{} },
 }
 
 // Encode marshals a frame to its wire bytes. It REFUSES a frame whose t
@@ -355,6 +389,8 @@ func frameTField(f Frame) string {
 	case *Ping:
 		return x.T
 	case *Pong:
+		return x.T
+	case *Notices:
 		return x.T
 	}
 	return ""

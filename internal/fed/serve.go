@@ -55,6 +55,11 @@ func (m *Manager) attachChannel(c *Conn, peer *store.Peer, connID int64) {
 	// the frame (unknown-to-this-channel types are dropped, not fatal).
 	if peer == nil {
 		c.On(TStatus, func(c *Conn, f Frame) { m.onStatus(c, connID, f) })
+		// Notices flow hub→spoke ONLY (ticket #51): a peer channel
+		// registers no handler, so a spoke trying to push a "hub set" at
+		// the hub is dropped as unknown-to-this-channel (and the hub-side
+		// store would ignore it anyway — the cache is conn-tagged).
+		c.On(TNotices, func(c *Conn, f Frame) { m.onNotices(c, connID, f) })
 	}
 	c.On(TReq, func(c *Conn, f Frame) { m.onReq(c, peer, connID, f) })
 	c.On(TCancel, func(c *Conn, f Frame) { m.onCancel(f) })

@@ -138,6 +138,12 @@ func newTestEnv(t *testing.T, upstream http.Handler) *testEnv {
 	mux.Handle("GET /api/admin/tls", s.Admin(s.AdminGetTLS))
 	mux.Handle("POST /api/admin/tls", s.Admin(s.AdminGenerateTLS))
 	mux.Handle("DELETE /api/admin/tls", s.Admin(s.AdminDeleteTLS))
+	// Notices (ticket #51): same wiring main.go uses (user read + admin CRUD).
+	mux.Handle("GET /api/notices", s.Auth(s.ListNotices))
+	mux.Handle("GET /api/admin/notices", s.Admin(s.AdminListNotices))
+	mux.Handle("POST /api/admin/notices", s.Admin(s.AdminCreateNotice))
+	mux.Handle("PATCH /api/admin/notices/{id}", s.Admin(s.AdminUpdateNotice))
+	mux.Handle("DELETE /api/admin/notices/{id}", s.Admin(s.AdminDeleteNotice))
 	// Self-service backends (ticket #35): same gated wiring main.go uses.
 	mux.Handle("GET /api/backends", s.UserBackends(s.UserListBackends))
 	mux.Handle("POST /api/backends", s.UserBackends(s.UserCreateBackend))

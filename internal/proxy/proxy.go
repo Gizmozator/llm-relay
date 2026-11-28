@@ -129,6 +129,7 @@ func (h *Handler) Mux() http.Handler {
 	mux.HandleFunc("POST /v1/messages", h.Messages)
 	mux.HandleFunc("POST /v1/embeddings", h.Embeddings)
 	mux.HandleFunc("GET /v1/models", h.Models)
+	mux.HandleFunc("GET /v1/notices", h.Notices)
 	mux.HandleFunc("GET /v1/agent-guide", h.AgentGuide)
 	mux.HandleFunc("GET /v1/utilization", h.UtilizationREST)
 	mux.HandleFunc("POST /mcp", h.MCP)

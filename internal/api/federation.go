@@ -109,6 +109,12 @@ type FedController interface {
 	// channels (hub: its spokes; spoke: the hub), state relative to this
 	// build. Empty when unwired or everything matches.
 	VersionWarnings() []version.Warn
+	// NoticesChanged signals that this hub's active notice set may have
+	// moved (create/update/delete, expiry sweep); the manager debounces
+	// and re-pushes the full set to every live spoke channel (ticket #51).
+	// A spoke calling it is a role-check no-op: spoke notices never
+	// travel up.
+	NoticesChanged()
 }
 
 // catalogChanged tells the federation manager the shareable catalog may
