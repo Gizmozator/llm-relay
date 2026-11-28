@@ -466,6 +466,30 @@ export interface VersionInfo {
   warn_enabled: boolean;
 }
 
+/** One active notice (ticket #51), mirrors store.Notice. `source` tags
+ *  where it came from ("local" = this server, "hub" = the hub-cache every
+ *  hub member keeps); `key` is the stable dismissal identity
+ *  ("local:<id>" / "hub:<conn>:<hub id>") — a hub set-replace re-delivering
+ *  the same notice keeps the same key, so dismissals survive it. */
+export interface Notice {
+  id: number;
+  title: string;
+  body: string;
+  severity: 'info' | 'warn' | 'error';
+  created_at: string;
+  expires_at: string | null;
+  source: 'local' | 'hub';
+  key: string;
+}
+
+/** POST /api/admin/notices response: the created notice plus, when the
+ *  create hit the 10-active cap and auto-retired the oldest, which one
+ *  made room (its own audit line on the server). */
+export interface CreatedNotice {
+  notice: Notice;
+  retired?: { id: number; title: string };
+}
+
 // ---------- federation ----------
 
 /** Instance role; mirrors store.FedRole*. */
@@ -1164,6 +1188,22 @@ export const api = {
       body: { ...(label ? { label } : {}), ...(expires_at ? { expires_at } : {}) },
     }),
   revokeInvite: (id: number) => request<void>('POST', `/api/admin/invites/${id}/revoke`),
+
+  // notices (ticket #51): the merged active set for the banner stack (any
+  // user), and the admin CRUD for this server's own notices.
+  notices: () => request<{ notices: Notice[] }>('GET', '/api/notices'),
+  adminNotices: () => request<{ notices: Notice[] }>('GET', '/api/admin/notices'),
+  createNotice: (input: {
+    title: string;
+    body?: string;
+    severity?: string;
+    expires_at?: string;
+  }) => request<CreatedNotice>('POST', '/api/admin/notices', { body: input }),
+  patchNotice: (
+    id: number,
+    input: { title?: string; body?: string; severity?: string; expires_at?: string | null },
+  ) => request<{ notice: Notice }>('PATCH', `/api/admin/notices/${id}`, { body: input }),
+  deleteNotice: (id: number) => request<void>('DELETE', `/api/admin/notices/${id}`),
 
   // admin — backends
   backends: () => request<{ backends: Backend[] }>('GET', '/api/admin/backends'),

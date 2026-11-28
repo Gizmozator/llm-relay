@@ -1,0 +1,107 @@
+import { useEffect, useState } from 'react';
+import { api } from '../api';
+import { fmtDateTime } from '../format';
+import { useLoad } from '../useLoad';
+import {
+  addDismissed,
+  DISMISS_STORAGE_KEY,
+  parseDismissed,
+  serializeDismissed,
+  visibleNotices,
+} from '../notices';
+import type { NoticeItem } from '../notices';
+
+/** localStorage is wrapped: private-mode / quota throws must not take the
+ *  shell down — a browser that cannot store dismissals simply re-shows
+ *  them (the documented accepted degradation for per-browser dismissal). */
+function readDismissed(): string[] {
+  try {
+    return parseDismissed(window.localStorage.getItem(DISMISS_STORAGE_KEY));
+  } catch {
+    return [];
+  }
+}
+
+function writeDismissed(keys: string[]): void {
+  try {
+    window.localStorage.setItem(DISMISS_STORAGE_KEY, serializeDismissed(keys));
+  } catch {
+    /* dismissal still applies for this session */
+  }
+}
+
+/**
+ * The notice banner stack (ticket #51): admin announcements (maintenance
+ * windows, incidents, model changes) shown to every user on every page —
+ * it lives in the shell's banner slot beside the version-warning banner,
+ * so a tab open for days shows what is active at load time. Newest first,
+ * max 3 + "+N more" collapse, severity-colored, dismiss × per banner
+ * (persisted per browser). Hub notices reach spoke users through the
+ * spoke's local cache, so this read works with the hub offline.
+ */
+export default function NoticeStack() {
+  const { data, error } = useLoad(() => api.notices().then((r) => r.notices), []);
+  const [dismissed, setDismissed] = useState<string[]>(readDismissed);
+  const [expanded, setExpanded] = useState(false);
+
+  // A failed notices read is not a user-facing banner (the stack is an
+  // announcement surface, not a status one) — but it must not fail silent.
+  useEffect(() => {
+    if (error) console.warn('notices unavailable:', error);
+  }, [error]);
+
+  if (!data || data.length === 0) return null;
+  const items = data as NoticeItem[];
+  const { shown, hiddenCount } = visibleNotices(
+    items,
+    dismissed,
+    Date.now(),
+    expanded ? items.length : undefined,
+  );
+  if (shown.length === 0) return null;
+
+  const dismiss = (key: string) => {
+    const next = addDismissed(dismissed, key);
+    setDismissed(next);
+    writeDismissed(next);
+  };
+
+  const collapseable = hiddenCount > 0 || expanded;
+  return (
+    <div className="notice-stack" role="region" aria-label="Announcements">
+      {shown.map((n) => (
+        <div key={n.key} className={`banner notice-banner notice-sev-${n.severity}`}>
+          <div className="notice-row">
+            <div className="notice-main">
+              <strong>{n.title}</strong>
+              {n.source === 'hub' && (
+                <span className="notice-src" title="Posted by the federation hub">
+                  hub
+                </span>
+              )}
+              {n.expires_at && (
+                <span className="notice-expiry" title="Active until">
+                  until {fmtDateTime(n.expires_at)}
+                </span>
+              )}
+            </div>
+            <button
+              className="notice-dismiss"
+              aria-label={`Dismiss: ${n.title}`}
+              title="Dismiss (this browser only)"
+              onClick={() => dismiss(n.key)}
+            >
+              ×
+            </button>
+          </div>
+          {n.body && <div className="notice-body">{n.body}</div>}
+        </div>
+      ))}
+      {collapseable && (
+        <button className="notice-more" onClick={() => setExpanded((x) => !x)}>
+          {expanded ? 'Show fewer' : `+${hiddenCount} more`}
+        </button>
+      )}
+    </div>
+  );
+}
