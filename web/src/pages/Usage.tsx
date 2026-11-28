@@ -5,6 +5,7 @@ import { daysAgoISO, fmtDateTime, fmtInt, fmtMoney, inNewTokens } from '../forma
 import { formatMetricValue, USAGE_METRICS } from '../metrics';
 import type { Metric } from '../metrics';
 import { useLoad } from '../useLoad';
+import { clampPage, pageCount } from '../pagination';
 import { keyOrigin } from './usageKey';
 import { useToast } from '../components/Toast';
 import { Banner, Card, Empty, Loading } from '../components/ui';
@@ -97,7 +98,10 @@ export default function UsagePage({ admin }: { admin: boolean }) {
       rangeInvalid || groupBy === 'day'
         ? Promise.resolve(null as UsageSummary | null)
         : api.usageSummary(admin, { ...baseQuery, group_by: groupBy }),
-    [admin, from, to, userId, groupBy, modelFilter, rangeInvalid],
+    // tzOffset rides the deps (#41): the query sends it, so across a DST
+    // boundary or local midnight the local day-window must re-fetch, not
+    // keep serving the old-offset buckets beside the new ones.
+    [admin, from, to, userId, groupBy, modelFilter, rangeInvalid, tzOffset],
   );
 
   const detail = useLoad(
@@ -105,7 +109,7 @@ export default function UsagePage({ admin }: { admin: boolean }) {
       rangeInvalid
         ? Promise.resolve(null as UsageDetail | null)
         : api.usageDetail(admin, { ...baseQuery, page, page_size: PAGE_SIZE }),
-    [admin, from, to, userId, modelFilter, page, rangeInvalid],
+    [admin, from, to, userId, modelFilter, page, rangeInvalid, tzOffset],
   );
 
   const currency = daySummary.data?.currency ?? '';
@@ -150,13 +154,16 @@ export default function UsagePage({ admin }: { admin: boolean }) {
     push('error', loadError);
   }, [loadError, push]);
 
-  const totalPages = detail.data ? Math.max(1, Math.ceil(detail.data.total / PAGE_SIZE)) : 1;
+  const totalPages = detail.data ? pageCount(detail.data.total, PAGE_SIZE) : 1;
 
   // A fresh total can be smaller than the page being viewed (range narrowed,
-  // rows deleted): clamp back into range instead of paging an empty window.
+  // rows deleted): clamp back into range instead of paging an empty window
+  // (the shared rule lives in ../pagination, #41 ocr round).
   useEffect(() => {
-    if (detail.data && page > totalPages) setPage(totalPages);
-  }, [detail.data, page, totalPages]);
+    if (!detail.data) return;
+    const clamped = clampPage(page, detail.data.total, PAGE_SIZE);
+    if (clamped !== page) setPage(clamped);
+  }, [detail.data, page]);
 
   return (
     <div className="page">

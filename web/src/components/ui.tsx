@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
 import { copyToClipboard } from '../format';
 import { parseNumInput } from '../numinput';
@@ -53,21 +53,103 @@ export function Modal({
   onClose: () => void;
   children: ReactNode;
   wide?: boolean;
-  /** Set false while a commit is in flight: overlay click and the header ×
-   *  stop closing the dialog so the user cannot walk away from a request
-   *  that will still land. */
+  /** Set false while a commit is in flight: overlay click, the header × and
+   *  Escape stop closing the dialog so the user cannot walk away from a
+   *  request that will still land. */
   dismissable?: boolean;
 }) {
+  const titleId = useId();
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  // The opener is captured DURING RENDER (#41 ocr round): the first render
+  // runs before commit, so autoFocus (applied in the commit phase) has not
+  // moved focus yet — activeElement is still the control that opened the
+  // dialog. Capturing in the passive effect saw the auto-focused inner
+  // input instead, and restoring to it (a node unmounted on close) was a
+  // silent no-op that dumped focus on <body>.
+  const openerRef = useRef<HTMLElement | null>(document.activeElement as HTMLElement | null);
+  // Latest onClose/dismissable in refs (the useLoad loaderRef pattern):
+  // call sites pass inline arrows, so keeping them in the deps re-ran the
+  // whole focus wiring on every parent render — tearing down the listener,
+  // bouncing focus to the button behind the overlay, and yanking the caret
+  // out of whatever the user was typing whenever a poll landed.
+  const closeRef = useRef(onClose);
+  const dismissRef = useRef(dismissable);
+  useEffect(() => {
+    closeRef.current = onClose;
+    dismissRef.current = dismissable;
+  });
+
+  // Accessibility basics for a hand-rolled dialog (ticket #41): focus moves
+  // in on open and back to the opener on close, Tab cycles inside, Escape
+  // closes (when dismissable). aria-modal alone does none of that. Mounts
+  // exactly once — the dialog's own mount/unmount is its open/close.
+  useEffect(() => {
+    const box = boxRef.current;
+    const focusables = () =>
+      box
+        ? Array.from(
+            box.querySelectorAll<HTMLElement>(
+              'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+            ),
+          ).filter((el) => !el.closest('fieldset:disabled')) // a fieldset-disabled control cannot take focus (#41 ocr round)
+        : [];
+    // Only move focus when the dialog body has not already taken it: an
+    // autoFocus field wins (it fired during commit) — overriding it would
+    // land the caret on the header × instead of the intended input.
+    if (box && !box.contains(document.activeElement)) {
+      (focusables()[0] ?? box).focus();
+    }
+
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (dismissRef.current) closeRef.current();
+        return;
+      }
+      if (e.key !== 'Tab' || !box) return;
+      // Minimal focus trap: keep Tab cycling inside the dialog.
+      const items = focusables();
+      if (items.length === 0) {
+        e.preventDefault();
+        box.focus();
+        return;
+      }
+      const firstEl = items[0];
+      const lastEl = items[items.length - 1];
+      const active = document.activeElement;
+      const inside = box.contains(active);
+      if (e.shiftKey && (active === firstEl || !inside)) {
+        e.preventDefault();
+        lastEl.focus();
+      } else if (!e.shiftKey && (active === lastEl || !inside)) {
+        e.preventDefault();
+        firstEl.focus();
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      // Restore focus to whatever opened the dialog; if it is gone (row
+      // deleted mid-flight) focus simply does not move — better than a trap.
+      openerRef.current?.focus?.();
+    };
+    // Mount-only by design: onClose/dismissable ride refs above so the
+    // wiring never re-runs while the dialog is open (#41 ocr round).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   return (
     <div className="modal-overlay" onClick={dismissable ? onClose : undefined}>
       <div
+        ref={boxRef}
         className={`modal${wide ? ' modal-wide' : ''}`}
         onClick={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
       >
         <div className="modal-head">
-          <h3>{title}</h3>
+          <h3 id={titleId}>{title}</h3>
           <button className="icon-btn" onClick={onClose} disabled={!dismissable} aria-label="Close">
             ×
           </button>
@@ -231,6 +313,27 @@ export function Field({
       <span className="field-label">{label}</span>
       {children}
     </label>
+  );
+}
+
+/**
+ * Checkbox row with a caption: the Field layout WITHOUT the wrapping
+ * <label> — a checkbox-line <label> nested inside Field's <label> is
+ * invalid HTML with double activation (#41). The caption stays associated
+ * via the group label so screen readers still announce it.
+ */
+export function CheckboxField({
+  label,
+  children,
+}: {
+  label: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className="field" role="group" aria-label={label}>
+      <span className="field-label">{label}</span>
+      {children}
+    </div>
   );
 }
 

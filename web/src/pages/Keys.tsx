@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { api, errMsg } from '../api';
@@ -40,16 +40,24 @@ export default function KeysPage() {
   // rotate/revoke/delete round-trip is still running would double-submit
   // (rotate mints a second token, delete 404s noisily).
   const [pending, setPending] = useState<Record<string, boolean>>({});
+  // The check-then-set must be synchronous (ticket #41): `pending` here is
+  // the render's closure, so two clicks in one frame both read the old map
+  // and both pass. The ref is the truth; the state only mirrors it for
+  // rendering (labels, disabled buttons).
+  const pendingRef = useRef(new Set<string>());
   const begin = (tag: string) => {
-    if (pending[tag]) return false;
+    if (pendingRef.current.has(tag)) return false;
+    pendingRef.current.add(tag);
     setPending((p) => ({ ...p, [tag]: true }));
     return true;
   };
-  const end = (tag: string) =>
+  const end = (tag: string) => {
+    pendingRef.current.delete(tag);
     setPending((p) => {
       const { [tag]: _drop, ...rest } = p;
       return rest;
     });
+  };
   const [shown, setShown] = useState<ShownSecret | null>(null);
   const [copied, setCopied] = useState(false);
 

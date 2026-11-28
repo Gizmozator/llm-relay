@@ -69,6 +69,7 @@ export function BackendFormModal({
   title,
   backend,
   users,
+  usersNote,
   onClose,
   onSubmit,
 }: {
@@ -77,6 +78,10 @@ export function BackendFormModal({
   /** Owner-selector feed (admin only). Omitted = no owner field: a
    *  self-service user cannot move fairness credit. */
   users?: AdminUser[];
+  /** Why the owner feed is unusable (failed/loading users load, ticket #41);
+   *  rendered under the selector so an empty dropdown is not read as
+   *  "no users exist". */
+  usersNote?: string;
   onClose: () => void;
   onSubmit: (
     name: string,
@@ -158,6 +163,7 @@ export function BackendFormModal({
                 ))}
               </select>
             </Field>
+            {usersNote && <Banner kind="info">{usersNote}</Banner>}
             <p className="dim">
               The owner is credited in the federation fairness ledger when this backend’s own
               hardware serves a peer — the hub-side mirror of a spoke’s capacity crediting its
@@ -187,6 +193,7 @@ export function BackendFormModal({
 export function RemoteRenameModal({
   backend,
   users,
+  usersNote,
   rotate,
   onClose,
   onSave,
@@ -194,6 +201,8 @@ export function RemoteRenameModal({
   backend: Backend;
   /** Owner-selector feed (admin only). */
   users?: AdminUser[];
+  /** Why the owner feed is unusable (ticket #41), see BackendFormModal. */
+  usersNote?: string;
   /** Connect-token rotation (admin-only endpoint): resolves to the fresh
    *  token, which is shown exactly once. Omitted = plain rename. */
   rotate?: () => Promise<string>;
@@ -283,6 +292,7 @@ export function RemoteRenameModal({
                 ))}
               </select>
             </Field>
+            {usersNote && <Banner kind="info">{usersNote}</Banner>}
             <p className="dim">
               The owner is credited in the federation fairness ledger when this remote box’s own
               hardware serves a peer — the hub-side mirror of a spoke’s capacity crediting its

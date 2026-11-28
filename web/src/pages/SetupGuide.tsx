@@ -182,7 +182,11 @@ export default function SetupGuidePage() {
         </p>
         <CodeBlock title="docker-compose.yml" text={composeRaw} />
         <CodeBlock title=".env" text={connectorEnv} />
-        {!hubUrl && (
+        {/* Gated on a COMPLETED info load (#41): while it is still in
+            flight, or after it failed, an empty hubUrl says nothing about
+            PUBLIC_RELAY_URL — blaming the hub admin would be a wrong
+            diagnosis. Only a successful load with no URL proves it unset. */}
+        {info.data && !hubUrl && (
           <p className="dim">
             The hub admin has not set <code className="mono">PUBLIC_RELAY_URL</code>,
             so <code className="mono">RELAY_URL</code> above is still the example

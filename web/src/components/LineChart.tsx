@@ -23,13 +23,56 @@ const PALETTE = [
   '#fb7185', '#a78bfa', '#22d3ee', '#f472b6',
 ];
 
+// The single-series line is the palette accent, not a second hand-copied
+// literal (#41 ocr round): changing PALETTE[0] moves both. The fill is the
+// same colour at 12% — keep the two in step when the palette changes.
+const SINGLE_COLOR = PALETTE[0];
+const SINGLE_FILL = 'rgba(56, 189, 248, 0.12)';
+
+// Dataset descriptors, one definition each (ticket #41): the create and the
+// update effect used to carry two hand-copied versions of the same object,
+// which is how they would drift.
+function multiDataset(label: string, i: number, data: number[]) {
+  return {
+    label,
+    data,
+    borderColor: PALETTE[i % PALETTE.length],
+    backgroundColor: 'transparent',
+    fill: false,
+    tension: 0.25,
+    pointRadius: 0,
+    pointHoverRadius: 3,
+    borderWidth: 2,
+  };
+}
+
+function singleDataset(label: string) {
+  return {
+    label,
+    data: [] as number[],
+    borderColor: SINGLE_COLOR,
+    backgroundColor: SINGLE_FILL,
+    fill: true,
+    tension: 0.25,
+    pointRadius: 2,
+    pointHoverRadius: 4,
+    borderWidth: 2,
+  };
+}
+
 /** Thin wrapper around Chart.js (no React binding): one or more line datasets. */
 export default function LineChart({ labels, values, label, format, series, legend, yMax }: LineChartProps) {
   const multi = Boolean(series && series.length > 0);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const chartRef = useRef<Chart | null>(null);
   const formatRef = useRef(format);
-  formatRef.current = format;
+  // Keep the ref current in an effect, not during render (#41): a
+  // render-phase ref write is a side effect a discarded render could leave
+  // stale. Declared BEFORE the create effect so the first draw already
+  // formats with the current callback.
+  useEffect(() => {
+    formatRef.current = format;
+  }, [format]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -39,30 +82,8 @@ export default function LineChart({ labels, values, label, format, series, legen
       data: {
         labels: [],
         datasets: multi
-          ? (series ?? []).map((s, i) => ({
-              label: s.label,
-              data: [] as number[],
-              borderColor: PALETTE[i % PALETTE.length],
-              backgroundColor: 'transparent',
-              fill: false,
-              tension: 0.25,
-              pointRadius: 0,
-              pointHoverRadius: 3,
-              borderWidth: 2,
-            }))
-          : [
-              {
-                label,
-                data: [],
-                borderColor: '#38bdf8',
-                backgroundColor: 'rgba(56, 189, 248, 0.12)',
-                fill: true,
-                tension: 0.25,
-                pointRadius: 2,
-                pointHoverRadius: 4,
-                borderWidth: 2,
-              },
-            ],
+          ? (series ?? []).map((s, i) => multiDataset(s.label, i, []))
+          : [singleDataset(label)],
       },
       options: {
         responsive: true,
@@ -99,8 +120,12 @@ export default function LineChart({ labels, values, label, format, series, legen
       chartRef.current?.destroy();
       chartRef.current = null;
     };
+    // `legend` deliberately NOT here (#41): it used to be, so a legend flip
+    // recreated the chart with empty data while the update effect (which
+    // did not list legend) never refilled it — a latent blank chart. The
+    // update effect below keeps the display flag current instead.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [multi, legend]);
+  }, [multi]);
 
   useEffect(() => {
     const chart = chartRef.current;
@@ -111,17 +136,7 @@ export default function LineChart({ labels, values, label, format, series, legen
       // when it matches (keeps Chart.js diffing cheap).
       const src = series ?? [];
       if (chart.data.datasets.length !== src.length) {
-        chart.data.datasets = src.map((s, i) => ({
-          label: s.label,
-          data: s.values,
-          borderColor: PALETTE[i % PALETTE.length],
-          backgroundColor: 'transparent',
-          fill: false,
-          tension: 0.25,
-          pointRadius: 0,
-          pointHoverRadius: 3,
-          borderWidth: 2,
-        }));
+        chart.data.datasets = src.map((s, i) => multiDataset(s.label, i, s.values));
       } else {
         src.forEach((s, i) => {
           chart.data.datasets[i].label = s.label;
@@ -132,11 +147,15 @@ export default function LineChart({ labels, values, label, format, series, legen
       chart.data.datasets[0].label = label;
       chart.data.datasets[0].data = values;
     }
+    // Legend visibility rides the update effect (#41, see create effect).
+    if (chart.options.plugins?.legend) {
+      chart.options.plugins.legend.display = Boolean(legend);
+    }
     // Fixed axis ceiling (utilization: concurrency_limit × 100 %);
     // undefined restores Chart.js auto-scaling.
     if (chart.options.scales?.y) chart.options.scales.y.max = yMax;
     chart.update('none');
-  }, [labels, values, label, multi, series, yMax]);
+  }, [labels, values, label, multi, series, legend, yMax]);
 
   return (
     <div className="chart-wrap">

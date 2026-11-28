@@ -1,0 +1,211 @@
+// Source-level pins for the ticket #41 hardening items that live in JSX or
+// hook wiring the node test runner cannot execute (no DOM harness here —
+// same pattern as pages/Backends.test.ts: read the source, fail the suite
+// when an invariant disappears). Each pin maps to a real fragility; the
+// pure-logic siblings are tested directly (debounce, pagination,
+// toastStack, stale, format, api).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+
+const src = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
+
+test('#1 ErrorBoundary exists and is wired top-level and per-route', () => {
+  const eb = src('./components/ErrorBoundary.tsx');
+  assert.match(eb, /getDerivedStateFromError/);
+  assert.match(eb, /window\.location\.reload/); // reload affordance
+  // Reset runs in render (gDSFP), not from the commit-phase hook: a resetKey
+  // change in the same commit as the crash must not double crash/recover
+  // (#41 ocr round). Pin the method signature, not the bare word — the
+  // comment above explains why the hook was removed.
+  assert.match(eb, /getDerivedStateFromProps/);
+  assert.doesNotMatch(eb, /componentDidUpdate\(/);
+  assert.match(src('./main.tsx'), /<ErrorBoundary>/);
+  assert.match(src('./Layout.tsx'), /<ErrorBoundary resetKey=\{pathname\} label=\{`"\$\{pathname\}"`\}>/);
+});
+
+test('#2 every request carries an abort deadline; long endpoints declare their own budget', () => {
+  const api = src('./api.ts');
+  assert.match(api, /AbortSignal\.timeout\(timeoutMs\)/);
+  assert.match(api, /opts\.timeoutMs \?\? DEFAULT_REQUEST_TIMEOUT_MS/);
+  // The benchmark handler runs up to 10 min server-side: the client budget
+  // must outlast it or slow models die client-side (#41 ocr round, HIGH).
+  assert.match(api, /benchmarkModel[\s\S]{0,200}timeoutMs: BENCHMARK_TIMEOUT_MS/);
+  // The CSV export raw-fetch got its own deadline too.
+  assert.match(api, /AbortSignal\.timeout\(EXPORT_TIMEOUT_MS\)/);
+  // Signal expiry during body streaming must not resolve null as T.
+  assert.match(api, /if \(signal\.aborted \|\| isAbortLike\(e\)\) throw new ApiError\(timeoutMessage\(timeoutMs\), 0\)/);
+});
+
+test('#3 the central stale flag has real consumers (no dead API)', () => {
+  // Fairness switched from its hand-rolled rule to the flag; Backends
+  // shows the in-flight hint through it (#41 ocr round).
+  assert.match(src('./pages/Fairness.tsx'), /stats\.stale && !stats\.error/);
+  assert.match(src('./pages/Fairness.tsx'), /stats\.stale && stats\.error/);
+  assert.match(src('./pages/Backends.tsx'), /backends\.stale && !backends\.error/);
+});
+
+test('#4/#5 Backends keeps the table on a failed poll and surfaces the users feed', () => {
+  const page = src('./pages/Backends.tsx');
+  assert.match(page, /Refresh failed — showing the last loaded list/);
+  assert.match(page, /Could not load the user list/);
+  assert.match(page, /users\.reload\(\)/); // retry affordance
+  // One stem for banner + modal note (no drift), and the Owner-column
+  // degradation is named (#41 ocr round).
+  assert.match(page, /function usersFeedError/);
+  assert.match(page, /Owner column shows raw user IDs/);
+  assert.match(src('./components/BackendModals.tsx'), /usersNote && <Banner kind="info">/);
+});
+
+test('#6 federation warnings ride the client types and the toasts', () => {
+  assert.match(src('./api.ts'), /warning\?: string/);
+  const fed = src('./pages/AdminFederation.tsx');
+  assert.match(fed, /if \(res\.warning\) toast\.push\('error', res\.warning\)/);
+  assert.match(fed, /if \(r\.warning\) toast\.push\('error', r\.warning\)/);
+});
+
+test('#7 the deep ternary chains became early-return components', () => {
+  const fed = src('./pages/AdminFederation.tsx');
+  assert.match(fed, /function PublishBadge/);
+  assert.match(fed, /function SharedModelsList/);
+  assert.match(fed, /<PublishBadge/);
+  assert.match(fed, /<SharedModelsList/);
+});
+
+test('#8/#9 audit filters debounce and the page reset batches with the filter', () => {
+  const audit = src('./pages/AdminAudit.tsx');
+  assert.match(audit, /debounce\(\(v: string\) => \{ setActor\(v\); setPage\(1\); \}/);
+  assert.match(audit, /debounce\(\(v: string\) => \{ setQ\(v\); setPage\(1\); \}/);
+  // The old after-render reset (throwaway request at page>1) must stay gone.
+  assert.doesNotMatch(audit, /useEffect\(\(\) => setPage\(1\)/);
+  assert.match(audit, /clampPage\(page, data\.data\.total, PAGE_SIZE\)/);
+});
+
+test('#10/#11 tzOffset rides every usage/history loader dep, no eslint-disable', () => {
+  const usage = src('./pages/Usage.tsx');
+  assert.match(usage, /\[admin, from, to, userId, groupBy, modelFilter, rangeInvalid, tzOffset\]/);
+  assert.match(usage, /\[admin, from, to, userId, modelFilter, page, rangeInvalid, tzOffset\]/);
+  const hist = src('./pages/History.tsx');
+  assert.doesNotMatch(hist, /eslint-disable-next-line react-hooks\/exhaustive-deps/);
+  assert.match(hist, /sessionFilter, tzOffset\]/);
+});
+
+test('#12 role revert reads the latest known role, not the change-time prop', () => {
+  assert.match(src('./pages/Users.tsx'), /setVal\(latest\.current\)/);
+});
+
+test('#13 red-limit PUT response only lands over an unedited form', () => {
+  const panel = src('./components/RedLimitPanel.tsx');
+  assert.match(panel, /const editMark = edits\.current/);
+  assert.match(panel, /if \(edits\.current === editMark\)/);
+});
+
+test('#14/#15 submit guards flip synchronously via refs', () => {
+  const login = src('./pages/Login.tsx');
+  assert.match(login, /if \(busyRef\.current\) return/);
+  assert.match(login, /busyRef\.current = true/);
+  const keys = src('./pages/Keys.tsx');
+  assert.match(keys, /pendingRef\.current\.has\(tag\)/);
+  assert.match(keys, /pendingRef\.current\.add\(tag\)/);
+});
+
+test('#16/#17 currency failure is admitted and the PUBLIC_RELAY_URL note waits for the load', () => {
+  assert.match(src('./pages/Models.tsx'), /Could not load the display currency/);
+  assert.match(src('./pages/SetupGuide.tsx'), /info\.data && !hubUrl/);
+});
+
+test('#18 settings mutations await their refresh; the form survives a failed re-read', () => {
+  const settings = src('./pages/Settings.tsx');
+  assert.match(settings, /await settings\.reloadAsync\(\)/);
+  assert.match(settings, /await tls\.reloadAsync\(\)/);
+  assert.match(src('./useLoad.ts'), /reloadAsync/);
+  // A failed re-read keeps the form (error branch gated on !data) with an
+  // inline banner + retry — the toast's "values shown may be stale" must
+  // describe a form that is actually on screen (#41 ocr round).
+  assert.match(settings, /!settings\.data \? \(\n\s+<Banner>\{settings\.error \?\? 'Could not load settings\.'\}<\/Banner>/);
+  assert.match(settings, /Refresh failed — showing the last loaded settings/);
+  // One shared stale-refresh helper, error logged not discarded.
+  assert.match(settings, /function staleRefresh/);
+  assert.match(settings, /console\.error\(`\$\{what\} refresh failed:`, err\)/);
+});
+
+test('#19 no checkbox-line label nests inside a Field label; shared CheckboxField', () => {
+  const settings = src('./pages/Settings.tsx');
+  assert.doesNotMatch(settings, /<Field label="[^"]*">\s*<label className="checkbox-line">/);
+  // The scaffolding lives once in ui.tsx so the next checkbox field cannot
+  // re-introduce the nested-label bug (#41 ocr round).
+  assert.match(src('./components/ui.tsx'), /export function CheckboxField/);
+  assert.match(settings, /<CheckboxField label="Warn when this relay is out of date">/);
+});
+
+test('#20 Modal: labelledby, Escape, trap, render-phase opener, mount-once wiring', () => {
+  const ui = src('./components/ui.tsx');
+  assert.match(ui, /aria-labelledby=\{titleId\}/);
+  assert.match(ui, /e\.key === 'Escape'/);
+  assert.match(ui, /e\.key !== 'Tab'/);
+  // Opener captured during render (useRef initializer): the passive effect
+  // would see the autoFocus'd inner input instead of the trigger (#41 ocr).
+  assert.match(ui, /const openerRef = useRef<HTMLElement \| null>\(document\.activeElement/);
+  assert.match(ui, /openerRef\.current\?\.focus\?\.\(\)/);
+  // autoFocus wins: focus only moves in when nothing inside has it yet.
+  assert.match(ui, /!box\.contains\(document\.activeElement\)/);
+  // Mount-once wiring: onClose/dismissable ride refs; the deps must NOT
+  // list them (inline arrows at every call site re-ran the focus wiring
+  // on every parent render, stealing focus mid-typing).
+  assert.match(ui, /const closeRef = useRef\(onClose\)/);
+  assert.doesNotMatch(ui, /\}, \[dismissable, onClose\]\);/);
+  // The trap must skip fieldset-disabled controls (cannot take focus).
+  assert.match(ui, /closest\('fieldset:disabled'\)/);
+});
+
+test('#21 toast stack: capped, dismissible, stable value, single source of truth', () => {
+  const toast = src('./components/Toast.tsx');
+  // Pure functional updates only — the stackRef mirror (impure under
+  // StrictMode double-invoke, resurrection race) is gone (#41 ocr round).
+  assert.match(toast, /pushCapped\(cur, \{ id, kind, text \}\)/);
+  assert.doesNotMatch(toast, /stackRef/);
+  assert.match(toast, /const value = useMemo\(\(\) => \(\{ push, dismiss \}\)/);
+  assert.match(toast, /aria-label="Dismiss notification"/);
+  assert.match(toast, /type="button" className="toast-x"/);
+  // Live region + shared TTL constant (policy lives in toastStack.ts).
+  assert.match(toast, /role="status" aria-live="polite"/);
+  assert.match(toast, /TOAST_TTL_MS/);
+});
+
+test('#22 LineChart: legend rides the update effect, format ref is effect-written, one dataset builder', () => {
+  const chart = src('./components/LineChart.tsx');
+  assert.doesNotMatch(chart, /\}, \[multi, legend\]\);/);
+  assert.match(chart, /chart\.options\.plugins\?\.legend/);
+  assert.match(chart, /formatRef\.current = format;\n  \}, \[format\]\);/);
+  assert.match(chart, /function multiDataset/);
+  assert.match(chart, /function singleDataset/);
+});
+
+test('#24 missing #root renders a visible message, not just a console line', () => {
+  const main = src('./main.tsx');
+  assert.match(main, /document\.body\.appendChild\(note\)/);
+  assert.match(main, /role', 'alert'/);
+});
+
+test('#25 auth cleanup restores the handler and never stores an empty token', () => {
+  const auth = src('./auth.tsx');
+  assert.match(auth, /restoreHandler\(\)/);
+  assert.match(auth, /if \(!token\) \{/);
+  assert.doesNotMatch(auth, /getToken\(\) \?\? ''/);
+  // A stored user without a token (the ''-token half-session older builds
+  // wrote) must be erased, not re-booted (#41 ocr round).
+  assert.match(auth, /if \(!getToken\(\)\) \{[\s\S]{0,400}clearSession\(\);\s*setUser\(null\);/);
+  assert.match(src('./api.ts'), /const prev = onUnauthorized/);
+});
+
+test('useLoad generation gate: only the newest load commits (#41 ocr round)', () => {
+  const ul = src('./useLoad.ts');
+  // Both the effect load and reloadAsync bump the same counter…
+  assert.match(ul, /const gen = \+\+genRef\.current;/);
+  assert.match(ul, /reloadAsync[\s\S]{0,120}const gen = \+\+genRef\.current;/);
+  // …and only the newest generation may write data/error/loading, so a
+  // slow older response can never overwrite a fresher one.
+  assert.match(ul, /if \(gen === genRef\.current\) setData\(d\);/);
+  assert.match(ul, /!cancelled && gen === genRef\.current/);
+  assert.match(ul, /if \(gen === genRef\.current\) setLoading\(false\);/);
+});

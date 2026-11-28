@@ -22,6 +22,19 @@ export default function ModelsPage() {
         <h2>Models</h2>
       </div>
 
+      {/* The currency suffix on every price comes from /api/info; when that
+          load fails the prices would silently lose it — degrade honestly
+          instead (ticket #41). The in-flight window gets the same honesty
+          (#41 ocr round): models and info are independent loads, so the
+          table can render while the currency is still on its way. */}
+      {info.error && !info.data ? (
+        <Banner kind="info">
+          Could not load the display currency ({info.error}) — prices below are shown without a
+          currency suffix.
+        </Banner>
+      ) : null}
+      {!info.data && info.loading ? <p className="dim">Loading display currency…</p> : null}
+
       <section className="panel">
         {models.loading && !models.data ? (
           <Loading />

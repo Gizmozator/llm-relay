@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { NavLink, Navigate, Outlet } from 'react-router-dom';
+import { NavLink, Navigate, Outlet, useLocation } from 'react-router-dom';
 import { useAuth } from './auth';
 import { api, errMsg } from './api';
 import type { VersionInfo } from './api';
@@ -7,6 +7,7 @@ import { brandName } from './brand';
 import { useFedRole } from './fedrole';
 import { useUserBackends } from './userbackends';
 import { Loading } from './components/ui';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import AccountModal from './components/AccountModal';
 import type { ReactNode } from 'react';
 
@@ -25,6 +26,21 @@ export function RequireAdmin({ children }: { children: ReactNode }) {
 
 function navClass({ isActive }: { isActive: boolean }): string {
   return isActive ? 'active' : '';
+}
+
+/** The routed page wrapped in an ErrorBoundary keyed on the path: a crash
+ *  stays inside the content area, and navigating away clears the fallback
+ *  (ticket #41). Split out because the boundary is a class and the path
+ *  needs the router hook. */
+function RouteBoundary() {
+  const { pathname } = useLocation();
+  return (
+    // label names the dead route in the fallback (#41 ocr round): operators
+    // see which page crashed, not just that one did.
+    <ErrorBoundary resetKey={pathname} label={`"${pathname}"`}>
+      <Outlet />
+    </ErrorBoundary>
+  );
 }
 
 export default function Layout() {
@@ -191,7 +207,11 @@ export default function Layout() {
           </div>
         )}
         <div className="content">
-          <Outlet />
+          {/* Route-level boundary (ticket #41): one page's render crash
+              shows the fallback in the content area only — the sidebar,
+              topbar and navigation stay alive, and navigating to another
+              route (resetKey) clears it. */}
+          <RouteBoundary />
         </div>
       </div>
       {showAccount && <AccountModal onClose={() => setShowAccount(false)} />}

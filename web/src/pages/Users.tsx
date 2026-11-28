@@ -312,7 +312,15 @@ function RoleSelect({
   onPatch: (next: Role) => Promise<boolean>;
 }) {
   const [val, setVal] = useState<Role>(user.role);
-  useEffect(() => setVal(user.role), [user.role]);
+  // The revert must read the LATEST known role, not the prop captured when
+  // the change handler was created (#41): if a reload lands a concurrent
+  // role change while the PATCH is in flight, snapping back to the stale
+  // closure value would show a role the server no longer holds.
+  const latest = useRef<Role>(user.role);
+  useEffect(() => {
+    latest.current = user.role;
+    setVal(user.role);
+  }, [user.role]);
   return (
     <select
       className="input input-inline"
@@ -322,7 +330,7 @@ function RoleSelect({
         const next = e.target.value as Role;
         setVal(next);
         void onPatch(next).then((ok) => {
-          if (!ok) setVal(user.role);
+          if (!ok) setVal(latest.current);
         });
       }}
       aria-label={`Role of ${user.username}`}

@@ -992,6 +992,42 @@ tr.sub-row > td {
   background: var(--panel);
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
   overflow-wrap: anywhere;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+/* Manual dismiss (ticket #41): a toast that says something important must
+   not expire before it is read, and one that is noise must not occupy the
+   stack until its timer fires. */
+.toast-x {
+  flex: none;
+  /* Push to the right edge: the stack stretches each toast to its widest,
+     so without this the × hugs short messages and drifts mid-row (#41 ocr). */
+  margin-left: auto;
+  border: none;
+  background: none;
+  /* Buttons do not inherit font-family; without this the × renders in the
+     UA font next to app-font text (#41 ocr round). */
+  font: inherit;
+  color: inherit;
+  font-size: 15px;
+  line-height: 1;
+  padding: 1px 4px;
+  cursor: pointer;
+  opacity: 0.7;
+}
+
+.toast-x:hover {
+  opacity: 1;
+}
+
+/* The dismiss control is keyboard-reachable (the stack sits above modals),
+   so it gets the same visible focus ring as every other custom button
+   (WCAG 2.4.7, #41 ocr round). */
+.toast-x:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .toast-success {
@@ -1002,6 +1038,32 @@ tr.sub-row > td {
 .toast-error {
   border-color: rgba(244, 63, 94, 0.55);
   color: #fda4af;
+}
+
+/* ---------- error boundary (ticket #41) ---------- */
+
+.error-boundary {
+  margin: 24px auto;
+  max-width: 640px;
+  padding: 24px;
+  border: 1px solid rgba(244, 63, 94, 0.55);
+  border-radius: 10px;
+  background: var(--panel);
+}
+
+.error-boundary h3 {
+  margin: 0 0 8px;
+}
+
+.error-boundary-detail {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.6);
+  color: #fda4af;
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* ---------- login ---------- */
