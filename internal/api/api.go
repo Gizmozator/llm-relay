@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -669,8 +670,12 @@ func usageFilter(r *http.Request, scopeUserID int64) (*store.UsageFilter, error)
 	}
 	if v := r.URL.Query().Get("key_id"); v != "" {
 		id, err := strconv.ParseInt(v, 10, 64)
-		if err != nil {
-			return nil, errors.New("bad key_id")
+		// Non-positive ids are rejected, not dropped: 0 is the store's
+		// "no filter" sentinel, and an explicit key_id=0 silently widening
+		// to the whole unfiltered set (every user's rows on the admin
+		// routes) would read as a working filter (#44 ocr round).
+		if err != nil || id <= 0 {
+			return nil, errors.New("key_id must be a positive key id")
 		}
 		f.KeyID = id
 	}
@@ -678,24 +683,52 @@ func usageFilter(r *http.Request, scopeUserID int64) (*store.UsageFilter, error)
 	return f, nil
 }
 
+// The key_id ownership check has two failure classes and they must not share
+// a wire shape (ocr #44 round): a foreign/unknown id is a bad filter (400,
+// honest message), a store failure behind the check is a server fault (500,
+// generic message — the driver text never reaches a public boundary, same
+// rule as every other DB read here).
+var (
+	errKeyNotOwned = errors.New("unknown or foreign key_id")
+	errKeyStore    = errors.New("key_id check failed")
+)
+
 // validateKeyScope rejects a key_id the caller does not own on the personal
 // usage routes (#44): a foreign (or nonexistent) key id is answered with the
 // same 400 shape as every other bad filter, so the filter never doubles as a
 // probe for whether some other user holds a given key id. scope == 0 is the
 // admin all-users view, which may name any key; scope != 0 is the caller's
-// own id (admins included — the personal routes scope to self).
+// own id (admins included — the personal routes scope to self). Returns
+// errKeyNotOwned (map to 400) or a wrapped errKeyStore (map to 500) — see
+// writeUsageFilterError.
 func (s *Server) validateKeyScope(f *store.UsageFilter, scope int64) error {
 	if scope == 0 || f.KeyID == 0 {
 		return nil
 	}
 	ok, err := store.KeyBelongsToUser(s.DB, f.KeyID, scope)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", errKeyStore, err)
 	}
 	if !ok {
-		return errors.New("key not found")
+		return errKeyNotOwned
 	}
 	return nil
+}
+
+// writeUsageFilterError maps a usage filter/validation error to the wire:
+// the ownership sentinel is the honest 400, a store failure behind the
+// key_id check is a 500 with the real cause logged, and every other parse
+// error keeps the existing 400 message.
+func writeUsageFilterError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errKeyNotOwned):
+		writeErr(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, errKeyStore):
+		log.Printf("api: usage key_id check failed: %v", err)
+		writeErr(w, http.StatusInternalServerError, "internal error")
+	default:
+		writeErr(w, http.StatusBadRequest, err.Error())
+	}
 }
 
 // usageScope returns the user_id scope for a usage query: 0 means all users.
@@ -720,7 +753,7 @@ func (s *Server) UsageSummary(w http.ResponseWriter, r *http.Request, c *auth.Cl
 		return
 	}
 	if err := s.validateKeyScope(f, scope); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeUsageFilterError(w, err)
 		return
 	}
 	if scope == 0 {
@@ -764,7 +797,7 @@ func (s *Server) UsageDetail(w http.ResponseWriter, r *http.Request, c *auth.Cla
 		return
 	}
 	if err := s.validateKeyScope(f, scope); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeUsageFilterError(w, err)
 		return
 	}
 	if scope == 0 {

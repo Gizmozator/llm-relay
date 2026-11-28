@@ -1,12 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
-import type { AdminUser, ApiKey, GroupBy, UsageDetail, UsageSummary } from '../api';
+import type { AdminUser, GroupBy, UsageDetail, UsageSummary } from '../api';
 import { daysAgoISO, fmtDateTime, fmtInt, fmtMoney, inNewTokens } from '../format';
 import { formatMetricValue, USAGE_METRICS } from '../metrics';
 import type { Metric } from '../metrics';
 import { useLoad } from '../useLoad';
 import { clampPage, pageCount } from '../pagination';
-import { keyAfterUserChange, keyDropdownDisabled, keyOrigin } from './usageKey';
+import {
+  keyAfterUserChange,
+  keyDropdownDisabled,
+  keyFilterAfterOptions,
+  keyFilterValue,
+  keyOrigin,
+} from './usageKey';
+import { loadKeyOptions } from './keyOptions';
 import { useToast } from '../components/Toast';
 import { Banner, Card, Empty, Loading } from '../components/ui';
 import LineChart from '../components/LineChart';
@@ -49,19 +56,18 @@ export default function UsagePage({ admin }: { admin: boolean }) {
     [admin],
   );
 
-  // Key dropdown options (#44). Personal scope: the caller's own keys. Admin
-  // scope: the picked user's keys (cascading) — empty until a user is picked,
-  // since there is no all-users key list to build one from. Fetched without
-  // the key filter so the list stays switchable while a key is selected.
-  const keyOptions = useLoad(
-    () =>
-      !admin
-        ? api.keys().then((r) => r.keys)
-        : userId === ''
-          ? Promise.resolve([] as ApiKey[])
-          : api.adminKeys(userId).then((r) => r.keys),
-    [admin, userId],
-  );
+  // Key dropdown options (#44): own keys on the personal page, the picked
+  // user's keys on the admin view (cascading, empty until a user is picked).
+  // While a (re)load is in flight the previous list is stale: the dropdown
+  // hides it and goes inert, and a selection the fresh list no longer
+  // contains resets (ocr round — a stale pick would filter on a key the
+  // new user does not own → silent zero rows).
+  const keyOptions = useLoad(() => loadKeyOptions(admin, userId), [admin, userId]);
+
+  useEffect(() => {
+    if (keyOptions.stale) return;
+    setKeyFilter((cur) => keyFilterAfterOptions(cur, keyOptions.data));
+  }, [keyOptions.stale, keyOptions.data]);
 
   // Viewer's minutes east of UTC (JS getTimezoneOffset is west-positive).
   // Sent on every request the page makes so all of them share one window:
@@ -73,13 +79,17 @@ export default function UsagePage({ admin }: { admin: boolean }) {
     from,
     to,
     user_id: userId === '' ? undefined : userId,
-    key_id: keyFilter === '' ? undefined : Number(keyFilter),
+    key_id: keyFilterValue(admin, userId, keyFilter),
     model: modelFilter || undefined,
     tz_offset: tzOffset,
   };
 
   // Dropdown options: exactly the models used in range. Always fetched WITHOUT
-  // the model filter so the list stays switchable while a model is selected.
+  // the model filter so the list stays switchable while a model is selected —
+  // but WITH the key filter (ocr #44 round): listing models the selected key
+  // never used would offer picks that yield an empty breakdown with no
+  // explanation. A model selected under a different key stays in the list via
+  // modelChoices' prepend below, so switchability is kept either way.
   const modelOptions = useLoad(
     () =>
       rangeInvalid
@@ -89,11 +99,12 @@ export default function UsagePage({ admin }: { admin: boolean }) {
               from,
               to,
               user_id: userId === '' ? undefined : userId,
+              key_id: keyFilterValue(admin, userId, keyFilter),
               tz_offset: tzOffset,
               group_by: 'model',
             })
             .then((r) => r.groups.map((g) => g.key)),
-    [admin, from, to, userId, tzOffset, rangeInvalid],
+    [admin, from, to, userId, keyFilter, tzOffset, rangeInvalid],
   );
 
   const modelChoices = useMemo(() => {
@@ -229,17 +240,21 @@ export default function UsagePage({ admin }: { admin: boolean }) {
             </select>
           </label>
         )}
-        <label className="field">
+        <label
+          className="field"
+          // Hint on the (non-disabled) wrapper: a disabled select gets no
+          // pointer events, so a title on it would never show (ocr #44).
+          title={admin && userId === '' ? 'Pick a user first' : undefined}
+        >
           <span className="field-label">Key</span>
           <select
             className="input"
             value={keyFilter}
-            disabled={admin && keyDropdownDisabled(userId)}
-            title={admin && keyDropdownDisabled(userId) ? 'Pick a user first' : undefined}
+            disabled={keyDropdownDisabled(admin, userId, keyOptions.stale)}
             onChange={(e) => setKeyFilter(e.target.value)}
           >
             <option value="">All keys</option>
-            {(keyOptions.data ?? []).map((k) => (
+            {(keyOptions.stale ? [] : (keyOptions.data ?? [])).map((k) => (
               <option key={k.id} value={k.id}>
                 {k.name}
                 {k.revoked_at ? ' (revoked)' : ''}

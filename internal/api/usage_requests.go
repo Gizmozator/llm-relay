@@ -54,7 +54,7 @@ func (s *Server) requestsFilter(r *http.Request, c *auth.Claims) (f *store.Usage
 func (s *Server) UsageRequests(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	f, scope, err := s.requestsFilter(r, c)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeUsageFilterError(w, err)
 		return
 	}
 	q := r.URL.Query()
@@ -170,7 +170,7 @@ func csvRow(r *store.UsageRow) []string {
 func (s *Server) UsageRequestsExport(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	f, _, err := s.requestsFilter(r, c)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeUsageFilterError(w, err)
 		return
 	}
 	total, err := store.CountUsageRequests(r.Context(), s.DB, f)

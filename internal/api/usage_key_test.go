@@ -138,6 +138,21 @@ func TestUsageKeyFilterOwnership(t *testing.T) {
 		}
 	}
 
+	// key_id=0 is the store's no-filter sentinel: an explicit 0 must not
+	// silently widen the query (ocr #44 round) — rejected on the personal
+	// AND the admin routes, where widening would expose every user's rows.
+	for _, tc := range []struct{ route, tok string }{
+		{"/api/usage/requests?", f.alice},
+		{"/api/admin/usage/requests?", admin},
+		{"/api/admin/usage/summary?", admin},
+	} {
+		resp := e.do(t, "GET", tc.route+histRange+"&key_id=0", "", tc.tok)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s key_id=0 = %d, want 400", tc.route, resp.StatusCode)
+		}
+	}
+
 	// Admin route: any key of any user is filterable, alone or combined
 	// with the user filter.
 	if d := decodeReqPage(t, e.do(t, "GET", "/api/admin/usage/requests?"+foreign, "", admin)); d.Total != 1 {
@@ -207,5 +222,58 @@ func TestAdminKeysByUser(t *testing.T) {
 	if resp := e.do(t, "GET", fmt.Sprintf("/api/admin/keys?user_id=%d", f.bobID), "", f.alice); resp.StatusCode != http.StatusForbidden {
 		resp.Body.Close()
 		t.Errorf("user on admin keys = %d, want 403", resp.StatusCode)
+	}
+}
+
+// The two failure classes behind the key_id check must not share a wire
+// shape (ocr #44 round): a foreign/unknown id is the honest 400 with its
+// message; a store failure behind the check is a generic 500 — the driver
+// text never reaches the client, and the status does not blame the caller's
+// filter for a server-side fault.
+func TestUsageKeyScopeErrorClasses(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	admin := login(t, e)
+	f := seedKeyUsers(t, e, admin)
+
+	var er struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+
+	// 400 class: foreign key, honest message.
+	resp := e.do(t, "GET", "/api/usage/summary?"+histRange+fmt.Sprintf("&key_id=%d", f.bobWork), "", f.alice)
+	json.NewDecoder(resp.Body).Decode(&er)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("foreign key = %d, want 400", resp.StatusCode)
+	}
+	if er.Error.Message != "unknown or foreign key_id" {
+		t.Errorf("400 message = %q, want the honest filter message", er.Error.Message)
+	}
+
+	// 500 class: break the table the ownership check reads — the stand-in
+	// for busy/closed-pool/schema failures. The request must answer 500
+	// with the generic message on every usage surface, not a 400 carrying
+	// the driver text.
+	if _, err := e.db.Exec(`ALTER TABLE api_keys RENAME TO api_keys_off`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := e.db.Exec(`ALTER TABLE api_keys_off RENAME TO api_keys`); err != nil {
+			t.Errorf("restore api_keys: %v", err)
+		}
+	})
+	for _, route := range []string{"/api/usage/summary?", "/api/usage/detail?", "/api/usage/requests?", "/api/usage/requests/export?"} {
+		resp := e.do(t, "GET", route+histRange+fmt.Sprintf("&key_id=%d", f.aliceLaptop), "", f.alice)
+		er.Error.Message = ""
+		json.NewDecoder(resp.Body).Decode(&er)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusInternalServerError {
+			t.Errorf("%s store-failure key check = %d, want 500", route, resp.StatusCode)
+		}
+		if er.Error.Message != "internal error" {
+			t.Errorf("%s leaked %q, want the generic message", route, er.Error.Message)
+		}
 	}
 }
