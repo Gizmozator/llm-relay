@@ -369,3 +369,35 @@ test('#50[42]/[46]/[47]/[66]/[67]/[70] guides and settings', () => {
   const settings = src('./pages/Settings.tsx');
   assert.match(settings, /label=\{busy \? 'Working…' : 'Regenerate'\}/);
 });
+
+test('#50[44]/[45]/[51]/[52]/[68]/[72]/[73]/[74]/[75]/[76]/[77] list pages', () => {
+  // History: failed refetch keeps the rows and says so; in-flight marks them;
+  // the aux-error seen-set resets on recovery; an export note never describes
+  // a query the filter bar no longer shows.
+  const hist = src('./pages/History.tsx');
+  assert.match(hist, /rows\.error && !rows\.data/);
+  assert.match(hist, /Refresh failed — showing the last loaded rows/);
+  assert.match(hist, /rows\.stale && !rows\.error/);
+  assert.match(hist, /seen\.current\.clear\(\)/);
+  assert.match(hist, /JSON\.stringify\(queryRef\.current\) !== askedFor/);
+  // Usage: every failing feed toasts, not just the first of an || chain;
+  // paging resets in the same commit as the filter; the model option query
+  // spreads the shared base instead of copying its fields.
+  const usage = src('./pages/Usage.tsx');
+  assert.match(usage, /const loadErrors = Array\.from/);
+  assert.doesNotMatch(usage, /const loadError =\n\s+daySummary\.error \|\|/);
+  assert.match(usage, /const changeFilter = /);
+  assert.match(usage, /\.\.\.baseQuery,\n\s+model: undefined/);
+  assert.doesNotMatch(usage, /useEffect\(\(\) => setPage\(1\)/);
+  // Users: delete carries the same double-fire guard as the toggle; the reset
+  // modal remounts per user; the role select keeps the user's pick while a
+  // PATCH is in flight.
+  const users = src('./pages/Users.tsx');
+  assert.match(users, /if \(pending\[tag\]\) return;\n\s+setPending\(\(p\) => \(\{ \.\.\.p, \[tag\]: true \}\)\);\n\s+try \{\n\s+await api\.deleteUser/);
+  assert.match(users, /key=\{resetFor\}/);
+  assert.match(users, /if \(!inFlight\.current\) setVal\(user\.role\)/);
+  // MyServers and SetupGuide: the two "stale not surfaced" findings are
+  // answered where they live — a written verdict beside the code.
+  assert.match(src('./pages/MyServers.tsx'), /render-phase reset below is deliberate/);
+  assert.match(src('./pages/SetupGuide.tsx'), /one-shot \(#50 verdict on stale\)/);
+});

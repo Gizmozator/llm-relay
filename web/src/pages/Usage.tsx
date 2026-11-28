@@ -46,7 +46,16 @@ export default function UsagePage({ admin }: { admin: boolean }) {
   // By-day chart series; Cost first in USAGE_METRICS is the default.
   const [metric, setMetric] = useState<Metric>(USAGE_METRICS[0]);
 
-  useEffect(() => setPage(1), [from, to, userId, groupBy, modelFilter, keyFilter]);
+  // A filter change resets paging in the SAME commit as the filter (#50).
+  // The old after-render effect let the first load fire with the new filter
+  // and the OLD page — a throwaway request the generation guard then
+  // discarded. React batches both setStates in one handler, so the loaders
+  // only ever see a consistent (filter, page) pair. groupBy is deliberately
+  // not a filter here: it re-groups the breakdown, not the paged table.
+  const changeFilter = (apply: () => void) => {
+    apply();
+    setPage(1);
+  };
 
   // ISO dates compare lexicographically; the shared rule (dateRange.ts)
   // rejects inverted ranges AND cleared bounds — an empty bound would drop
@@ -71,7 +80,12 @@ export default function UsagePage({ admin }: { admin: boolean }) {
 
   useEffect(() => {
     if (keyOptions.stale) return;
-    setKeyFilter((cur) => keyFilterAfterOptions(cur, keyOptions.data));
+    const next = keyFilterAfterOptions(keyFilter, keyOptions.data);
+    if (next === keyFilter) return;
+    // The filter changed under the user, so paging must follow it in the same
+    // commit — the same rule as the manual filter changes above (#50).
+    changeFilter(() => setKeyFilter(next));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [keyOptions.stale, keyOptions.data]);
 
   // Viewer's minutes east of UTC (JS getTimezoneOffset is west-positive).
@@ -101,11 +115,11 @@ export default function UsagePage({ admin }: { admin: boolean }) {
         ? Promise.resolve([] as string[])
         : api
             .usageSummary(admin, {
-              from,
-              to,
-              user_id: userId === '' ? undefined : userId,
-              key_id: keyFilterValue(admin, userId, keyFilter),
-              tz_offset: tzOffset,
+              // Same fields the rest of the page sends (#50) — hand-copying
+              // them here was a drift waiting to happen; `model` is dropped
+              // on purpose so the list stays switchable.
+              ...baseQuery,
+              model: undefined,
               group_by: 'model',
             })
             .then((r) => r.groups.map((g) => g.key)),
@@ -176,24 +190,38 @@ export default function UsagePage({ admin }: { admin: boolean }) {
   // key options and the model choices are loads too: their failure must not be
   // silent (an empty dropdown would read as "no users/keys/models", not as a
   // broken query).
-  const loadError =
-    daySummary.error ||
-    groupSummary.error ||
-    detail.error ||
-    users.error ||
-    keyOptions.error ||
-    modelOptions.error;
+  // Every failing load is reported, not just the first in an || chain (#50):
+  // a concurrent secondary failure (the key options while the day summary
+  // died) used to stay silent. Distinct messages only — a total outage makes
+  // six identical strings, and one toast says that honestly.
+  const loadErrors = Array.from(
+    new Set(
+      [
+        daySummary.error,
+        groupSummary.error,
+        detail.error,
+        users.error,
+        keyOptions.error,
+        modelOptions.error,
+      ].filter((e): e is string => Boolean(e)),
+    ),
+  );
+  // One stable key for the list, so the effect does not re-run every render.
+  const loadErrorKey = loadErrors.join('\n');
   const push = toast.push;
   const seen = useRef(new Set<string>());
   useEffect(() => {
-    if (!loadError) {
+    if (loadErrors.length === 0) {
       seen.current.clear();
       return;
     }
-    if (seen.current.has(loadError)) return;
-    seen.current.add(loadError);
-    push('error', loadError);
-  }, [loadError, push]);
+    for (const e of loadErrors) {
+      if (seen.current.has(e)) continue;
+      seen.current.add(e);
+      push('error', e);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loadErrorKey, push]);
 
   const totalPages = detail.data ? pageCount(detail.data.total, PAGE_SIZE) : 1;
 
@@ -215,11 +243,11 @@ export default function UsagePage({ admin }: { admin: boolean }) {
       <div className="filter-bar">
         <label className="field">
           <span className="field-label">From</span>
-          <input className="input" type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
+          <input className="input" type="date" value={from} onChange={(e) => changeFilter(() => setFrom(e.target.value))} />
         </label>
         <label className="field">
           <span className="field-label">To</span>
-          <input className="input" type="date" value={to} onChange={(e) => setTo(e.target.value)} />
+          <input className="input" type="date" value={to} onChange={(e) => changeFilter(() => setTo(e.target.value))} />
         </label>
         {admin && (
           <label className="field">
@@ -229,10 +257,12 @@ export default function UsagePage({ admin }: { admin: boolean }) {
               value={userId === '' ? '' : String(userId)}
               onChange={(e) => {
                 const next = e.target.value === '' ? '' : Number(e.target.value);
-                setUserId(next);
-                // Cascading (#44): the key list is the picked user's keys,
-                // so a user change resets the key pick.
-                setKeyFilter(keyAfterUserChange(next, userId, keyFilter));
+                changeFilter(() => {
+                  setUserId(next);
+                  // Cascading (#44): the key list is the picked user's keys,
+                  // so a user change resets the key pick.
+                  setKeyFilter(keyAfterUserChange(next, userId, keyFilter));
+                });
               }}
             >
               <option value="">All users</option>
@@ -256,7 +286,7 @@ export default function UsagePage({ admin }: { admin: boolean }) {
             className="input"
             value={keyFilter}
             disabled={keyDropdownDisabled(admin, userId, keyOptions.stale)}
-            onChange={(e) => setKeyFilter(e.target.value)}
+            onChange={(e) => changeFilter(() => setKeyFilter(e.target.value))}
           >
             <option value="">All keys</option>
             {(keyOptions.stale ? [] : (keyOptions.data ?? [])).map((k) => (
@@ -272,7 +302,7 @@ export default function UsagePage({ admin }: { admin: boolean }) {
           <select
             className="input"
             value={modelFilter}
-            onChange={(e) => setModelFilter(e.target.value)}
+            onChange={(e) => changeFilter(() => setModelFilter(e.target.value))}
           >
             <option value="">All models</option>
             {modelChoices.map((m) => (

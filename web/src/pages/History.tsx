@@ -118,6 +118,12 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
     }),
     [from, to, admin, userId, keyId, modelFilter, sessionFilter, tzOffset],
   );
+  // The query as of the latest render, so an async export can tell whether
+  // the filters moved underneath it (#50).
+  const queryRef = useRef(query);
+  useEffect(() => {
+    queryRef.current = query;
+  });
 
   const rows = useLoad(
     () =>
@@ -135,7 +141,13 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
   const push = toast.push;
   const seen = useRef(new Set<string>());
   useEffect(() => {
-    if (!auxError || seen.current.has(auxError)) return;
+    if (!auxError) {
+      // Recovered: forget what was reported, or the same failure coming
+      // back later would be muted forever (Usage.tsx already did this) (#50).
+      seen.current.clear();
+      return;
+    }
+    if (seen.current.has(auxError)) return;
     seen.current.add(auxError);
     push('error', auxError);
   }, [auxError, push]);
@@ -152,8 +164,14 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
     if (exporting || rangeInvalid) return;
     setExporting(true);
     setExportNote(null);
+    // The query this export answers. If the filters move while the file is
+    // being fetched, a note about the old query would describe a search the
+    // filter bar no longer shows — the file is still correct, the note is
+    // not, so it is dropped (#50).
+    const askedFor = JSON.stringify(query);
     try {
       const r = await downloadUsageRequestsCsv(admin, query);
+      if (JSON.stringify(queryRef.current) !== askedFor) return;
       if (r.incomplete) {
         setExportNote(
           'Export incomplete — the file stopped early; its last line says why. Try again or narrow the filters.',
@@ -308,12 +326,20 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
         </div>
         {rows.loading && !rows.data ? (
           <Loading />
-        ) : rows.error ? (
+        ) : rows.error && !rows.data ? (
           <Banner>{rows.error}</Banner>
         ) : !rows.data || rows.data.rows.length === 0 ? (
           <Empty label="No requests in this range." />
         ) : (
-          <div className="table-scroll">
+          <>
+            {/* A failed refetch keeps the rows and says what happened, and an
+                in-flight refetch marks them as not-current (#50): the rows
+                are the last known truth, not a fresh page. */}
+            {rows.error && (
+              <Banner>Refresh failed — showing the last loaded rows. {rows.error}</Banner>
+            )}
+            {rows.stale && !rows.error && <p className="dim">Refreshing…</p>}
+            <div className="table-scroll">
             <table>
               <thead>
                 <tr>
@@ -403,7 +429,8 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
                 ))}
               </tbody>
             </table>
-          </div>
+            </div>
+          </>
         )}
       </section>
       )}

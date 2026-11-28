@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom';
 import { api } from '../api';
+import { relayBase } from '../relayurl';
 import { useAuth } from '../auth';
 import { useLoad } from '../useLoad';
 import { Banner, CodeBlock, CopyField, Loading } from '../components/ui';
@@ -22,11 +23,14 @@ import fullEnvRaw from '../../../deploy/full-server/.env.example?raw';
  */
 export default function SetupGuidePage() {
   const { user } = useAuth();
+  // Both feeds are one-shot (#50 verdict on stale): nothing on this page ever
+  // calls reload, so `stale` cannot fire and there is nothing to surface — the
+  // failed-load paths are the explicit role banner below and the info hints.
   const role = useLoad(() => api.fedRole(), []);
   const info = useLoad(() => api.info(), []);
   // The spoke dials {hub_url}/federation/v1/connect, so what goes into its
   // config is this relay's base URL — no path.
-  const hubUrl = (info.data?.relay_url ?? '').replace(/\/+$/, '');
+  const hubUrl = relayBase(info.data?.relay_url);
   const hubPin = info.data?.tls_fingerprint ?? '';
   // The shipped .env.example carries a placeholder relay; when this hub
   // advertises its own URL (PUBLIC_RELAY_URL), fill it into the copyable env
