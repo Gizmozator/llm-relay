@@ -180,11 +180,14 @@ func TestUsageRequestsFilters(t *testing.T) {
 			t.Errorf("admin query %q = %d, want %d", tc.q, d.Total, tc.want)
 		}
 	}
-	// Personal scope composes with the filters too: bob's key is empty for
-	// alice.
+	// Personal scope composes with the filters too — and a foreign key is
+	// rejected outright (#44): bob's key id is not alice's to filter by,
+	// so she gets the standard bad-filter 400 instead of a silent empty
+	// result that would double as an existence probe.
 	alice := loginAs(t, e, "alice", "pass123456")
-	if d := decodeReqPage(t, e.do(t, "GET", "/api/usage/requests?"+histRange+"&key_id=21", "", alice)); d.Total != 0 {
-		t.Errorf("alice key_id=21 = %d, want 0", d.Total)
+	if resp := e.do(t, "GET", "/api/usage/requests?"+histRange+"&key_id=21", "", alice); resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("alice key_id=21 = %d, want 400 (foreign key)", resp.StatusCode)
+		resp.Body.Close()
 	}
 
 	// Validation: bad window and bad paging are 400s, not silent defaults.

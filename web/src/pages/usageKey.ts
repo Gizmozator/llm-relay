@@ -15,3 +15,46 @@ export function keyOrigin(
   if (r.key_name) return 'name';
   return r.key_local ? 'deleted' : 'federation';
 }
+
+/** Whether the Key dropdown is inert — admin scope only (the personal scope
+ *  always lists the caller's own keys): no user picked yet (options are
+ *  per-user), or the loaded list is stale (#41's useLoad flag: a refetch is
+ *  in flight or failed, so `data` may still be the previous user's rows).
+ *  Acting on that stale list would filter by a key the new user does not
+ *  own — silent zero rows with no error to explain them (#44 ocr round). */
+export function keyDropdownDisabled(admin: boolean, userId: number | '', stale: boolean): boolean {
+  return admin && (userId === '' || stale);
+}
+
+/** The key_id to actually send (#44 ocr round): the filter is only
+ *  meaningful together with the user it belongs to, so on the admin scope
+ *  with no user picked it must never reach the wire whatever the state
+ *  says — the invariant lives at the query boundary, not in each caller. */
+export function keyFilterValue(admin: boolean, userId: number | '', keyId: string): number | undefined {
+  if (keyId === '') return undefined;
+  if (admin && userId === '') return undefined;
+  return Number(keyId);
+}
+
+/** The key selection to keep once a fresh key list arrived (#44 ocr round):
+ *  a selected key the new list does not contain (user changed under the
+ *  filter, key deleted) resets to "all keys" instead of silently filtering
+ *  on an option the dropdown no longer offers. `null` = nothing loaded yet:
+ *  keep the selection, there is nothing to contradict it. */
+export function keyFilterAfterOptions(keyId: string, keys: { id: number }[] | null): string {
+  if (keyId === '' || keys === null) return keyId;
+  return keys.some((k) => String(k.id) === keyId) ? keyId : '';
+}
+
+/** The key selection to keep when the user dropdown changes (#44): reset to
+ *  "all keys" when no user is picked or the user changed — a key belongs to
+ *  exactly one user, so a key chosen under the old user can never belong to
+ *  the newly selected one. A same-user change keeps the pick. */
+export function keyAfterUserChange(
+  nextUserId: number | '',
+  prevUserId: number | '',
+  keyId: string,
+): string {
+  if (nextUserId === '' || nextUserId !== prevUserId) return '';
+  return keyId;
+}

@@ -33,6 +33,16 @@ export interface CreatedKey {
   prefix: string;
 }
 
+/** Minimal non-secret key row from GET /api/admin/keys (#44 review round):
+ *  id + name + revoked_at only. The own-keys ApiKey carries `prefix` — a
+ *  literal substring of the secret — which must never ride a cross-user
+ *  surface, so the admin list is deliberately narrower than ApiKey. */
+export interface AdminKeyRow {
+  id: number;
+  name: string;
+  revoked_at: string | null;
+}
+
 export interface UsageTotals {
   requests: number;
   prompt_tokens: number;
@@ -1032,6 +1042,12 @@ export const api = {
   keys: () => request<{ keys: ApiKey[] }>('GET', '/api/keys'),
   createKey: (name: string) => request<CreatedKey>('POST', '/api/keys', { body: { name } }),
   deleteKey: (id: number) => request<void>('DELETE', `/api/keys/${id}`),
+  // admin — one user's keys (#44): the option list for the cascading Key
+  // filter on the admin usage/history views. Minimal non-secret row shape
+  // (AdminKeyRow) — the prefix is secret material and stays off cross-user
+  // surfaces (review round).
+  adminKeys: (user_id: number) =>
+    request<{ keys: AdminKeyRow[] }>('GET', '/api/admin/keys', { query: { user_id } }),
 
   // self-service backends (own, ticket #35 — the My servers page; the whole
   // surface 404s unless an admin turned the user_backends toggle on)

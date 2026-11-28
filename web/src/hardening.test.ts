@@ -83,8 +83,10 @@ test('#8/#9 audit filters debounce and the page reset batches with the filter', 
 
 test('#10/#11 tzOffset rides every usage/history loader dep, no eslint-disable', () => {
   const usage = src('./pages/Usage.tsx');
-  assert.match(usage, /\[admin, from, to, userId, groupBy, modelFilter, rangeInvalid, tzOffset\]/);
-  assert.match(usage, /\[admin, from, to, userId, modelFilter, page, rangeInvalid, tzOffset\]/);
+  // Exact arrays incl. the #44 keyFilter entry: the pinned invariant is
+  // tzOffset riding every window-carrying loader dep.
+  assert.match(usage, /\[admin, from, to, userId, keyFilter, groupBy, modelFilter, rangeInvalid, tzOffset\]/);
+  assert.match(usage, /\[admin, from, to, userId, keyFilter, modelFilter, page, rangeInvalid, tzOffset\]/);
   const hist = src('./pages/History.tsx');
   assert.doesNotMatch(hist, /eslint-disable-next-line react-hooks\/exhaustive-deps/);
   assert.match(hist, /sessionFilter, tzOffset\]/);

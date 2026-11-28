@@ -6,7 +6,14 @@ import { formatMetricValue, USAGE_METRICS } from '../metrics';
 import type { Metric } from '../metrics';
 import { useLoad } from '../useLoad';
 import { clampPage, pageCount } from '../pagination';
-import { keyOrigin } from './usageKey';
+import {
+  keyAfterUserChange,
+  keyDropdownDisabled,
+  keyFilterAfterOptions,
+  keyFilterValue,
+  keyOrigin,
+} from './usageKey';
+import { loadKeyOptions } from './keyOptions';
 import { useToast } from '../components/Toast';
 import { Banner, Card, Empty, Loading } from '../components/ui';
 import LineChart from '../components/LineChart';
@@ -30,11 +37,15 @@ export default function UsagePage({ admin }: { admin: boolean }) {
   const [groupBy, setGroupBy] = useState<GroupBy>(admin ? 'user' : 'day');
   const [userId, setUserId] = useState<number | ''>('');
   const [modelFilter, setModelFilter] = useState('');
+  // Key filter (#44): '' = all keys. Personal scope lists the caller's own
+  // keys; the admin view cascades — options are the picked user's keys and
+  // the dropdown stays disabled until a user is picked (see usageKey.ts).
+  const [keyFilter, setKeyFilter] = useState('');
   const [page, setPage] = useState(1);
   // By-day chart series; Cost first in USAGE_METRICS is the default.
   const [metric, setMetric] = useState<Metric>(USAGE_METRICS[0]);
 
-  useEffect(() => setPage(1), [from, to, userId, groupBy, modelFilter]);
+  useEffect(() => setPage(1), [from, to, userId, groupBy, modelFilter, keyFilter]);
 
   // ISO dates compare lexicographically: From after To is an empty range.
   // Rejected up front — no query fires, and the filter bar says why.
@@ -44,6 +55,19 @@ export default function UsagePage({ admin }: { admin: boolean }) {
     () => (admin ? api.users().then((r) => r.users) : Promise.resolve([] as AdminUser[])),
     [admin],
   );
+
+  // Key dropdown options (#44): own keys on the personal page, the picked
+  // user's keys on the admin view (cascading, empty until a user is picked).
+  // While a (re)load is in flight the previous list is stale: the dropdown
+  // hides it and goes inert, and a selection the fresh list no longer
+  // contains resets (ocr round — a stale pick would filter on a key the
+  // new user does not own → silent zero rows).
+  const keyOptions = useLoad(() => loadKeyOptions(admin, userId), [admin, userId]);
+
+  useEffect(() => {
+    if (keyOptions.stale) return;
+    setKeyFilter((cur) => keyFilterAfterOptions(cur, keyOptions.data));
+  }, [keyOptions.stale, keyOptions.data]);
 
   // Viewer's minutes east of UTC (JS getTimezoneOffset is west-positive).
   // Sent on every request the page makes so all of them share one window:
@@ -55,12 +79,17 @@ export default function UsagePage({ admin }: { admin: boolean }) {
     from,
     to,
     user_id: userId === '' ? undefined : userId,
+    key_id: keyFilterValue(admin, userId, keyFilter),
     model: modelFilter || undefined,
     tz_offset: tzOffset,
   };
 
   // Dropdown options: exactly the models used in range. Always fetched WITHOUT
-  // the model filter so the list stays switchable while a model is selected.
+  // the model filter so the list stays switchable while a model is selected —
+  // but WITH the key filter (ocr #44 round): listing models the selected key
+  // never used would offer picks that yield an empty breakdown with no
+  // explanation. A model selected under a different key stays in the list via
+  // modelChoices' prepend below, so switchability is kept either way.
   const modelOptions = useLoad(
     () =>
       rangeInvalid
@@ -70,11 +99,12 @@ export default function UsagePage({ admin }: { admin: boolean }) {
               from,
               to,
               user_id: userId === '' ? undefined : userId,
+              key_id: keyFilterValue(admin, userId, keyFilter),
               tz_offset: tzOffset,
               group_by: 'model',
             })
             .then((r) => r.groups.map((g) => g.key)),
-    [admin, from, to, userId, tzOffset, rangeInvalid],
+    [admin, from, to, userId, keyFilter, tzOffset, rangeInvalid],
   );
 
   const modelChoices = useMemo(() => {
@@ -89,7 +119,7 @@ export default function UsagePage({ admin }: { admin: boolean }) {
       rangeInvalid
         ? Promise.resolve(null as UsageSummary | null)
         : api.usageSummary(admin, { ...baseQuery, group_by: 'day' }),
-    [admin, from, to, userId, modelFilter, rangeInvalid, tzOffset],
+    [admin, from, to, userId, keyFilter, modelFilter, rangeInvalid, tzOffset],
   );
 
   // Selected grouping drives the breakdown table (skipped when it is "day").
@@ -101,7 +131,7 @@ export default function UsagePage({ admin }: { admin: boolean }) {
     // tzOffset rides the deps (#41): the query sends it, so across a DST
     // boundary or local midnight the local day-window must re-fetch, not
     // keep serving the old-offset buckets beside the new ones.
-    [admin, from, to, userId, groupBy, modelFilter, rangeInvalid, tzOffset],
+    [admin, from, to, userId, keyFilter, groupBy, modelFilter, rangeInvalid, tzOffset],
   );
 
   const detail = useLoad(
@@ -109,7 +139,7 @@ export default function UsagePage({ admin }: { admin: boolean }) {
       rangeInvalid
         ? Promise.resolve(null as UsageDetail | null)
         : api.usageDetail(admin, { ...baseQuery, page, page_size: PAGE_SIZE }),
-    [admin, from, to, userId, modelFilter, page, rangeInvalid, tzOffset],
+    [admin, from, to, userId, keyFilter, modelFilter, page, rangeInvalid, tzOffset],
   );
 
   const currency = daySummary.data?.currency ?? '';
@@ -137,11 +167,17 @@ export default function UsagePage({ admin }: { admin: boolean }) {
 
   // Surface a load failure as a toast too (the inline banner already shows it),
   // once per message while it persists. The set is per-mount and resets when
-  // the error clears, so a later failure toasts again. The user dropdown and
-  // the model choices are loads too: their failure must not be silent (an
-  // empty dropdown would read as "no users/models", not as a broken query).
+  // the error clears, so a later failure toasts again. The user dropdown, the
+  // key options and the model choices are loads too: their failure must not be
+  // silent (an empty dropdown would read as "no users/keys/models", not as a
+  // broken query).
   const loadError =
-    daySummary.error || groupSummary.error || detail.error || users.error || modelOptions.error;
+    daySummary.error ||
+    groupSummary.error ||
+    detail.error ||
+    users.error ||
+    keyOptions.error ||
+    modelOptions.error;
   const push = toast.push;
   const seen = useRef(new Set<string>());
   useEffect(() => {
@@ -186,7 +222,13 @@ export default function UsagePage({ admin }: { admin: boolean }) {
             <select
               className="input"
               value={userId === '' ? '' : String(userId)}
-              onChange={(e) => setUserId(e.target.value === '' ? '' : Number(e.target.value))}
+              onChange={(e) => {
+                const next = e.target.value === '' ? '' : Number(e.target.value);
+                setUserId(next);
+                // Cascading (#44): the key list is the picked user's keys,
+                // so a user change resets the key pick.
+                setKeyFilter(keyAfterUserChange(next, userId, keyFilter));
+              }}
             >
               <option value="">All users</option>
               {(users.data ?? []).map((u) => (
@@ -198,6 +240,28 @@ export default function UsagePage({ admin }: { admin: boolean }) {
             </select>
           </label>
         )}
+        <label
+          className="field"
+          // Hint on the (non-disabled) wrapper: a disabled select gets no
+          // pointer events, so a title on it would never show (ocr #44).
+          title={admin && userId === '' ? 'Pick a user first' : undefined}
+        >
+          <span className="field-label">Key</span>
+          <select
+            className="input"
+            value={keyFilter}
+            disabled={keyDropdownDisabled(admin, userId, keyOptions.stale)}
+            onChange={(e) => setKeyFilter(e.target.value)}
+          >
+            <option value="">All keys</option>
+            {(keyOptions.stale ? [] : (keyOptions.data ?? [])).map((k) => (
+              <option key={k.id} value={k.id}>
+                {k.name}
+                {k.revoked_at ? ' (revoked)' : ''}
+              </option>
+            ))}
+          </select>
+        </label>
         <label className="field">
           <span className="field-label">Model</span>
           <select

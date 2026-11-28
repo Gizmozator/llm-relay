@@ -5,11 +5,18 @@
 // localizes, same pattern as the rest of the dashboard).
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, downloadUsageRequestsCsv, errMsg } from '../api';
-import type { AdminUser, ApiKey, UsageDetail, UsageRequestQuery } from '../api';
+import type { AdminUser, UsageDetail, UsageRequestQuery } from '../api';
 import { daysAgoISO, fmtDateTime, fmtInt, fmtMoney, inNewTokens } from '../format';
 import { useLoad } from '../useLoad';
 import { clampPage, pageCount } from '../pagination';
-import { keyOrigin } from './usageKey';
+import {
+  keyAfterUserChange,
+  keyDropdownDisabled,
+  keyFilterAfterOptions,
+  keyFilterValue,
+  keyOrigin,
+} from './usageKey';
+import { loadKeyOptions } from './keyOptions';
 import { useToast } from '../components/Toast';
 import { Banner, Empty, Loading } from '../components/ui';
 
@@ -20,13 +27,11 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
   const [from, setFrom] = useState(daysAgoISO(29));
   const [to, setTo] = useState(daysAgoISO(0));
   const [userId, setUserId] = useState<number | ''>('');
-  // Personal scope: a dropdown of the caller's own keys. Admin scope:
-  // there is no all-users key list to build a dropdown from, so the id is
-  // typed (the API filter is the same key_id either way). The raw box text
-  // is separate from the committed filter: only a well-formed positive
-  // integer applies, and only on Enter/blur — typing "123" must not fire
-  // key_id=1,12,123 queries.
-  const [keyInput, setKeyInput] = useState('');
+  // Key filter (#44): personal scope lists the caller's own keys; the admin
+  // view cascades — options are the picked user's keys (GET /api/admin/keys)
+  // and the dropdown stays disabled until a user is picked. This replaces
+  // the old typed key-id box: the per-user endpoint made a real dropdown
+  // possible on the admin view too.
   const [keyId, setKeyId] = useState('');
   const [modelFilter, setModelFilter] = useState('');
   const [sessionFilter, setSessionFilter] = useState('');
@@ -52,23 +57,25 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
     () => (admin ? api.users().then((r) => r.users) : Promise.resolve([] as AdminUser[])),
     [admin],
   );
-  const keys = useLoad(
-    () => (admin ? Promise.resolve([] as ApiKey[]) : api.keys().then((r) => r.keys)),
-    [admin],
-  );
+  // Key options (#44): personal scope = the caller's own keys; admin scope =
+  // the picked user's keys (cascading), empty until a user is picked. While a
+  // (re)load is in flight the previous list is stale — hidden and inert, and a
+  // selection the fresh list no longer contains resets (ocr #44 round).
+  const keys = useLoad(() => loadKeyOptions(admin, userId), [admin, userId]);
 
-  // Commit the admin key box: empty clears the filter, a positive integer
-  // applies, anything else (0, 1.5, "abc") is ignored — the last valid
-  // filter stands and no query fires on it.
-  function commitKeyInput() {
-    const t = keyInput.trim();
-    if (t === '') setKeyId('');
-    else if (/^[1-9]\d*$/.test(t)) setKeyId(t);
-  }
+  useEffect(() => {
+    if (keys.stale) return;
+    setKeyId((cur) => keyFilterAfterOptions(cur, keys.data));
+  }, [keys.stale, keys.data]);
+
+  // (the query object moved into the useMemo below with #41; the old typed
+  // key-id box and its commit helper are gone — see the Key dropdown.)
 
   // Model dropdown: exactly the models used in range (fetched WITHOUT the
-  // model filter so the list stays switchable, same as the Usage page).
-  // The same response carries the configured currency for the Cost column.
+  // model filter so the list stays switchable, same as the Usage page — but
+  // WITH the key filter, ocr #44 round: models the selected key never used
+  // would only yield an empty feed). The same response carries the
+  // configured currency for the Cost column.
   const modelSummary = useLoad(
     () =>
       rangeInvalid
@@ -77,10 +84,11 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
             from,
             to,
             user_id: admin && userId !== '' ? userId : undefined,
+            key_id: keyFilterValue(admin, userId, keyId),
             tz_offset: tzOffset,
             group_by: 'model',
           }),
-    [admin, from, to, userId, tzOffset, rangeInvalid],
+    [admin, from, to, userId, keyId, tzOffset, rangeInvalid],
   );
   const modelChoices = useMemo(() => {
     const list = (modelSummary.data?.groups ?? []).map((g) => g.key);
@@ -98,7 +106,7 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
       from,
       to,
       user_id: admin && userId !== '' ? userId : undefined,
-      key_id: keyId === '' ? undefined : Number(keyId),
+      key_id: keyFilterValue(admin, userId, keyId),
       model: modelFilter || undefined,
       session: sessionFilter || undefined,
       tz_offset: tzOffset,
@@ -193,7 +201,13 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
             <select
               className="input"
               value={userId === '' ? '' : String(userId)}
-              onChange={(e) => setUserId(e.target.value === '' ? '' : Number(e.target.value))}
+              onChange={(e) => {
+                const next = e.target.value === '' ? '' : Number(e.target.value);
+                setUserId(next);
+                // Cascading (#44): the key list is the picked user's keys,
+                // so a user change resets the key pick.
+                setKeyId(keyAfterUserChange(next, userId, keyId));
+              }}
             >
               <option value="">All users</option>
               {(users.data ?? []).map((u) => (
@@ -205,34 +219,27 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
             </select>
           </label>
         )}
-        <label className="field">
+        <label
+          className="field"
+          // Hint on the (non-disabled) wrapper: a disabled select gets no
+          // pointer events, so a title on it would never show (ocr #44).
+          title={admin && userId === '' ? 'Pick a user first' : undefined}
+        >
           <span className="field-label">Key</span>
-          {admin ? (
-            <input
-              className="input"
-              type="text"
-              inputMode="numeric"
-              placeholder="key id"
-              value={keyInput}
-              onChange={(e) => setKeyInput(e.target.value)}
-              onBlur={commitKeyInput}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  commitKeyInput();
-                  (e.target as HTMLInputElement).blur();
-                }
-              }}
-            />
-          ) : (
-            <select className="input" value={keyId} onChange={(e) => setKeyId(e.target.value)}>
-              <option value="">All keys</option>
-              {(keys.data ?? []).map((k) => (
-                <option key={k.id} value={k.id}>
-                  {k.name}
-                </option>
-              ))}
-            </select>
-          )}
+          <select
+            className="input"
+            value={keyId}
+            disabled={keyDropdownDisabled(admin, userId, keys.stale)}
+            onChange={(e) => setKeyId(e.target.value)}
+          >
+            <option value="">All keys</option>
+            {(keys.stale ? [] : (keys.data ?? [])).map((k) => (
+              <option key={k.id} value={k.id}>
+                {k.name}
+                {k.revoked_at ? ' (revoked)' : ''}
+              </option>
+            ))}
+          </select>
         </label>
         <label className="field">
           <span className="field-label">Model</span>
