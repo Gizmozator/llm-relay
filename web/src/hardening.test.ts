@@ -304,3 +304,23 @@ test('#50[24]/[25]/[26] dialog focus set, copy timer, confirm backstop', () => {
   // A rejected confirm reaches the user, not only the console.
   assert.match(ui, /toast\.push\('error', 'That action failed/);
 });
+
+test('#50[35]/[62]/[64]/[65]/[78]/[79] shared provider machinery and useLoad paths', () => {
+  const div = src('./useInstanceValue.ts');
+  // The providers are one contract now: neither clones the writeSeq gate.
+  for (const f of ['./fedrole.tsx', './userbackends.tsx']) {
+    const s = src(f);
+    assert.match(s, /useInstanceValue\(/);
+    assert.doesNotMatch(s, /const writeSeq = useRef/);
+  }
+  // No session ⇒ the value resets (a stale role must not survive a logout).
+  assert.match(div, /if \(!ready \|\| !user\) \{\n\s*cb\.current\.reset\(\);/);
+  // useLoad: one loader closure for both paths, superseded rejections
+  // logged, a length-changing deps array called out.
+  const ul = src('./useLoad.ts');
+  assert.match(ul, /pending = loaderRef\.current\(\);/);
+  assert.match(ul, /superseded load rejected/);
+  assert.match(ul, /deps length changed/);
+  // The userbackends contract now describes what a failed reload does.
+  assert.match(src('./userbackends.tsx'), /keeps the last known value/);
+});
