@@ -325,13 +325,12 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 	// the server-owned flag is the hub's OWN capacity — free for every
 	// member of the hub's federation family, this spoke included — so it
 	// moves neither side of the double entry (the hub skipped its consume
-	// stamp for the same traffic; nobody pays, nobody earns). The exemption
-	// is scheme-scoped on purpose: a peer://c<conn>.<p> row flagged
-	// server-owned is ANOTHER spoke's capacity — reaching it crossed this
-	// box's boundary, so it is billed normally.
+	// stamp for the same traffic; nobody pays, nobody earns). The predicate
+	// is the canonical serverOwnedFreeWhereB, shared with FedConsumedSlice
+	// so the ledger net and its consumed view cannot drift.
 	fedWhere := `u.fed_direction = '' AND u.ts >= ? AND u.user_id IS NOT NULL AND u.user_id > 0
 			AND (` + syntheticWhereB + `)
-			AND NOT (m.server_owned=1 AND b.base_url LIKE 'hub://%')`
+			AND ` + serverOwnedFreeWhereB
 	fedArgs := []any{since}
 	fuClause, fuArgs := untilBound("u.ts", until)
 	fedWhere += fuClause
@@ -724,11 +723,11 @@ type FedConsumedEntry struct {
 //
 // Server-owned hub:// rows are excluded (#47): the fairness ledger is
 // silent on that consumption (free within the hub's family), and this is
-// the ledger's consumed view — it must agree with FedUserTotals pass 4,
-// which carries the same exemption. The per-request usage rows still show
-// the nominal cost as information (Usage page + CSV).
+// the ledger's consumed view — it composes the SAME canonical predicate as
+// FedUserTotals pass 4 (serverOwnedFreeWhereB). The per-request usage rows
+// still show the nominal cost as information (Usage page + CSV).
 func FedConsumedSlice(db *sql.DB, since, until string, userID int64) ([]FedConsumedEntry, error) {
-	where := `(` + syntheticWhereB + `) AND NOT (m.server_owned=1 AND b.base_url LIKE 'hub://%') AND u.ts >= ?`
+	where := `(` + syntheticWhereB + `) AND ` + serverOwnedFreeWhereB + ` AND u.ts >= ?`
 	args := []any{since}
 	uClause, uArgs := untilBound("u.ts", until)
 	where += uClause

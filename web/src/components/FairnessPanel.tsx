@@ -84,8 +84,8 @@ function PersonalLocalNote({ role }: { role: FairnessRole }) {
   }
   return (
     <>
-      Your own usage on hardware you own shows under <b>Local</b>; usage on backends with no
-      fairness owner is on the Usage page.
+      Your own usage on hardware you own shows under <b>Local</b>; usage on server-owned
+      backends is on the Usage page.
     </>
   );
 }
@@ -117,8 +117,8 @@ function VariantIntro({ variant, role }: { variant: FairnessVariant; role: Fairn
     <>
       Every request on a model hosted by another account counts as served for its host and
       consumed for the spender — local traffic and connected-server traffic alike. Using your own
-      models is not part of that balance — it shows under <b>Local</b>; backends with no fairness
-      owner are not listed.
+      models is not part of that balance — it shows under <b>Local</b>; server-owned backends
+      (the relay's own capacity, free inside the family) are not listed.
     </>
   );
 }

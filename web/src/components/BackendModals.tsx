@@ -18,6 +18,26 @@ import { errMsg } from '../api';
 import type { AdminUser, Backend, CatalogModel, ModelPatch, ProbeResult } from '../api';
 import { Banner, Empty, Field, Loading, Modal } from './ui';
 
+/** The owner help paragraph (#47), SHARED by both modals so the two copies
+ *  cannot drift (same reasoning as usersFeedError in Backends.tsx). The
+ *  wording reads the same on a hub and on a spoke: the family is free, and
+ *  only boundary crossings are metered — on a spoke that is what the hub
+ *  borrows from this box; on a hub it is what this box borrows from a spoke
+ *  (the spokes themselves are INSIDE the family, so "peered orgs" would
+ *  contradict "free for every spoke" on a hub). */
+function OwnerHelp({ subject }: { subject: string }) {
+  return (
+    <p className="dim">
+      Every backend has an owner: a user, or the server itself. A user owner is credited in the
+      federation fairness ledger when {subject} serves a peer — the hub-side mirror of a spoke’s
+      capacity crediting its peer owner. Server-owned is free inside this relay’s own federation
+      family: for its own users and, on a hub, for every spoke. Only traffic that crosses the
+      family boundary is metered and earns credit — on a spoke, what the hub borrows from this
+      box; on a hub, what this box borrows from a spoke.
+    </p>
+  );
+}
+
 // ---------- token reveal ----------
 
 // TokenReveal shows a connect token exactly once: the server stores only the
@@ -165,13 +185,7 @@ export function BackendFormModal({
               </select>
             </Field>
             {usersNote && <Banner kind="info">{usersNote}</Banner>}
-            <p className="dim">
-              Every backend has an owner: a user, or the server itself. A user owner is credited
-              in the federation fairness ledger when this backend’s own hardware serves a peer —
-              the hub-side mirror of a spoke’s capacity crediting its peer owner. Server-owned is
-              free for this relay’s own users and, on a hub, for every spoke — usage arriving
-              from upstream or from peered orgs is metered normally and earns fairness credit.
-            </p>
+            <OwnerHelp subject="this backend’s own hardware" />
           </>
         )}
         <div className="modal-actions">
@@ -299,13 +313,7 @@ export function RemoteRenameModal({
               </select>
             </Field>
             {usersNote && <Banner kind="info">{usersNote}</Banner>}
-            <p className="dim">
-              Every backend has an owner: a user, or the server itself. A user owner is credited
-              in the federation fairness ledger when this remote box’s own hardware serves a peer
-              — the hub-side mirror of a spoke’s capacity crediting its peer owner. Server-owned
-              is free for this relay’s own users and, on a hub, for every spoke — usage arriving
-              from upstream or from peered orgs is metered normally and earns fairness credit.
-            </p>
+            <OwnerHelp subject="this remote box’s own hardware" />
           </>
         )}
         <div className="modal-actions">
