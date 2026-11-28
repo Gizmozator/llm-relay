@@ -33,6 +33,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -53,7 +54,7 @@ func (m *Manager) attachChannel(c *Conn, peer *store.Peer, connID int64) {
 	// hub, so hub-side channels register no handler and the pump ignores
 	// the frame (unknown-to-this-channel types are dropped, not fatal).
 	if peer == nil {
-		c.On(TStatus, func(c *Conn, f Frame) { m.onStatus(connID, f) })
+		c.On(TStatus, func(c *Conn, f Frame) { m.onStatus(c, connID, f) })
 	}
 	c.On(TReq, func(c *Conn, f Frame) { m.onReq(c, peer, connID, f) })
 	c.On(TCancel, func(c *Conn, f Frame) { m.onCancel(f) })
@@ -99,9 +100,22 @@ func (m *Manager) onCatalog(c *Conn, peer *store.Peer, connID int64, f Frame) {
 	m.mat.hubFrame(connID, m.spokeSlug(connID), cat)
 }
 
-func (m *Manager) onStatus(connID int64, f Frame) {
+func (m *Manager) onStatus(c *Conn, connID int64, f Frame) {
 	st, ok := f.(*Status)
 	if !ok {
+		return
+	}
+	// Role/channel re-check before touching the DB — the same guard
+	// onCatalog runs (scan-2 #40): a dying channel's pump can dispatch a
+	// queued status frame shortly after a Reload purged every synthetic
+	// row or a reconnect replaced the channel, and the flip would land on
+	// rows (or a namespace) this instance no longer speaks.
+	switch {
+	case m.currentRole() != store.FedRoleSpoke:
+		m.opts.Log.Printf("fed: status from hub dropped: no longer spoke")
+		return
+	case c != m.spokeConnFor(connID):
+		m.opts.Log.Printf("fed: status on replaced channel (conn %d) dropped", connID)
 		return
 	}
 	// Only spokes receive these (the hub is the broadcaster): a peer went
@@ -341,6 +355,23 @@ func rewriteWireName(body []byte, name string) []byte {
 // served row (B served A), both with the token counts parsed out of the
 // response — the same counts B meters on its own served row.
 func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
+	// Defense in depth (scan-2 #41): transitFrame runs on its own
+	// goroutine — outside dispatch's recover — and parses peer data. Every
+	// parse on these paths is panic-free by construction, but a panic must
+	// not take the process: answer the requester with an honest error and
+	// unwind whatever was already registered/held.
+	var release func() // the target's in-flight slot, once OpenRequest holds it
+	defer func() {
+		if r := recover(); r != nil {
+			m.opts.Log.Printf("fed: transit %s panicked: %v\n%s", req.ID, r, debug.Stack())
+			m.unregisterTransit(req.ID)
+			if release != nil {
+				release()
+			}
+			_ = m.hub.Send(fromPeer, &ResEnd{T: TResEnd, ID: req.ID,
+				Error: fmt.Sprintf("internal error: %v", r)})
+		}
+	}()
 	if origin == req.TargetPeer {
 		_ = m.hub.Send(fromPeer, &ResEnd{T: TResEnd, ID: req.ID,
 			Error: "loop guard: request returned to its origin"})
@@ -379,12 +410,13 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 			}
 		}
 	}
-	ch, release, err := m.hub.OpenRequest(req.TargetPeer, req.ID)
+	ch, rel, err := m.hub.OpenRequest(req.TargetPeer, req.ID)
 	if err != nil {
 		m.unregisterTransit(req.ID)
 		_ = m.hub.Send(fromPeer, &ResEnd{T: TResEnd, ID: req.ID, Error: err.Error()})
 		return
 	}
+	release = rel
 	fwd := *req
 	// The target derives the origin from the channel it arrives on (the
 	// hub), so OriginPeer on the wire is decorative — cleared, not
@@ -453,54 +485,81 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 	// registration. Captured ONCE: a later reconnect swaps the Conn, and
 	// the death that matters is the one on the channel that owns ch.
 	targetDone := m.hub.connDone(req.TargetPeer)
-	go func() {
-		defer func() {
-			m.unregisterTransit(req.ID)
-			release()
-		}()
-		for {
-			select {
-			case f := <-ch:
-				switch fr := f.(type) {
-				case *Res:
-					mt.status = fr.Status
-					mt.stream = strings.Contains(headersFrom(fr.Headers).Get("Content-Type"), "text/event-stream")
-				case *ResBody:
-					mt.feed(fr.Data)
-				case *ResEnd:
-					if fr.Error == "" {
-						m.meterTransit(fromPeer, req.TargetPeer, mt)
-					}
+	// Captured ONCE for exactly the same reason (scan-2 #43): a requester
+	// reconnect swaps a fresh open channel into the registry, and a
+	// per-iteration re-resolve would watch the NEW channel — the death
+	// branch would stop firing and the target would keep generating into
+	// nobody until its own timeout.
+	fromDone := m.hub.connDone(fromPeer)
+	go m.pumpTransit(from, fromPeer, req, ch, targetDone, fromDone, mt, release)
+}
+
+// pumpTransit is the transit answer pump (see transitFrame): it copies the
+// target's frames back to the requester until the stream ends, a channel
+// dies, or a Send proves the requester gone. Split out of the goroutine so
+// its panic guard is testable; the deferred cleanup (unregister + release)
+// runs on every exit, panic included.
+func (m *Manager) pumpTransit(from *Conn, fromPeer int64, req *Req, ch <-chan Frame,
+	targetDone, fromDone <-chan struct{}, mt *transitMeter, release func()) {
+	defer func() {
+		m.unregisterTransit(req.ID)
+		release()
+	}()
+	// Same defense in depth as transitFrame's (#41): the pump parses peer
+	// frames off ch; a panic must end THIS stream honestly, not the
+	// process. Runs before the cleanup defer above (LIFO).
+	defer func() {
+		if r := recover(); r != nil {
+			m.opts.Log.Printf("fed: transit pump %s panicked: %v\n%s", req.ID, r, debug.Stack())
+			if from != nil && !from.Closed() {
+				_ = from.Send(&ResEnd{T: TResEnd, ID: req.ID,
+					Error: fmt.Sprintf("internal error: %v", r)})
+			}
+			_ = m.hub.Send(req.TargetPeer, &Cancel{T: TCancel, ID: req.ID})
+		}
+	}()
+	for {
+		select {
+		case f := <-ch:
+			switch fr := f.(type) {
+			case *Res:
+				mt.status = fr.Status
+				mt.stream = strings.Contains(headersFrom(fr.Headers).Get("Content-Type"), "text/event-stream")
+			case *ResBody:
+				mt.feed(fr.Data)
+			case *ResEnd:
+				if fr.Error == "" {
+					m.meterTransit(fromPeer, req.TargetPeer, mt)
 				}
-				_, done := f.(*ResEnd)
-				if from == nil || from.Closed() || from.Send(f) != nil {
-					// The requester vanished mid-stream: stop the target
-					// from generating into the void (a clean ResEnd means
-					// the answer was complete, nothing to abort).
-					if !done {
-						_ = m.hub.Send(req.TargetPeer, &Cancel{T: TCancel, ID: req.ID})
-					}
-					return
-				}
-				if done {
-					return
-				}
-			case <-m.hub.connDone(fromPeer):
-				// The requester died mid-flight: tell the target to stop.
-				_ = m.hub.Send(req.TargetPeer, &Cancel{T: TCancel, ID: req.ID})
-				return
-			case <-targetDone:
-				// The target died mid-flight: ch is dead, so close the
-				// requester's stream with an error instead of hanging it
-				// (and release the slot via the deferred cleanup).
-				if from != nil && !from.Closed() {
-					_ = from.Send(&ResEnd{T: TResEnd, ID: req.ID,
-						Error: "federation: target peer channel lost"})
+			}
+			_, done := f.(*ResEnd)
+			if from == nil || from.Closed() || from.Send(f) != nil {
+				// The requester vanished mid-stream: stop the target
+				// from generating into the void (a clean ResEnd means
+				// the answer was complete, nothing to abort).
+				if !done {
+					_ = m.hub.Send(req.TargetPeer, &Cancel{T: TCancel, ID: req.ID})
 				}
 				return
 			}
+			if done {
+				return
+			}
+		case <-fromDone:
+			// The requester died mid-flight: tell the target to stop.
+			_ = m.hub.Send(req.TargetPeer, &Cancel{T: TCancel, ID: req.ID})
+			return
+		case <-targetDone:
+			// The target died mid-flight: ch is dead, so close the
+			// requester's stream with an error instead of hanging it
+			// (and release the slot via the deferred cleanup).
+			if from != nil && !from.Closed() {
+				_ = from.Send(&ResEnd{T: TResEnd, ID: req.ID,
+					Error: "federation: target peer channel lost"})
+			}
+			return
 		}
-	}()
+	}
 }
 
 // transitMeter captures what the hub needs to meter one transit request:

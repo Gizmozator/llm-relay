@@ -194,9 +194,13 @@ func (d *dialer) dialOnce() error {
 	// this hub's rows un-namespaced until the next frame — a transient DB
 	// blip polluting the local namespace. Redialing costs one backoff cycle
 	// and re-reads the row; the socket is closed here because the handshake
-	// already consumed the upgrade.
+	// already consumed the upgrade. The slug REFRESH failing fails the
+	// attempt too (scan-2 #34): the asymmetry (log-only here, fatal below)
+	// meant proceeding under a stale namespace — benign today, but the
+	// redial is one backoff cycle and the next attempt reads the truth.
 	if err := store.EnsureConnectionSlugs(d.db); err != nil {
-		d.opts.Log.Printf("fed: refresh connection slug (conn %d): %v", d.connID, err)
+		_ = ws.Close(websocket.StatusInternalError, "slug refresh failed")
+		return fmt.Errorf("refresh connection slug (conn %d): %w", d.connID, err)
 	}
 	hc, err := store.HubConnectionByID(d.db, d.connID)
 	if err != nil {
@@ -213,8 +217,11 @@ func (d *dialer) dialOnce() error {
 		d.mgr.mat.connOffline(d.connID)
 	}()
 	// Announce our catalog right away; the hub answers with the merged
-	// catalog (its own entries + the other spokes' relayed ones).
-	d.mgr.cats.pushSpokeCatalog(d.connID)
+	// catalog (its own entries + the other spokes' relayed ones). Off the
+	// dialer goroutine (scan-2 #29): a slow hub must not delay the read
+	// pump's start — the push is queue-bounded (pushSendBudget), but even
+	// that bound belongs off the path that brings the pump up.
+	go d.mgr.cats.pushSpokeCatalog(d.connID)
 	return conn.Serve(d.ctx)
 }
 

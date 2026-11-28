@@ -353,6 +353,12 @@ func (m *Manager) pumpTunnel(tun *tunnel, id string, ch <-chan Frame, release fu
 					continue
 				}
 				if len(t.Data) > MaxBody {
+					// A non-conforming peer streaming over-cap chunks: abort
+					// the pipe AND tell the far side to stop (scan-2 #45) —
+					// without the Cancel it keeps streaming into a route id
+					// release() is about to unregister, exactly the hole the
+					// pipe-write and ctx.Done aborts below do not have.
+					_ = tun.send(&Cancel{T: TCancel, ID: id})
 					pw.CloseWithError(fmt.Errorf("federation: body chunk %d over cap", len(t.Data)))
 					return
 				}

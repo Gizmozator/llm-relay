@@ -20,7 +20,7 @@ Settings keys `federation_role` (`standalone` default | `hub` | `spoke`), `fed_n
 
 ## Sharing rules (what a hub offers a peer)
 
-`models.fed_visibility`: `off` (default) | `all` | `allowlist` (`fed_allowlist` = per-user allowlist: peer eligible via its **owner** user) | `owner` (only backend's fairness owner's relays). Spoke→hub push shares only spoke-local `fed_visibility='all'` rows (`ListSpokeShareable`; synthetic excluded; usernames never leave). Hub→spoke per peer: other spokes' relayed frames + hub's own visible set (`ListHubShareable`), groups last (`visibleGroups`). Re-push debounced 500 ms on model/backend/group edits.
+`models.fed_visibility`: `off` (default) | `all` | `allowlist` (`fed_allowlist` = per-user allowlist: peer eligible via its **owner** user) | `owner` (only backend's fairness owner's relays). Spoke→hub push shares only spoke-local `fed_visibility='all'` rows (`ListSpokeShareable`; synthetic excluded; usernames never leave). Hub→spoke per peer: other spokes' relayed frames + hub's own visible set (`ListHubShareable`), groups last (`visibleGroups`). Re-push debounced 500 ms on model/backend/group edits; a push that could not deliver everything (failed read, failed/timed-out Send) re-arms the debounce so the miss self-heals without waiting for an unrelated edit.
 
 ## Materialization (synthetic backends)
 

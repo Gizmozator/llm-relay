@@ -31,6 +31,9 @@ type catalogCtl struct {
 	mu    sync.Mutex
 	spoke map[int64][]CatalogModel // hub side: last catalog per peer
 	timer *time.Timer
+	// timerGen counts debounce arms: a fired callback may clear cc.timer
+	// only if it still owns the current arm (see fire). Guarded by mu.
+	timerGen uint64
 
 	// pushMu serializes push runs: two interleaved pushAll bodies (the
 	// debounce timer, the dialer's post-connect push) could otherwise
@@ -77,18 +80,35 @@ func (cc *catalogCtl) changed() {
 	if cc.timer != nil {
 		cc.timer.Stop()
 	}
-	cc.timer = time.AfterFunc(cc.debounce, func() {
-		cc.mu.Lock()
+	cc.timerGen++
+	gen := cc.timerGen
+	cc.timer = time.AfterFunc(cc.debounce, func() { cc.fire(gen) })
+}
+
+// fire is the debounce callback. It clears cc.timer only when its own arm
+// is still the current one (scan-2 #27): Timer.Stop returns false once the
+// callback has STARTED, so a changed() landing in that window has already
+// installed a newer arm — clearing cc.timer unconditionally would orphan
+// it (it fires later, untracked and unstoppable, and every following change
+// loses its coalescing until it does). The generation is captured by value
+// (a captured timer pointer would itself race the assignment). The push
+// runs either way: every push reads fresh data under pushMu, so a stale
+// callback costs at most one extra push, never correctness.
+func (cc *catalogCtl) fire(gen uint64) {
+	cc.mu.Lock()
+	if cc.timerGen == gen {
 		cc.timer = nil
-		cc.mu.Unlock()
-		cc.pushAll()
-	})
+	}
+	cc.mu.Unlock()
+	cc.pushAll()
 }
 
 // pushAll re-pushes the catalog to every live channel: the hub rebuilds the
 // merged catalog per peer, a spoke re-sends its own. Serialized on pushMu
 // (see the field comment): concurrent triggers — the debounce timer, the
-// dialer's post-connect push — never interleave frames.
+// dialer's post-connect push — never interleave frames. A push that could
+// not deliver everything re-arms the debounce (rearmAfterFailure) so the
+// miss self-heals without waiting for an unrelated edit.
 func (cc *catalogCtl) pushAll() {
 	cc.pushMu.Lock()
 	defer cc.pushMu.Unlock()
@@ -105,12 +125,31 @@ func (cc *catalogCtl) pushAll() {
 		// push (peers × origins owner lookups + one group-list query per
 		// peer); one N-peer push now costs O(N) queries total.
 		pre := cc.hubPushData()
+		failed := !pre.groupsOK // logged once at hubPushData
 		for _, p := range peers {
-			cc.pushHubCatalog(p.PeerID, pre)
+			if !cc.pushHubCatalog(p.PeerID, pre) {
+				failed = true
+			}
+		}
+		if failed {
+			cc.rearmAfterFailure()
 		}
 	case store.FedRoleSpoke:
-		cc.pushSpokeLocked()
+		if !cc.pushSpokeLocked() {
+			cc.rearmAfterFailure()
+		}
 	}
+}
+
+// rearmAfterFailure re-schedules a debounced retry after a push that could
+// not deliver everything (a groups/models read failed, a Send failed or
+// timed out): without this the receivers keep the previous catalog until
+// some UNRELATED change triggers a push — and a transient DB blip or a
+// briefly stalled peer would leave the catalog wrong forever. The retry is
+// debounced like every other trigger, so a persistent failure costs one
+// retry per debounce window, not a hot loop.
+func (cc *catalogCtl) rearmAfterFailure() {
+	cc.changed()
 }
 
 // hubPushData is the per-push hoisted read set for the hub side (see
@@ -193,8 +232,11 @@ func (cc *catalogCtl) fillOrigin(pre *hubPushData, origin int64) string {
 //
 // The owner names, global names and group list come from pre (computed
 // once per push — ticket #39); only the genuinely peer-dependent reads
-// (ListHubShareable, PeerSharedModelIDs) run per destination.
-func (cc *catalogCtl) pushHubCatalog(peerID int64, pre hubPushData) {
+// (ListHubShareable, PeerSharedModelIDs) run per destination. It reports
+// whether the peer's push delivered completely (a false feeds pushAll's
+// re-arm).
+func (cc *catalogCtl) pushHubCatalog(peerID int64, pre hubPushData) bool {
+	ok := true
 	for origin, models := range cc.others(peerID) {
 		// Stamp each relayed model's Owner with the advertising peer's
 		// hub-side owner name (ticket #24): the spoke sent no owner (its
@@ -229,26 +271,29 @@ func (cc *catalogCtl) pushHubCatalog(peerID int64, pre hubPushData) {
 		}
 		if err := cc.mgr.hub.Send(peerID, &Catalog{T: TCatalog, Origin: origin, Models: relayed}); err != nil {
 			cc.mgr.opts.Log.Printf("fed: relay catalog origin %d → peer %d: %v", origin, peerID, err)
+			ok = false
 		}
 	}
 	models, err := store.ListHubShareable(cc.db, peerID)
 	if err != nil {
 		cc.mgr.opts.Log.Printf("fed: hub shareable list for peer %d: %v", peerID, err)
-		return
+		return false
 	}
 	if !pre.groupsOK {
-		return // logged once at hubPushData; a groups-less frame must not go out
+		return false // logged once at hubPushData; a groups-less frame must not go out
 	}
 	vis, err := cc.groupVisibility(peerID)
 	if err != nil {
 		cc.mgr.opts.Log.Printf("fed: hub group visibility for peer %d: %v", peerID, err)
-		return
+		return false
 	}
 	frame := &Catalog{T: TCatalog, Models: catalogModels(models),
 		Groups: visibleGroups(pre.groups, peerID, vis)}
 	if err := cc.mgr.hub.Send(peerID, frame); err != nil {
 		cc.mgr.opts.Log.Printf("fed: hub catalog → peer %d: %v", peerID, err)
+		ok = false
 	}
+	return ok
 }
 
 // groupVisibility preloads what the group filter needs for one peer (the
@@ -301,12 +346,23 @@ func memberVisible(mem store.FedGroupMember, peerID int64, allow map[int64]bool)
 	return false
 }
 
+// pushSendBudget bounds one catalog frame's wait for queue space
+// (scan-2 #29). A healthy channel queues instantly; a peer whose out queue
+// stays full for this long is stalled, and holding pushMu while waiting
+// head-of-line-blocks every other destination's push (and, on the dialer's
+// post-connect path, the new channel's bookkeeping). The drop is not data
+// loss: the failure re-arms the debounce, so the peer gets a fresh push
+// next window.
+const pushSendBudget = 5 * time.Second
+
 // pushSpokeCatalog sends the spoke's own catalog to ONE hub (the dialer's
 // post-connect push). Serialized with every other push via pushMu.
 func (cc *catalogCtl) pushSpokeCatalog(connID int64) {
 	cc.pushMu.Lock()
 	defer cc.pushMu.Unlock()
-	cc.pushSpokeConn(connID)
+	if !cc.pushSpokeConn(connID) {
+		cc.rearmAfterFailure()
+	}
 }
 
 // pushSpokeLocked re-sends the spoke's own catalog to EVERY live hub
@@ -314,27 +370,32 @@ func (cc *catalogCtl) pushSpokeCatalog(connID int64) {
 // see the same locally-owned list). The publish set is read ONCE for the
 // whole loop (ticket #39): re-running it per connection duplicated the
 // queries and let two hubs briefly see different snapshots when a model edit
-// landed mid-loop.
-func (cc *catalogCtl) pushSpokeLocked() {
+// landed mid-loop. It reports whether every connection's push delivered.
+func (cc *catalogCtl) pushSpokeLocked() bool {
 	conns := make([]int64, 0, 2)
 	for connID := range cc.mgr.loadSpokes() {
 		conns = append(conns, connID)
 	}
 	if len(conns) == 0 {
-		return
+		return true
 	}
 	models, problems, err := store.SpokePublishSet(cc.db)
 	if err != nil {
 		cc.mgr.opts.Log.Printf("fed: spoke shareable list: %v", err)
-		return
+		return false
 	}
 	for _, p := range problems {
 		cc.mgr.opts.Log.Printf("fed: spoke publish held back: %s", p)
 	}
 	frame := spokeFrame(models)
+	ok := true
 	for _, connID := range conns {
-		cc.sendSpokeCatalog(connID, frame)
+		if err := cc.sendSpokeCatalog(connID, frame); err != nil {
+			cc.mgr.opts.Log.Printf("fed: spoke catalog push (conn %d): %v", connID, err)
+			ok = false
+		}
 	}
+	return ok
 }
 
 // pushSpokeConn sends this spoke's locally-owned shareable catalog to one
@@ -346,17 +407,21 @@ func (cc *catalogCtl) pushSpokeLocked() {
 // never sees that a group stands behind the name), and entries the publish
 // validation rejects (duplicate shared names, mixed-price groups) are held
 // back with an actionable problem line — logged here, surfaced to the
-// operator on the Federation page.
-func (cc *catalogCtl) pushSpokeConn(connID int64) {
+// operator on the Federation page. It reports whether the push delivered.
+func (cc *catalogCtl) pushSpokeConn(connID int64) bool {
 	models, problems, err := store.SpokePublishSet(cc.db)
 	if err != nil {
 		cc.mgr.opts.Log.Printf("fed: spoke shareable list: %v", err)
-		return
+		return false
 	}
 	for _, p := range problems {
 		cc.mgr.opts.Log.Printf("fed: spoke publish (conn %d) held back: %s", connID, p)
 	}
-	cc.sendSpokeCatalog(connID, spokeFrame(models))
+	if err := cc.sendSpokeCatalog(connID, spokeFrame(models)); err != nil {
+		cc.mgr.opts.Log.Printf("fed: spoke catalog push (conn %d): %v", connID, err)
+		return false
+	}
+	return true
 }
 
 // spokeFrame builds the wire frame from a publish set. The owner segment a
@@ -374,15 +439,17 @@ func spokeFrame(models []store.CatalogShareableModel) []CatalogModel {
 	return frame
 }
 
-// sendSpokeCatalog delivers one already-built frame to one connection.
-func (cc *catalogCtl) sendSpokeCatalog(connID int64, frame []CatalogModel) {
+// sendSpokeCatalog delivers one already-built frame to one connection. The
+// queue wait is bounded (pushSendBudget): a stalled hub connection must not
+// hold pushMu hostage for every other destination (#29). A connection that
+// is already gone is not a failure — the dialer's next post-connect push
+// covers it.
+func (cc *catalogCtl) sendSpokeCatalog(connID int64, frame []CatalogModel) error {
 	conn := cc.mgr.spokeConnFor(connID)
 	if conn == nil || conn.Closed() {
-		return
+		return nil
 	}
-	if err := conn.Send(&Catalog{T: TCatalog, Models: frame}); err != nil {
-		cc.mgr.opts.Log.Printf("fed: spoke catalog push (conn %d): %v", connID, err)
-	}
+	return conn.SendTimeout(&Catalog{T: TCatalog, Models: frame}, pushSendBudget)
 }
 
 func catalogModels(rows []store.CatalogShareableModel) []CatalogModel {

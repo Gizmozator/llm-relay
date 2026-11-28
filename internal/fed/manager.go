@@ -366,7 +366,13 @@ func (m *Manager) Close() {
 	for _, d := range ds {
 		d.stop() // outside m.mu — see Reload's locking rule
 	}
-	m.hub.CloseAll("shutdown")
+	// CloseAllAndWait, not fire-and-forget CloseAll (scan-2 #36): a pump
+	// mid-onCatalog must have EXITED before Close returns, or its
+	// materialization writes race the shutdown teardown (sql.DB.Close then
+	// waits on in-use conns and the log fills with after-close errors).
+	// Bounded by quiesceWait, lock-safe here — same guarantee Reload's
+	// role transition already demands.
+	m.hub.CloseAllAndWait("shutdown")
 
 	// Served tunnel requests: their sockets are gone, so their work is
 	// pointless — cancel and give them a bounded moment to drain.

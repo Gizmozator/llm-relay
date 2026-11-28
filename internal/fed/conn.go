@@ -9,6 +9,7 @@ package fed
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"runtime/debug"
 	"sync"
@@ -129,6 +130,14 @@ type Conn struct {
 	opts Options
 
 	out chan rawFrame
+	// ctrl is the control lane for ping/pong (scan-2 #30): liveness frames
+	// must never queue behind bulk data. A stalled peer fills `out`, and a
+	// pong reply stuck in `out` stops the read pump from reading — then
+	// lastInbound goes stale and our own pinger closes a live-but-slow
+	// peer with "liveness timeout". The writer drains ctrl first; when
+	// even ctrl is full the writer is wedged (no frame has landed within
+	// one write deadline) and the channel dies on that deadline anyway.
+	ctrl chan rawFrame
 
 	mu       sync.Mutex
 	handlers map[string]Handler
@@ -160,6 +169,7 @@ func NewConn(ws *websocket.Conn, opts Options) *Conn {
 		ws:       ws,
 		opts:     o,
 		out:      make(chan rawFrame, 64),
+		ctrl:     make(chan rawFrame, 8),
 		handlers: map[string]Handler{},
 		inflight: map[string]*inflightRoute{},
 		sem:      make(chan struct{}, MaxInflight),
@@ -181,7 +191,9 @@ func (c *Conn) On(typ string, h Handler) {
 }
 
 // Send queues a frame for the writer goroutine. It blocks while the write
-// queue is full (backpressure) and fails once the Conn is closed.
+// queue is full (backpressure) and fails once the Conn is closed. Ping and
+// pong bypass the data queue via the control lane (see the ctrl field):
+// liveness must not head-of-line-block behind bulk data.
 func (c *Conn) Send(f Frame) error {
 	data, err := Encode(f)
 	if err != nil {
@@ -190,11 +202,63 @@ func (c *Conn) Send(f Frame) error {
 	// A ping carries a deadline marker: the pong watch must start when the
 	// frame actually HITS THE WIRE, not when it is queued (see writeLoop).
 	_, isPing := f.(*Ping)
+	_, isPong := f.(*Pong)
+	rf := rawFrame{data: data, pongDeadline: isPing}
+	if isPing || isPong {
+		select {
+		case c.ctrl <- rf:
+			return nil
+		default:
+		}
+		if isPong {
+			// Control lane full: the writer has not drained a frame in at
+			// least one write deadline, so the channel is dying regardless.
+			// Dropping the pong is strictly better than stalling the read
+			// pump — a stalled pump misattributes the peer as dead.
+			c.opts.Log.Printf("fed: dropping pong: control lane full (writer stalled)")
+			return nil
+		}
+		// Ping: the pinger may wait on the data lane — it is not the read
+		// pump, and its wait ends the moment the wedged write kills the
+		// Conn and frees the queue.
+	}
 	select {
-	case c.out <- rawFrame{data: data, pongDeadline: isPing}:
+	case c.out <- rf:
 		return nil
 	case <-c.closed:
 		return ErrClosed
+	}
+}
+
+// SendTimeout is Send with a bound on the queue wait: a caller that must
+// not head-of-line-block on one slow destination (the catalog push loop,
+// scan-2 #29) gives up after d and reports the failure — the frame is
+// dropped, not delayed, and the caller's failure handling (the catalog
+// re-arm) retries on the next window. ErrClosed still wins the moment the
+// Conn dies. Control frames keep Send's ctrl-lane routing.
+func (c *Conn) SendTimeout(f Frame, d time.Duration) error {
+	data, err := Encode(f)
+	if err != nil {
+		return err
+	}
+	_, isPing := f.(*Ping)
+	rf := rawFrame{data: data, pongDeadline: isPing}
+	if isPing {
+		select {
+		case c.ctrl <- rf:
+			return nil
+		default:
+		}
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case c.out <- rf:
+		return nil
+	case <-c.closed:
+		return ErrClosed
+	case <-timer.C:
+		return fmt.Errorf("fed: send queue full for %v", d)
 	}
 }
 
@@ -206,22 +270,46 @@ type rawFrame struct {
 
 func (c *Conn) writeLoop() {
 	for {
+		// Control frames preempt the data queue (see the ctrl field): a
+		// plain select would pick between two ready lanes at random.
 		select {
-		case rf := <-c.out:
-			ctx, cancel := context.WithTimeout(context.Background(), c.opts.WriteTimeout)
-			err := c.ws.Write(ctx, websocket.MessageText, rf.data)
-			cancel()
-			if err != nil {
-				c.Close(websocket.StatusInternalError, "write failed")
+		case rf := <-c.ctrl:
+			if !c.writeFrame(rf) {
 				return
 			}
-			if rf.pongDeadline {
-				c.armPongWatch()
+			continue
+		default:
+		}
+		select {
+		case rf := <-c.ctrl:
+			if !c.writeFrame(rf) {
+				return
+			}
+		case rf := <-c.out:
+			if !c.writeFrame(rf) {
+				return
 			}
 		case <-c.closed:
 			return
 		}
 	}
+}
+
+// writeFrame writes one queued frame with the per-frame deadline and arms
+// the pong watch when the frame was a ping. It reports whether the writer
+// may continue.
+func (c *Conn) writeFrame(rf rawFrame) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), c.opts.WriteTimeout)
+	err := c.ws.Write(ctx, websocket.MessageText, rf.data)
+	cancel()
+	if err != nil {
+		c.Close(websocket.StatusInternalError, "write failed")
+		return false
+	}
+	if rf.pongDeadline {
+		c.armPongWatch()
+	}
+	return true
 }
 
 // armPongWatch starts the pong deadline for the ping that just went out:
@@ -337,6 +425,18 @@ func (c *Conn) Serve(ctx context.Context) error {
 			}
 			continue
 		}
+		// Mirror of decodeWith's t-consistency check onto the request id
+		// (scan-2 #33): the peek fast path reads the FIRST "id" in
+		// canonical position while encoding/json lets a duplicate key
+		// win, so {"t":"cancel","id":"decoy","id":"victim"} would
+		// dispatch to onCancel with id=victim while the pump routed on
+		// "decoy". routeInflight already refuses the divergence for
+		// routed frames; handlers get the same guard.
+		if id != "" && frameIDField(f) != id {
+			c.opts.Log.Printf("fed: dropping frame %q: peeked id %q, parsed id %q",
+				typ, id, frameIDField(f))
+			continue
+		}
 		switch f.(type) {
 		case *Ping:
 			_ = c.Send(&Pong{T: TPong})
@@ -392,6 +492,14 @@ func (c *Conn) maybeTouch() {
 // backpressure story are settled. NOTE: the frame channel receives no
 // sentinel when the Conn dies — consumers must select on c.Done().
 func (c *Conn) OpenRequest(id string) (<-chan Frame, func(), error) {
+	// Closed FIRST, deterministically (scan-2 #31): with a free slot and a
+	// dead Conn both ready, a single select would pick between them at
+	// random and surface ErrTooManyInflight for a Conn that is simply gone.
+	select {
+	case <-c.closed:
+		return nil, nil, ErrClosed
+	default:
+	}
 	select {
 	case c.sem <- struct{}{}:
 	case <-c.closed:
