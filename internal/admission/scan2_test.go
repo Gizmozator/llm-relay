@@ -18,7 +18,7 @@ func TestDisconnectDrainsNewlyAdmissibleHead(t *testing.T) {
 	s := Spec{ModelID: 1, ConcurrencyLimit: 2, FastpassSlots: 1,
 		FastpassMode: ModeOwner, OwnerUserID: 7}
 	p0 := mustAcquire(t, m, s, 7)
-	p0() // priority ends: holdback starts (window armed via the idle tail)
+	p0()                          // priority ends: holdback starts (window armed via the idle tail)
 	p1 := mustAcquire(t, m, s, 7) // running=1, runningPrio=1
 	b0 := mustAcquire(t, m, s, 1) // running=2 (full)
 
