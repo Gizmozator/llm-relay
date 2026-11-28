@@ -211,3 +211,39 @@ test('useLoad generation gate: only the newest load commits (#41 ocr round)', ()
   assert.match(ul, /!cancelled && gen === genRef\.current/);
   assert.match(ul, /if \(gen === genRef\.current\) setLoading\(false\);/);
 });
+
+// ---------- scan-2 hardening batch (#50) ----------
+
+test('#50[3] every page is code-split, the shell stays eager', () => {
+  const app = src('./App.tsx');
+  // 18 pages, all behind lazy(); a new page must join the same pattern.
+  assert.equal((app.match(/lazy\(\(\) => import\('\.\/pages\//g) ?? []).length, 18);
+  assert.doesNotMatch(app, /^import \w+ from '\.\/pages\//m);
+  // Suspense must exist both for the routes outside Layout and inside the
+  // content area (the shell must not unmount while a chunk loads).
+  assert.match(app, /<Suspense fallback=\{<Loading/);
+  assert.match(src('./Layout.tsx'), /<Suspense fallback=\{<Loading label="Loading page…" \/>\}/);
+});
+
+test('#50[4]/[5] one route table; admin routes are guarded by construction', () => {
+  const app = src('./App.tsx');
+  // The ten hand-copied RequireAdmin wrappers are gone: exactly one, in the
+  // ADMIN_ROUTES map, so a new admin page cannot be wired unguarded.
+  assert.match(app, /ADMIN_ROUTES\.map\(/);
+  assert.equal((app.match(/<RequireAdmin>/g) ?? []).length, 1);
+  assert.match(app, /element=\{<RequireAdmin>\{ADMIN_ELEMENTS\[r\.path\]\}<\/RequireAdmin>\}/);
+  // Every admin element goes through the map — no page is wired outside it.
+  assert.doesNotMatch(app, /<Route path=\{ROUTES\.admin[A-Za-z]+\} element=\{<(?!RequireAdmin)/);
+  // The sidebar renders the same list instead of re-typing the paths.
+  const layout = src('./Layout.tsx');
+  assert.match(layout, /ADMIN_ROUTES\.map\(/);
+  assert.doesNotMatch(layout, /to="\/admin\//);
+  assert.doesNotMatch(layout, /to="\/(usage|history|fairness|keys|servers|agents|setup|models)"/);
+});
+
+test('#50[6]/[7] RequireAdmin waits for the session; the version banner needs a list', () => {
+  const layout = src('./Layout.tsx');
+  assert.match(layout, /export function RequireAdmin[\s\S]{0,500}if \(!ready\) return <Loading/);
+  assert.match(layout, /const newerThan = ver\?\.newer_than \?\? \[\];/);
+  assert.match(layout, /ver\.warn_enabled && newerThan\.length > 0/);
+});

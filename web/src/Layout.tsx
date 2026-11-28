@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import { NavLink, Navigate, Outlet, useLocation } from 'react-router-dom';
 import { useAuth } from './auth';
 import { api, errMsg } from './api';
@@ -6,6 +6,7 @@ import type { VersionInfo } from './api';
 import { brandName } from './brand';
 import { useFedRole } from './fedrole';
 import { useUserBackends } from './userbackends';
+import { ADMIN_ROUTES, ROUTES } from './routes';
 import { Loading } from './components/ui';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import AccountModal from './components/AccountModal';
@@ -19,7 +20,12 @@ export function RequireAuth({ children }: { children: ReactNode }) {
 }
 
 export function RequireAdmin({ children }: { children: ReactNode }) {
-  const { user } = useAuth();
+  // `ready` is checked here too (#50): today RequireAdmin only ever renders
+  // nested inside RequireAuth, which gates on ready — but a guard that
+  // decides from `user` alone would redirect a still-loading session to the
+  // dashboard the moment anyone reused it outside that nesting.
+  const { ready, user } = useAuth();
+  if (!ready) return <Loading label="Checking session…" />;
   if (!user || user.role !== 'admin') return <Navigate to="/" replace />;
   return <>{children}</>;
 }
@@ -38,7 +44,11 @@ function RouteBoundary() {
     // label names the dead route in the fallback (#41 ocr round): operators
     // see which page crashed, not just that one did.
     <ErrorBoundary resetKey={pathname} label={`"${pathname}"`}>
-      <Outlet />
+      {/* Suspense lives here, not above the shell (#50): a lazily loaded page
+          swaps only the content area while the sidebar and topbar stay up. */}
+      <Suspense fallback={<Loading label="Loading page…" />}>
+        <Outlet />
+      </Suspense>
     </ErrorBoundary>
   );
 }
@@ -81,6 +91,10 @@ export default function Layout() {
   }, [fed.error]);
   if (!user) return <Navigate to="/login" replace />;
   const isAdmin = user.role === 'admin';
+  // Defensive (#50): the server guarantees a non-empty list whenever it says
+  // "outdated", but a banner reading "older than —" from a field that went
+  // missing is worse than no banner at all.
+  const newerThan = ver?.newer_than ?? [];
 
   return (
     <div className="shell">
@@ -91,74 +105,52 @@ export default function Layout() {
           <span className="brand-accent">&nbsp;/&gt;</span>
         </div>
         <nav>
-          <NavLink to="/" end className={navClass}>
+          <NavLink to={ROUTES.dashboard} end className={navClass}>
             Dashboard
           </NavLink>
           {/* Models sits right after Dashboard: it is the page users visit
               most (what can I run, what does it cost). */}
-          <NavLink to="/models" className={navClass}>
+          <NavLink to={ROUTES.models} className={navClass}>
             Models
           </NavLink>
-          <NavLink to="/usage" className={navClass}>
+          <NavLink to={ROUTES.usage} className={navClass}>
             My usage
           </NavLink>
-          <NavLink to="/history" className={navClass}>
+          <NavLink to={ROUTES.history} className={navClass}>
             History
           </NavLink>
           {(fed.role === 'hub' || fed.role === 'spoke') && (
-            <NavLink to="/fairness" className={navClass}>
+            <NavLink to={ROUTES.fairness} className={navClass}>
               My fairness
             </NavLink>
           )}
-          <NavLink to="/keys" className={navClass}>
+          <NavLink to={ROUTES.keys} className={navClass}>
             My keys
           </NavLink>
           {ub.enabled && (
-            <NavLink to="/servers" className={navClass}>
+            <NavLink to={ROUTES.servers} className={navClass}>
               My servers
             </NavLink>
           )}
-          <NavLink to="/agents" className={navClass}>
+          <NavLink to={ROUTES.agents} className={navClass}>
             Agent API
           </NavLink>
           {fed.role === 'hub' && (
-            <NavLink to="/setup" className={navClass}>
+            <NavLink to={ROUTES.setup} className={navClass}>
               Connect server
             </NavLink>
           )}
           {isAdmin && <div className="nav-group">Admin</div>}
           {isAdmin && (
             <>
-              <NavLink to="/admin/backends" className={navClass}>
-                Backends
-              </NavLink>
-              <NavLink to="/admin/models" className={navClass}>
-                Model catalog
-              </NavLink>
-              <NavLink to="/admin/users" className={navClass}>
-                Users
-              </NavLink>
-              <NavLink to="/admin/invites" className={navClass}>
-                Invites
-              </NavLink>
-              <NavLink to="/admin/usage" className={navClass}>
-                All usage
-              </NavLink>
-              <NavLink to="/admin/history" className={navClass}>
-                All history
-              </NavLink>
-              <NavLink to="/admin/federation" className={navClass}>
-                Federation
-              </NavLink>
-              <NavLink to="/admin/fedperf" className={navClass}>
-                Fed performance
-              </NavLink>
-              <NavLink to="/admin/settings" className={navClass}>
-                Settings
-              </NavLink>
-              <NavLink to="/admin/audit" className={navClass}>
-                Audit log
-              </NavLink>
+              {/* One list drives both the menu and the guarded routes (App
+                  maps the same ADMIN_ROUTES), so an admin page can never
+                  exist on one side only (#50). */}
+              {ADMIN_ROUTES.map((r) => (
+                <NavLink key={r.path} to={r.path} className={navClass}>
+                  {r.label}
+                </NavLink>
+              ))}
             </>
           )}
         </nav>
@@ -201,11 +193,11 @@ export default function Layout() {
             </button>
           </div>
         </header>
-        {ver && ver.outdated && ver.warn_enabled && (
+        {ver && ver.outdated && ver.warn_enabled && newerThan.length > 0 && (
           <div className="banner banner-error version-banner" role="alert">
             <strong>This relay is out of date.</strong> {ver.version} is older than{' '}
-            {ver.newer_than.map((w) => `${w.name} (${w.version})`).join(', ')} —{' '}
-            {ver.newer_than.length === 1 ? 'it' : 'they'} {ver.newer_than.length === 1 ? 'runs' : 'run'} a
+            {newerThan.map((w) => `${w.name} (${w.version})`).join(', ')} —{' '}
+            {newerThan.length === 1 ? 'it' : 'they'} {newerThan.length === 1 ? 'runs' : 'run'} a
             newer version. Update this server.
           </div>
         )}

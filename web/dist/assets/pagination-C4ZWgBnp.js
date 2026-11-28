@@ -1,0 +1,1 @@
+function e(e,t){return!(t>0)||!Number.isFinite(e)?1:Math.max(1,Math.ceil(Math.max(0,e)/t))}function t(t,n,r){return Math.min(Number.isFinite(t)?Math.max(1,t):1,e(n,r))}export{e as n,t};
