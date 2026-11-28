@@ -419,9 +419,12 @@ test('#50[11]/[34] session and mount guards', () => {
   // null for a 200 that was not JSON, and saving that would write a
   // half-session with an empty bearer.
   const auth = src('./auth.tsx');
-  assert.match(auth, /const requireSession = /);
-  assert.match(auth, /requireSession\(await api\.login/);
-  assert.match(auth, /requireSession\(await api\.signup/);
+  // Module scope (pure guard) and mode-aware: a dropped signup reply must not
+  // send the user into an "already taken" failure with "try again" (#50 ocr).
+  assert.match(auth, /^function requireSession\(/m);
+  assert.match(auth, /requireSession\(await api\.login\(username, password\), 'sign in'\)/);
+  assert.match(auth, /requireSession\(await api\.signup\(username, password, code\), 'sign up'\)/);
+  assert.match(auth, /your account may already exist/);
   // The mount call itself is guarded, so a createRoot/render throw leaves a
   // message on screen instead of a blank page.
   const main = src('./main.tsx');

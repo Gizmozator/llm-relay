@@ -24,6 +24,27 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+// A sign-in reply is the one response the whole session is built from, so it
+// is checked before it is persisted: request() resolves null for a
+// 200-with-a-non-JSON body (a proxy page, an API change), and saveSession
+// would write a half-session that survives reloads with an empty bearer
+// (#50; the boot path got the same guard in #41). Module scope: a pure guard,
+// no component state involved (#50 ocr).
+function requireSession(s: Session | null | undefined, flow: 'sign in' | 'sign up'): Session {
+  if (!s || !s.token || !s.user) {
+    // Signup is the case where the account may already exist server-side by
+    // the time the reply is dropped — "try again" would then land the user in
+    // an "already taken" failure they cannot interpret (#50 ocr).
+    throw new ApiError(
+      flow === 'sign up'
+        ? 'Sign-up reply was malformed — your account may already exist; try logging in.'
+        : 'Sign-in reply was malformed — please try again.',
+      0,
+    );
+  }
+  return s;
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(() => loadStoredUser());
   const [ready, setReady] = useState(false);
@@ -86,26 +107,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  // A sign-in reply is the one response the whole session is built from, so
-  // it is checked before it is persisted: request() resolves null for a
-  // 200-with-a-non-JSON body (a proxy page, an API change), and saveSession
-  // would write a half-session that survives reloads with an empty bearer
-  // (#50; the boot path got the same guard in #41).
-  const requireSession = (s: Session | null | undefined): Session => {
-    if (!s || !s.token || !s.user) {
-      throw new ApiError('Sign-in reply was malformed — please try again.', 0);
-    }
-    return s;
-  };
-
   const login = async (username: string, password: string) => {
-    const s = requireSession(await api.login(username, password));
+    const s = requireSession(await api.login(username, password), 'sign in');
     saveSession(s);
     setUser(s.user);
   };
 
   const signup = async (username: string, password: string, code: string) => {
-    const s = requireSession(await api.signup(username, password, code));
+    const s = requireSession(await api.signup(username, password, code), 'sign up');
     saveSession(s);
     setUser(s.user);
   };
