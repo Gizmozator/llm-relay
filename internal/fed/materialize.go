@@ -53,7 +53,8 @@ func (m *materializer) peerBackend(peerID int64, peerName string, cat *Catalog) 
 		m.logf("fed: materialize peer %d backend: %v", peerID, err)
 		return
 	}
-	m.applyModels(b.ID, m.stampGlobal(b.ID, peerID, cat.Models), "")
+	models, stamped := m.stampGlobal(b.ID, peerID, cat.Models)
+	m.applyModels(b.ID, models, "", stamped)
 	if err := store.SetBackendEnabled(m.db, b.ID, true); err != nil {
 		m.logf("fed: enable peer %d backend: %v", peerID, err)
 	}
@@ -69,15 +70,22 @@ func (m *materializer) peerBackend(peerID int64, peerName string, cat *Catalog) 
 // (LocalFederatedNames: spoke-share vs hub-local same owner+name). The
 // stamped slice is a copy: the in-memory relay cache keeps the raw frame.
 // Transient failures leave entries unstamped (plain name this frame, next
-// frame migrates) — never a half-renamed backend.
-func (m *materializer) stampGlobal(backendID, peerID int64, models []CatalogModel) []CatalogModel {
+// frame migrates) — never a half-renamed backend. The bool reports whether
+// the WHOLE frame was stamped: false makes the caller treat the frame as
+// degraded (applyModels keeps existing rows and skips the prune — a
+// degraded frame cannot name the rows already migrated, so it must never
+// prune). An entry whose name-free check itself failed is DROPPED from the
+// slice: its candidate is unverified and handing it out twice (two entries
+// of one frame) would let the second upsert silently overwrite the first's
+// row; the next frame retries it.
+func (m *materializer) stampGlobal(backendID, peerID int64, models []CatalogModel) ([]CatalogModel, bool) {
 	if models == nil {
-		return nil
+		return nil, true
 	}
 	ownSlug, err := store.HubOwnSlug(m.db)
 	if err != nil {
 		m.logf("fed: own federation slug: %v (materializing plain names this frame)", err)
-		return models
+		return models, false
 	}
 	owner := ""
 	p, err := store.PeerByID(m.db, peerID)
@@ -88,13 +96,13 @@ func (m *materializer) stampGlobal(backendID, peerID int64, models []CatalogMode
 		// documented contract is "transient failures leave entries
 		// unstamped", so the whole frame stays plain this frame.
 		m.logf("fed: peer %d lookup: %v (materializing plain names this frame)", peerID, err)
-		return models
+		return models, false
 	}
 	if p.OwnerUserID != 0 {
 		u, err := store.UserByID(m.db, p.OwnerUserID)
 		if err != nil {
 			m.logf("fed: peer %d owner lookup: %v (materializing plain names this frame)", peerID, err)
-			return models
+			return models, false
 		}
 		owner = u.Username
 	}
@@ -103,16 +111,16 @@ func (m *materializer) stampGlobal(backendID, peerID int64, models []CatalogMode
 		m.logf("fed: local federated-name set: %v (uniquifying against rows only)", err)
 		localBuilt = map[string]bool{}
 	}
-	out := make([]CatalogModel, len(models))
-	copy(out, models)
+	out := make([]CatalogModel, 0, len(models))
+	stamped := true
 	// Names handed out WITHIN this frame: the DB-side uniquifier cannot see
 	// a name an earlier entry of the same frame just claimed (the upserts
 	// run later, in applyModels), so two entries resolving to the same
 	// candidate would both get it and the second upsert would silently
 	// overwrite the first entry's row. Track every name this loop hands out.
 	handed := map[string]bool{}
-	for i := range out {
-		cm := &out[i]
+	for i := range models {
+		cm := models[i]
 		// The stamped copy carries the owner segment actually used, so
 		// applyModels can hand it to the store's cross-owner alias guard.
 		cm.Owner = owner
@@ -120,11 +128,14 @@ func (m *materializer) stampGlobal(backendID, peerID int64, models []CatalogMode
 		id, cur, found, err := store.PeerModelRowByName(m.db, backendID, candidate, cm.Name)
 		if err != nil {
 			m.logf("fed: name lookup for spoke model %q: %v (plain name this frame)", cm.Name, err)
+			stamped = false
+			out = append(out, cm)
 			continue
 		}
 		if found && cur != cm.Name && !handed[cur] {
 			cm.GlobalName = cur // already migrated (or uniquified earlier): stable
 			handed[cur] = true
+			out = append(out, cm)
 			continue
 		}
 		exclude := int64(0)
@@ -132,10 +143,12 @@ func (m *materializer) stampGlobal(backendID, peerID int64, models []CatalogMode
 			exclude = id // the pre-namespacing row being renamed: not a collision
 		}
 		final := candidate
+		unverified := false
 		for n := 2; ; n++ {
 			taken, err := store.FedNameTaken(m.db, final, exclude)
 			if err != nil {
-				m.logf("fed: name-free check for %q: %v (keeping candidate)", final, err)
+				m.logf("fed: name-free check for %q: %v (dropping this entry this frame)", final, err)
+				unverified = true
 				break
 			}
 			if !taken && !localBuilt[final] && !handed[final] {
@@ -143,10 +156,21 @@ func (m *materializer) stampGlobal(backendID, peerID int64, models []CatalogMode
 			}
 			final = candidate + "-" + strconv.Itoa(n)
 		}
+		if unverified {
+			// The candidate never passed its name-free check: it may be a
+			// name another row (or an earlier entry of this frame) already
+			// holds, and the upsert would overwrite that row instead of
+			// uniquifying past it. Fail the ENTRY (not the name): drop it
+			// this frame; the degraded prune keeps its existing row and the
+			// next frame retries.
+			stamped = false
+			continue
+		}
 		cm.GlobalName = final
 		handed[final] = true
+		out = append(out, cm)
 	}
-	return out
+	return out, stamped
 }
 
 // namespacedName builds a federated name locally (ticket #24):
@@ -221,7 +245,7 @@ func (m *materializer) hubFrame(connID int64, slug string, cat *Catalog) {
 		m.logf("fed: materialize conn %d origin %d backend: %v", connID, cat.Origin, err)
 		return
 	}
-	m.applyModels(b.ID, cat.Models, slug)
+	m.applyModels(b.ID, cat.Models, slug, true)
 	if err := store.SetBackendEnabled(m.db, b.ID, true); err != nil {
 		m.logf("fed: enable conn %d origin %d backend: %v", connID, cat.Origin, err)
 	}
@@ -250,11 +274,13 @@ func (m *materializer) hubFrame(connID int64, slug string, cat *Catalog) {
 // existing row (found through the alias the migration left behind, never
 // duplicated by a plain insert) and the prune is skipped for the backend
 // this frame — the next frame migrates, as the stamping contract promises.
-func (m *materializer) applyModels(backendID int64, models []CatalogModel, slug string) {
+// authoritative=false (stampGlobal reported a degraded frame) degrades the
+// whole backend the same way, even for the entries it did stamp.
+func (m *materializer) applyModels(backendID int64, models []CatalogModel, slug string, authoritative bool) {
 	if models == nil {
 		return
 	}
-	degraded := false
+	degraded := !authoritative
 	keep := make([]string, 0, len(models))
 	for _, cm := range models {
 		canonical, alias, legacy := frameNames(slug, cm)
@@ -448,8 +474,15 @@ func (m *materializer) connRemoved(connID int64) {
 }
 
 // removePeer deletes a peer's synthetic backend and its model rows for
-// good (the peer row itself is gone; nothing will re-materialize it).
+// good (the peer row itself is gone; nothing will re-materialize it). It
+// takes the materializer mutex: without it a pump stalled inside
+// peerBackend between EnsureSyntheticBackend and the upserts can RE-CREATE
+// the peer://<id> backend (no FK to peers) after this delete cascaded it
+// away — a permanent orphan whose names keep reserving the global
+// namespace with no peer row left to ever prune it.
 func (m *materializer) removePeer(peerID int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	b, err := store.BackendByBaseURL(m.db, store.PeerBackendURL(peerID))
 	if errors.Is(err, store.ErrNotFound) {
 		return

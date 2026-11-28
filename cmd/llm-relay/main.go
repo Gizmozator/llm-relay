@@ -131,6 +131,12 @@ func run() error {
 	if err := db.Migrate(d); err != nil {
 		return startupFail(fmt.Errorf("startup: %w", err))
 	}
+	// Migrate's first write creates the WAL sidecars (after db.Open's
+	// chmod), inheriting the umask — re-apply the owner-only mode before
+	// anything secret can land in them.
+	if err := db.ChmodSidecars(cfg.DBPath); err != nil {
+		return startupFail(fmt.Errorf("startup: %w", err))
+	}
 	if err := bootstrapAdmin(d, cfg); err != nil {
 		return startupFail(err)
 	}

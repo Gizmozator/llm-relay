@@ -56,16 +56,30 @@ func Open(path string) (*sql.DB, error) {
 	// The WAL sidecars carry the same secrets as the main file (uncommitted
 	// and un-checkpointed transactions ride in -wal; -shm indexes it), so
 	// they get the same owner-only mode. They may not exist yet on a fresh
-	// database — that is not an error; a sidecar created after startup
-	// inherits the process umask, which a deployment running 0077 must fix
-	// itself.
-	for _, suffix := range []string{"-wal", "-shm"} {
-		if err := os.Chmod(path+suffix, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
-			db.Close()
-			return nil, fmt.Errorf("db chmod %s: %w", path+suffix, err)
-		}
+	// database — that is not an error; the FIRST write (Migrate) creates
+	// them, inheriting the process umask, so callers must run ChmodSidecars
+	// again after Migrate (HardenSidecars).
+	if err := ChmodSidecars(path); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("db chmod %s: %w", path, err)
 	}
 	return db, nil
+}
+
+// ChmodSidecars applies the owner-only mode to the WAL sidecars of path,
+// ignoring the fresh-database case where they do not exist yet. On a fresh
+// database -wal/-shm are created by the FIRST write — Migrate's schema
+// insert, after Open's chmod loop — and inherit the process umask, so
+// callers must run this again right after a successful Migrate; without
+// that, the sidecar carrying un-checkpointed hashes and keys stays
+// group/world-readable for the process's whole life.
+func ChmodSidecars(path string) error {
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := os.Chmod(path+suffix, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("db chmod %s: %w", path+suffix, err)
+		}
+	}
+	return nil
 }
 
 // Migrate applies embedded .sql files in filename order, each in a

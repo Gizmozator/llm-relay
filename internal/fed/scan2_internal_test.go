@@ -5,6 +5,7 @@ package fed
 
 import (
 	"database/sql"
+	"errors"
 	"io"
 	"log"
 	"testing"
@@ -141,5 +142,77 @@ func TestPeerBackendDegradedFrameKeepsMigratedRows(t *testing.T) {
 
 	if got := modelNamesOnBackend(t, d, b.ID); len(got) != 1 || got[0] != "hub/alice/gamma" {
 		t.Fatalf("degraded frame must leave the migrated row alone, got %v", got)
+	}
+}
+
+// [39] When the name-free check itself fails, the candidate is UNVERIFIED:
+// the uniquify loop must not hand it out (two entries of one frame would
+// share one GlobalName and the second upsert would silently overwrite the
+// first's row). The entry is dropped for this frame — the degraded prune
+// keeps its existing row and the next frame retries. Dropping model_groups
+// fails FedNameTaken exactly like a transient DB error.
+func TestStampGlobalNameCheckFailureDropsEntry(t *testing.T) {
+	d := scanDB(t)
+	u, err := store.CreateUser(d, "alice", "", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _, err := store.CreatePeer(d, "spoke1", u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`DROP TABLE model_groups`); err != nil {
+		t.Fatal(err)
+	}
+	m := &materializer{db: d, logf: func(string, ...any) {}}
+	out, ok := m.stampGlobal(42, p.ID, []CatalogModel{
+		{Name: "gamma", UpstreamModel: "g1"},
+		{Name: "gamma", UpstreamModel: "g2"},
+	})
+	if ok {
+		t.Fatal("a frame whose name-free check failed must report degraded")
+	}
+	if len(out) != 0 {
+		t.Fatalf("unverified candidates must be dropped this frame, got %v", out)
+	}
+}
+
+// [38] removePeer must serialize with materialization (the materializer
+// mutex): a pump stalled inside peerBackend can re-create the peer://<id>
+// backend after the delete cascaded it away — a permanent orphan whose
+// names reserve the global namespace forever.
+func TestRemovePeerSerializesWithMaterialization(t *testing.T) {
+	d := scanDB(t)
+	u, err := store.CreateUser(d, "alice", "", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _, err := store.CreatePeer(d, "spoke1", u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &materializer{db: d, logf: func(string, ...any) {}}
+	m.peerBackend(p.ID, "spoke1", &Catalog{Models: []CatalogModel{{Name: "gamma"}}})
+
+	m.mu.Lock()
+	done := make(chan struct{})
+	go func() {
+		m.removePeer(p.ID)
+		close(done)
+	}()
+	select {
+	case <-done:
+		m.mu.Unlock()
+		t.Fatal("removePeer ran without the materializer lock")
+	case <-time.After(100 * time.Millisecond):
+	}
+	m.mu.Unlock()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("removePeer never completed after the lock was released")
+	}
+	if _, err := store.BackendByBaseURL(d, store.PeerBackendURL(p.ID)); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("peer backend survived removePeer: %v", err)
 	}
 }

@@ -417,12 +417,20 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 		}
 	}
 	mt := &transitMeter{start: time.Now(), path: req.Path, reqBody: req.Body}
+	// Register BEFORE forwarding: a Cancel can arrive on the requester's
+	// pump the moment the target has the request, and the DB reads above
+	// (red-limit, owner, ResolveTarget) plus the Send itself open a window
+	// where takeTransit finds nothing and onCancel silently drops the
+	// cancel — the target would keep generating into a gone requester,
+	// burning upstream and holding the in-flight slot. Unregister if the
+	// send fails: nothing is in flight then.
+	m.registerTransit(req.ID, req.TargetPeer)
 	if err := m.hub.Send(req.TargetPeer, &fwd); err != nil {
+		m.unregisterTransit(req.ID)
 		release()
 		_ = m.hub.Send(fromPeer, &ResEnd{T: TResEnd, ID: req.ID, Error: err.Error()})
 		return
 	}
-	m.registerTransit(req.ID, req.TargetPeer)
 	from := m.hub.connFor(fromPeer)
 	// ch was opened on the TARGET's Conn, and a request channel receives no
 	// sentinel when its Conn dies (OpenRequest contract: consumers watch
