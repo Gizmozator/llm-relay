@@ -1824,14 +1824,29 @@ func (s *Server) AdminPutSettings(w http.ResponseWriter, r *http.Request, c *aut
 		ub = *in.UserBackends
 		landed = append(landed, fmt.Sprintf("user_backends=%v", ub))
 	}
-	ubPriv := s.userBackendsAllowPrivate()
+	storedPriv := s.userBackendsAllowPrivate()
+	ubPriv := storedPriv
 	if in.UserBackendsAllowPrivate != nil {
-		if err := setSettingBool(s.DB, "user_backends_allow_private", *in.UserBackendsAllowPrivate); err != nil {
+		ubPriv = *in.UserBackendsAllowPrivate
+	}
+	// Server-side pin of the web layer's #58 (review follow-up): the
+	// client only rides allow_private on a master-on save, but that pin is
+	// best-effort — a stale Settings page can still arm the flag while the
+	// EFFECTIVE master is off (turned off in this very PUT, or already off
+	// in the store). The server is the authority: the flag can never be
+	// true while user_backends is false, whatever the client sent — so
+	// coerce silently (a 400 would only punish an honest round-trip the
+	// web layer already strips) and clear a stale armed row even when the
+	// field is absent from this PUT.
+	if !ub {
+		ubPriv = false
+	}
+	if ubPriv != storedPriv {
+		if err := setSettingBool(s.DB, "user_backends_allow_private", ubPriv); err != nil {
 			auditPartial()
 			writeErr(w, http.StatusInternalServerError, "settings update failed")
 			return
 		}
-		ubPriv = *in.UserBackendsAllowPrivate
 		landed = append(landed, fmt.Sprintf("user_backends_allow_private=%v", ubPriv))
 	}
 	s.audit(c, "settings.update", "instance",

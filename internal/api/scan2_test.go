@@ -260,3 +260,57 @@ func TestScan2InviteNextSecondAccepted(t *testing.T) {
 		t.Fatalf("invite expiring in 2s = %d, want 201", resp.StatusCode)
 	}
 }
+
+// [review follow-up] Server-side pin of the web batch's #58: allow_private
+// can never be true while the user_backends master is off — whatever a
+// stale Settings page sends (master off in this PUT, or already off in the
+// store). Silently coerced, never rejected; a stale armed row is cleared
+// even when the field is absent.
+func TestScan2AllowPrivatePinnedToMaster(t *testing.T) {
+	e := newTestEnv(t, nil)
+	admin := login(t, e)
+	get := func() (master, priv bool) {
+		resp := e.do(t, "GET", "/api/admin/settings", "", admin)
+		var v struct {
+			UserBackends             bool `json:"user_backends"`
+			UserBackendsAllowPrivate bool `json:"user_backends_allow_private"`
+		}
+		ubDecode(t, resp, &v)
+		return v.UserBackends, v.UserBackendsAllowPrivate
+	}
+	put := func(body string) {
+		resp := e.do(t, "PUT", "/api/admin/settings", body, admin)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT %s = %d, want 200 (silent coercion)", body, resp.StatusCode)
+		}
+	}
+	// Master off (the default) + allow_private true → stored false.
+	put(`{"currency":"eur","user_backends_allow_private":true}`)
+	if m, p := get(); m || p {
+		t.Fatalf("master=%v priv=%v, want priv forced false while master is off", m, p)
+	}
+	// The honest pair: master on + allow_private true → stored true.
+	put(`{"currency":"eur","user_backends":true,"user_backends_allow_private":true}`)
+	if m, p := get(); !m || !p {
+		t.Fatalf("master=%v priv=%v, want both true when master is on", m, p)
+	}
+	// Master turned off IN this PUT: the sent true is coerced.
+	put(`{"currency":"eur","user_backends":false,"user_backends_allow_private":true}`)
+	if m, p := get(); m || p {
+		t.Fatalf("master=%v priv=%v, want priv coerced (master off in this PUT)", m, p)
+	}
+	// A stale armed row clears even when the field is absent.
+	put(`{"currency":"eur","user_backends":true,"user_backends_allow_private":true}`)
+	put(`{"currency":"eur","user_backends":false}`)
+	if m, p := get(); m || p {
+		t.Fatalf("master=%v priv=%v, want the stale armed row cleared", m, p)
+	}
+	// Master on + field absent → the stored flag is left alone (tri-state
+	// of the PUT preserved for the honest shapes).
+	put(`{"currency":"eur","user_backends":true,"user_backends_allow_private":true}`)
+	put(`{"currency":"eur"}`)
+	if m, p := get(); !m || !p {
+		t.Fatalf("master=%v priv=%v, want the pair untouched when both fields are absent", m, p)
+	}
+}
