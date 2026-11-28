@@ -833,7 +833,6 @@ function Ledger({
           winLabel={winLabel}
           currency={currency}
           variant="hub"
-          role="hub"
         />
 
         <section className="panel">
@@ -899,7 +898,6 @@ function Ledger({
           winLabel={winLabel}
           currency={currency}
           variant="spoke"
-          role="spoke"
         />
 
         <section className="panel">

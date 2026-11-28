@@ -262,3 +262,30 @@ test('#50[10]/[12]/[13]/[20]/[21] modal and cell backstops', () => {
   // An over-cap red limit gets the over-cap message, not the parse message.
   assert.match(src('./components/RedLimitPanel.tsx'), /Limit is too large/);
 });
+
+test('#50[14]/[15]/[16]/[17]/[18]/[19]/[22]/[23] panel, cells and chart hygiene', () => {
+  const fp = src('./components/FairnessPanel.tsx');
+  // The deep ternary chains became early-return components (#7 pattern).
+  for (const fn of ['VariantIntro', 'NoFedActivityNote', 'LocalOnlyFootnote', 'LocalColumnFootnote']) {
+    assert.match(fp, new RegExp(`function ${fn}`));
+  }
+  // The unreachable personal copy of the ledger-state footnote is gone.
+  assert.doesNotMatch(fp, /nothing attributable to you this window/);
+  // variant and role cannot contradict each other at a call site.
+  assert.match(fp, /\{ variant: 'personal'; role: 'hub' \| 'spoke' \}/);
+  assert.match(src('./pages/AdminFederation.tsx'), /variant="hub"\n\s*\/>/);
+  // No unchecked patch casts left in the shared cells; the table-driven keys
+  // are constrained to keys ModelPatch can actually carry.
+  const mc = src('./components/ModelCells.tsx');
+  assert.doesNotMatch(mc, /as ModelPatch\)/);
+  assert.match(mc, /satisfies readonly \{ key: PatchableKey/);
+  // One enum-select implementation, tooltip on the control itself.
+  assert.equal((mc.match(/<EnumSelect/g) ?? []).length, 2);
+  assert.match(mc, /function EnumSelect/);
+  // The chart guards non-finite values centrally.
+  const lc = src('./components/LineChart.tsx');
+  assert.match(lc, /Number\.isFinite\(y\)/);
+  assert.match(lc, /Number\.isFinite\(n\)/);
+  // A dead users feed still shows the stored allowlist (#23).
+  assert.match(src('./components/UserAllowlistPicker.tsx'), /stored: \{ids\.map/);
+});
