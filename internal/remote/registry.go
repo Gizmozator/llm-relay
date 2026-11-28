@@ -441,6 +441,18 @@ func (r *Registry) RoundTrip(req *http.Request) (*http.Response, error) {
 					return nil, fmt.Errorf("remote: %s", t.Error)
 				}
 				return nil, errors.New("remote: response ended before headers")
+			case *fed.ResBody:
+				// Mirror of fed.RoundTripFed (#39), applied to the remote
+				// path (scan-2 #63): a body chunk before the head is a
+				// protocol violation — the old silent drop lost the first
+				// chunk while a later Res still started the pump, so the
+				// client got a truncated body with a success status.
+				// Cancel (the connector would otherwise stream into a
+				// routing id nobody reads) and fail dial-class so the
+				// group walk fails over.
+				_ = conn.Send(&fed.Cancel{T: fed.TCancel, ID: id})
+				release()
+				return nil, errors.New("remote: body chunk before response head")
 			}
 		case <-conn.Done():
 			release()
@@ -484,6 +496,10 @@ func pump(conn *fed.Conn, id string, ch <-chan fed.Frame, release func(), pw *io
 					continue
 				}
 				if len(t.Data) > fed.MaxBody {
+					// Over-cap chunk from a non-conforming connector: abort
+					// the pipe AND cancel the engine call (scan-2 #45's
+					// remote twin) — the other abort paths all cancel.
+					_ = conn.Send(&fed.Cancel{T: fed.TCancel, ID: id})
 					pw.CloseWithError(fmt.Errorf("remote: body chunk %d over cap", len(t.Data)))
 					return
 				}
