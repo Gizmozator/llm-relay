@@ -139,6 +139,13 @@ func run() error {
 
 	rec := usage.NewRecorder(d)
 	rec.Start()
+	// Close on EVERY exit path, not just the happy one (scan2 #2): the fs.Sub
+	// startupFail below returns with the recorder still running, and the
+	// deferred d.Close would then race the writer goroutine. Close is
+	// idempotent, and the LIFO order (registered after d.Close, before the
+	// fed/remote defers) keeps the teardown sequence right: channels close,
+	// the recorder drains, the DB closes last.
+	defer rec.Close(5 * time.Second)
 
 	// Federation channel singleton (plan 2026-11-22-relay-federation):
 	// owns the hub registry + spoke dialer; Reload applies the stored
@@ -490,7 +497,6 @@ func run() error {
 			log.Printf("shutdown: %v", err)
 		}
 	}
-	rec.Close(5 * time.Second)
 	log.Println("bye")
 	return fatal
 }
@@ -527,6 +533,16 @@ var certCacheTTL = 5 * time.Second
 // real store load — call-counting / stall / panic injection.
 var certLoadProbe func()
 
+// certLoadWait bounds both sides of the single-flight load (scan2 #3, ocr
+// round): how long a waiter parks on the in-flight leader, and — since the
+// leader's store read runs under this deadline (RemoteTLSGetContext) — how
+// long that read may take at all. The busy timeout bounds write contention
+// only, not conn acquisition, so the bound must be explicit: a wedged pool
+// releases both the queued handshakes and the leader (slot cleared) with an
+// honest error instead of parking them forever. A var so tests can shrink
+// it.
+var certLoadWait = 10 * time.Second
+
 func (c *certCache) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	c.mu.Lock()
 	if c.have && time.Since(c.at) < certCacheTTL {
@@ -537,7 +553,11 @@ func (c *certCache) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	if c.loading != nil {
 		ch := c.loading
 		c.mu.Unlock()
-		<-ch
+		select {
+		case <-ch:
+		case <-time.After(certLoadWait):
+			return nil, fmt.Errorf("TLS certificate load still in progress after %v (store stalled?)", certLoadWait)
+		}
 		c.mu.Lock()
 		cert, err := c.cert, c.err
 		c.mu.Unlock()
@@ -565,7 +585,15 @@ func (c *certCache) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	if certLoadProbe != nil {
 		certLoadProbe()
 	}
-	cert, err := loadStoredCert(c.db)
+	// The leader's own read runs under the same deadline (ocr round on #3):
+	// the SQLite busy timeout bounds write contention only, NOT conn
+	// acquisition — under pool exhaustion an unbounded QueryRow parks the
+	// leader forever and c.loading is never cleared, so every later
+	// handshake burns the full certLoadWait and fails with no self-healing.
+	// Bounded, the single-flight slot always clears (the defer above).
+	lctx, lcancel := context.WithTimeout(context.Background(), certLoadWait)
+	cert, err := loadStoredCert(lctx, c.db)
+	lcancel()
 	c.mu.Lock()
 	c.cert, c.err, c.have, c.at = cert, err, true, time.Now()
 	published = true
@@ -575,8 +603,8 @@ func (c *certCache) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 
 // loadStoredCert reads and parses the stored TLS row once. Errors are
 // pre-wrapped so the cache can store and re-serve them verbatim.
-func loadStoredCert(d *sql.DB) (*tls.Certificate, error) {
-	t, err := store.RemoteTLSGet(d)
+func loadStoredCert(ctx context.Context, d *sql.DB) (*tls.Certificate, error) {
+	t, err := store.RemoteTLSGetContext(ctx, d)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, fmt.Errorf("no TLS certificate configured (generate one on the Settings page)")
 	}
@@ -592,16 +620,28 @@ func loadStoredCert(d *sql.DB) (*tls.Certificate, error) {
 
 // retentionLoop enforces the usage retention setting (plan
 // 2026-11-25-usage-retention-v1): one purge pass at startup, then one
-// every 24 h until shutdown. The drain is uncapped here — each batch is
-// its own short transaction, so even a big backlog never starves the
-// write path for long.
+// every 24 h until shutdown. Each pass is capped (store.RetentionPassBatches,
+// scan2 #73) and runs on the shutdown ctx: an uncapped drain of a huge
+// backlog is thousands of back-to-back write transactions — it starves
+// the single SQLite write lock and blocks graceful shutdown. The leftover
+// rides the next pass; each batch is its own short transaction either way.
 func retentionLoop(ctx context.Context, d *sql.DB) {
 	for {
-		n, _, err := store.PurgeByRetention(d, 0)
+		n, more, err := store.PurgeByRetention(ctx, d, store.RetentionPassBatches)
 		if err != nil {
-			log.Printf("retention: purge failed: %v", err)
+			// A signal landing mid-drain cancels the pass between batches
+			// (ocr round on #73): nothing failed, so do not cry wolf in the
+			// log — the select below ends the loop quietly.
+			if !errors.Is(err, context.Canceled) {
+				log.Printf("retention: purge failed: %v", err)
+			}
 		} else if n > 0 {
 			log.Printf("retention: purged %d usage rows", n)
+			if more {
+				// Same wording as the settings-PUT pass and the retention
+				// workflow doc (ocr round): one condition, one phrase.
+				log.Printf("retention: backlog remains, the daily pass will continue")
+			}
 		}
 		timer := time.NewTimer(24 * time.Hour)
 		select {
@@ -705,6 +745,14 @@ func bootstrapAdmin(d *sql.DB, cfg *config.Config) error {
 	}
 	if n > 0 || cfg.AdminUsername == "" || cfg.AdminPassword == "" {
 		return nil
+	}
+	// Min length on first boot (scan2 #26 residual): every dashboard path
+	// (create user, PATCH, change password, invite signup) refuses a password
+	// under 8 chars; the env bootstrap was the one door that would happily
+	// hash a one-character admin password. Same floor, same reason — and a
+	// headless box has no dashboard to fix it later.
+	if len(cfg.AdminPassword) < 8 {
+		return fmt.Errorf("startup: ADMIN_PASSWORD must be at least 8 characters (the dashboard enforces the same floor)")
 	}
 	hash, err := auth.HashPassword(cfg.AdminPassword)
 	if err != nil {

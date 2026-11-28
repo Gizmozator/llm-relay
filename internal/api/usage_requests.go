@@ -146,6 +146,12 @@ func csvRow(r *store.UsageRow) []string {
 	return row
 }
 
+// exportSlots bounds concurrent CSV exports process-wide (scan2 #17) —
+// see the UsageRequestsExport comment. Package-level (not per-Server) so
+// the bound holds however many Server instances a test or a split-listener
+// deployment creates.
+var exportSlots = make(chan struct{}, 2)
+
 // UsageRequestsExport serves the CSV export of the same query: every
 // matching row (newest first) as text/csv, capped at store.RequestsExportCap
 // rows. When the cap bites, the response carries X-Export-Truncated (plus
@@ -163,11 +169,23 @@ func csvRow(r *store.UsageRow) []string {
 // Worst-case memory is honest: the cap (50k rows) times one formatted
 // row — 17 columns, ~200–400 B with model/error text ⇒ ~10–20 MB per
 // concurrent export, plus the bytes.Buffer doubling transient (up to ~2×
-// headroom while it grows). The cap stays: the export is admin-authenticated
-// and the truncation header tells the consumer when it bit; lowering it
-// would silently cut honest exports to shrink a bound that is already
-// bounded (#40 ocr round).
+// headroom while it grows). The cap stays; what was missing was a bound on
+// CONCURRENCY (scan2 #17): the personal route is plain Auth, so any
+// logged-in user — or one script in a loop — could stack unbounded
+// ~40 MB builds until the box swapped. The semaphore below turns that
+// into an honest 429; size 2 sits above honest human use (one dashboard
+// tab, maybe two) and far below memory trouble.
 func (s *Server) UsageRequestsExport(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
+	// One slot per in-flight export; try-acquire, never queue (a waiting
+	// client would hold its request open for an unbounded second export).
+	select {
+	case exportSlots <- struct{}{}:
+		defer func() { <-exportSlots }()
+	default:
+		w.Header().Set("Retry-After", "5")
+		writeErr(w, http.StatusTooManyRequests, "another export is in progress, try again shortly")
+		return
+	}
 	f, _, err := s.requestsFilter(r, c)
 	if err != nil {
 		writeUsageFilterError(w, err)

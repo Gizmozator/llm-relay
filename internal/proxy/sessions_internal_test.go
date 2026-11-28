@@ -168,3 +168,30 @@ func TestSessionTrackerWindowBasics(t *testing.T) {
 		t.Error("nil tracker reported recent")
 	}
 }
+
+// scan2 #53 pinned: sessionKey is the single normalization every path
+// (Mark, Recent) must agree on — short ids verbatim, oversized ones hashed
+// so the map key stays bounded. The behavioral half: a long id marked must
+// be found by Recent (both sides normalize identically, now outside the
+// lock).
+func TestSessionKeyNormalization(t *testing.T) {
+	if got := sessionKey("short-id"); got != "short-id" {
+		t.Errorf("short key = %q, want verbatim", got)
+	}
+	long := strings.Repeat("x", sessionKeyMax+1)
+	h := sessionKey(long)
+	if h == long || !strings.HasPrefix(h, "h:") || len(h) != 2+64 {
+		t.Errorf("oversized key = %q, want h:+64 hex", h)
+	}
+	if sessionKey(long) != h {
+		t.Error("hash must be deterministic")
+	}
+	if sessionKey(long+"y") == h {
+		t.Error("distinct oversized ids must not collide")
+	}
+	s := NewSessionTracker()
+	s.Mark(long)
+	if !s.Recent(long) {
+		t.Error("Recent must find the id Mark stored (shared normalization)")
+	}
+}

@@ -284,3 +284,57 @@ func TestFedPerfEmptyWindow(t *testing.T) {
 		t.Errorf("empty window must yield empty slices, got %+v", data)
 	}
 }
+
+// scan2 #68: the local overlay is computed fully in SQL (per-bucket
+// window-function pass) instead of streaming every plain row into Go. This
+// pins the SQL path against the known-distribution contract the fed side
+// already proves: exact nearest-rank p95, min/max, avg rounded to nearest,
+// negative latencies clamped to 0 (same as the old Go clamp), and junk
+// timestamps dropped (unixepoch IS NOT NULL — the old Go parse-skip).
+func TestFedPerfLocalP95KnownDistribution(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/fedperf-local.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	// 100 plain (non-fed) rows in one bucket, latencies 1..100 scrambled,
+	// plus one negative row (clamps to 0 → Min) and one junk-ts row (dropped).
+	for i := 0; i < 100; i++ {
+		ev := &store.UsageEvent{
+			TS: "2026-11-28T14:00:30Z", Endpoint: "chat",
+			LatencyMS: int64((i*37)%100 + 1), Status: 200,
+		}
+		if err := store.InsertUsage(d, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.InsertUsage(d, &store.UsageEvent{
+		TS: "2026-11-28T14:00:31Z", Endpoint: "chat", LatencyMS: -50, Status: 200,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InsertUsage(d, &store.UsageEvent{
+		TS: "not-a-timestamp", Endpoint: "chat", LatencyMS: 9999, Status: 200,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := store.FedPerf(d, "2026-11-28T14:00:00Z", "2026-11-28T14:01:00Z", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data.LocalLatency) != 1 {
+		t.Fatalf("local buckets = %d, want 1", len(data.LocalLatency))
+	}
+	ll := data.LocalLatency[0]
+	// 101 rows (100 + clamped negative): nearest-rank p95 = ceil(.95·101)
+	// = 96th smallest of {0,1..100} = 95; min 0; max 100 (the junk row's
+	// 9999 must not appear); avg = (5050+0)/101 = 50.
+	if ll == nil || ll.Min != 0 || ll.Max != 100 || ll.P95 != 95 || ll.N != 101 || ll.Avg != 50 {
+		t.Errorf("local latency = %+v, want {0 50 95 100 101}", ll)
+	}
+}

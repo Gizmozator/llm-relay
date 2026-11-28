@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 )
@@ -23,8 +24,15 @@ type RemoteTLS struct {
 // instance has not generated one (TLS listener then fails handshakes until
 // a cert exists — or, in a proxied deployment, is simply not used).
 func RemoteTLSGet(db *sql.DB) (*RemoteTLS, error) {
+	return RemoteTLSGetContext(context.Background(), db)
+}
+
+// RemoteTLSGetContext is RemoteTLSGet with a caller context (ocr round on
+// #49): the TLS listener's certCache runs the load under a deadline so a
+// pool-exhaustion wedge cannot park the single-flight leader forever.
+func RemoteTLSGetContext(ctx context.Context, db *sql.DB) (*RemoteTLS, error) {
 	var t RemoteTLS
-	err := db.QueryRow(`SELECT cert_pem, key_pem, fingerprint, sans, not_after, created_at
+	err := db.QueryRowContext(ctx, `SELECT cert_pem, key_pem, fingerprint, sans, not_after, created_at
 		FROM remote_tls WHERE id=1`).
 		Scan(&t.CertPEM, &t.KeyPEM, &t.Fingerprint, &t.SANs, &t.NotAfter, &t.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {

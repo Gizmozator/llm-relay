@@ -19,6 +19,7 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -122,7 +123,13 @@ var errSSRFBlocked = errors.New("base_url resolves to a blocked address (link-lo
 // and a later DNS answer could be anything). Residual risk: DNS rebinding
 // between this check and the later fetch is NOT defended — this is a guard
 // rail for trusted deployments, not a hard boundary (documented).
-func checkUserBackendURL(raw string) error {
+//
+// The lookup runs under the request ctx with a hard 3 s cap (scan2 #19):
+// net.LookupIP has no deadline, so a hung resolver (broken /etc/resolv.conf,
+// a black-holed upstream) parked the admin request — and its slot in any
+// client retry loop — indefinitely. A timeout is an honest "does not
+// resolve": refuse the URL rather than accept an unchecked host.
+func checkUserBackendURL(ctx context.Context, raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return errors.New("base_url must be a valid URL")
@@ -137,12 +144,14 @@ func checkUserBackendURL(raw string) error {
 		}
 		return nil
 	}
-	ips, err := net.LookupIP(host)
-	if err != nil || len(ips) == 0 {
+	dctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupIPAddr(dctx, host)
+	if err != nil || len(addrs) == 0 {
 		return errors.New("base_url host does not resolve")
 	}
-	for _, ip := range ips {
-		if ipBlocked(ip) {
+	for _, a := range addrs {
+		if ipBlocked(a.IP) {
 			return errSSRFBlocked
 		}
 	}
@@ -223,7 +232,7 @@ func (s *Server) UserCreateBackend(w http.ResponseWriter, r *http.Request, c *au
 		return
 	}
 	if !s.userBackendsAllowPrivate() {
-		if err := checkUserBackendURL(in.BaseURL); err != nil {
+		if err := checkUserBackendURL(r.Context(), in.BaseURL); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -319,7 +328,7 @@ func (s *Server) UserUpdateBackend(w http.ResponseWriter, r *http.Request, c *au
 				return
 			}
 			if trimmed != cur.BaseURL && !s.userBackendsAllowPrivate() {
-				if err := checkUserBackendURL(trimmed); err != nil {
+				if err := checkUserBackendURL(r.Context(), trimmed); err != nil {
 					writeErr(w, http.StatusBadRequest, err.Error())
 					return
 				}

@@ -151,7 +151,36 @@ func PutFederationSettings(db *sql.DB, in FederationSettings) error {
 				return fmt.Errorf("%w: spoke requires an https:// hub_url — federation connections require TLS", ErrFedConfig)
 			}
 		} else {
-			hubURL, token, pin, err := validateHubDial(in.HubURL, in.HubToken, in.HubPin)
+			token, pin := in.HubToken, in.HubPin
+			if strings.TrimSpace(token) == "" {
+				// Patch semantics for the token (scan2 #12, ocr round),
+				// mirroring UpdateHubConnection: the settings view never
+				// echoes the stored token (#24), so a GET→edit→PUT
+				// round-trip always carries an empty token — and a PUT
+				// that re-sends the SAME url with an empty token means
+				// "same credential", not "wipe it". The patch is scoped
+				// to exactly that round-trip: re-pointing the primary at
+				// a DIFFERENT hub_url with an empty token is NOT the same
+				// credential — silently carrying the old hub's fed- secret
+				// to a new endpoint would disclose it to a host the
+				// operator just added, and the handshake would 401 forever
+				// while the view still reported hub_token_set. That case
+				// falls through to validateHubDial's honest 400. The PIN
+				// is NOT patched: unlike the token it IS echoed by the
+				// view, so an empty pin is a representable intent
+				// (CA-issued cert).
+				var storedTok, storedURL string
+				err := tx.QueryRow(`SELECT fed_token, hub_url FROM hub_connections ORDER BY id LIMIT 1`).Scan(&storedTok, &storedURL)
+				switch {
+				case err == nil:
+					if storedTok != "" && normHubDialURL(in.HubURL) == normHubDialURL(storedURL) {
+						token = storedTok
+					}
+				case !errors.Is(err, sql.ErrNoRows):
+					return err
+				}
+			}
+			hubURL, token, pin, err := validateHubDial(in.HubURL, token, pin)
 			if err != nil {
 				return err
 			}
@@ -184,11 +213,23 @@ func PutFederationSettings(db *sql.DB, in FederationSettings) error {
 // invalidates the last-known hub name: the previous hub's label must not
 // decorate the new hub's row until the new handshake reports the truth.
 // Runs on the caller's executor (PutFederationSettings' tx).
+// normHubDialURL mirrors validateHubDial's URL normalization (trim, strip
+// trailing slashes, lowercase the scheme) so the token-patch comparison
+// treats a cosmetic edit of the same hub as the same hub, and only a real
+// re-point loses the stored token.
+func normHubDialURL(raw string) string {
+	s := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if i := strings.Index(s, "://"); i > 0 {
+		s = strings.ToLower(s[:i]) + s[i:]
+	}
+	return s
+}
+
 func upsertPrimaryConnection(q dbExec, hubURL, token, pin string) error {
 	var id int64
-	var oldURL, oldName, label string
-	err := q.QueryRow(`SELECT id, hub_url, hub_name, label FROM hub_connections
-		ORDER BY id LIMIT 1`).Scan(&id, &oldURL, &oldName, &label)
+	var oldURL, oldName, label, curSlug string
+	err := q.QueryRow(`SELECT id, hub_url, hub_name, label, slug FROM hub_connections
+		ORDER BY id LIMIT 1`).Scan(&id, &oldURL, &oldName, &label, &curSlug)
 	if errors.Is(err, sql.ErrNoRows) {
 		_, err := insertHubConnection(q, "Primary hub", hubURL, token, pin, true)
 		return err
@@ -218,7 +259,18 @@ func upsertPrimaryConnection(q dbExec, hubURL, token, pin string) error {
 	} else if n == 0 {
 		return fmt.Errorf("%w: primary connection vanished mid-write", ErrNotFound)
 	}
-	slug, err := uniqueSlug(q, id, slugSource(hubURL, label, newName))
+	// The slug follows the identity inputs — but with the SAME stability
+	// rule as UpdateHubConnection and EnsureConnectionSlugs (#40, scan2 #64):
+	// re-derive only when the row's own slug stopped being a variant of its
+	// own base (identity moved) or was never set. Re-deriving unconditionally
+	// let a legacy token-only PUT re-mint a `hub-2` primary back onto a base
+	// a sibling had freed — namespace churn for every materialized name,
+	// reachable through the untouched-row path this rule exists to guard.
+	base := slugSource(hubURL, label, newName)
+	if curSlug != "" && slugIsOwnVariant(curSlug, base) {
+		return nil
+	}
+	slug, err := uniqueSlug(q, id, base)
 	if err != nil {
 		return err
 	}

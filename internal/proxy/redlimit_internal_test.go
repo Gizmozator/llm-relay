@@ -437,3 +437,69 @@ func TestRedTimeoutNoGoroutineLeak(t *testing.T) {
 		t.Errorf("goroutines after 20 stall/release cycles = %d, baseline %d — helpers leaked", n, base)
 	}
 }
+
+// scan2 #52: RedCheckUser runs store.UserByID — a bare *sql.DB read with no
+// context — per transit frame. Under pool exhaustion it would park the
+// transit frame indefinitely instead of failing open like the other red
+// reads. The bounded-call wrapper must release it at the deadline.
+func TestRedCheckUserPoolExhaustionFailsOpen(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/exh.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	u, err := store.CreateUser(d, "bob", "", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{DB: d, red: newRedGate(d)}
+
+	// Wedge the pool: one connection allowed, held open by an in-flight
+	// transaction — the transit user read can never get a conn.
+	d.SetMaxOpenConns(1)
+	tx, err := d.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`SELECT 1`); err != nil {
+		t.Fatal(err)
+	}
+
+	old := redStoreTimeout
+	redStoreTimeout = 150 * time.Millisecond
+	defer func() {
+		redStoreTimeout = old
+		tx.Rollback()
+		d.SetMaxOpenConns(4)
+	}()
+
+	done := make(chan [2]any, 1)
+	go func() {
+		retry, blocked := h.RedCheckUser(u.ID)
+		done <- [2]any{retry, blocked}
+	}()
+	select {
+	case res := <-done:
+		if res[1].(bool) || res[0].(time.Duration) != 0 {
+			t.Errorf("stalled transit user read = %v, want fail-open (0,false)", res)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("RedCheckUser parked on the exhausted pool — the bounded read is not working")
+	}
+
+	// ocr round: the next frame during the cooldown must fail open
+	// IMMEDIATELY — no fresh helper may park on the pool per transit frame
+	// (that abandoned queue is what replays against the pool exactly when
+	// it recovers). redStoreTimeout is 150 ms here, so any real attempt
+	// would measurably exceed the 50 ms budget.
+	start := time.Now()
+	if retry, blocked := h.RedCheckUser(u.ID); retry != 0 || blocked {
+		t.Errorf("cooled transit check = %v/%v, want fail-open (0,false)", retry, blocked)
+	}
+	if el := time.Since(start); el > 50*time.Millisecond {
+		t.Errorf("cooled transit check took %v — the cooldown did not skip the doomed query", el)
+	}
+}

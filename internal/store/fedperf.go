@@ -25,10 +25,12 @@
 // (the ledger attributes them at owner level, which cannot be split per peer
 // when one owner runs several peers).
 //
-// p95 is computed Go-side: SQLite has no percentile aggregate, and the rows
-// are already in memory for the overlap sweep, so a per-bucket sort beats
-// any SQL approximation. Nearest-rank method: sort ascending, take index
-// ceil(0.95·n) − 1.
+// p95 is nearest-rank: sort ascending, take index ceil(0.95·n) − 1. For the
+// fed peers it is computed Go-side — those rows are already in memory for
+// the overlap sweep, so a per-bucket sort beats any SQL approximation. The
+// local overlay never enters Go row-by-row (scan2 #68): its per-bucket
+// distribution is fully SQL-computed, exact p95 included, via a
+// ROW_NUMBER window pass.
 //
 // Window bounds follow the fed stats convention (fedstats.go): `since` is
 // the inclusive UTC RFC3339 lower bound, `until` the optional exclusive
@@ -49,6 +51,29 @@ import (
 // pathological all-time window with rows spread over years; normal retention
 // keeps this far below the cap).
 const fedPerfMaxBuckets = 200_000
+
+// fedPerfMaxRows bounds the Go-side materialization of the fed leg
+// (scan2 #67): the axis guard bounds BUCKETS, not rows — all=1 with day
+// buckets stays under fedPerfMaxBuckets while the row set itself is
+// unbounded, so a huge ledger used to materialize hundreds of MB before
+// any guard applied. The per-peer concurrency sweep genuinely needs the
+// per-row busy windows (no SQL formulation for peak simultaneous overlap),
+// so the fed leg keeps streaming and this guard aborts with the same
+// honest "window too large" error before memory runs away. Budget honesty
+// (ocr round): peak heap at the cap is roughly 3× the row count — acc.rows
+// (~64 B/row), fedPerfConcurrency's event slice (2 events/row), and the
+// per-bucket latency values all coexist — so the cap sits at 200k rows
+// (~150 MB worst case, still far above any real per-window fed volume)
+// rather than 1 M (~750 MB). The local overlay needs no such guard: it is
+// fully SQL-aggregated (see FedPerf). A var so tests can shrink the bound.
+var fedPerfMaxRows = 200_000
+
+// ErrFedPerfWindow is the honest "window too large" refusal (ocr round):
+// a client-caused condition (window too wide for the ledger behind it), so
+// the API layer maps it to a 4xx with an actionable message instead of an
+// opaque logged-500. Returned by both the row guard and the bucket-axis
+// guard.
+var ErrFedPerfWindow = errors.New("fed perf window too large to reconstruct")
 
 // FedPerfLatency is one bucket's latency distribution over the rows that
 // completed in it. P95 is nearest-rank (see package comment).
@@ -146,6 +171,7 @@ func FedPerf(db *sql.DB, since, until string, bucketMinutes int) (*FedPerfData, 
 	}
 	defer rows.Close()
 	byPeer := map[int64]*fedPerfPeerAcc{}
+	scanned := 0
 	for rows.Next() {
 		var tsStr, name string
 		var peerID, latency, tokens int64
@@ -155,6 +181,10 @@ func FedPerf(db *sql.DB, since, until string, bucketMinutes int) (*FedPerfData, 
 		end, perr := time.Parse(time.RFC3339, tsStr)
 		if perr != nil {
 			continue // malformed row: nothing sensible to place (BusyByModel idiom)
+		}
+		scanned++
+		if scanned > fedPerfMaxRows {
+			return nil, ErrFedPerfWindow
 		}
 		end = end.UTC()
 		if latency < 0 {
@@ -176,34 +206,54 @@ func FedPerf(db *sql.DB, since, until string, bucketMinutes int) (*FedPerfData, 
 		return nil, err
 	}
 
-	// ---- local overlay: plain rows' latency distribution ----
-	lWhere := `fed_direction = '' AND ts >= ?`
-	lArgs := []any{since}
+	// ---- local overlay: plain rows' latency distribution, bucketed IN SQL ----
+	// (scan2 #68): the old shape pulled every plain row's latency into Go on
+	// every call — on a hub, non-fed traffic dominates usage_log, so an
+	// all-time window was a full retained-ledger materialization per admin
+	// poll. SQL aggregates per bucket instead: count/sum/min/max are GROUP BY
+	// math, and the exact nearest-rank p95 rides a window-function pass
+	// (ROW_NUMBER over each bucket's sorted latencies), so SQLite sorts in
+	// its own sorter and exactly ONE row per bucket crosses into Go. The
+	// bucket index is epoch-aligned (unixepoch / bucket seconds) — identical
+	// to idx() for every bucket width the API uses (minute/hour/day).
+	lWhere := `fed_direction = '' AND ts >= ? AND unixepoch(ts) IS NOT NULL`
+	lArgs := []any{bucketSecs, since}
 	luClause, luArgs := untilBound("ts", until)
 	lWhere += luClause
 	lArgs = append(lArgs, luArgs...)
-	lrows, err := db.Query(`SELECT ts, latency_ms FROM usage_log WHERE `+lWhere, lArgs...)
+	lrows, err := db.Query(`
+		WITH l AS (
+			SELECT (unixepoch(ts) / ?) AS bucket,
+			       CASE WHEN latency_ms < 0 THEN 0 ELSE latency_ms END AS lat
+			FROM usage_log WHERE `+lWhere+`
+		), r AS (
+			SELECT bucket, lat,
+			       ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY lat) AS rn,
+			       COUNT(*)     OVER (PARTITION BY bucket)              AS n,
+			       SUM(lat)     OVER (PARTITION BY bucket)              AS total,
+			       MIN(lat)     OVER (PARTITION BY bucket)              AS lo,
+			       MAX(lat)     OVER (PARTITION BY bucket)              AS hi
+			FROM l
+		)
+		SELECT bucket, lo, hi, total, n, lat FROM r
+		WHERE rn = MAX(1, (95 * n + 99) / 100)`, lArgs...)
 	if err != nil {
 		return nil, err
 	}
 	defer lrows.Close()
-	localVals := map[int64][]int64{}
+	localVals := map[int64]*FedPerfLatency{}
 	for lrows.Next() {
-		var tsStr string
-		var latency int64
-		if err := lrows.Scan(&tsStr, &latency); err != nil {
+		var i, lo, hi, total, n, p95 int64
+		if err := lrows.Scan(&i, &lo, &hi, &total, &n, &p95); err != nil {
 			return nil, err
 		}
-		end, perr := time.Parse(time.RFC3339, tsStr)
-		if perr != nil {
-			continue
+		localVals[i] = &FedPerfLatency{
+			Min: lo,
+			Avg: (total + n/2) / n, // round to nearest ms (fedPerfLatencyStats idiom)
+			P95: p95,
+			Max: hi,
+			N:   n,
 		}
-		end = end.UTC()
-		if latency < 0 {
-			latency = 0
-		}
-		i := idx(end)
-		localVals[i] = append(localVals[i], latency)
 		grow(i)
 	}
 	if err := lrows.Err(); err != nil {
@@ -215,7 +265,7 @@ func FedPerf(db *sql.DB, since, until string, bucketMinutes int) (*FedPerfData, 
 		return out, nil // nothing in the window: empty axis
 	}
 	if axisMax-axisMin+1 > fedPerfMaxBuckets {
-		return nil, errors.New("fed perf window too large to reconstruct")
+		return nil, ErrFedPerfWindow
 	}
 	n := int(axisMax-axisMin) + 1
 	out.Buckets = make([]string, n)
@@ -223,8 +273,8 @@ func FedPerf(db *sql.DB, since, until string, bucketMinutes int) (*FedPerfData, 
 		out.Buckets[i] = label(axisMin + int64(i))
 	}
 	out.LocalLatency = make([]*FedPerfLatency, n)
-	for i, vals := range localVals {
-		out.LocalLatency[int(i-axisMin)] = fedPerfLatencyStats(vals)
+	for i, st := range localVals {
+		out.LocalLatency[int(i-axisMin)] = st
 	}
 
 	// ---- per-peer series ----

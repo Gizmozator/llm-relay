@@ -6,6 +6,7 @@ package proxy
 
 import (
 	"context"
+	"log"
 	"sync"
 	"time"
 
@@ -23,6 +24,10 @@ var HealthTTL = 60 * time.Second
 // dials finish a dead fleet in one 2 s round instead of N of them, while
 // never holding hundreds of sockets and dialers open.
 const probeConcurrency = 8
+
+// probeHook, when set (tests only), runs inside each real probe right after
+// its inflight claim — panic injection for the fan-out recovery test.
+var probeHook func(b store.Backend)
 
 // HealthEntry is one cached probe result.
 type HealthEntry struct {
@@ -65,6 +70,13 @@ func (hc *HealthCache) Status(ctx context.Context, backends []store.Backend) map
 	// lock is released.
 	out := make(map[int64]HealthEntry, len(backends))
 	var stale []store.Backend
+	// Synthetic/remote backends are resolved OUTSIDE hc.mu (scan2 #50):
+	// their callbacks reach into the fed/hub registries and take those
+	// locks — invoking them under hc.mu creates an hc.mu→fed.mu order edge
+	// and couples a stalled registry to every cache reader. The callback
+	// fields are wired once at boot and never mutated, so reading them
+	// unlocked is race-free.
+	var chans []store.Backend
 	// entries is intentionally never pruned: keys are backend IDs, bounded
 	// by the number of backends ever created (tiny on a homelab), and a
 	// stale entry for a deleted ID is simply never read again.
@@ -74,29 +86,12 @@ func (hc *HealthCache) Status(ctx context.Context, backends []store.Backend) map
 		switch {
 		case !b.Enabled:
 			e = HealthEntry{Online: false, Err: "backend disabled", At: time.Now()}
-		case isSyntheticURL(b.BaseURL):
-			// A federation backend has no HTTP endpoint: its health IS the
-			// channel. Never probed, never cached (the answer is a map
-			// lookup against the live registry).
-			online := true
-			if hc.Synthetic != nil {
-				online = hc.Synthetic(b)
-			}
-			e = HealthEntry{Online: online, At: time.Now()}
-			if !online {
-				e.Err = "federation channel offline"
-			}
-		case isRemoteURL(b.BaseURL):
-			// A remote backend has no dialable endpoint either (it dials
-			// US): the live WebSocket channel is the health.
-			online := true
-			if hc.Remote != nil {
-				online = hc.Remote(b)
-			}
-			e = HealthEntry{Online: online, At: time.Now()}
-			if !online {
-				e.Err = "remote backend not connected"
-			}
+		case isSyntheticURL(b.BaseURL), isRemoteURL(b.BaseURL):
+			// A federation/remote backend has no HTTP endpoint to probe:
+			// its health IS the live channel. Never probed, never cached
+			// (the answer is a map lookup against the live registry).
+			chans = append(chans, b)
+			continue
 		case fresh:
 			// cached result stands
 		default:
@@ -106,6 +101,10 @@ func (hc *HealthCache) Status(ctx context.Context, backends []store.Backend) map
 		out[b.ID] = e
 	}
 	hc.mu.Unlock()
+
+	for _, b := range chans {
+		out[b.ID] = hc.channelEntry(b)
+	}
 
 	// Stale backends are probed CONCURRENTLY (#40): the old sequential loop
 	// cost N×2 s on the routing path when a TTL expiry caught N backends
@@ -126,6 +125,18 @@ func (hc *HealthCache) Status(ctx context.Context, backends []store.Backend) map
 		wg.Add(1)
 		go func(i int, b store.Backend) {
 			defer wg.Done()
+			// Contain a panic (scan2 #51): these goroutines run OUTSIDE any
+			// HTTP handler's recover, so an escaping panic would kill the
+			// process; the single-stale path above stays protected by the
+			// caller's recovery. Honest degraded answer instead: offline with
+			// the panic logged (probe's own defer already releases its
+			// inflight slot).
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("health: probe panic for backend %d (%s): %v", b.ID, b.BaseURL, r)
+					results[i] = HealthEntry{Online: false, Err: "health probe panicked", At: time.Now()}
+				}
+			}()
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			results[i] = hc.probe(ctx, b)
@@ -148,33 +159,17 @@ func (hc *HealthCache) Status(ctx context.Context, backends []store.Backend) map
 // prices on every relay restart). Cheap local facts (disabled, synthetic,
 // remote) are evaluated live, exactly as Status does.
 func (hc *HealthCache) StatusCached(backends []store.Backend) map[int64]HealthEntry {
-	hc.mu.Lock()
-	defer hc.mu.Unlock()
+	// Channel backends resolve outside hc.mu (scan2 #50, same lock-order
+	// edge as Status): the callback takes the fed/hub locks.
+	var chans []store.Backend
 	out := make(map[int64]HealthEntry, len(backends))
+	hc.mu.Lock()
 	for _, b := range backends {
 		switch {
 		case !b.Enabled:
 			out[b.ID] = HealthEntry{Online: false, Err: "backend disabled", At: time.Now()}
-		case isSyntheticURL(b.BaseURL):
-			online := true
-			if hc.Synthetic != nil {
-				online = hc.Synthetic(b)
-			}
-			e := HealthEntry{Online: online, At: time.Now()}
-			if !online {
-				e.Err = "federation channel offline"
-			}
-			out[b.ID] = e
-		case isRemoteURL(b.BaseURL):
-			online := true
-			if hc.Remote != nil {
-				online = hc.Remote(b)
-			}
-			e := HealthEntry{Online: online, At: time.Now()}
-			if !online {
-				e.Err = "remote backend not connected"
-			}
-			out[b.ID] = e
+		case isSyntheticURL(b.BaseURL), isRemoteURL(b.BaseURL):
+			chans = append(chans, b)
 		default:
 			e := hc.entries[b.ID]
 			if e.At.IsZero() {
@@ -183,7 +178,39 @@ func (hc *HealthCache) StatusCached(backends []store.Backend) map[int64]HealthEn
 			out[b.ID] = e
 		}
 	}
+	hc.mu.Unlock()
+	for _, b := range chans {
+		out[b.ID] = hc.channelEntry(b)
+	}
 	return out
+}
+
+// channelEntry resolves one federation/remote backend's live verdict from
+// the registry callbacks (no HTTP probe exists for these schemes). MUST be
+// called outside hc.mu (scan2 #50): the callbacks take the fed/hub locks,
+// and invoking them under hc.mu creates an hc.mu→fed.mu order edge that
+// couples a stalled registry to every cache reader. Shared by Status and
+// StatusCached (ocr round) so the routing verdict and the listing verdict
+// can never drift on scheme handling or offline wording.
+func (hc *HealthCache) channelEntry(b store.Backend) HealthEntry {
+	online := true
+	why := ""
+	if isSyntheticURL(b.BaseURL) {
+		if hc.Synthetic != nil {
+			online = hc.Synthetic(b)
+		}
+		why = "federation channel offline"
+	} else {
+		if hc.Remote != nil {
+			online = hc.Remote(b)
+		}
+		why = "remote backend not connected"
+	}
+	e := HealthEntry{Online: online, At: time.Now()}
+	if !online {
+		e.Err = why
+	}
+	return e
 }
 
 // probe runs one backend reachability check outside hc.mu, deduplicated:
@@ -224,6 +251,12 @@ func (hc *HealthCache) probe(ctx context.Context, b store.Backend) HealthEntry {
 		close(ch)
 		hc.mu.Unlock()
 	}()
+
+	// probeHook, when set (tests only), runs inside a real probe after the
+	// inflight claim — panic injection for the fan-out recovery test.
+	if probeHook != nil {
+		probeHook(b)
+	}
 
 	// The probe result is cached and shared for the whole TTL, so it
 	// must not inherit this one caller's request context: a client

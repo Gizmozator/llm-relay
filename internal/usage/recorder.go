@@ -4,6 +4,7 @@
 package usage
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log"
@@ -17,6 +18,13 @@ import (
 // (ticket #39): run() exits within busy_timeout of its current insert, but a
 // wedged driver must not hang process shutdown forever. Tests shrink it.
 var abandonGrace = 10 * time.Second
+
+// insertTimeout bounds ONE recorder write (scan2 #76). The old bare Exec
+// parked forever on conn acquisition or a wedged write lock: one stalled
+// insert stopped the whole drain queue behind it and outran any Close
+// budget. A per-insert deadline makes the writer fail loud on one event and
+// keep going. Tests shrink it.
+var insertTimeout = 10 * time.Second
 
 type Recorder struct {
 	db      *sql.DB
@@ -152,12 +160,21 @@ func (r *Recorder) run() {
 			if !ok {
 				return
 			}
-			if err := store.InsertUsage(r.db, e); err != nil {
+			// Each write gets its own bounded ctx (scan2 #76): a wedged
+			// insert fails loud at the deadline instead of parking the
+			// writer — and every queued event behind it — forever.
+			ctx, cancel := context.WithTimeout(context.Background(), insertTimeout)
+			err := store.InsertUsageContext(ctx, r.db, e)
+			cancel()
+			if err != nil {
 				log.Printf("usage insert failed: %v", err)
 				continue
 			}
 			if e.KeyID != 0 {
-				if err := store.TouchKey(r.db, e.KeyID, e.TS); err != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), insertTimeout)
+				err := store.TouchKeyContext(ctx, r.db, e.KeyID, e.TS)
+				cancel()
+				if err != nil {
 					log.Printf("key touch failed: %v", err)
 				}
 			}

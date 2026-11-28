@@ -1,4 +1,4 @@
-import{n as e}from"./chunk-YDNE64FV-BwRAvpZ1.js";import{t}from"./index-wa5Cfn2R.js";import{F as n,V as r,d as i,i as a,o,t as s}from"./ui-1tDsj9G1.js";import{a as c}from"./relayurl-Ckqmk_T6.js";import{n as l}from"./auth-Cza1OwLD.js";import{t as u}from"./useLoad-DxYCrxl9.js";var d=`# llm-relay — remote-backend connector: expose one local engine to a relay
+import{n as e}from"./chunk-YDNE64FV-BwRAvpZ1.js";import{t}from"./index-D69KTrbB.js";import{F as n,V as r,d as i,i as a,o,t as s}from"./ui-1tDsj9G1.js";import{a as c}from"./relayurl-Ckqmk_T6.js";import{n as l}from"./auth-Cza1OwLD.js";import{t as u}from"./useLoad-DxYCrxl9.js";var d=`# llm-relay — remote-backend connector: expose one local engine to a relay
 # over an outbound WebSocket. No published ports, no volumes, no state.
 # Copy this file and .env.example (as .env) onto the machine that runs your
 # engine, fill in .env, then:  docker compose up -d
@@ -69,6 +69,8 @@ services:
 JWT_SECRET=
 
 # First-run bootstrap admin (created once; manage users in the dashboard after).
+# Bootstrap admin — first run on an empty DB only. Password must be at least
+# 8 characters (boot refuses below); both must be set together.
 ADMIN_USERNAME=admin
 ADMIN_PASSWORD=
 

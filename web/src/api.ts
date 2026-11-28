@@ -61,6 +61,12 @@ export interface UsageSummary {
   currency: string;
   totals: UsageTotals;
   groups: UsageGroup[];
+  /** True when the server capped the bucket list (#49): group_by=session/ip
+   *  bucket on client-influenced values, so the materialized set is bounded
+   *  and the dropped buckets can include cost-heavy ones (the cap cuts
+   *  after lexicographic key order, the table re-sorts by cost). Totals
+   *  stay exact. Optional: servers predating the field omit it. */
+  truncated?: boolean;
 }
 
 export type GroupBy = 'day' | 'user' | 'key' | 'model' | 'ip' | 'endpoint' | 'session';

@@ -665,3 +665,133 @@ func TestPutFederationSettingsAtomicWithConnections(t *testing.T) {
 		t.Errorf("role after failed Put = %q, want spoke (unchanged)", f.Role)
 	}
 }
+
+// scan2 #12: the settings view never echoes the stored hub token (#24), so
+// a GET→edit→PUT round-trip always carries an empty token. A PUT that
+// re-sends the URL with an empty token means "same credential" — the token
+// must be patched from the stored primary (mirroring UpdateHubConnection),
+// not wiped and not rejected. With NO connection at all the honest config
+// error still stands.
+func TestPutFederationSettingsTokenPatch(t *testing.T) {
+	d := migratedDB(t)
+	if err := store.PutFederationSettings(d, store.FederationSettings{
+		Role: store.FedRoleSpoke, HubURL: "https://hub.example.fi", HubToken: "fed-x",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Round-trip PUT: URL re-sent, token empty (what the dashboard always
+	// sends). Must succeed and keep the stored credential.
+	if err := store.PutFederationSettings(d, store.FederationSettings{
+		Role: store.FedRoleSpoke, HubURL: "https://hub.example.fi",
+	}); err != nil {
+		t.Fatalf("token-empty PUT over an existing primary: %v, want success keeping the token", err)
+	}
+	var tok string
+	if err := d.QueryRow(`SELECT fed_token FROM hub_connections ORDER BY id LIMIT 1`).Scan(&tok); err != nil {
+		t.Fatal(err)
+	}
+	if tok != "fed-x" {
+		t.Errorf("stored token = %q, want fed-x (empty payload token must patch, not wipe)", tok)
+	}
+	// A fresh token in the payload still replaces (patch only on empty).
+	if err := store.PutFederationSettings(d, store.FederationSettings{
+		Role: store.FedRoleSpoke, HubURL: "https://hub.example.fi", HubToken: "fed-y",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`SELECT fed_token FROM hub_connections ORDER BY id LIMIT 1`).Scan(&tok); err != nil {
+		t.Fatal(err)
+	}
+	if tok != "fed-y" {
+		t.Errorf("stored token = %q, want fed-y (explicit token must replace)", tok)
+	}
+	// Cosmetic edit of the SAME url (trailing slash): still the same
+	// credential — the patch must apply (ocr round).
+	if err := store.PutFederationSettings(d, store.FederationSettings{
+		Role: store.FedRoleSpoke, HubURL: "https://hub.example.fi/",
+	}); err != nil {
+		t.Fatalf("trailing-slash re-save: %v, want success keeping the token", err)
+	}
+	if err := d.QueryRow(`SELECT fed_token FROM hub_connections ORDER BY id LIMIT 1`).Scan(&tok); err != nil {
+		t.Fatal(err)
+	}
+	if tok != "fed-y" {
+		t.Errorf("stored token after cosmetic edit = %q, want fed-y", tok)
+	}
+	// Re-point at a DIFFERENT url with an empty token: the stored token
+	// belongs to the OLD hub — it must not ride to a new endpoint (ocr
+	// round: the pre-#49 patch was unconditional on identity). Honest 400
+	// (ErrFedConfig), and the stored row stays exactly as it was.
+	if err := store.PutFederationSettings(d, store.FederationSettings{
+		Role: store.FedRoleSpoke, HubURL: "https://other-hub.example.fi",
+	}); !errors.Is(err, store.ErrFedConfig) {
+		t.Fatalf("re-point with empty token = %v, want ErrFedConfig (old credential must not follow the URL)", err)
+	}
+	var url2 string
+	if err := d.QueryRow(`SELECT hub_url, fed_token FROM hub_connections ORDER BY id LIMIT 1`).Scan(&url2, &tok); err != nil {
+		t.Fatal(err)
+	}
+	if url2 != "https://hub.example.fi" || tok != "fed-y" {
+		t.Errorf("row after refused re-point = %q/%q, want the untouched hub.example.fi/fed-y", url2, tok)
+	}
+	// No connection at all + empty token: nothing to patch — honest refusal.
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleStandalone}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutFederationSettings(d, store.FederationSettings{
+		Role: store.FedRoleSpoke, HubURL: "https://hub.example.fi",
+	}); err == nil {
+		t.Fatal("spoke PUT with no stored token and empty payload must be refused")
+	}
+}
+
+// scan2 #64: the legacy settings PUT re-derived the primary's slug on
+// every write. A primary whose slug is a uniquified variant of its own
+// base (a sibling once held the bare base) could be re-minted back onto
+// the base the moment the sibling was deleted — every materialized model
+// name under it changes with no operator action on that row. The same
+// stability rule as UpdateHubConnection/EnsureConnectionSlugs: a slug that
+// is still a variant of its own base is left alone.
+func TestPutFederationSettingsSlugStability(t *testing.T) {
+	d := migratedDB(t)
+	a, err := store.CreateHubConnection(d, "beta", "https://hub-a.example.fi", "t", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := store.CreateHubConnection(d, "beta", "https://hub-b.example.fi", "t", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Slug != "beta" || b.Slug != "beta-2" {
+		t.Fatalf("seed slugs = %q/%q, want beta/beta-2", a.Slug, b.Slug)
+	}
+	// The bare-base holder goes: b is now the primary (lowest id) and its
+	// slug is a variant of a base that just came free.
+	if err := store.DeleteHubConnection(d, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Legacy token-rotation PUT against b's own URL: dial fields update,
+	// the slug must NOT chase the freed base.
+	if err := store.PutFederationSettings(d, store.FederationSettings{
+		Role: store.FedRoleSpoke, HubURL: "https://hub-b.example.fi", HubToken: "rotated",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	conns, err := store.ListHubConnections(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(conns) != 1 {
+		t.Fatalf("connections = %d, want 1", len(conns))
+	}
+	if conns[0].Slug != "beta-2" {
+		t.Errorf("primary slug = %q, want beta-2 — token rotation must not re-mint materialized names", conns[0].Slug)
+	}
+	var tok string
+	if err := d.QueryRow(`SELECT fed_token FROM hub_connections WHERE id=?`, b.ID).Scan(&tok); err != nil {
+		t.Fatal(err)
+	}
+	if tok != "rotated" {
+		t.Errorf("token = %q, want rotated (stability must not skip the dial update)", tok)
+	}
+}

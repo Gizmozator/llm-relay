@@ -807,7 +807,7 @@ func (s *Server) UsageSummary(w http.ResponseWriter, r *http.Request, c *auth.Cl
 		writeErr(w, http.StatusBadRequest, "bad group_by")
 		return
 	}
-	totals, groups, err := store.SummarizeUsage(s.DB, f, groupBy)
+	totals, groups, truncated, err := store.SummarizeUsage(r.Context(), s.DB, f, groupBy)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
@@ -819,6 +819,10 @@ func (s *Server) UsageSummary(w http.ResponseWriter, r *http.Request, c *auth.Cl
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"currency": currency, "totals": totals, "groups": groups,
+		// scan2 #74: the bucket list is capped (client-mintable dimensions
+		// like session/ip can otherwise grow without bound); totals stay
+		// exact. Additive field — clients that predate it ignore it.
+		"truncated": truncated,
 	})
 }
 

@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"encoding/json"
 	"testing"
 )
 
@@ -104,5 +105,26 @@ func TestDeriveSessionResponsesSkipsEmptyTurn(t *testing.T) {
 	allEmpty := []byte(`{"model":"m","input":[{"role":"user","type":"message","content":[]}]}`)
 	if s := DeriveSession(EpResponses, allEmpty, 1, "m"); s != "" {
 		t.Errorf("all-empty input should yield no session, got %q", s)
+	}
+}
+
+// scan2 #46 pinned: flattenContent's part-join (now a strings.Builder on
+// the DeriveSession hot path) must keep every shape's semantics: plain
+// string, text parts concatenated in order, non-text parts only when they
+// carry text, garbage → "".
+func TestFlattenContentShapes(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{``, ``},
+		{`"hello"`, `hello`},
+		{`[{"type":"text","text":"a"},{"type":"text","text":"b"}]`, `ab`},
+		{`[{"type":"image_url"},{"type":"text","text":"c"}]`, `c`},
+		{`[{"type":"other","text":"kept"}]`, `kept`},
+		{`{"not":"parts"}`, ``},
+		{`[{"type":"text","text":"x"},{"type":"text"}]`, `x`},
+	}
+	for _, tc := range tests {
+		if got := flattenContent(json.RawMessage(tc.in)); got != tc.want {
+			t.Errorf("flattenContent(%s) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }

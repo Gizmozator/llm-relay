@@ -76,3 +76,53 @@ func TestUsageRequestsExportIncompleteNote(t *testing.T) {
 		t.Errorf("note does not carry the cause: %q", last)
 	}
 }
+
+// scan2 #17: each export builds up to ~40 MB in memory and the personal
+// route is plain Auth — without a concurrency bound one user in a loop
+// could stack unbounded builds until the box swapped. The semaphore must
+// answer honestly with 429 + Retry-After when both slots are busy, and
+// release its slot on return.
+func TestUsageRequestsExportConcurrencyCap(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/export-cap.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	u, err := store.CreateUser(d, "alice", "", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{DB: d}
+	req := httptest.NewRequest("GET", "/api/usage/requests/export?from=2026-11-01&to=2026-12-31", nil)
+	claims := &auth.Claims{UserID: u.ID, Role: "user"}
+
+	// Occupy both slots: the next export is refused, not queued.
+	exportSlots <- struct{}{}
+	exportSlots <- struct{}{}
+	w := httptest.NewRecorder()
+	s.UsageRequestsExport(w, req, claims)
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("export with both slots busy = %d, want 429", w.Code)
+	}
+	if w.Header().Get("Retry-After") == "" {
+		t.Error("429 without Retry-After")
+	}
+
+	// One slot frees: the next export goes through and releases its own
+	// slot on return (a leak would leave the store full again).
+	<-exportSlots
+	w2 := httptest.NewRecorder()
+	s.UsageRequestsExport(w2, req, claims)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("export with a free slot = %d, want 200", w2.Code)
+	}
+	select {
+	case exportSlots <- struct{}{}:
+		<-exportSlots // restore: the store is shared across tests
+	default:
+		t.Error("handler leaked its export slot")
+	}
+}

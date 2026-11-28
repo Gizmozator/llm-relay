@@ -3,6 +3,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -429,8 +430,12 @@ func RevokeKey(db *sql.DB, id, userID int64) error {
 	return nil
 }
 
-func TouchKey(db *sql.DB, id int64, ts string) error {
-	_, err := db.Exec(`UPDATE api_keys SET last_used_at=? WHERE id=?`, ts, id)
+// TouchKeyContext stamps a key's last-used time under a caller context
+// (scan2 #76). The old context-free TouchKey wrapper is gone (ocr round):
+// the recorder — the only writer of last_used_at — always runs bounded,
+// and an exported unbounded form only invited the wedge this retires.
+func TouchKeyContext(ctx context.Context, db *sql.DB, id int64, ts string) error {
+	_, err := db.ExecContext(ctx, `UPDATE api_keys SET last_used_at=? WHERE id=?`, ts, id)
 	return err
 }
 

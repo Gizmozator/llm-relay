@@ -373,8 +373,8 @@ func TestUtilizationAdvertisedCatalogEdges(t *testing.T) {
 // ≥ 80 → busy while every member was free. New rule: busy iff EVERY
 // servable member sits at or above its own threshold (HRW routes new
 // sessions to the quiet members), and UtilizationPct reports the MAX
-// per-member load (group-name busy split equally across servable members
-// plus each member's own-name busy).
+// per-member load — each member's ROW-keyed busy (scan2 #56: usage rows
+// carry the serving member's model_id, so the rows below stamp it).
 func TestUtilizationPoolVerdictPerMember(t *testing.T) {
 	h := newHarness(t, agentUpstream())
 	yes := true
@@ -384,11 +384,13 @@ func TestUtilizationPoolVerdictPerMember(t *testing.T) {
 	}
 	names := []string{"p-one", "p-two", "p-three", "p-four"}
 	var inputs []store.GroupMemberInput
+	ids := map[string]int64{}
 	for i, n := range names {
 		m, err := store.CreateModel(h.db, 1, "up-"+n, n)
 		if err != nil {
 			t.Fatal(err)
 		}
+		ids[n] = m.ID
 		inputs = append(inputs, store.GroupMemberInput{ModelID: m.ID, Position: i})
 	}
 	if _, err := store.UpdateGroup(h.db, g.ID, nil, &yes, inputs); err != nil {
@@ -403,10 +405,12 @@ func TestUtilizationPoolVerdictPerMember(t *testing.T) {
 	}
 	// One completed stream of the given duration (busy ms) under a name,
 	// inside the 5-minute window: 75 s ≈ 25 %, 270 s ≈ 90 %, 30 s ≈ 10 %.
+	// The row stamps the SERVING member's model_id — the honest shape the
+	// row-keyed attribution reads (a real resolved request always carries it).
 	busyRow := func(name string, ms int64) {
 		if err := store.InsertUsage(h.db, &store.UsageEvent{
 			TS: time.Now().UTC().Format(time.RFC3339), UserID: 1, KeyID: 1,
-			Endpoint: "/v1/chat/completions", ModelRequ: name,
+			Endpoint: "/v1/chat/completions", ModelRequ: name, ModelID: ids[name],
 			LatencyMS: ms, Status: 200,
 		}); err != nil {
 			t.Fatal(err)
@@ -445,5 +449,63 @@ func TestUtilizationPoolVerdictPerMember(t *testing.T) {
 	}
 	if p := pool(); p.Status != "busy" {
 		t.Errorf("every member 90%%: pool = %+v, want busy", p)
+	}
+}
+
+// scan2 #56: a pool whose members SHARE a name (documented as supported —
+// distinct backends, one public name) must still be able to report "busy".
+// The old name-keyed member math credited the shared name's busy to the
+// first twin only (seenName fold) and left the rest at groupShare/N ≈ 0,
+// so allBusy could never fire and a fully saturated same-name pool read
+// "free" — the wrong answer for an agent deciding where to delegate.
+// Row-keyed attribution (each usage row carries its serving member's
+// model_id) fixes it: both twins carry their own load.
+func TestUtilizationPoolSameNameMembersBusy(t *testing.T) {
+	h := newHarness(t, agentUpstream())
+	up2 := httptest.NewServer(agentUpstream())
+	t.Cleanup(up2.Close)
+	b2, err := store.CreateBackend(h.db, "fake-twin", up2.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	yes := true
+	g, err := store.CreateGroup(h.db, "pool-twin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m1, err := store.CreateModel(h.db, 1, "up-tw1", "twins-pool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2, err := store.CreateModel(h.db, b2.ID, "up-tw2", "twins-pool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateGroup(h.db, g.ID, nil, &yes, []store.GroupMemberInput{
+		{ModelID: m1.ID, Position: 0}, {ModelID: m2.ID, Position: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// BOTH twins saturated for the whole window (group sessions: requested
+	// name is the member name here, model_id is the SERVING member row).
+	for _, m := range []int64{m1.ID, m2.ID} {
+		if err := store.InsertUsage(h.db, &store.UsageEvent{
+			TS: time.Now().UTC().Format(time.RFC3339), UserID: 1, KeyID: 1,
+			Endpoint: "/v1/chat/completions", ModelRequ: "twins-pool", ModelID: m,
+			LatencyMS: 5 * 60 * 1000, Status: 200,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := utilNames(t, h, h.key)["pool-twin"]
+	if len(rows) != 1 {
+		t.Fatalf("pool-twin rows = %v, want one", rows)
+	}
+	if rows[0].Status != "busy" {
+		t.Errorf("saturated same-name pool = %+v, want busy — duplicate-name members must not mask saturation",
+			rows[0])
+	}
+	if rows[0].UtilizationPct < 80 {
+		t.Errorf("saturated same-name pool pct = %.1f, want >= 80", rows[0].UtilizationPct)
 	}
 }

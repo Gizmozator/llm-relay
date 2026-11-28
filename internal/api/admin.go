@@ -1789,7 +1789,7 @@ func (s *Server) AdminPutSettings(w http.ResponseWriter, r *http.Request, c *aut
 		landed = append(landed, fmt.Sprintf("retention_days=%d", days))
 		// Apply immediately (bounded): the operator lowered the window and
 		// expects old rows to go now, not at the next daily pass.
-		if n, more, perr := store.PurgeByRetention(s.DB, settingsPurgeCap); perr != nil {
+		if n, more, perr := store.PurgeByRetention(r.Context(), s.DB, settingsPurgeCap); perr != nil {
 			log.Printf("retention: purge after settings change failed: %v", perr)
 		} else if n > 0 {
 			log.Printf("retention: purged %d usage rows after settings change", n)

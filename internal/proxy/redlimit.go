@@ -156,13 +156,52 @@ func (h *Handler) redCheck(u *store.User) (time.Duration, bool) {
 	return h.red.verdict(u, cfg)
 }
 
+// transitCooling reports whether this user's red check sits in the
+// post-timeout cooldown (ocr round on #52, same class as the verdict
+// path's cool): during a sustained pool stall every transit frame would
+// otherwise spawn a fresh callBounded helper whose UserByID keeps waiting
+// on the pool — the abandoned queue grows with stall_duration × frame-rate
+// and replays against the pool exactly when it recovers. Shares the gate's
+// cool map: a stall is a stall, whichever read hit it.
+func (g *redGate) transitCooling(id int64) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	t, ok := g.cool[id]
+	return ok && time.Since(t) < redTimeoutCooldown
+}
+
+// markTransitTimeout arms the cooldown and logs the FIRST timeout per
+// window (ocr round: the verdict path logs its stalls; silence here left a
+// wedged pool with zero log evidence on the transit gate).
+func (g *redGate) markTransitTimeout(id int64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if t, ok := g.cool[id]; ok && time.Since(t) < redTimeoutCooldown {
+		return // already cooling — the arming call logged it
+	}
+	g.cool[id] = time.Now()
+	log.Printf("relay: red limit transit user read timed out for user %d (store pool stalled?); failing open for %v", id, redTimeoutCooldown)
+}
+
 // RedCheckUser is the exported entry for the federation manager's transit
 // gate (ticket #26 review): resolve the consuming hub-side user and run
 // the same cached verdict. An unknown id or a failed read fails open.
+// The user read runs bounded (scan2 #52, same wedge class #40 bounded for
+// the other red reads): store.UserByID takes a bare *sql.DB, so under pool
+// exhaustion it would park the transit frame indefinitely instead of
+// failing open.
 func (h *Handler) RedCheckUser(userID int64) (time.Duration, bool) {
-	u, err := store.UserByID(h.DB, userID)
+	if h.red.transitCooling(userID) {
+		return 0, false
+	}
+	u, err := callBounded("red limit transit user read", func() (*store.User, error) {
+		return store.UserByID(h.DB, userID)
+	})
 	if err != nil {
-		if !errors.Is(err, store.ErrNotFound) {
+		switch {
+		case errors.Is(err, errBoundedTimeout):
+			h.red.markTransitTimeout(userID)
+		case !errors.Is(err, store.ErrNotFound):
 			log.Printf("relay: red limit transit user %d: %v", userID, err)
 		}
 		return 0, false

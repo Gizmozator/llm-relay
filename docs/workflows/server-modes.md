@@ -32,7 +32,7 @@ Wrapping (all roles): tier 3a per-IP limiter on `/v1/` only; tier 6 global shed 
 
 ## Boot sequence (full server)
 
-config.Load → db.Open+Migrate → `bootstrapAdmin` (first admin from `ADMIN_USERNAME`/`ADMIN_PASSWORD`, only when users table empty; both empty = no admin, use signup/invite later) → usage recorder Start → fed Manager → remote Registry → wire proxy seams (fed transport, health synthetic/remote, red gate) → mount routes → `fedMgr.Reload` (non-fatal on error) → serve; SIGINT/TERM → 10 s graceful shutdown, recorder drain ≤5 s. Retention loop: purge at startup + every 24 h → [usage-and-retention.md](usage-and-retention.md).
+config.Load → db.Open+Migrate → `bootstrapAdmin` (first admin from `ADMIN_USERNAME`/`ADMIN_PASSWORD`, only when users table empty; both empty = no admin, use signup/invite later; password under 8 characters = boot refused — the dashboard enforces the same floor) → usage recorder Start → fed Manager → remote Registry → wire proxy seams (fed transport, health synthetic/remote, red gate) → mount routes → `fedMgr.Reload` (non-fatal on error) → serve; SIGINT/TERM → 10 s graceful shutdown, recorder drain ≤5 s. Retention loop: purge at startup + every 24 h → [usage-and-retention.md](usage-and-retention.md).
 
 ## Env quick-ref
 

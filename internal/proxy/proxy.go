@@ -447,7 +447,7 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	// draining. An empty session id (not conversation-shaped) is a new
 	// session by definition.
 	if backend.Draining && !h.Sessions.Recent(session) {
-		old, dbErr := store.SessionRecent(h.DB, session, time.Now().Add(-drainSessionWindow))
+		old, dbErr := store.SessionRecent(r.Context(), h.DB, session, time.Now().Add(-drainSessionWindow))
 		if dbErr != nil {
 			log.Printf("relay: drain session lookup failed: %v", dbErr)
 		}

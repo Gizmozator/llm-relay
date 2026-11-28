@@ -102,7 +102,16 @@ func clampTokens(v int64) int64 {
 }
 
 func InsertUsage(db *sql.DB, e *UsageEvent) error {
-	_, err := db.Exec(`INSERT INTO usage_log(ts, user_id, api_key_id, client_ip, session_id, endpoint,
+	return InsertUsageContext(context.Background(), db, e)
+}
+
+// InsertUsageContext is InsertUsage with a caller context (scan2 #76). The
+// recorder wraps every write in a deadline: a bare Exec parks forever on
+// conn acquisition or a wedged write lock, which turns the recorder's
+// bounded shutdown into a hang and stalls every queued event behind the
+// wedged one. With a ctx the writer gives up on one insert and moves on.
+func InsertUsageContext(ctx context.Context, db *sql.DB, e *UsageEvent) error {
+	_, err := db.ExecContext(ctx, `INSERT INTO usage_log(ts, user_id, api_key_id, client_ip, session_id, endpoint,
 			model_id, model_requested, model_upstream,
 			prompt_tokens, completion_tokens, cached_tokens, cache_write_tokens,
 			cost_in, cost_out, cost_cache, cost_write, cost_total,
@@ -305,14 +314,33 @@ func ValidGroupBy(groupBy string) bool {
 	return ok
 }
 
+// usageGroupCap bounds the materialized bucket list of SummarizeUsage
+// (scan2 #74) — see the function comment. Above every honest dimension's
+// natural ceiling (day ≤ retention's 3650; user/key/model/endpoint are
+// admin-sized), a hard bound on the client-mintable ones (session/ip).
+// A var so tests can shrink the bound.
+var usageGroupCap = 10_000
+
 // SummarizeUsage returns totals plus one bucket per group_by dimension.
-func SummarizeUsage(db *sql.DB, f *UsageFilter, groupBy string) (UsageGroup, []UsageGroup, error) {
+// ctx bounds both queries (scan2 #75): a hung-up client must release the
+// pooled connection (the pool is 4) instead of holding it through a
+// full-scan aggregate — the same rationale StreamUsageRequests documents.
+//
+// The bucket list is capped (scan2 #74): group_by=session/ip buckets on
+// client-influenced values (session_id is the raw X-Session-Id), so a
+// caller can mint unbounded distinct buckets over a wide range — one
+// UsageGroup per bucket, all materialized and JSON-encoded. The cap bounds
+// the materialized set; `truncated` says the honest truth when it bit
+// (totals stay exact — they are a separate aggregate). Day buckets cannot
+// exceed the retention bound (≤3650), so the cap only ever bites the
+// unbounded dimensions.
+func SummarizeUsage(ctx context.Context, db *sql.DB, f *UsageFilter, groupBy string) (UsageGroup, []UsageGroup, bool, error) {
 	if err := f.scopedErr(); err != nil {
-		return UsageGroup{}, nil, err
+		return UsageGroup{}, nil, false, err
 	}
 	expr, ok := groupExprs[groupBy]
 	if !ok {
-		return UsageGroup{}, nil, fmt.Errorf("bad group_by %q", groupBy)
+		return UsageGroup{}, nil, false, fmt.Errorf("bad group_by %q", groupBy)
 	}
 	// The by-key label names the hosting peer only in the admin all-users
 	// view; a personal scope gets the bare federation marker so it cannot
@@ -335,15 +363,15 @@ func SummarizeUsage(db *sql.DB, f *UsageFilter, groupBy string) (UsageGroup, []U
 	}
 
 	totals := UsageGroup{}
-	err := db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0),
+	err := db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0),
 			COALESCE(SUM(cached_tokens),0), COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(cost_total),0)
 		FROM usage_log u`+where, args...).
 		Scan(&totals.Requests, &totals.Prompt, &totals.Completion, &totals.Cached, &totals.CacheWrite, &totals.CostMicro)
 	if err != nil {
-		return totals, nil, err
+		return totals, nil, false, err
 	}
 
-	rows, err := db.Query(`SELECT `+expr+` AS gk, COUNT(*), COALESCE(SUM(prompt_tokens),0),
+	rows, err := db.QueryContext(ctx, `SELECT `+expr+` AS gk, COUNT(*), COALESCE(SUM(prompt_tokens),0),
 			COALESCE(SUM(completion_tokens),0), COALESCE(SUM(cached_tokens),0),
 			COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(cost_total),0)
 		FROM usage_log u
@@ -351,21 +379,28 @@ func SummarizeUsage(db *sql.DB, f *UsageFilter, groupBy string) (UsageGroup, []U
 		LEFT JOIN users us ON us.id = u.user_id
 		LEFT JOIN peers p ON p.id = u.fed_peer_id
 		LEFT JOIN models m ON m.id = u.model_id`+where+
-		` GROUP BY gk ORDER BY gk`, append(exprArgs, args...)...)
+		` GROUP BY gk ORDER BY gk LIMIT ?`, append(append(exprArgs, args...), usageGroupCap+1)...)
 	if err != nil {
-		return totals, nil, err
+		return totals, nil, false, err
 	}
 	defer rows.Close()
 	groups := []UsageGroup{}
+	truncated := false
 	for rows.Next() {
+		if len(groups) == usageGroupCap {
+			// The probe row exists: at least one more bucket sits beyond
+			// the cap. Stop materializing, say so honestly.
+			truncated = true
+			break
+		}
 		var g UsageGroup
 		if err := rows.Scan(&g.Key, &g.Requests, &g.Prompt, &g.Completion, &g.Cached, &g.CacheWrite, &g.CostMicro); err != nil {
-			return totals, groups, err
+			return totals, groups, truncated, err
 		}
 		g.Label = g.Key
 		groups = append(groups, g)
 	}
-	return totals, groups, rows.Err()
+	return totals, groups, truncated, rows.Err()
 }
 
 // LiveBucket is one minute of the live dashboard window. Cost is
@@ -384,7 +419,7 @@ type LiveBucket struct {
 // minute, zero-filled so the series is continuous (the chart never has to
 // guess gaps). `now` anchors the window; rows are bucketed by the minute
 // prefix of their UTC RFC3339 ts.
-func LiveBuckets(db *sql.DB, f *UsageFilter, now time.Time, minutes int) ([]LiveBucket, error) {
+func LiveBuckets(ctx context.Context, db *sql.DB, f *UsageFilter, now time.Time, minutes int) ([]LiveBucket, error) {
 	if err := f.scopedErr(); err != nil {
 		return nil, err
 	}
@@ -395,7 +430,7 @@ func LiveBuckets(db *sql.DB, f *UsageFilter, now time.Time, minutes int) ([]Live
 	f2.Since = start.Format(time.RFC3339)
 	where, args := f2.where()
 
-	rows, err := db.Query(`SELECT substr(u.ts,1,16) AS minute, COUNT(*),
+	rows, err := db.QueryContext(ctx, `SELECT substr(u.ts,1,16) AS minute, COUNT(*),
 			COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0),
 			COALESCE(SUM(cached_tokens),0), COALESCE(SUM(cache_write_tokens),0)
 		FROM usage_log u`+where+` GROUP BY minute ORDER BY minute`, args...)
@@ -439,8 +474,8 @@ type ModelBusy struct {
 // ends) and aggregates busy milliseconds per model. A row can only overlap
 // the window if it completed inside it, so the Since bound is sufficient.
 // Values align with the same window as LiveBuckets.
-func BusyByModel(db *sql.DB, f *UsageFilter, now time.Time, minutes int) ([]ModelBusy, error) {
-	byModel, _, err := busyBuckets(db, f, now, minutes)
+func BusyByModel(ctx context.Context, db *sql.DB, f *UsageFilter, now time.Time, minutes int) ([]ModelBusy, error) {
+	byModel, _, err := busyBuckets(ctx, db, f, now, minutes)
 	if err != nil {
 		return nil, err
 	}
@@ -466,14 +501,17 @@ func modelBusySeries(byModel map[string][]int64) []ModelBusy {
 }
 
 // BusyWindows computes BOTH busy views of the window in ONE pass over
-// usage_log: the name-keyed []ModelBusy (dashboard/pool synthesis) and the
-// row-keyed per-minute map (the per-row verdict, #40). Callers that need
+// usage_log: the name-keyed []ModelBusy (dashboard live view) and the
+// row-keyed per-minute map (the per-row verdict, #40). A caller that needs
 // both MUST use this instead of calling BusyByModel and BusyByModelRows
 // back-to-back — each of those runs the full window query, and the
 // utilization poll (every few seconds, the most expensive aggregate on the
-// hot path) was paying the scan twice (#40 ocr round).
-func BusyWindows(db *sql.DB, f *UsageFilter, now time.Time, minutes int) ([]ModelBusy, map[int64][]int64, error) {
-	byModel, byRow, err := busyBuckets(db, f, now, minutes)
+// hot path) was paying the scan twice (#40 ocr round). No production caller
+// needs both today (the utilization poll reads only the row view via
+// BusyByModelRows, ocr round); this stays as the both-views contract and
+// the store-level test surface for the pair.
+func BusyWindows(ctx context.Context, db *sql.DB, f *UsageFilter, now time.Time, minutes int) ([]ModelBusy, map[int64][]int64, error) {
+	byModel, byRow, err := busyBuckets(ctx, db, f, now, minutes)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -487,8 +525,8 @@ func BusyWindows(db *sql.DB, f *UsageFilter, now time.Time, minutes int) ([]Mode
 // show the combined busy of every row sharing the name — a false busy on
 // the idle twin. Rows with no model_id (or a deleted one) are absent: they
 // belong to no live row.
-func BusyByModelRows(db *sql.DB, f *UsageFilter, now time.Time, minutes int) (map[int64][]int64, error) {
-	_, byRow, err := busyBuckets(db, f, now, minutes)
+func BusyByModelRows(ctx context.Context, db *sql.DB, f *UsageFilter, now time.Time, minutes int) (map[int64][]int64, error) {
+	_, byRow, err := busyBuckets(ctx, db, f, now, minutes)
 	return byRow, err
 }
 
@@ -496,7 +534,7 @@ func BusyByModelRows(db *sql.DB, f *UsageFilter, now time.Time, minutes int) (ma
 // into minute series twice: keyed by the folded requested name (the
 // dashboard/pool view) and keyed by the serving model row id (the per-row
 // verdict). Shared so both views come from one pass over usage_log.
-func busyBuckets(db *sql.DB, f *UsageFilter, now time.Time, minutes int) (map[string][]int64, map[int64][]int64, error) {
+func busyBuckets(ctx context.Context, db *sql.DB, f *UsageFilter, now time.Time, minutes int) (map[string][]int64, map[int64][]int64, error) {
 	if err := f.scopedErr(); err != nil {
 		return nil, nil, err
 	}
@@ -506,7 +544,7 @@ func busyBuckets(db *sql.DB, f *UsageFilter, now time.Time, minutes int) (map[st
 	f2.Since = start.Format(time.RFC3339)
 	where, args := f2.where()
 
-	rows, err := db.Query(`SELECT u.ts, u.latency_ms, `+modelFoldExpr+`, u.model_id
+	rows, err := db.QueryContext(ctx, `SELECT u.ts, u.latency_ms, `+modelFoldExpr+`, u.model_id
 		FROM usage_log u
 		LEFT JOIN models m ON m.id = u.model_id`+where, args...)
 	if err != nil {
@@ -788,12 +826,12 @@ func StreamUsageRequests(ctx context.Context, db *sql.DB, f *UsageFilter, limit 
 // SessionRecent reports whether a row for the session completed after
 // since. Drain mode consults it as the fallback when the in-memory session
 // tracker starts empty after a relay restart.
-func SessionRecent(db *sql.DB, session string, since time.Time) (bool, error) {
+func SessionRecent(ctx context.Context, db *sql.DB, session string, since time.Time) (bool, error) {
 	if session == "" {
 		return false, nil
 	}
 	var one int
-	err := db.QueryRow(`SELECT 1 FROM usage_log WHERE session_id=? AND ts>? LIMIT 1`,
+	err := db.QueryRowContext(ctx, `SELECT 1 FROM usage_log WHERE session_id=? AND ts>? LIMIT 1`,
 		session, since.UTC().Format(time.RFC3339)).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -813,8 +851,8 @@ type UserLastUsed struct {
 // LastUsedByUser returns each user's most recent usage row after since,
 // newest first (admin live panel: who used the relay recently). Covered by
 // idx_usage_user_ts.
-func LastUsedByUser(db *sql.DB, since time.Time) ([]UserLastUsed, error) {
-	rows, err := db.Query(`SELECT u.username, MAX(l.ts) FROM usage_log l
+func LastUsedByUser(ctx context.Context, db *sql.DB, since time.Time) ([]UserLastUsed, error) {
+	rows, err := db.QueryContext(ctx, `SELECT u.username, MAX(l.ts) FROM usage_log l
 		JOIN users u ON u.id = l.user_id
 		WHERE l.ts > ? AND l.user_id IS NOT NULL
 		GROUP BY l.user_id, u.username ORDER BY MAX(l.ts) DESC`,

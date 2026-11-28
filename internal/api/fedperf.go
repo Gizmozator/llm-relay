@@ -7,6 +7,8 @@
 package api
 
 import (
+	"errors"
+	"log"
 	"net/http"
 	"time"
 
@@ -77,6 +79,15 @@ func (s *Server) AdminFedPerf(w http.ResponseWriter, r *http.Request, c *auth.Cl
 	}
 	data, err := store.FedPerf(s.DB, since, until, bucketMinutes)
 	if err != nil {
+		// The window-too-large guards are client-caused (ocr round): say
+		// so with an actionable 400 instead of an opaque silent 500 — a
+		// hub whose all-time served rows exceed the row cap used to get a
+		// blank page and nothing in the log.
+		if errors.Is(err, store.ErrFedPerfWindow) {
+			writeErr(w, http.StatusBadRequest, "fed perf window too large — narrow the time range")
+			return
+		}
+		log.Printf("api: fed perf reconstruction failed: %v", err)
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}

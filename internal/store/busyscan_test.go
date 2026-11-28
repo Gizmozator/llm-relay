@@ -88,7 +88,7 @@ func TestBusyWindowsSingleScan(t *testing.T) {
 
 	// The combined call: exactly ONE window query.
 	before := busyCountedQueries.Load()
-	wModel, wRow, err := store.BusyWindows(h, f, now, 5)
+	wModel, wRow, err := store.BusyWindows(context.Background(), h, f, now, 5)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,11 +98,11 @@ func TestBusyWindowsSingleScan(t *testing.T) {
 
 	// And the views are the same data the separate calls produce (the
 	// single scan must not have changed either answer).
-	sModel, err := store.BusyByModel(h, f, now, 5)
+	sModel, err := store.BusyByModel(context.Background(), h, f, now, 5)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sRow, err := store.BusyByModelRows(h, f, now, 5)
+	sRow, err := store.BusyByModelRows(context.Background(), h, f, now, 5)
 	if err != nil {
 		t.Fatal(err)
 	}
