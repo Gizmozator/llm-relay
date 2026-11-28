@@ -705,6 +705,35 @@ func TestPutFederationSettingsTokenPatch(t *testing.T) {
 	if tok != "fed-y" {
 		t.Errorf("stored token = %q, want fed-y (explicit token must replace)", tok)
 	}
+	// Cosmetic edit of the SAME url (trailing slash): still the same
+	// credential — the patch must apply (ocr round).
+	if err := store.PutFederationSettings(d, store.FederationSettings{
+		Role: store.FedRoleSpoke, HubURL: "https://hub.example.fi/",
+	}); err != nil {
+		t.Fatalf("trailing-slash re-save: %v, want success keeping the token", err)
+	}
+	if err := d.QueryRow(`SELECT fed_token FROM hub_connections ORDER BY id LIMIT 1`).Scan(&tok); err != nil {
+		t.Fatal(err)
+	}
+	if tok != "fed-y" {
+		t.Errorf("stored token after cosmetic edit = %q, want fed-y", tok)
+	}
+	// Re-point at a DIFFERENT url with an empty token: the stored token
+	// belongs to the OLD hub — it must not ride to a new endpoint (ocr
+	// round: the pre-#49 patch was unconditional on identity). Honest 400
+	// (ErrFedConfig), and the stored row stays exactly as it was.
+	if err := store.PutFederationSettings(d, store.FederationSettings{
+		Role: store.FedRoleSpoke, HubURL: "https://other-hub.example.fi",
+	}); !errors.Is(err, store.ErrFedConfig) {
+		t.Fatalf("re-point with empty token = %v, want ErrFedConfig (old credential must not follow the URL)", err)
+	}
+	var url2 string
+	if err := d.QueryRow(`SELECT hub_url, fed_token FROM hub_connections ORDER BY id LIMIT 1`).Scan(&url2, &tok); err != nil {
+		t.Fatal(err)
+	}
+	if url2 != "https://hub.example.fi" || tok != "fed-y" {
+		t.Errorf("row after refused re-point = %q/%q, want the untouched hub.example.fi/fed-y", url2, tok)
+	}
 	// No connection at all + empty token: nothing to patch — honest refusal.
 	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleStandalone}); err != nil {
 		t.Fatal(err)
