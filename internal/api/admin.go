@@ -72,13 +72,17 @@ func (s *Server) AdminCreateUser(w http.ResponseWriter, r *http.Request, c *auth
 		writeErr(w, http.StatusInternalServerError, "user create failed")
 		return
 	}
+	// Audit BEFORE the re-read: the account is committed the moment
+	// CreateUser returns, and a committed change must never sit unaudited
+	// behind a 500 (same rule as AdminUpdateUser) — the created user
+	// carries everything the trail needs (role, name).
+	s.audit(c, "user.create", user.Username, "role="+user.Role)
 	// Re-read so the response carries the DB defaults (price_multiplier=1).
 	user, err = store.UserByID(s.DB, user.ID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "user create failed")
 		return
 	}
-	s.audit(c, "user.create", user.Username, "role="+user.Role)
 	writeJSON(w, http.StatusCreated, user)
 }
 
@@ -378,6 +382,21 @@ func (s *Server) AdminUpdateBackend(w http.ResponseWriter, r *http.Request, c *a
 			}
 			in.BaseURL = nil
 		}
+		// A synthetic (federated) backend's base_url (peer://…, hub://…) is
+		// the federation channel key — rewriting it to an http(s) URL would
+		// detach the live channel from its row (the next frame mints a
+		// second row and the rewritten one orphans with its models), and
+		// echoing it back would only trip the urlRe check below. Same
+		// round-trip allowance as remote://: identical echo dropped, real
+		// change refused.
+		if _, _, ok := store.SyntheticBaseURL(cur.BaseURL); ok {
+			if *in.BaseURL != cur.BaseURL {
+				writeErr(w, http.StatusBadRequest,
+					"federated backends are materialized from catalog frames; their base_url is managed by federation")
+				return
+			}
+			in.BaseURL = nil
+		}
 	}
 	if in.BaseURL != nil && !urlRe.MatchString(*in.BaseURL) {
 		writeErr(w, http.StatusBadRequest, "base_url must start with http:// or https://")
@@ -454,7 +473,14 @@ func (s *Server) AdminUpdateBackend(w http.ResponseWriter, r *http.Request, c *a
 		changed = append(changed, fmt.Sprintf("draining=%v", *in.Draining))
 	}
 	if in.OwnerUserID != nil {
-		changed = append(changed, fmt.Sprintf("owner=%d", *in.OwnerUserID))
+		// Record the field only when it actually landed (the AdminUpdateUser
+		// fed_red_limit convention): the audit must not claim a change that
+		// SetBackendOwner failed to apply.
+		if ownerErr != nil {
+			changed = append(changed, "owner=FAILED")
+		} else {
+			changed = append(changed, fmt.Sprintf("owner=%d", *in.OwnerUserID))
+		}
 	}
 	s.audit(c, "backend.update", b.Name, strings.Join(changed, " "))
 	// Disabling a remote backend drops its live channel now: the token is
@@ -1725,21 +1751,37 @@ func (s *Server) AdminPutSettings(w http.ResponseWriter, r *http.Request, c *aut
 		return
 	}
 	cur := strings.ToUpper(in.Currency)
+	// The PUT is a sequence of independent writes (each settings key is its
+	// own row, the retention purge its own transaction), so a late failure
+	// leaves the earlier keys committed. A committed change must never sit
+	// unaudited behind a 500 (the AdminUpdateUser rule): track what landed
+	// and audit the partial state on every failure path.
+	var landed []string
+	auditPartial := func() {
+		if len(landed) > 0 {
+			s.audit(c, "settings.update", "instance", strings.Join(landed, " "))
+		}
+	}
 	if err := store.SetSetting(s.DB, "currency", cur); err != nil {
+		auditPartial()
 		writeErr(w, http.StatusInternalServerError, "settings update failed")
 		return
 	}
+	landed = append(landed, "currency="+cur)
 	days, err := store.RetentionDays(s.DB)
 	if err != nil {
+		auditPartial()
 		writeErr(w, http.StatusInternalServerError, "settings update failed")
 		return
 	}
 	if in.RetentionDays != nil {
 		if err := store.SetRetentionDays(s.DB, *in.RetentionDays); err != nil {
+			auditPartial()
 			writeErr(w, http.StatusInternalServerError, "settings update failed")
 			return
 		}
 		days = *in.RetentionDays
+		landed = append(landed, fmt.Sprintf("retention_days=%d", days))
 		// Apply immediately (bounded): the operator lowered the window and
 		// expects old rows to go now, not at the next daily pass.
 		if n, more, perr := store.PurgeByRetention(s.DB, settingsPurgeCap); perr != nil {
@@ -1758,28 +1800,34 @@ func (s *Server) AdminPutSettings(w http.ResponseWriter, r *http.Request, c *aut
 			v = "1"
 		}
 		if err := store.SetSetting(s.DB, "version_warn", v); err != nil {
+			auditPartial()
 			writeErr(w, http.StatusInternalServerError, "settings update failed")
 			return
 		}
 		warn = *in.VersionWarn
+		landed = append(landed, fmt.Sprintf("version_warn=%v", warn))
 	}
 	// The self-service pair (ticket #35): same tri-state, same storage
 	// shape ("1"/"0"), audited on the same settings.update line.
 	ub := s.userBackendsEnabled()
 	if in.UserBackends != nil {
 		if err := setSettingBool(s.DB, "user_backends", *in.UserBackends); err != nil {
+			auditPartial()
 			writeErr(w, http.StatusInternalServerError, "settings update failed")
 			return
 		}
 		ub = *in.UserBackends
+		landed = append(landed, fmt.Sprintf("user_backends=%v", ub))
 	}
 	ubPriv := s.userBackendsAllowPrivate()
 	if in.UserBackendsAllowPrivate != nil {
 		if err := setSettingBool(s.DB, "user_backends_allow_private", *in.UserBackendsAllowPrivate); err != nil {
+			auditPartial()
 			writeErr(w, http.StatusInternalServerError, "settings update failed")
 			return
 		}
 		ubPriv = *in.UserBackendsAllowPrivate
+		landed = append(landed, fmt.Sprintf("user_backends_allow_private=%v", ubPriv))
 	}
 	s.audit(c, "settings.update", "instance",
 		fmt.Sprintf("currency=%s retention_days=%d version_warn=%v user_backends=%v user_backends_allow_private=%v",

@@ -33,12 +33,26 @@ func (s *Server) AdminGetFedRedLimit(w http.ResponseWriter, r *http.Request, c *
 // the 400 signal. The response carries the stored block (re-read, so the
 // admin sees exactly what a check will consult).
 func (s *Server) AdminPutFedRedLimit(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
-	var in store.FedRedLimitConfig
+	// limit is a POINTER: a plain float64 decodes an omitted field to 0,
+	// and 0 is an ACTIVE (the strictest) limit — a body that forgot the
+	// field would silently flip the gate from off to "every user in the
+	// red". PUT is a full replacement, so all three fields must be present
+	// (unit/window already 400 on absence via the store validator).
+	var in struct {
+		Limit  *float64 `json:"limit"`
+		Unit   string   `json:"unit"`
+		Window string   `json:"window"`
+	}
 	if err := decode(r, &in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	if err := store.PutFedRedLimitConfig(s.DB, in); err != nil {
+	if in.Limit == nil {
+		writeErr(w, http.StatusBadRequest, "limit is required (-1 = off, >= 0 = active cap)")
+		return
+	}
+	block := store.FedRedLimitConfig{Limit: *in.Limit, Unit: in.Unit, Window: in.Window}
+	if err := store.PutFedRedLimitConfig(s.DB, block); err != nil {
 		if errors.Is(err, store.ErrFedConfig) {
 			// The wrapper text is a fixed validation phrase (no internal
 			// detail), safe to surface verbatim (AdminPutFederation's rule).
@@ -53,14 +67,14 @@ func (s *Server) AdminPutFedRedLimit(w http.ResponseWriter, r *http.Request, c *
 	// committed, so the trail must carry it even if the echo read then
 	// fails (review #9 — a landed change never goes unaudited).
 	s.audit(c, "federation.redlimit", "instance",
-		fmt.Sprintf("limit=%g unit=%s window=%s", in.Limit, in.Unit, in.Window))
+		fmt.Sprintf("limit=%g unit=%s window=%s", block.Limit, block.Unit, block.Window))
 	cfg, err := store.GetFedRedLimitConfig(s.DB)
 	if err != nil {
 		// Committed-but-unreadable: degraded, not failed. The validated
-		// `in` block is exactly what persisted, so it is the honest
-		// response; the proxy will re-read the settings itself anyway.
+		// block is exactly what persisted, so it is the honest response;
+		// the proxy will re-read the settings itself anyway.
 		log.Printf("api: red limit echo read failed: %v", err)
-		writeJSON(w, http.StatusOK, in)
+		writeJSON(w, http.StatusOK, block)
 		return
 	}
 	writeJSON(w, http.StatusOK, cfg)

@@ -63,7 +63,12 @@ func (s *Server) AdminCreateInvite(w http.ResponseWriter, r *http.Request, c *au
 			writeErr(w, http.StatusBadRequest, "expires_at must be an RFC3339 timestamp")
 			return
 		}
-		t = t.UTC()
+		// Truncate to the stored precision (RFC3339 seconds) BEFORE the
+		// future check: an expiry inside the current wall second passes a
+		// full-precision compare, stores as `...:00Z`, and is already
+		// InviteExpired on the next read — a 201 minting a dead code,
+		// exactly what this check exists to refuse.
+		t = t.UTC().Truncate(time.Second)
 		if !t.After(time.Now()) {
 			writeErr(w, http.StatusBadRequest, "expires_at must be in the future")
 			return

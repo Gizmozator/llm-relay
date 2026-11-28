@@ -508,16 +508,19 @@ func (s *Server) AdminPutFederation(w http.ResponseWriter, r *http.Request, c *a
 	// sit unaudited behind a 500 (same rule as the connection create):
 	// the degraded reconcile rides the response as a warning.
 	reloadErr := s.reloadFedErr()
+	// Audit from the request body BEFORE the re-read: the write has
+	// committed, so the trail must carry it even if the echo read then
+	// fails (the fedredlimit.go pattern — a landed change never goes
+	// unaudited). The token never enters the audit trail — role, hub
+	// address and the federation name (ticket #22: the name is public UI
+	// text, and the trail should say what the admin changed).
+	s.audit(c, "federation.update", "instance",
+		fmt.Sprintf("role=%s hub_url=%s fed_name=%q", in.Role, in.HubURL, in.FedName))
 	f, err := store.GetFederationSettings(s.DB)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	// The token never enters the audit trail — role, hub address and the
-	// federation name (ticket #22: the name is public UI text, and the
-	// trail should say what the admin changed).
-	s.audit(c, "federation.update", "instance",
-		fmt.Sprintf("role=%s hub_url=%s fed_name=%q", f.Role, f.HubURL, f.FedName))
 	// The shared view, not the raw struct: the PUT response used to serialize
 	// store.FederationSettings wholesale and echo the token the operator had
 	// just written (#24 audit).
