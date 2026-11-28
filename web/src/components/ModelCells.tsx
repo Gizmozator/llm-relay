@@ -16,10 +16,30 @@ import { EditableNumber, EditableText } from './ui';
  *  dropped on the wire (#50). */
 type PatchableKey = Extract<keyof CatalogModel, keyof ModelPatch>;
 
-/** Single-field numeric PATCH built through a checked key instead of an
- *  object literal cast to ModelPatch (the old `as` let any key through). */
-function numPatch<K extends keyof ModelPatch>(key: K, value: number | string | string[]): ModelPatch {
+/** Single-field PATCH built through a checked key instead of an object
+ *  literal cast to ModelPatch (the old `as` let any key through). The VALUE is
+ *  typed too: `numPatch('price_in', 'oops')` is a compile error, not a payload
+ *  that goes on the wire and is silently dropped (#50 ocr). The cast stays only
+ *  because TS cannot narrow a computed key back to the union. */
+function numPatch<K extends PatchableKey>(key: K, value: ModelPatch[K]): ModelPatch {
   return { [key]: value } as ModelPatch;
+}
+
+/** Fire-and-forget PATCH with a backstop (#50 ocr): the patch contract says the
+ *  caller surfaces its own failures, but nothing enforces it, and a rejecting
+ *  PATCH from a select or toggle would otherwise be an unhandled rejection with
+ *  the control still showing the value the server refused. OwnedModelTable and
+ *  the selects below share this one implementation. */
+export function safePatch(
+  patch: (id: number, p: ModelPatch) => unknown,
+  id: number,
+  p: ModelPatch,
+  onError?: (e: unknown) => void,
+): void {
+  Promise.resolve(patch(id, p)).catch((e: unknown) => {
+    console.error('model patch failed:', e);
+    onError?.(e);
+  });
 }
 
 export const PRICE_FIELDS = [
@@ -185,7 +205,7 @@ export function FastpassCells({ m, patch }: { m: CatalogModel; patch: ModelPatch
         value={m.fastpass_mode}
         ariaLabel={`Fast-pass mode of ${m.name}`}
         options={FASTPASS_MODES}
-        onChange={(v) => void patch(m.id, { fastpass_mode: v })}
+        onChange={(v) => safePatch(patch, m.id, { fastpass_mode: v })}
       />
       {m.fastpass_mode !== 'off' && (
         <>
@@ -251,7 +271,7 @@ export function ShareCell({
       ariaLabel={`Federation sharing of ${m.name}`}
       options={FED_VISIBILITIES}
       labels={FED_VISIBILITY_LABELS}
-      onChange={(v) => void patch(m.id, { fed_visibility: v })}
+      onChange={(v) => safePatch(patch, m.id, { fed_visibility: v })}
     />
   );
 }

@@ -258,7 +258,7 @@ test('#50[10]/[12]/[13]/[20]/[21] modal and cell backstops', () => {
   assert.match(src('./components/BackendModals.tsx'), /setAdding\(false\);\n\s*setChecked\(new Set\(\)\);/);
   // Fire-and-forget patches carry a rejection handler.
   const omt = src('./components/OwnedModelTable.tsx');
-  assert.match(omt, /patch\(id, p\)\.catch\(/);
+  assert.match(omt, /safePatch\(patch, id, p, \(\) =>/);
   assert.doesNotMatch(omt, /void patch\(/);
   // An over-cap red limit gets the over-cap message, not the parse message.
   assert.match(src('./components/RedLimitPanel.tsx'), /Limit is too large/);
@@ -273,7 +273,7 @@ test('#50[14]/[15]/[16]/[17]/[18]/[19]/[22]/[23] panel, cells and chart hygiene'
   // The unreachable personal copy of the ledger-state footnote is gone.
   assert.doesNotMatch(fp, /nothing attributable to you this window/);
   // variant and role cannot contradict each other at a call site.
-  assert.match(fp, /\{ variant: 'personal'; role: 'hub' \| 'spoke' \}/);
+  assert.match(fp, /\{ variant: 'personal'; role: FairnessRole \}/);
   assert.match(src('./pages/AdminFederation.tsx'), /variant="hub"\n\s*\/>/);
   // No unchecked patch casts left in the shared cells; the table-driven keys
   // are constrained to keys ModelPatch can actually carry.
@@ -294,7 +294,7 @@ test('#50[14]/[15]/[16]/[17]/[18]/[19]/[22]/[23] panel, cells and chart hygiene'
 test('#50[24]/[25]/[26] dialog focus set, copy timer, confirm backstop', () => {
   const ui = src('./components/ui.tsx');
   // The Tab set excludes controls that cannot take focus.
-  assert.match(ui, /button:not\(\[disabled\]\):not\(\[type="hidden"\]/);
+  assert.match(ui, /button:not\(\[disabled\]\), input:not\(\[disabled\]\):not\(\[type="hidden"\]\)/);
   assert.match(ui, /closest\('\[hidden\]'\)/);
   // One copy hook owns its timer: cleared on re-click and on unmount, and a
   // failed copy is visible.
@@ -341,7 +341,7 @@ test('#50[36]/[38]/[39]/[40]/[48]/[rev-fx] admin page honesty', () => {
   assert.match(fed, /pendingRef\.current\.has\(tag\)/);
   assert.match(fed, /withPending\(`peer-\$\{p\.id\}`/);
   // Backends: a down catalog is named inside the sync modal.
-  assert.match(src('./pages/Backends.tsx'), /catalogError=\{models\.error\}/);
+  assert.match(src('./pages/Backends.tsx'), /catalogError=\{models\.data \? null : models\.error\}/);
   assert.match(src('./components/BackendModals.tsx'), /could not be loaded \(\{catalogError\}\)/);
   // Dashboard peak caption rounds like the chart does.
   assert.match(src('./pages/Dashboard.tsx'), /axis max \$\{Math\.round\(utilAxis\.max\)\} %/);
@@ -371,7 +371,7 @@ test('#50[42]/[46]/[47]/[66]/[67]/[70] guides and settings', () => {
   // SetupGuide fills RELAY_PIN for a self-signed hub and warns on http.
   const setup = src('./pages/SetupGuide.tsx');
   assert.match(setup, /RELAY_PIN=\$\{hubPin\}/);
-  assert.match(setup, /Federation\n\s*requires TLS/);
+  assert.match(setup, /URL that is not <code className="mono">https:\/\/<\/code>\./);
   // The TLS regenerate is a two-step action like the Delete beside it (#70).
   const settings = src('./pages/Settings.tsx');
   assert.match(settings, /label=\{busy \? 'Working…' : 'Regenerate'\}/);

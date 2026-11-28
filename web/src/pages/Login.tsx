@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react';
+import { ROUTES } from '../routes';
 import type { FormEvent } from 'react';
 import { Navigate } from 'react-router-dom';
 import { useAuth } from '../auth';
@@ -30,7 +31,7 @@ export default function LoginPage() {
 
   // Wait until the stored token is revalidated, otherwise a hard load with a
   // stale token flashes /login → / → /login.
-  if (ready && user) return <Navigate to="/" replace />;
+  if (ready && user) return <Navigate to={ROUTES.dashboard} replace />;
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();

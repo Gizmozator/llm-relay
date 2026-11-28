@@ -15,7 +15,7 @@ import type { ReactNode } from 'react';
 export function RequireAuth({ children }: { children: ReactNode }) {
   const { ready, user } = useAuth();
   if (!ready) return <Loading label="Checking session…" />;
-  if (!user) return <Navigate to="/login" replace />;
+  if (!user) return <Navigate to={ROUTES.login} replace />;
   return <>{children}</>;
 }
 
@@ -26,7 +26,7 @@ export function RequireAdmin({ children }: { children: ReactNode }) {
   // dashboard the moment anyone reused it outside that nesting.
   const { ready, user } = useAuth();
   if (!ready) return <Loading label="Checking session…" />;
-  if (!user || user.role !== 'admin') return <Navigate to="/" replace />;
+  if (!user || user.role !== 'admin') return <Navigate to={ROUTES.dashboard} replace />;
   return <>{children}</>;
 }
 
@@ -89,7 +89,7 @@ export default function Layout() {
   useEffect(() => {
     if (fed.error) console.warn('federation role unavailable:', fed.error);
   }, [fed.error]);
-  if (!user) return <Navigate to="/login" replace />;
+  if (!user) return <Navigate to={ROUTES.login} replace />;
   const isAdmin = user.role === 'admin';
   // Defensive (#50): the server guarantees a non-empty list whenever it says
   // "outdated", but a banner reading "older than —" from a field that went

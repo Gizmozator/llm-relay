@@ -89,10 +89,12 @@ export function Modal({
       box
         ? Array.from(
             box.querySelectorAll<HTMLElement>(
-              // :not([type="hidden"]) (#50): a hidden input is focusable per
-              // the selector but cannot take focus, so one would trap the
-              // Tab cycle on a dead node.
-              'a[href], button:not([disabled]):not([type="hidden"]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+              // :not([type="hidden"]) (#50) on the input only: a hidden input
+              // matches a focus selector but cannot take focus, so it would
+              // trap the Tab cycle on a dead node. A <button> has no hidden
+              // type (the attribute is submit/reset/button), so no such clause
+              // belongs there (#50 ocr).
+              'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
             ),
           )
             .filter((el) => !el.closest('fieldset:disabled')) // a fieldset-disabled control cannot take focus (#41 ocr round)
@@ -253,21 +255,38 @@ export function ConfirmButton({
 /**
  * Copy-button state shared by CopyField and CodeBlock (#50): the reset
  * timer is owned by a ref, so a second click replaces it instead of leaving
- * the first to clear "Copied ✓" early, and it is cleared on unmount. A
- * failed copy now says so for the same window instead of silently reading
- * "Copy" as if nothing happened.
+ * the first to clear "Copied ✓" early. The verdict is dropped when the text
+ * changes and a late copy result is discarded after unmount, so "Copied ✓"
+ * never vouches for something the user did not copy (#50 ocr). A failed copy
+ * says so for the same window instead of silently reading "Copy".
  */
 function useCopyButton(text: string) {
   const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const timer = useRef<number | null>(null);
-  useEffect(
-    () => () => {
+  // copyToClipboard is async: without this, a copy that lands after the
+  // unmount schedules a timer the cleanup already ran past, and the "Copied ✓"
+  // it arms vouches for a button that is gone (#50 ocr).
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
       if (timer.current !== null) window.clearTimeout(timer.current);
-    },
-    [],
-  );
+      timer.current = null;
+    };
+  }, []);
+  // A value that changed under the button was never copied: drop the verdict
+  // (and its timer) so "Copied ✓" only ever describes what is on screen —
+  // SetupGuide fills RELAY_URL/RELAY_PIN in later, Settings swaps the PEM on
+  // regenerate, both while an older verdict is still showing (#50 ocr).
+  useEffect(() => {
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    timer.current = null;
+    setState('idle');
+  }, [text]);
   const copy = () => {
     void copyToClipboard(text).then((ok) => {
+      if (!alive.current) return;
       setState(ok ? 'copied' : 'failed');
       if (timer.current !== null) window.clearTimeout(timer.current);
       timer.current = window.setTimeout(() => {

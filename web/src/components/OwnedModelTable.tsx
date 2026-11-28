@@ -13,7 +13,8 @@ import type { CatalogModel, PublicUser, UserModelPatch, Visibility } from '../ap
 import { microToPerM } from '../format';
 import { EditableNumber, Toggle } from './ui';
 import { UserAllowlistPicker } from './UserAllowlistPicker';
-import { FastpassCells, PriceContextCells, ShareCell } from './ModelCells';
+import { FastpassCells, PriceContextCells, safePatch, ShareCell } from './ModelCells';
+import { useToast } from './Toast';
 
 export function OwnedModelTable({
   models,
@@ -37,6 +38,7 @@ export function OwnedModelTable({
    *  rejection contract), false/reject after surfacing the error itself. */
   patch: (id: number, p: UserModelPatch) => Promise<boolean>;
 }) {
+  const toast = useToast();
   // Details expander per row (same shape as the admin table): collapsed rows
   // show a compact read-only summary, expanded rows get the editable inputs.
   const [openRows, setOpenRows] = useState<Set<number>>(new Set());
@@ -54,7 +56,12 @@ export function OwnedModelTable({
   // no handler would then be an unhandled rejection with nothing on screen
   // (#50).
   const fire = (id: number, p: UserModelPatch) => {
-    patch(id, p).catch((e: unknown) => console.error('model patch failed:', e));
+    // Same backstop the shared cells use, and it is not silent: a rejected
+    // PATCH leaves the control showing a value the server refused, so the
+    // user gets the same toast ConfirmButton gives (#50 ocr).
+    safePatch(patch, id, p, () =>
+      toast.push('error', 'That change failed — the details are in the browser console.'),
+    );
   };
 
   return (

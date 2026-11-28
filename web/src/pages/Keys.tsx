@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react';
+import { ROUTES } from '../routes';
 import type { FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { api, errMsg } from '../api';
@@ -213,7 +214,7 @@ export default function KeysPage() {
       {isHub && effectiveType === 'peer' && (
         <p className="dim">
           A server token lets one of your relays (a spoke) connect to this hub —
-          see the <Link to="/setup">setup guide</Link>. It cannot be used for inference.
+          see the <Link to={ROUTES.setup}>setup guide</Link>. It cannot be used for inference.
         </p>
       )}
 

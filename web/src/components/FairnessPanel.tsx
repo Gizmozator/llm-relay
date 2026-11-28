@@ -72,7 +72,13 @@ function LocalSummary({ rows, currency }: { rows: FedLocalUsageEntry[]; currency
 }
 
 /** What the Local column means for the personal view, honest per role. */
-function PersonalLocalNote({ role }: { role: 'hub' | 'spoke' }) {
+/** The three shapes the panel renders, and the two sides of a federation.
+ *  Named once (#50 ocr): the whole point of the #50 refactor is that the two
+ *  unions never drift, so adding a fourth variant must be a one-line edit. */
+export type FairnessVariant = 'hub' | 'spoke' | 'personal';
+export type FairnessRole = 'hub' | 'spoke';
+
+function PersonalLocalNote({ role }: { role: FairnessRole }) {
   if (role === 'spoke') {
     return <>Your own usage on this box’s own engines shows under <b>Local</b>.</>;
   }
@@ -87,7 +93,7 @@ function PersonalLocalNote({ role }: { role: 'hub' | 'spoke' }) {
 /** The panel's intro paragraph. One early-return component per variant
  *  (#50): the three copies used to be a nested ternary chain inside one
  *  <p>, which no reader could follow. */
-function VariantIntro({ variant, role }: { variant: 'hub' | 'spoke' | 'personal'; role: 'hub' | 'spoke' }) {
+function VariantIntro({ variant, role }: { variant: FairnessVariant; role: FairnessRole }) {
   if (variant === 'spoke') {
     return (
       <>
@@ -123,7 +129,7 @@ function NoFedActivityNote({
   localOnly,
   hasSummary,
 }: {
-  variant: 'hub' | 'spoke' | 'personal';
+  variant: FairnessVariant;
   localOnly: FedLocalOnlyEntry[];
   hasSummary: boolean;
 }) {
@@ -175,7 +181,7 @@ function LocalOnlyFootnote({
 }
 
 /** The Local-column footnote under the table, honest per role. */
-function LocalColumnFootnote({ role }: { role: 'hub' | 'spoke' }) {
+function LocalColumnFootnote({ role }: { role: FairnessRole }) {
   if (role === 'spoke') {
     return (
       <>
@@ -220,9 +226,9 @@ export type FairnessPanelProps = {
   currency: string;
 } & (
   | /** the box's own view: the variant IS the role, nothing to lie about */
-    { variant: 'hub' | 'spoke'; role?: never }
+    { variant: FairnessRole; role?: never }
   | /** the caller's own row, which exists on either role */
-    { variant: 'personal'; role: 'hub' | 'spoke' }
+    { variant: 'personal'; role: FairnessRole }
 );
 
 export function FairnessPanel({ users, localOnly, local, winLabel, currency, variant, role }: FairnessPanelProps) {

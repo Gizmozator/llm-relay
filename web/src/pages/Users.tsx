@@ -330,6 +330,10 @@ function RoleSelect({
   // would snap the select back under their cursor (#50). The in-flight value
   // wins until the PATCH resolves, then the next adopt catches up.
   const inFlight = useRef(false);
+  // Overlapping PATCHes: pick admin then immediately user and the first
+  // reply must not clear the second one's guard or revert the newer pick
+  // (#50 ocr). Only the newest request owns the select.
+  const seq = useRef(0);
   useEffect(() => {
     latest.current = user.role;
     if (!inFlight.current) setVal(user.role);
@@ -342,8 +346,10 @@ function RoleSelect({
       onChange={(e) => {
         const next = e.target.value as Role;
         setVal(next);
+        const mine = (seq.current += 1);
         inFlight.current = true;
         void onPatch(next).then((ok) => {
+          if (mine !== seq.current) return; // a newer pick owns the select
           inFlight.current = false;
           if (!ok) setVal(latest.current);
         });

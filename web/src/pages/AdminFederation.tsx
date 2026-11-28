@@ -239,10 +239,26 @@ export default function AdminFederationPage() {
   // synchronously, so both clicks in the same frame are caught, and it is
   // keyed per row so unrelated rows stay responsive (#50).
   const pendingRef = useRef<Set<string>>(new Set());
+  // The ref is the guard (synchronous, same-frame safe); this mirror is only
+  // the affordance — a dropped second click must not look like a dead row
+  // (#50 ocr), so the toggle shows disabled while its PATCH is in flight.
+  const [pendingTags, setPendingTags] = useState<Set<string>>(new Set());
   const withPending = (tag: string, run: () => Promise<void>) => {
     if (pendingRef.current.has(tag)) return;
     pendingRef.current.add(tag);
-    void run().finally(() => pendingRef.current.delete(tag));
+    setPendingTags(new Set(pendingRef.current));
+    const release = () => {
+      pendingRef.current.delete(tag);
+      setPendingTags(new Set(pendingRef.current));
+    };
+    try {
+      void run().finally(release);
+    } catch (e: unknown) {
+      // run() threw before its promise existed: without this the tag would
+      // stay and that row's toggle would be unresponsive forever (#50 ocr).
+      release();
+      toast.push('error', errMsg(e));
+    }
   };
 
   const removeConn = async (c: HubConnection) => {
@@ -473,6 +489,7 @@ export default function AdminFederationPage() {
                                 <Toggle
                                   checked={c.enabled}
                                   ariaLabel={`Enable hub connection ${connLabel(c)}`}
+                                  disabled={pendingTags.has(`conn-${c.id}`)}
                                   onChange={(v) => withPending(`conn-${c.id}`, () => patchConn(c, v))}
                                 />
                               </td>
@@ -666,6 +683,7 @@ export default function AdminFederationPage() {
                                 <Toggle
                                   checked={p.enabled}
                                   ariaLabel={`Enable server ${p.name}`}
+                                  disabled={pendingTags.has(`peer-${p.id}`)}
                                   onChange={(v) => withPending(`peer-${p.id}`, () => patch(p.id, v))}
                                 />
                               </td>

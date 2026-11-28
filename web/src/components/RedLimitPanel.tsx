@@ -11,6 +11,11 @@ import { useLoad } from '../useLoad';
 import { useToast } from './Toast';
 import { Banner, Field, Loading, parseNumInput } from './ui';
 
+/** Mirrors the server's fedRedLimitMax (internal/store/fedredlimit.go): a
+ *  stable constant, so it lives at module scope where a test can read it too
+ *  (#50 ocr). */
+export const MAX_LIMIT = 1e12;
+
 const WINDOWS: { value: FedRedLimit['window']; label: string }[] = [
   { value: '7d', label: 'rolling 7 days' },
   { value: '30d', label: 'rolling 30 days' },
@@ -48,7 +53,6 @@ export function RedLimitPanel({ currency }: { currency: string }) {
   const parsed = raw === '-1' ? -1 : parseNumInput(raw);
   // The server's own ceiling: anything above it is a mistake (a pasted
   // figure, a unit mix-up), not a value worth offering.
-  const MAX_LIMIT = 1e12;
   const valid = parsed !== null && (parsed === -1 || parsed <= MAX_LIMIT);
   const cur = currency || 'EUR';
 
@@ -64,7 +68,7 @@ export function RedLimitPanel({ currency }: { currency: string }) {
       // Distinct from the malformed-input case: the number parsed fine, it
       // is just far past any sane limit — saying "must be -1 or ≥0" would
       // send the admin back to a field that already reads correctly (#50).
-      toast.push('error', `Limit is too large — the maximum is ${MAX_LIMIT}.`);
+      toast.push('error', `Limit is too large — the maximum is ${MAX_LIMIT.toLocaleString('en-US')}.`);
       return;
     }
     setBusy(true);
