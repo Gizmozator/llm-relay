@@ -53,8 +53,15 @@ func (a *sseAccum) feed(payload []byte) {
 			Usage   *json.RawMessage `json:"usage"`
 			Choices []struct {
 				Delta struct {
-					Content   string `json:"content"`
-					Reasoning string `json:"reasoning_content"`
+					// RawMessage, not string (#54, streaming sibling of #34):
+					// a compat upstream streaming content as a content-part
+					// ARRAY must not fail the whole frame unmarshal — the
+					// early return below happens BEFORE the usage block,
+					// so a frame carrying both content and usage would
+					// lose the usage too and the caller would estimate a
+					// text-producing stream from zero text.
+					Content   json.RawMessage `json:"content"`
+					Reasoning json.RawMessage `json:"reasoning_content"`
 				} `json:"delta"`
 			} `json:"choices"`
 		}
@@ -67,10 +74,10 @@ func (a *sseAccum) feed(payload []byte) {
 			}
 		}
 		for _, c := range v.Choices {
-			a.addText(c.Delta.Content)
+			a.addText(flattenContent(c.Delta.Content))
 			// reasoning models stream thinking here; the non-streaming
 			// equivalent counts it too (completionTextStats).
-			a.addText(c.Delta.Reasoning)
+			a.addText(flattenContent(c.Delta.Reasoning))
 		}
 
 	case EpCompletions:

@@ -634,6 +634,15 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 			if tok, found = acc.result(); !found {
 				tok = EstimateTokens(int64(len(body)), acc.textChars, acc.textWords)
 				estimated = true
+			} else if endpoint == EpMessages && !acc.anthInF && tok.Prompt == 0 {
+				// Delta-only Anthropic capture (#55): message_start was
+				// missed, so the upstream never reported the input side.
+				// The partial row is honest for the fed hub (a real
+				// completion count beats no usage), but the relay knows
+				// the prompt size: estimate the input half instead of
+				// billing the entire input side at zero.
+				tok.Prompt = EstimateTokens(int64(len(body)), 0, 0).Prompt
+				estimated = true
 			}
 		} else {
 			// Buffer the whole body before committing the status line: a

@@ -152,6 +152,15 @@ func validateHubDial(hubURL, token, pin string) (string, string, string, error) 
 	if err != nil || u.Scheme != "https" || u.Host == "" {
 		return "", "", "", fmt.Errorf("%w: spoke requires an https:// hub_url — federation connections require TLS", ErrFedConfig)
 	}
+	// Reject userinfo (#71): `https://legithub.example@attacker.tld/`
+	// parses as a perfectly valid https URL whose Host is attacker.tld —
+	// the dialer would dial the attacker and present the fed- token there,
+	// while the UI and the audit trail echo the URL's friendly-looking
+	// front. The dial target is scheme/host[:port][/path]; userinfo is
+	// never part of a legitimate hub address.
+	if u.User != nil {
+		return "", "", "", fmt.Errorf("%w: hub_url must not carry userinfo", ErrFedConfig)
+	}
 	// Canonicalize the scheme to lowercase: url.Parse lowercases for the
 	// check above but the raw string keeps its case, and the dialer's
 	// case-sensitive https:// prefix check would reject "HTTPS://…".
@@ -296,16 +305,26 @@ func UpdateHubConnection(db *sql.DB, id int64, p HubConnectionPatch) (*HubConnec
 		return nil, err
 	}
 	defer tx.Rollback()
+	// Re-read the row INSIDE the tx (#72): the pre-tx snapshot is stale the
+	// moment a dialer hello_ack (SetHubConnectionName) lands, and writing
+	// the snapshot back wholesale silently reverted the live hub_name —
+	// hub_name is a slugSource, so the revert could also re-derive the whole
+	// namespace from the wrong base (the #40 churn). With _txlock=immediate
+	// this read sees every name write that committed before the lock.
+	live, err := scanHubConn(tx.QueryRow(`SELECT `+hubConnCols+` FROM hub_connections WHERE id=?`, id))
+	if err != nil {
+		return nil, err
+	}
 	// Re-pointing at a different hub invalidates the last-known hub name
 	// (mirror of upsertPrimaryConnection): the previous hub's label must not
 	// decorate the new hub's row — neither the display name nor the slug
 	// source — until the new handshake reports the truth.
-	hubName := cur.HubName
-	if hubURL != cur.HubURL {
+	hubName := live.HubName
+	if hubURL != live.HubURL {
 		hubName = ""
 	}
 	if _, err := tx.Exec(`UPDATE hub_connections SET label=?, hub_url=?, hub_pin=?, hub_name=?, enabled=? WHERE id=?`,
-		label, hubURL, pin, hubName, b2i(boolOr(p.Enabled, cur.Enabled)), id); err != nil {
+		label, hubURL, pin, hubName, b2i(boolOr(p.Enabled, live.Enabled)), id); err != nil {
 		return nil, err
 	}
 	if token != "" {
@@ -322,7 +341,7 @@ func UpdateHubConnection(db *sql.DB, id int64, p HubConnectionPatch) (*HubConnec
 	// unconditionally let a sibling's delete/rename snatch the freed base
 	// through an unrelated PATCH — the exact untouched-row churn the
 	// slug-stability rule forbids, just reachable via this path.
-	slug := cur.Slug
+	slug := live.Slug
 	if slug == "" || !slugIsOwnVariant(slug, slugSource(hubURL, label, hubName)) {
 		slug, err = uniqueSlug(tx, id, slugSource(hubURL, label, hubName))
 		if err != nil {

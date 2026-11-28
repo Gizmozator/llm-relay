@@ -185,9 +185,15 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 	// owner is set, with no backfill. Backends without an owner contribute
 	// nothing (the join requires owner_user_id NOT NULL), so their ledger is
 	// byte-identical to before; peer-hosted rows carry fed_peer_id NOT NULL
-	// and are never seen here, so spoke crediting is unchanged and a row is
-	// never counted on both sides.
-	ownerWhere := `u.fed_direction != '' AND u.fed_peer_id IS NULL AND b.owner_user_id IS NOT NULL AND u.ts >= ?`
+	// and are never seen here, so spoke crediting is unchanged. SELF-USE is
+	// excluded exactly as pass 4 does: a consumed row whose serving backend
+	// is owned by the consuming user (same account owns the peer AND the
+	// hub backend) is already folded consumed by pass 1 — folding it served
+	// here too inflates both gross columns for serving yourself. The guard
+	// stays NULL-safe: spoke incoming rows carry no local consumer and must
+	// still credit the owner.
+	ownerWhere := `u.fed_direction != '' AND u.fed_peer_id IS NULL AND b.owner_user_id IS NOT NULL AND u.ts >= ?
+			AND (u.user_id IS NULL OR u.user_id != b.owner_user_id)`
 	ownerArgs := []any{since}
 	ouClause, ouArgs := untilBound("u.ts", until)
 	ownerWhere += ouClause

@@ -471,7 +471,15 @@ func SourceIP(r *http.Request, trust bool) string {
 		if lines := r.Header.Values("X-Forwarded-For"); len(lines) > 0 {
 			if xf := lines[len(lines)-1]; xf != "" {
 				parts := strings.Split(xf, ",")
-				return strings.TrimSpace(parts[len(parts)-1])
+				if ip := strings.TrimSpace(parts[len(parts)-1]); ip != "" {
+					return ip
+				}
+				// A trailing comma ("1.2.3.4," or "1.2.3.4, ") leaves the
+				// rightmost entry EMPTY: returning "" would key every
+				// client that sends such a header onto ONE bucket and one
+				// lockout pair — cross-client 429/lockout interference
+				// driven by a request header. Fall through to the socket
+				// address instead.
 			}
 		}
 	}
