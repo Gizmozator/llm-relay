@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { FedCounts, FedLocalOnlyEntry, FedLocalUsageEntry, FedOwnUsageEntry, FedUserTotals } from '../api';
 import { fmtInt, fmtMoney, inNewTokens } from '../format';
@@ -48,8 +48,11 @@ function BreakdownSection({
   signed?: boolean;
   help?: ReactNode;
 }) {
+  // No num/money classes here: those rules are td/th-scoped and would be dead
+  // on a <dd> — the drawer's own .fairness-breakdown rules align and tabulate
+  // the values (and color the signed ones), so only the sign class rides.
   const cell = (n: number | null, money = false) => {
-    const cls = `num${money ? ' money' : ''}${signed && n !== null ? ` ${netClass(n)}` : ''}`;
+    const cls = signed && n !== null ? netClass(n) : undefined;
     return <dd className={cls}>{n === null ? '—' : money ? fmtMoney(n, currency) : fmtInt(n)}</dd>;
   };
   return (
@@ -287,12 +290,14 @@ function LocalOnlyFootnote({
 }
 
 /** What the Own column means, honest per role. Lives in the drawer's Own
- *  section (#60) — the explanation belongs beside the figures it explains. */
+ *  section (#60) — the explanation belongs beside the figures it explains,
+ *  and speaks as the section itself now (#60 review: "The Own column is…" was
+ *  table-era copy inside a drawer that has no columns). */
 function OwnColumnFootnote({ role }: { role: FairnessRole }) {
   if (role === 'spoke') {
     return (
       <>
-        The <b>Own</b> column is what the account consumed on this box’s own engines —
+        <b>Own</b> shows what the account consumed on this box’s own engines —
         shown for context. Cross-user local traffic is also part of served/consumed;{' '}
         <b>Own</b> itself never changes Net.
       </>
@@ -300,7 +305,7 @@ function OwnColumnFootnote({ role }: { role: FairnessRole }) {
   }
   return (
     <>
-      The <b>Own</b> column is what the account consumed on hardware it owns itself —
+      <b>Own</b> shows what the account consumed on hardware it owns itself —
       shown for context, not part of fairness: it never enters served, consumed or Net.
     </>
   );
@@ -312,7 +317,7 @@ function LocalColumnFootnote({ role }: { role: FairnessRole }) {
   if (role === 'spoke') {
     return (
       <>
-        The <b>Local</b> column is what the account consumed on the hub’s server-owned
+        <b>Local</b> shows what the account consumed on the hub’s server-owned
         capacity — free inside the family, so the ledger never books it; shown for
         context, it never enters served, consumed or Net.
       </>
@@ -320,7 +325,7 @@ function LocalColumnFootnote({ role }: { role: FairnessRole }) {
   }
   return (
     <>
-      The <b>Local</b> column is what the account consumed on the relay’s own
+      <b>Local</b> shows what the account consumed on the relay’s own
       server-owned backends — free inside the family, so the ledger never books it;
       shown for context, it never enters served, consumed or Net.
     </>
@@ -373,6 +378,13 @@ export function FairnessPanel({ users, localOnly, own, local, winLabel, currency
   // For the box views the variant already is the role; only the personal view
   // carries one of its own (see the prop type).
   const side = variant === 'personal' ? role : variant;
+  // The Local header tooltip is honest per role (#60 review), mirroring the
+  // drawer's LocalColumnFootnote: on a spoke the server-owned capacity is the
+  // hub's, on a hub it is the relay's own engines.
+  const localTitle =
+    side === 'spoke'
+      ? 'Tokens (cache included) and cost on the hub’s server-owned capacity — free inside the family, never in Net'
+      : 'Tokens (cache included) and cost on the relay’s own server-owned backends — free inside the family, never in Net';
   const state = fedLedgerState(users.length, localOnly.length);
   // Own/Local are keyed by user_id; the Federation virtual account (-1) is
   // not an account and has neither — its cells stay em-dashes.
@@ -388,6 +400,14 @@ export function FairnessPanel({ users, localOnly, own, local, winLabel, currency
   // pinning a stale copy on screen.
   const [openId, setOpenId] = useState<number | null>(null);
   const openUser = openId === null ? null : (users.find((u) => u.user_id === openId) ?? null);
+  // Hygiene (#60 review round): an explicit close clears openId (openUser is
+  // derived from it, so both go), but an IMPLICIT close — the row vanishing
+  // from a refresh while the drawer is open — left the id behind, and a later
+  // row carrying the same user_id would silently reopen the drawer. Clear the
+  // id whenever its row is gone.
+  useEffect(() => {
+    if (openId !== null && !users.some((u) => u.user_id === openId)) setOpenId(null);
+  }, [openId, users]);
   return (
     <section className="panel">
       <h3>
@@ -409,14 +429,14 @@ export function FairnessPanel({ users, localOnly, own, local, winLabel, currency
       ) : (
         <>
           <div className="table-scroll">
-            <table className="fairness-table">
+            <table>
               <thead>
                 <tr>
                   <th>User</th>
                   <th className="num" title="Served − consumed, by cost — green gave more than it took, red took more">
                     Net
                   </th>
-                  <th className="num" title="Cost and requests this account's hardware served to others">
+                  <th className="num" title="Cost and requests this account’s hardware served to others">
                     Served
                   </th>
                   <th className="num" title="Cost and requests this account spent on hardware owned by others">
@@ -425,7 +445,10 @@ export function FairnessPanel({ users, localOnly, own, local, winLabel, currency
                   <th className="num" title="Tokens (cache included) and cost on hardware this account owns — context only, never in Net">
                     Own
                   </th>
-                  <th className="num" title="Tokens (cache included) and cost on the relay's own server-owned backends — free inside the family, never in Net">
+                  {/* Honest per role, like the drawer's Local section: on a
+                      spoke the server-owned capacity is the HUB's, not this
+                      box's. */}
+                  <th className="num" title={localTitle}>
                     Local
                   </th>
                 </tr>

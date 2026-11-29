@@ -516,8 +516,11 @@ tr.row-muted td {
   opacity: 0.55;
 }
 
+/* Right-aligned tabular numbers. The fairness drawer's breakdown values are
+   <dd>s, not cells (#60) — they join the utility instead of copying it. */
 th.num,
-td.num {
+td.num,
+.fairness-breakdown dd {
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
@@ -527,12 +530,15 @@ td.money {
 }
 
 /* Federation ledger: served − consumed delta. Green = net provider (gave
-   more than it took), red = net consumer. */
-td.net-pos {
+   more than it took), red = net consumer. The drawer's Net section colors its
+   <dd> values the same way (#60) — one rule, both surfaces. */
+td.net-pos,
+.fairness-breakdown .net-pos {
   color: var(--green);
 }
 
-td.net-neg {
+td.net-neg,
+.fairness-breakdown .net-neg {
   color: var(--red);
 }
 
@@ -641,20 +647,10 @@ tr.sub-row > td {
   font-size: 12.5px;
 }
 
+/* Alignment and tabular figures ride the shared num utility above (extended
+   for these <dd>s in the #60 dedupe); only the margin reset is local. */
 .fairness-breakdown dd {
   margin: 0;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
-
-/* The Net section colors its values by sign, like the table's Net column
-   (whose rule is td-scoped — the drawer values are <dd>, not <td>). */
-.fairness-breakdown .net-pos {
-  color: var(--green);
-}
-
-.fairness-breakdown .net-neg {
-  color: var(--red);
 }
 
 .model-metrics {

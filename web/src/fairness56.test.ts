@@ -39,8 +39,16 @@ test('the honest Local column exists beside Own — one header, server-owned fra
     'exactly one Local header');
   assert.match(fp, /<th className="num"[^>]*>\s*Local\s*<\/th>/);
   // The Local explanations must describe SERVER-OWNED capacity, per role.
-  assert.match(fp, /<b>Local<\/b> column is what the account consumed on the relay’s own\s+server-owned backends/);
-  assert.match(fp, /<b>Local<\/b> column is what the account consumed on the hub’s server-owned\s+capacity/);
+  assert.match(fp, /<b>Local<\/b> shows what the account consumed on the relay’s own\s+server-owned backends/);
+  assert.match(fp, /<b>Local<\/b> shows what the account consumed on the hub’s server-owned\s+capacity/);
+  // #60 review: the drawer copy speaks as the section itself — the table-era
+  // "The Own/Local column is…" framing must not come back.
+  assert.doesNotMatch(fp, /The <b>(Own|Local)<\/b> column is/,
+    'drawer copy speaks as the section, not as a table column');
+  // The Local header tooltip is honest per role too (the drawer copy already
+  // was): on a spoke the server-owned capacity is the hub's, not this box's.
+  assert.match(fp, /side === 'spoke'\s*\?[\s\S]{0,140}hub’s server-owned capacity[\s\S]{0,160}relay’s own server-owned backends/,
+    'the Local header tooltip follows the role');
 });
 
 test('no sentence claims own usage "shows under Local" (the #56 rename is complete)', () => {
@@ -91,6 +99,10 @@ test('#60 each fairness entry is ONE compact row — the two-row pair is gone', 
   assert.doesNotMatch(fp, /rowSpan=\{2\}/, 'no identity cell spans two rows');
   assert.doesNotMatch(fp, /NetCells/, 'the four-cell Net row component is gone');
   assert.doesNotMatch(css, /tr\.fairness-main|tr\.fairness-sub/, 'their CSS went with them');
+  // Dead markup stays dead (#60 review): the table class lost its last rule,
+  // and drawer <dd> values must not carry td/th-scoped num/money classes.
+  assert.doesNotMatch(fp, /fairness-table/, 'the table class lost its last rule — dead markup stays dead');
+  assert.doesNotMatch(fp, /`num\$\{money/, 'drawer values carry no dead td-scoped num/money classes');
   // Header order matches the cell flow: User | Net | Served | Consumed |
   // Own | Local — one header row, every column labels its own cell.
   assert.match(
@@ -122,9 +134,16 @@ test('#60 the row opens the explained drawer — every figure under its own labe
   // another figure.
   assert.match(fp, /<dt>Req<\/dt>[\s\S]*?<dt>In new<\/dt>[\s\S]*?<dt>Out<\/dt>[\s\S]*?<dt>Cost<\/dt>/);
   // The Net section colors by sign; an unattributable Own/Local keeps dashes.
-  assert.match(fp, /signed/);
+  // (Bound to the Net section: a bare /signed/ would match a doc comment or
+  // the prop declaration — mutation-proved vacuous, #60 review round.)
+  assert.match(fp, /values=\{diffValues\(served, consumed\)\}[\s\S]{0,40}signed/,
+    'the signed flag rides the Net (served − consumed) section');
   assert.match(fp, /values=\{own \? valuesOf\(own\) : null\}/);
   assert.match(fp, /values=\{local \? valuesOf\(local\) : null\}/);
+  // A vanished row clears openId too (openUser is derived from it, so the
+  // explicit close already cleared both; this covers the implicit close).
+  assert.match(fp, /if \(openId !== null && !users\.some\(\(u\) => u\.user_id === openId\)\) setOpenId\(null\);/,
+    'a row that disappears mid-open clears the stale openId');
   // The Own/Local explanations moved from footnotes-under-the-table into the
   // drawer sections beside the figures they explain.
   assert.match(fp, /help=\{<OwnColumnFootnote role=\{side\} \/>\}/);
@@ -134,6 +153,12 @@ test('#60 the row opens the explained drawer — every figure under its own labe
   assert.match(css, /\.fairness-breakdown dl \{[\s\S]*?display: grid/);
   assert.match(css, /\.fairness-breakdown \.net-pos \{[\s\S]*?color: var\(--green\)/);
   assert.match(css, /\.fairness-breakdown \.net-neg \{[\s\S]*?color: var\(--red\)/);
+  // #60 review dedupe: the drawer rides the EXISTING utilities — the num
+  // selector list and the net-color rules were extended, not copied again.
+  assert.match(css, /th\.num,[\s\S]*?td\.num,[\s\S]*?\.fairness-breakdown dd \{[\s\S]*?text-align: right/,
+    'drawer values ride the shared num utility — no fourth alignment copy');
+  assert.match(css, /td\.net-pos,\s*\.fairness-breakdown \.net-pos \{[\s\S]*?color: var\(--green\)/,
+    'one net-color rule serves table and drawer');
 });
 
 test('role card and red-limit card share a two-column row that stacks on narrow', () => {
