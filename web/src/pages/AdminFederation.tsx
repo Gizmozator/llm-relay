@@ -388,7 +388,7 @@ export default function AdminFederationPage() {
 
             {curRole === 'hub' && (
               <>
-                <Field label="Federation name (optional — shown to every user in the top bar)">
+                <Field label="Federation name (required — shown to every user in the top bar)">
                   <input
                     className="input"
                     maxLength={FED_NAME_MAX_LEN}
