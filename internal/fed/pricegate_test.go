@@ -116,6 +116,22 @@ func TestPriceGateEndToEnd(t *testing.T) {
 // TestPriceGateServingGateIsTheDisabledPath: the gated row answers the
 // EXISTING disabled-model 404 shape ("model %q not found") — no new error
 // shape for clients to learn (proxy wiring of the store gate).
+//
+// The spoke's channel is QUIESCED before gating: its live push loop can
+// land a compliant catalog frame (debounce/retry arms from the connect
+// handshake) right after the direct gate write, and a compliant re-push
+// auto-clears the gate — correct product behavior, and exactly the race
+// that made this test flake under CI load (the gate lifted between the
+// write and the chat). Manager.Close stops every later push; the frames
+// already on the wire land before the hub sees the channel die (one TCP
+// stream, ordered), so waiting for the channel-down side effect proves the
+// spoke is fully silent. That side effect is the peer backend going
+// disabled (rows kept) — which would 404 serving on its own and make the
+// test vacuous — so the backend is re-enabled after gating: with row and
+// backend both enabled, price_pending is the ONLY reason serving can be
+// refused. (If the gate predicate ever breaks, the chat then tries to
+// forward over the dead channel and answers 5xx, not 404 — the test
+// still dies.)
 func TestPriceGateServingGateIsTheDisabledPath(t *testing.T) {
 	hub, spoke, peer := federationUp(t)
 	var rowID int64
@@ -125,13 +141,25 @@ func TestPriceGateServingGateIsTheDisabledPath(t *testing.T) {
 		store.PeerBackendURL(peer.ID)).Scan(&rowID, &canonical); err != nil {
 		t.Fatal(err)
 	}
-	_ = spoke
+	spoke.mgr.Close()
+	poll(t, "hub saw the channel down (peer backend disabled)", func() bool {
+		return countRows(hub.db, `SELECT COUNT(*) FROM backends
+			WHERE base_url=? AND enabled=0`, store.PeerBackendURL(peer.ID)) == 1
+	})
 	// Gate it directly (store-level trigger; the frame path is covered by
-	// the e2e above).
+	// the e2e above), then lift the channel-down disable.
 	if err := store.UpsertFedModel(hub.db, peerBackendID(t, hub, peer.ID), store.FedModelInput{
 		Name: canonical, UpstreamModel: "alpha-up", Alias: "alpha", PriceIn: 555,
 	}); err != nil {
 		t.Fatal(err)
+	}
+	if err := store.SetPeerBackendEnabled(hub.db, peer.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(hub.db, `SELECT COUNT(*) FROM models m
+		JOIN backends b ON b.id=m.backend_id WHERE m.id=?
+		AND m.enabled=1 AND b.enabled=1 AND m.price_pending=1`, rowID); n != 1 {
+		t.Fatal("gate did not land on an enabled row over an enabled backend")
 	}
 	resp, body := hub.chat(canonical, "")
 	if resp.StatusCode != 404 {
