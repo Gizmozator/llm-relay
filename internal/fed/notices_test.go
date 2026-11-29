@@ -318,3 +318,41 @@ func TestNoticesFrameDedupAndBadIDs(t *testing.T) {
 		t.Fatalf("dedup/last-wins broken: %+v", ns[0])
 	}
 }
+
+// A frame that carries entries but NONE survive normalization (bad ids, or
+// an unparseable expires_at — a hub version/format skew) is a malformed
+// frame, not an "nothing to announce" set: it must not wipe the spoke's
+// good cache. An honest [] still clears it (#51 attack scan).
+func TestNoticesAllBadFrameKeepsCache(t *testing.T) {
+	hub := newRelay(t, "hub")
+	hub.becomeHub()
+	hub.serveConnect()
+	spoke := newRelay(t, "spoke")
+	p, tok := hub.enroll("spoke")
+	spoke.becomeSpoke(hub, tok)
+
+	if _, _, err := store.CreateNotice(hub.db, "good", "b", store.NoticeInfo, ""); err != nil {
+		t.Fatal(err)
+	}
+	hub.mgr.NoticesChanged()
+	waitForNotices(t, spoke, 1)
+
+	// Every entry unusable (unparseable expires_at drops the entry): the
+	// cache must survive untouched.
+	if err := hub.mgr.Send(p.ID, &fed.Notices{T: fed.TNotices, Notices: []fed.Notice{
+		{ID: 9, Title: "skewed", Severity: "info",
+			CreatedAt: "2026-01-01T00:00:00Z", ExpiresAt: "soon"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	// Negative assertion — deliberately short: nothing should change.
+	time.Sleep(300 * time.Millisecond)
+	if ns, err := store.ListActiveNotices(spoke.db); err != nil || len(ns) != 1 || ns[0].Title != "good" {
+		t.Fatalf("all-bad frame wiped the cache: %+v (%v)", ns, err)
+	}
+	// A real empty set DOES still clear it.
+	if err := hub.mgr.Send(p.ID, &fed.Notices{T: fed.TNotices, Notices: []fed.Notice{}}); err != nil {
+		t.Fatal(err)
+	}
+	waitForNotices(t, spoke, 0)
+}

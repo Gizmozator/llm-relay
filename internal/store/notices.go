@@ -194,16 +194,24 @@ func CreateNotice(db *sql.DB, title, body, severity, expiresAt string) (*Notice,
 		return nil, nil, err
 	}
 	defer tx.Rollback()
+	// ONE clock sample for the whole transaction: the COUNT, the retire
+	// SELECT and the inserted created_at must agree on "now". now() is
+	// second-granular; sampling per statement let a set that all shared one
+	// expires_at (a batch create) fall between the COUNT (active == cap)
+	// and the retire SELECT (no active row) — the create then died on a
+	// bare sql.ErrNoRows instead of retiring, breaking the documented "the
+	// create always succeeds" contract.
+	ts := now()
 	var active int
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM notices
-		WHERE source='local' AND `+activeWhere, now()).Scan(&active); err != nil {
+		WHERE source='local' AND `+activeWhere, ts).Scan(&active); err != nil {
 		return nil, nil, err
 	}
 	var retired *Notice
 	if active >= NoticeCap {
 		r, err := scanNotice(tx.QueryRow(`SELECT `+noticeCols+` FROM notices
 			WHERE source='local' AND `+activeWhere+`
-			ORDER BY created_at ASC, id ASC LIMIT 1`, now()))
+			ORDER BY created_at ASC, id ASC LIMIT 1`, ts))
 		if err != nil {
 			// active >= NoticeCap > 0 guarantees a row; any error here is
 			// a real failure (gone row, busy driver), not an empty set.
@@ -214,7 +222,6 @@ func CreateNotice(db *sql.DB, title, body, severity, expiresAt string) (*Notice,
 		}
 		retired = &r
 	}
-	ts := now()
 	var exp any
 	if expiresAt != "" {
 		exp = expiresAt
@@ -331,7 +338,17 @@ func GetNotice(db *sql.DB, id int64) (*Notice, error) {
 // DeleteNotice removes a LOCAL row (an expired-but-unswept row is still
 // deletable). Hub-cache rows are refused: they belong to the hub's set.
 func DeleteNotice(db *sql.DB, id int64) error {
-	res, err := db.Exec(`DELETE FROM notices WHERE id=? AND source='local'`, id)
+	// One tx (BEGIN IMMEDIATE via the DSN), the pattern UpdateNotice
+	// established: the DELETE and the disambiguation read must see the same
+	// snapshot. As two independent statements, a hub-cache row deleted
+	// between them (expiry sweep, conn teardown) turned an honest 409
+	// (ErrNoticeHubRow) into a misleading 404 (ErrNotFound).
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`DELETE FROM notices WHERE id=? AND source='local'`, id)
 	if err != nil {
 		return err
 	}
@@ -340,10 +357,10 @@ func DeleteNotice(db *sql.DB, id int64) error {
 		return err
 	}
 	if n == 1 {
-		return nil
+		return tx.Commit()
 	}
 	var source string
-	err = db.QueryRow(`SELECT source FROM notices WHERE id=?`, id).Scan(&source)
+	err = tx.QueryRow(`SELECT source FROM notices WHERE id=?`, id).Scan(&source)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -372,6 +389,14 @@ type HubNoticeItem struct {
 // hub's push can never clear another hub's cache (multi-hub spoke, #24).
 // One transaction: a half-replaced cache is worse than a stale one.
 func ReplaceHubNotices(db *sql.DB, connID int64, items []HubNoticeItem) error {
+	// The identity guards live HERE, not only in the fed normalizer: a
+	// non-positive conn id makes the DELETE match nothing (0028 forces
+	// hub_conn_id > 0 on every hub row), so an empty set would "succeed"
+	// having replaced nothing and a non-empty one would die on a raw CHECK
+	// error that never names the real problem.
+	if connID <= 0 {
+		return fmt.Errorf("store: hub notice cache needs a positive conn id, got %d", connID)
+	}
 	tx, err := db.Begin()
 	if err != nil {
 		return err

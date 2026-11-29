@@ -378,6 +378,12 @@ func (m *Manager) Close() {
 	defer m.reloadMu.Unlock()
 	m.closed = true
 
+	// The notices push loop must not outlive the channels it pushes to:
+	// cancel any pending debounce/retry arm NOW, before the teardown below
+	// (a late fire would read the DB and re-arm an unbounded retry loop
+	// against a closed store).
+	m.notifs.stop()
+
 	m.mu.Lock()
 	ds := m.dialers
 	m.dialers = map[int64]*dialer{}

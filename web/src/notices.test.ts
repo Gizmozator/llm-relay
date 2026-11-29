@@ -5,6 +5,7 @@ import {
   addDismissed,
   capVisible,
   DISMISS_STORE_CAP,
+  expiryClearUnintended,
   filterActive,
   filterDismissed,
   nextExpiryDelay,
@@ -139,4 +140,68 @@ test('addDismissed dedupes, appends and trims the oldest over the cap', () => {
   assert.equal(keys.length, DISMISS_STORE_CAP);
   assert.equal(keys[keys.length - 1], `k${DISMISS_STORE_CAP + 4}`);
   assert.ok(!keys.includes('a'), 'the oldest entries fell off the store');
+});
+
+// --- #51 attack scan: one parse rule, bounded delays, honest caps ---
+
+test('filterActive and nextExpiryDelay share ONE parse rule for malformed stamps', () => {
+  // "soon" sorts lexicographically ABOVE any ISO string — the old string
+  // compare rendered such a row active forever while the timer scheduler
+  // (Date.parse) never armed for it: no reload, no removal. The unified
+  // rule agrees on the shape: malformed = never-expiring (visible, no
+  // timer) — exactly what a legitimate null expiry looks like.
+  const items = [notice(1, { expires_at: 'soon' })];
+  assert.deepEqual(filterActive(items, NOW).map((n) => n.id), [1]);
+  assert.equal(nextExpiryDelay(items, NOW), null);
+});
+
+test('filterActive parses offsets numerically, not lexicographically', () => {
+  // 01:00+05:00 is 2026-05-31T20:00Z — already past NOW (12:00Z), though
+  // the raw string compares "above" the UTC form.
+  const past = notice(1, { expires_at: '2026-06-01T01:00:00+05:00' });
+  assert.deepEqual(filterActive([past], NOW), []);
+  // 17:00:01+05:00 is 12:00:01Z — one second ahead of NOW, still active.
+  const future = notice(2, { expires_at: '2026-06-01T17:00:01+05:00' });
+  assert.deepEqual(filterActive([future], NOW).map((n) => n.id), [2]);
+});
+
+test('filterActive drops at the exact expiry instant (no sub-second grace)', () => {
+  // The old ISO-string compare kept a row for up to ~1s past its expiry
+  // ('Z' (0x5A) > '.' (0x2E) against the injected now's toISOString).
+  // Numeric compare: t === nowMs is expired.
+  const exact = notice(1, { expires_at: '2026-06-01T12:00:00Z' }); // === NOW
+  assert.deepEqual(filterActive([exact], NOW), []);
+});
+
+test('nextExpiryDelay clamps to the setTimeout ceiling', () => {
+  // A far expiry (a year out) exceeds setTimeout's 32-bit ceiling; an
+  // unclamped delay wraps negative and fires immediately — a render spin
+  // at the caller. The function owns the math, so it clamps for everyone.
+  const far = notice(1, { expires_at: '2027-06-01T12:00:00Z' });
+  assert.equal(nextExpiryDelay([far], NOW), 2 ** 31 - 1);
+  // Under the ceiling: untouched (the 30-minute case above still holds).
+  assert.equal(nextExpiryDelay([notice(2, { expires_at: '2026-06-01T12:30:00Z' })], NOW), 30 * 60 * 1000);
+});
+
+test('addDismissed keeps the new key even at a non-positive cap', () => {
+  // cap<=0 used to drop the fresh dismissal along with everything else:
+  // the caller believed the dismissal was recorded, the banner resurrected
+  // on the next reload.
+  assert.deepEqual(addDismissed(['a', 'b'], 'c', 0), ['c']);
+  assert.deepEqual(addDismissed(['a'], 'b', -5), ['b']);
+});
+
+test('expiryClearUnintended guards the collapse of an unparseable stored expiry', () => {
+  // stored null: an empty field really means "no expiry" → clearing is fine.
+  assert.equal(expiryClearUnintended(null, '', false), false);
+  // stored and parseable: the seed is non-empty, so an empty untouched
+  // field cannot happen — and either way this is not the bug shape.
+  assert.equal(expiryClearUnintended('2026-06-01T12:00:00Z', '', false), false);
+  // stored but UNPARSEABLE, field shows empty, admin never touched it:
+  // submitting would PATCH expires_at:null and silently delete the expiry
+  // (one unrelated title edit turning an expiring notice into a permanent one).
+  assert.equal(expiryClearUnintended('soon', '', false), true);
+  // touched (admin cleared the field or picked a date) → their call, not ours.
+  assert.equal(expiryClearUnintended('soon', '', true), false);
+  assert.equal(expiryClearUnintended('soon', '2026-07-01T10:00', false), false);
 });

@@ -428,3 +428,24 @@ func TestReplaceHubNoticesDedup(t *testing.T) {
 		t.Fatalf("clean row lost: %v", got)
 	}
 }
+
+// TestReplaceHubNoticesRejectsBadConnID: a non-positive conn id must fail
+// loudly, not silently. The DELETE matches nothing for such an id (0028
+// forces hub_conn_id > 0), so without the guard an empty set "succeeded"
+// having replaced nothing, and a non-empty one died on a raw CHECK error
+// that never named the conn id as the problem.
+func TestReplaceHubNoticesRejectsBadConnID(t *testing.T) {
+	d := migratedDB(t)
+	item := store.HubNoticeItem{ID: 1, Title: "t", Severity: store.NoticeInfo,
+		CreatedAt: "2026-01-01T00:00:00Z"}
+	if err := store.ReplaceHubNotices(d, 0, nil); err == nil {
+		t.Fatal("connID=0 with an empty set must be refused, not a silent no-op")
+	}
+	if err := store.ReplaceHubNotices(d, -1, []store.HubNoticeItem{item}); err == nil {
+		t.Fatal("negative connID must be refused")
+	}
+	// A positive conn id still works (the guard is not a regression).
+	if err := store.ReplaceHubNotices(d, 1, []store.HubNoticeItem{item}); err != nil {
+		t.Fatal(err)
+	}
+}

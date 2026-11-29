@@ -45,11 +45,22 @@ export function sortByNewest(items: NoticeItem[]): NoticeItem[] {
   });
 }
 
-/** Drop notices whose expires_at has passed (null = never). String compare
- *  on RFC3339 UTC is chronological; nowMs is injected for testability. */
+/** Drop notices whose expires_at has passed (null = never). ONE parse rule
+ *  shared with nextExpiryDelay: Date.parse, numeric compare. A malformed
+ *  stamp is treated as never-expiring — the server normalizes every stamp
+ *  it serves (store writes canonical UTC RFC3339, the fed normalizer drops
+ *  untrustworthy ones), so this is a can't-happen shape client-side; failing
+ *  open keeps an announcement visible rather than silently hiding it, and
+ *  matches nextExpiryDelay's skip, so the two functions can never disagree
+ *  (the old lexicographic compare kept "soon" as active forever while no
+ *  timer was ever armed for it, and kept a row ~1s past its expiry because
+ *  'Z' > '.'). nowMs is injected for testability. */
 export function filterActive(items: NoticeItem[], nowMs: number): NoticeItem[] {
-  const now = new Date(nowMs).toISOString();
-  return items.filter((n) => n.expires_at === null || n.expires_at > now);
+  return items.filter((n) => {
+    if (n.expires_at === null) return true;
+    const t = Date.parse(n.expires_at);
+    return Number.isNaN(t) || t > nowMs;
+  });
 }
 
 /** Milliseconds until the EARLIEST future expiry among items — the
@@ -67,7 +78,15 @@ export function nextExpiryDelay(items: NoticeItem[], nowMs: number): number | nu
     if (Number.isNaN(t) || t <= nowMs) continue;
     if (earliest === null || t < earliest) earliest = t;
   }
-  return earliest === null ? null : earliest - nowMs;
+  return earliest === null
+    ? null
+    : // Clamp to the setTimeout ceiling (~24.8 days): callers pass this
+      // straight to setTimeout, and an overflowing delay wraps negative and
+      // fires immediately — with the caller's now-advance re-arm that is a
+      // render spin. Clamping here makes every caller safe by construction;
+      // a far expiry simply fires early, re-arms from the fresh now, and
+      // converges.
+      Math.min(earliest - nowMs, 2 ** 31 - 1);
 }
 
 /** Drop the keys the browser has dismissed. */
@@ -118,9 +137,23 @@ export function serializeDismissed(keys: string[]): string {
 }
 
 /** Record a dismissal: dedupe, append (newest last), trim the oldest over
- *  the store cap. */
+ *  the store cap. A non-positive cap still keeps the new key (the caller
+ *  asked to record a dismissal — silently dropping it would resurrect the
+ *  banner on the next reload). */
 export function addDismissed(keys: string[], key: string, cap = DISMISS_STORE_CAP): string[] {
+  const limit = Math.max(1, cap);
   const next = keys.filter((k) => k !== key);
   next.push(key);
-  return next.slice(Math.max(0, next.length - cap));
+  return next.slice(Math.max(0, next.length - limit));
+}
+
+/** True when an edit form would CLEAR a stored expiry the admin never
+ *  touched: the row carries a non-null expires_at that datetime-local
+ *  cannot display (unparseable → seeded as an empty field), the field is
+ *  still empty and untouched, so submitting would PATCH expires_at:null and
+ *  silently delete an expiry nobody edited (one unrelated title fix turning
+ *  an expiring notice into a permanent one). The modal refuses to submit
+ *  over this until the admin explicitly picks a date or clears the field. */
+export function expiryClearUnintended(stored: string | null, input: string, touched: boolean): boolean {
+  return stored !== null && input === '' && !touched && Number.isNaN(Date.parse(stored));
 }

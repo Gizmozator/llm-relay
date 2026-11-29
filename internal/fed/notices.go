@@ -36,10 +36,15 @@ type noticesCtl struct {
 	mgr      *Manager
 	debounce time.Duration
 
+	// sendBudget bounds one peer's queue wait per push (see pushAll). A
+	// field, not just the pushSendBudget const, so a test can shrink it.
+	sendBudget time.Duration
+
 	mu       sync.Mutex
 	timer    *time.Timer
 	timerGen uint64
 	retry    time.Duration
+	stopped  bool
 
 	// pushMu serializes push runs (same reason as catalogCtl): two
 	// interleaved pushes could deliver a stale snapshot after a fresh one.
@@ -47,7 +52,25 @@ type noticesCtl struct {
 }
 
 func newNoticesCtl(mgr *Manager) *noticesCtl {
-	return &noticesCtl{mgr: mgr, debounce: mgr.opts.CatalogDebounce}
+	return &noticesCtl{mgr: mgr, debounce: mgr.opts.CatalogDebounce, sendBudget: pushSendBudget}
+}
+
+// stop cancels any pending debounce/retry arm and refuses every later one.
+// Manager.Close calls it: after Close there is nothing left to push to, and
+// a late fire would run against torn-down channels and (possibly) a closed
+// store — the loop's safety must not depend on the peer registry happening
+// to be empty by then (Close's bounded waits can time out with a channel
+// still registered, and rearmAfterFailure would then keep re-arming past
+// shutdown).
+func (nc *noticesCtl) stop() {
+	nc.mu.Lock()
+	nc.stopped = true
+	if nc.timer != nil {
+		nc.timer.Stop()
+		nc.timer = nil
+	}
+	nc.timerGen++ // any in-flight fire() no longer owns the arm
+	nc.mu.Unlock()
 }
 
 // changed schedules a debounced re-push (the FedController hook: notice
@@ -57,6 +80,9 @@ func (nc *noticesCtl) changed() { nc.changedAfter(nc.debounce) }
 func (nc *noticesCtl) changedAfter(d time.Duration) {
 	nc.mu.Lock()
 	defer nc.mu.Unlock()
+	if nc.stopped {
+		return // Manager.Close stopped the loop: nothing left to push to
+	}
 	if nc.timer != nil {
 		nc.timer.Stop()
 	}
@@ -72,7 +98,11 @@ func (nc *noticesCtl) fire(gen uint64) {
 	if nc.timerGen == gen {
 		nc.timer = nil
 	}
+	stopped := nc.stopped
 	nc.mu.Unlock()
+	if stopped {
+		return
+	}
 	nc.pushAll()
 }
 
@@ -106,6 +136,12 @@ func (nc *noticesCtl) pushSucceeded() {
 func (nc *noticesCtl) pushAll() {
 	nc.pushMu.Lock()
 	defer nc.pushMu.Unlock()
+	nc.mu.Lock()
+	stopped := nc.stopped
+	nc.mu.Unlock()
+	if stopped {
+		return // Manager.Close ran: any later push is post-shutdown work
+	}
 	if nc.mgr.currentRole() != store.FedRoleHub {
 		return
 	}
@@ -129,7 +165,24 @@ func (nc *noticesCtl) pushAll() {
 	}
 	failed := false
 	for _, p := range peers {
-		if err := nc.mgr.hub.Send(p.PeerID, frame); err != nil {
+		// Bounded queue wait (the #29 rule catalogCtl runs, and the one
+		// protection this loop previously claimed but did not mirror):
+		// Hub.Send → Conn.Send blocks on the out queue with NO deadline, so
+		// one slow-but-alive peer (frames still writing inside the per-frame
+		// deadline) parks this goroutine and holds pushMu from every other
+		// destination — and every intervening changed() piles a fire
+		// goroutine behind it. A dropped send is not data loss: the failure
+		// re-arm below re-pushes the full set next window.
+		conn := nc.mgr.hub.connFor(p.PeerID)
+		if conn == nil {
+			// Gone since the Peers() snapshot: a miss, not a success — the
+			// re-arm ends once it leaves the registry (a reconnect re-pushes
+			// via the channel-up hook).
+			nc.mgr.opts.Log.Printf("fed: notices push → peer %d: channel gone", p.PeerID)
+			failed = true
+			continue
+		}
+		if err := conn.SendTimeout(frame, nc.sendBudget); err != nil {
 			nc.mgr.opts.Log.Printf("fed: notices push → peer %d: %v", p.PeerID, err)
 			failed = true
 		}
@@ -191,6 +244,15 @@ func (m *Manager) onNotices(c *Conn, connID int64, f Frame) {
 		}
 		seen[it.ID] = true
 		items = append(items, it)
+	}
+	if len(items) == 0 && len(nf.Notices) > 0 {
+		// Every entry was rejected: that is a malformed frame (a hub
+		// version/format skew in the timestamps), not an "nothing to
+		// announce" set — the same half-truth rule as the null guard above.
+		// An honest empty set has len(nf.Notices)==0 and still clears the
+		// cache (that is how a delete or an expiry propagates).
+		m.opts.Log.Printf("fed: notices frame (conn %d): no usable entries of %d: cache kept", connID, len(nf.Notices))
+		return
 	}
 	if err := store.ReplaceHubNotices(m.db, connID, items); err != nil {
 		// The cache keeps the previous set; the next push (any create,

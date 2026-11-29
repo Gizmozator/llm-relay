@@ -56,14 +56,14 @@ export default function NoticeStack() {
   }, [error]);
 
   // Wake up at the earliest upcoming expires_at (nextExpiryDelay owns the
-  // math). Clamped under the setTimeout ceiling (~24.8 days) so a far
-  // expiry fires early, re-arms from the fresh `now`, and converges —
-  // an unclamped overflow would wrap negative and spin.
+  // math and clamps under the setTimeout ceiling (~24.8 days) itself, so a
+  // far expiry fires early, re-arms from the fresh `now`, and converges —
+  // an unclamped overflow would wrap negative and spin).
   useEffect(() => {
     if (!data) return;
     const delay = nextExpiryDelay(data, now);
     if (delay === null) return;
-    const t = setTimeout(() => setNow(Date.now()), Math.min(delay, 2 ** 31 - 1));
+    const t = setTimeout(() => setNow(Date.now()), delay);
     return () => clearTimeout(t);
   }, [data, now]);
 
@@ -84,7 +84,7 @@ export default function NoticeStack() {
 
   const collapseable = hiddenCount > 0 || expanded;
   return (
-    <div className="notice-stack" role="region" aria-label="Announcements">
+    <div className="notice-stack" role="region" aria-label="Announcements" aria-live="polite">
       {shown.map((n) => (
         <div key={n.key} className={`banner notice-banner notice-sev-${n.severity}`}>
           <div className="notice-row">
@@ -102,6 +102,7 @@ export default function NoticeStack() {
               )}
             </div>
             <button
+              type="button"
               className="notice-dismiss"
               aria-label={`Dismiss: ${n.title}`}
               title="Dismiss (this browser only)"
@@ -114,7 +115,7 @@ export default function NoticeStack() {
         </div>
       ))}
       {collapseable && (
-        <button className="notice-more" onClick={() => setExpanded((x) => !x)}>
+        <button type="button" className="notice-more" onClick={() => setExpanded((x) => !x)}>
           {expanded ? 'Show fewer' : `+${hiddenCount} more`}
         </button>
       )}
