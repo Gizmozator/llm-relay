@@ -333,6 +333,16 @@ func TestPeerHandshakeRejects(t *testing.T) {
 	a := newRelay(t, "relay-a")
 	a.becomeNamedHub("relay-a")
 	a.servePeerConnect()
+	// A REAL link on the listener: without one, every proof trivially
+	// matches nothing and the test would pass even if verification were
+	// deleted. With a live listener link, a wrong proof must still be
+	// refused (the resolution loop finds no link whose digest HMACs to it).
+	if _, _, err := store.CreatePeerLink(a.db, "to-x", "https://relay-x.example", "t", store.PeerDirListener); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.mgr.Reload(); err != nil {
+		t.Fatal(err)
+	}
 
 	dial := func(t *testing.T, frame []byte) error {
 		t.Helper()
