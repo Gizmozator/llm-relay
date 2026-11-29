@@ -27,11 +27,29 @@ test('#53 the model table is a scan layer: no expansion state, constant rows', (
   );
   assert.match(table, /className="model-summary"/);
   assert.match(table, /onClick=\{\(\) => setDrawerModelId\(m\.id\)\}/);
-  // …and so does the Details button; neither toggles anything inline.
-  assert.match(table, /setDrawerModelId\(m\.id\)\}>\s*\n\s*Details/);
 });
 
-test('#53 quick toggles stay one-click in the table (Enabled + Share)', () => {
+test('#53 owner round: every drawer trigger sits in the left region; the row opens the drawer', () => {
+  const am = src('./pages/AdminModels.tsx');
+  const table = am.slice(
+    am.indexOf('table-scroll table-wrap'),
+    am.indexOf('<h3>Model groups</h3>'),
+  );
+  // Whole-row click opens the drawer (owner round 2).
+  assert.match(table, /<tr key=\{m\.id\} className="row-click" onClick=\{\(\) => setDrawerModelId\(m\.id\)\}/);
+  // The name cell (first column — the region the drawer never covers) holds
+  // the name as a link-button AND the explicit Details affordance.
+  const nameCell = table.match(/<td className="model-name">([\s\S]*?)<\/td>/);
+  assert.ok(nameCell, 'name column not found');
+  assert.match(nameCell[1], /className="model-name-link mono"/);
+  assert.match(nameCell[1], /onClick=\{\(\) => setDrawerModelId\(m\.id\)\}/);
+  assert.match(nameCell[1], /aria-label=\{`Details for \$\{m\.name\}`\}/);
+  // The right-edge Details column is gone entirely (th and td).
+  assert.doesNotMatch(table, /<th className="actions">Details/);
+  assert.doesNotMatch(table, /className="actions">\s*\n\s*<button/);
+});
+
+test('#53 quick toggles stay one-click in the table (Enabled only)', () => {
   const am = src('./pages/AdminModels.tsx');
   const table = am.slice(
     am.indexOf('table-scroll table-wrap'),
@@ -39,10 +57,17 @@ test('#53 quick toggles stay one-click in the table (Enabled + Share)', () => {
   );
   // Enabled: the switch itself, not a drawer trip.
   assert.match(table, /<Toggle[\s\S]*?ariaLabel=\{`Enable \$\{m\.name\}`\}/);
-  // Share: the select stays in the row (same aria-label the drawer select
-  // uses — one contract, two placements).
-  assert.match(table, /aria-label=\{`Federation sharing of \$\{m\.name\}`\}/);
-  assert.match(table, /safePatch\(patch, m\.id, \{ fed_visibility:/);
+  // Its cell stops propagation: flipping Enabled must never pop the drawer
+  // open (whole-row-click contract, owner round 2).
+  assert.match(table, /<td onClick=\{\(e\) => e\.stopPropagation\(\)\}>/);
+  // Share moved OUT of the table into the drawer (owner round 2): no
+  // fed_visibility control may sit in the table slice anymore…
+  assert.doesNotMatch(table, /fed_visibility/);
+  // …and the drawer Share row carries the full editable path (same
+  // safePatch/optimistic-merge/409-revert the old table cell had).
+  const drawer = am.slice(am.indexOf('function ModelDrawer'), am.indexOf('function GroupDrawer'));
+  assert.match(drawer, /aria-label=\{`Federation sharing of \$\{m\.name\}`\}/);
+  assert.match(drawer, /safePatch\(patch, m\.id, \{ fed_visibility: e\.target\.value as FedVisibility \}\)/);
 });
 
 test('#53 every editable setting is a drawer row with visible helper text', () => {
@@ -117,6 +142,17 @@ test('#53 groups get the drawer treatment', () => {
   const gt = am.slice(am.indexOf('<h3>Model groups</h3>'), am.indexOf('function ModelDrawer'));
   assert.match(gt, /ariaLabel=\{`Enable group \$\{g\.name\}`\}/);
   assert.match(gt, /ariaLabel=\{`Expose members of group \$\{g\.name\}`\}/);
+  // Owner rounds: group rows are whole-row clickable with the triggers in
+  // the first column, the right-edge Details column is gone, and both
+  // toggle cells stop propagation so toggling never opens the drawer.
+  assert.match(gt, /<tr key=\{g\.id\} className="row-click" onClick=\{\(\) => setDrawerGroupId\(g\.id\)\}/);
+  assert.match(gt, /className="model-name-link mono"/);
+  assert.match(gt, /aria-label=\{`Details for group \$\{g\.name\}`\}/);
+  assert.doesNotMatch(gt, /<th className="actions">Details/);
+  assert.ok(
+    (gt.match(/onClick=\{\(e\) => e\.stopPropagation\(\)\}/g) ?? []).length >= 2,
+    'group toggle cells must stopPropagation',
+  );
 });
 
 test('#53 the drawer is a focus-trapped dialog with a responsive scrim', () => {
@@ -129,10 +165,18 @@ test('#53 the drawer is a focus-trapped dialog with a responsive scrim', () => {
   assert.match(d, /drawer-scrim/);
   const css = src('./styles.css');
   assert.match(css, /\.drawer-scrim \{/);
+  // Owner round: the overlay lets pointer events through on wide screens
+  // (the table stays browsable under the open drawer; only the panel
+  // itself takes clicks), and rows say "clickable" with their cursor.
+  assert.match(css, /\.drawer-overlay \{[^}]*pointer-events: none/);
+  assert.match(css, /\.drawer \{[^}]*pointer-events: auto/);
+  assert.match(css, /tr\.row-click \{[^}]*cursor: pointer/);
   // Narrow widths: dark scrim + full-width drawer + the table sheds its
-  // non-essential columns (inside the ≤720px media block).
+  // non-essential columns (inside the ≤720px media block) — and the scrim
+  // re-arms there, so click-away closes again.
   const narrow = css.slice(css.indexOf('@media (max-width: 720px)'));
   assert.match(narrow, /\.drawer-scrim \{\n\s*background: rgba\(0, 0, 0, 0\.55\)/);
+  assert.match(narrow, /\.drawer-scrim \{[^}]*pointer-events: auto/);
   assert.match(narrow, /\.drawer \{\n\s*width: 100%/);
   assert.match(narrow, /\.col-owner,\s*\n?\s*\.col-metrics \{\n\s*display: none/);
 });

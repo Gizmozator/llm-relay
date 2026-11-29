@@ -621,6 +621,38 @@ button.model-summary:focus-visible {
   outline-offset: 2px;
 }
 
+/* #53 owner round: the whole row opens the drawer (cursor says so), and
+   every open trigger sits in the first column — the name as a text-
+   styled link (the keyboard/AT trigger; Enter activation bubbles to the
+   row handler) plus a small Details button beside the badges. The drawer
+   covers the right edge; these never are. */
+tr.row-click {
+  cursor: pointer;
+}
+
+.model-name-link {
+  background: none;
+  border: none;
+  padding: 0;
+  color: inherit;
+  font-weight: 400;
+  cursor: pointer;
+  text-decoration: underline dotted transparent;
+}
+
+.model-name-link:hover {
+  text-decoration: underline dotted;
+}
+
+.model-name-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.details-open {
+  margin-left: 6px;
+}
+
 .metrics-toggle {
   padding: 1px 8px;
   font-size: 11px;
@@ -1103,27 +1135,31 @@ button.model-summary:focus-visible {
 
 /* ---------- side drawer (#53) ----------
    The per-model / per-group editor: slides in from the right while the
-   table stays visible. The scrim is transparent on wide screens (it only
-   catches the click-away close) and darkens under 720px, where the panel
-   goes full-width. z-index sits under .modal-overlay (50) so a dialog
-   opened from the drawer (price calculator, member editor) stacks above
-   it, and under the toasts (100). */
+   table stays visible AND browsable — the overlay lets pointer events
+   through on wide screens (clicking another row switches the drawer
+   content instead of closing it; close is × / Escape, or the scrim on
+   narrow widths where the panel covers the page anyway). z-index sits
+   under .modal-overlay (50) so a dialog opened from the drawer (price
+   calculator, member editor) stacks above it, and under the toasts (100). */
 .drawer-overlay {
   position: fixed;
   inset: 0;
   z-index: 45;
   display: flex;
   justify-content: flex-end;
+  pointer-events: none;
 }
 
 .drawer-scrim {
   position: absolute;
   inset: 0;
   background: transparent;
+  pointer-events: none;
 }
 
 .drawer {
   position: relative;
+  pointer-events: auto;
   width: min(460px, 92vw);
   height: 100%;
   background: var(--panel);
@@ -1518,10 +1554,12 @@ button.model-summary:focus-visible {
   }
 
   /* #53: on narrow widths the drawer takes the full width and the scrim
-     darkens (there is nothing left to keep visible behind it), and the
-     table drops its non-essential columns to spare the scan row. */
+     darkens AND re-arms (there is nothing left to keep visible behind it,
+     so click-away closes again), and the table drops its non-essential
+     columns to spare the scan row. */
   .drawer-scrim {
     background: rgba(0, 0, 0, 0.55);
+    pointer-events: auto;
   }
 
   .drawer {

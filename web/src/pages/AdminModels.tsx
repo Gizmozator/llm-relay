@@ -315,9 +315,12 @@ export default function AdminModelsPage() {
       ) : (
         <section className="panel">
           {/* Scan layer (#53): one row per model, constant height — nothing
-              expands here. Enabled and Share stay one-click; the summary
-              line is read-only and opens the drawer like the Details
-              button does. */}
+              expands here. Owner rounds: the whole row opens the drawer
+              (interactive cells stopPropagation); the name itself is the
+              keyboard/AT trigger and a small Details button sits beside
+              it, so every trigger lives in the left region the drawer
+              never covers. Share moved out of the table into its drawer
+              row; the summary line carries the rest. */}
           <div className="table-scroll table-wrap">
             <table>
               <thead>
@@ -327,18 +330,26 @@ export default function AdminModelsPage() {
                     Owner
                   </th>
                   <th>Enabled</th>
-                  <th title="Who can use it in the federation — independent of Visibility (who can see it here). The drawer spells out every value.">
-                    Share
-                  </th>
                   <th className="col-metrics">Summary</th>
-                  <th className="actions">Details</th>
                 </tr>
               </thead>
               <tbody>
                 {rows.map((m) => (
-                  <tr key={m.id}>
+                  // Whole-row click opens the drawer. Keyboard/AT access
+                  // stays on the name button (a focusable <tr> with role
+                  // games inside a data table is worse for screen readers
+                  // than one plain button; Enter on the button fires a
+                  // click that bubbles to this handler too).
+                  <tr key={m.id} className="row-click" onClick={() => setDrawerModelId(m.id)}>
                     <td className="model-name">
-                      <span className="mono">{m.name}</span>
+                      <button
+                        type="button"
+                        className="model-name-link mono"
+                        title="Open details"
+                        onClick={() => setDrawerModelId(m.id)}
+                      >
+                        {m.name}
+                      </button>
                       {groupOf.has(m.id) && (
                         <span className="tag" title={`Member of group “${groupOf.get(m.id)}”`}>
                           group:{groupOf.get(m.id)}
@@ -352,11 +363,21 @@ export default function AdminModelsPage() {
                           federation
                         </span>
                       )}
+                      <button
+                        type="button"
+                        className="btn small details-open"
+                        aria-label={`Details for ${m.name}`}
+                        onClick={() => setDrawerModelId(m.id)}
+                      >
+                        Details
+                      </button>
                     </td>
                     <td className="col-owner">
                       {isSynthetic(m) ? `peer: ${m.backend_name}` : m.backend_name}
                     </td>
-                    <td>
+                    {/* The toggle cell stops propagation: flipping Enabled
+                        must never pop the drawer open (row-click rule). */}
+                    <td onClick={(e) => e.stopPropagation()}>
                       {isLocked(m) ? (
                         <span className="dim" title={lockTitle(m)}>
                           {m.enabled ? 'on' : 'off'}
@@ -369,49 +390,22 @@ export default function AdminModelsPage() {
                         />
                       )}
                     </td>
-                    <td>
-                      {fedRole.data && !isLocked(m) ? (
-                        <select
-                          className="input input-inline"
-                          value={m.fed_visibility}
-                          aria-label={`Federation sharing of ${m.name}`}
-                          title={fedShareTitle(fedRole.data?.role)}
-                          onChange={(e) =>
-                            safePatch(patch, m.id, { fed_visibility: e.target.value as FedVisibility })
-                          }
-                        >
-                          {FED_VISIBILITIES.map((v) => (
-                            <option key={v} value={v}>
-                              {FED_VISIBILITY_LABELS[v]}
-                            </option>
-                          ))}
-                        </select>
-                      ) : (
-                        <span className="dim" title={isLocked(m) ? lockTitle(m) : fedShareTitle(fedRole.data?.role)}>
-                          {FED_VISIBILITY_LABELS[m.fed_visibility]}
-                        </span>
-                      )}
-                    </td>
                     <td className="col-metrics">
-                      {/* Read-only summary; clicking opens the drawer (kept
-                          subtle: text-styled button, no chrome). */}
+                      {/* Read-only summary (one constant-height line);
+                          clicking it opens the drawer like the row does. */}
                       <button
                         type="button"
                         className="model-summary"
-                        title={`${currency ? `${currency}/1M` : 'Prices per 1M'} · context in tokens · speeds in tok/s · ${m.bench_at ? `benchmarked ${fmtDateTime(m.bench_at)}` : 'speeds set manually'}`}
-                        aria-label={`Details for ${m.name}`}
+                        title={`${currency ? `${currency}/1M` : 'Prices per 1M'} · context in tokens · speeds in tok/s · streams = max parallel · busy = threshold % · ${m.bench_at ? `benchmarked ${fmtDateTime(m.bench_at)}` : 'speeds set manually'}`}
+                        aria-label={`Summary of ${m.name} — open details`}
                         onClick={() => setDrawerModelId(m.id)}
                       >
                         in {microToPerM(m.price_in)} · out {microToPerM(m.price_out)} · cache{' '}
                         {microToPerM(m.price_cache_read)}/{microToPerM(m.price_cache_write)} · ctx{' '}
                         {m.context_length} · tg{' '}
                         {m.bench_tok_per_s ? m.bench_tok_per_s.toFixed(1) : '0'} · pp{' '}
-                        {m.bench_pp_tok_per_s ? m.bench_pp_tok_per_s.toFixed(0) : '0'} tok/s
-                      </button>
-                    </td>
-                    <td className="actions">
-                      <button className="btn small" onClick={() => setDrawerModelId(m.id)}>
-                        Details
+                        {m.bench_pp_tok_per_s ? m.bench_pp_tok_per_s.toFixed(0) : '0'} tok/s ·{' '}
+                        streams {m.concurrency_limit} · busy {m.busy_threshold_pct}%
                       </button>
                     </td>
                   </tr>
@@ -448,17 +442,33 @@ export default function AdminModelsPage() {
                     <th title="Provider pool (ticket #31): on, the members stay public beside the pool name, each billed at its own price; off (default), only the group name is public. The drawer spells it out.">
                       Pool mode
                     </th>
-                    <th className="actions">Details</th>
                   </tr>
                 </thead>
                 <tbody>
                   {groups.data.map((g) => {
                     const unhealthy = g.members.map(memberHealthTags).filter(Boolean);
                     return (
-                      <tr key={g.id}>
+                      // Same row-click contract as the model table: the
+                      // row opens the group drawer, toggle cells stop it.
+                      <tr key={g.id} className="row-click" onClick={() => setDrawerGroupId(g.id)}>
                         <td>
-                          <span className="mono">{g.name}</span>
+                          <button
+                            type="button"
+                            className="model-name-link mono"
+                            title="Open details"
+                            onClick={() => setDrawerGroupId(g.id)}
+                          >
+                            {g.name}
+                          </button>
                           {!g.enabled && <span className="tag">disabled</span>}
+                          <button
+                            type="button"
+                            className="btn small details-open"
+                            aria-label={`Details for group ${g.name}`}
+                            onClick={() => setDrawerGroupId(g.id)}
+                          >
+                            Details
+                          </button>
                         </td>
                         <td>
                           {g.members.length === 0 ? (
@@ -479,7 +489,7 @@ export default function AdminModelsPage() {
                             <span className="tag warn">{unhealthy.join(', ')}</span>
                           )}
                         </td>
-                        <td>
+                        <td onClick={(e) => e.stopPropagation()}>
                           <span title="Disabled groups are not advertised on /v1/models; enabling needs ≥1 member">
                             <Toggle
                               checked={g.enabled}
@@ -491,17 +501,12 @@ export default function AdminModelsPage() {
                             />
                           </span>
                         </td>
-                        <td>
+                        <td onClick={(e) => e.stopPropagation()}>
                           <Toggle
                             checked={g.expose_members}
                             ariaLabel={`Expose members of group ${g.name}`}
                             onChange={(v) => patchGroup(g, { expose_members: v })}
                           />
-                        </td>
-                        <td className="actions">
-                          <button className="btn small" onClick={() => setDrawerGroupId(g.id)}>
-                            Details
-                          </button>
                         </td>
                       </tr>
                     );
@@ -684,20 +689,28 @@ function ModelDrawer({
         )}
       </DrawerRow>
 
-      {fedRole !== undefined && !locked && (
+      {/* Share lives here now (owner round): the table dropped its Share
+          column, so even locked rows show the state read-only — the
+          editable select keeps the exact safePatch/409-revert path the
+          old table cell had. */}
+      {fedRole !== undefined && (
         <DrawerRow label="Share" help={fedShareTitle(fedRole)}>
-          <select
-            className="input input-inline"
-            value={m.fed_visibility}
-            aria-label={`Federation sharing of ${m.name}`}
-            onChange={(e) => safePatch(patch, m.id, { fed_visibility: e.target.value as FedVisibility })}
-          >
-            {FED_VISIBILITIES.map((v) => (
-              <option key={v} value={v}>
-                {FED_VISIBILITY_LABELS[v]}
-              </option>
-            ))}
-          </select>
+          {locked ? (
+            <span>{FED_VISIBILITY_LABELS[m.fed_visibility]}</span>
+          ) : (
+            <select
+              className="input input-inline"
+              value={m.fed_visibility}
+              aria-label={`Federation sharing of ${m.name}`}
+              onChange={(e) => safePatch(patch, m.id, { fed_visibility: e.target.value as FedVisibility })}
+            >
+              {FED_VISIBILITIES.map((v) => (
+                <option key={v} value={v}>
+                  {FED_VISIBILITY_LABELS[v]}
+                </option>
+              ))}
+            </select>
+          )}
         </DrawerRow>
       )}
 

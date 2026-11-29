@@ -96,9 +96,10 @@ export function Drawer({
 
   return (
     <div className="drawer-overlay">
-      {/* Click-away close. Transparent on wide screens (the table stays
-          visible and the click just dismisses); darkened under 720px where
-          the drawer covers the page anyway (styles.css). */}
+      {/* Scrim: inert on wide screens (pointer-events: none in styles.css —
+          the table stays browsable and another row click switches the drawer
+          content); darkened and clickable under 720px, where the drawer
+          covers the page and click-away closes it. */}
       <div className="drawer-scrim" onClick={dismissable ? onClose : undefined} aria-hidden="true" />
       <div
         ref={boxRef}
