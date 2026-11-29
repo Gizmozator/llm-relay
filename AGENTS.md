@@ -9,7 +9,9 @@ OpenAI-compatible relay for local LLMs: per-key token metering, pricing and a co
 Any change that alters behaviour, interfaces, config, or workflow must update these
 **in the same commit**:
 
-1. `README.md` — anything a user or operator would need to know.
+1. `README.md` / `docs/userguide/` — anything a user or operator would need to
+   know (README = feature showcase + pointers; the per-feature detail lives in
+   `docs/userguide/<feature>.md`).
 2. `AGENTS.md` — only if the rules, layout, or entry points below changed.
 3. `docs/workflows/*.md` — the runbook that describes the changed process.
 
@@ -43,7 +45,8 @@ Detail lives in `docs/` — read the one file you need, never the whole folder:
 | how features get built here | `docs/workflows/feature-dev-loop.md` |
 | commit / branch / issue conventions | `docs/workflows/conventions.md` |
 | what is being built now | newest file in `docs/plans/` |
-| how to run / deploy it | `README.md` + `make` |
+| how to run / deploy it | `docs/userguide/deployment.md` + `make` |
+| how a feature works (user view) | `docs/userguide/README.md` (index) |
 | server modes, listeners, env matrix | `docs/workflows/server-modes.md` |
 | federation (hub/spoke, materialization) | `docs/workflows/federation.md` |
 | hub↔hub peering (org links, share lists, depth cap) | `docs/workflows/peering.md` |

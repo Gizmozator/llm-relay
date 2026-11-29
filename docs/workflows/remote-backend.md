@@ -11,7 +11,7 @@ engine — unless you opt into **edge proxy mode** (`PROXY_LISTEN`), where it
 also serves its own LAN's clients through the channel.
 
 Design + decisions: `docs/plans/2026-11-24-remote-backend-v1.md`.
-Env reference: README **Remote backends** section + `.env.example`.
+Env reference: `docs/userguide/remote-backends.md` + `.env.example`.
 
 ## Bring-up
 
@@ -64,8 +64,7 @@ token in the env and restart the connector. Disable or delete does the same.
 
 ## Channel admission (tier 5)
 
-The abuse-protection stack (`internal/ratelimit`, README **Abuse
-protection**) guards the connect endpoints per source IP, and live edge
+The abuse-protection stack (`internal/ratelimit`, `docs/userguide/abuse-protection.md`) guards the connect endpoints per source IP, and live edge
 traffic per **channel**: every client request forwarded over a backend's
 channel passes the tier-5 bucket (`RATELIMIT_REMOTE_CHANNEL_*`, default
 `100`/`200`) keyed on the backend id — per-socket IP is the wrong key
@@ -128,7 +127,7 @@ row against the client's own key.
   machine-endpoint bucket is drained — usually repeated bad-token attempts
   (a wrong or rotated token typed into `.env`) or a flapping connector loop.
   A successful connect resets the bucket; see `RATELIMIT_CONNECT_*` in the
-  README and fix the token rather than raising the limit.
+  user guide (`docs/userguide/configuration.md`) and fix the token rather than raising the limit.
 - **Online but Sync models fails**: the engine is down on the remote box
   (`ENGINE_URL` wrong or the engine not up) — the connector answers the
   probe from the engine, so a dead engine reads as a probe error, not a

@@ -1,0 +1,206 @@
+# Federation
+
+Two or more relays can pool their capacity: a **hub** accepts channels from
+**spokes** — other relays that dial in with a server token and share selected
+models. A spoke keeps running standalone; its opted-in models appear on the
+hub as ordinary catalog rows (and are relayed onward to the other spokes), so
+any user on any member can request them, with the same routing, affinity and
+metering as local models. The spoke always dials out — the hub never needs to
+reach into the spoke's network.
+
+```mermaid
+---
+title: Federation setup
+config:
+  flowchart:
+    wrappingWidth: 400
+---
+flowchart LR
+    subgraph SP2["Spoke 2 — Beth"]
+        direction TB
+        U2["👤 beth<br/>👤 jon"]
+        C2["📋 available models<br/>• Qwen3.8-flash-next<br/>• Qwen3.8-27b · pool<br/>• llama-70b<br/>• gemma-3-12b · local<br/>• phi-4 · local<br/>• deepseek-r1<br/>• mistral-large"]
+        LC(["llama.cpp"])
+        M2[("Qwen3.8-27b-Q4")]
+        VLLM(["vllm"])
+        M3[("llama-70b")]
+        LC --- M2
+        VLLM --- M3
+        U2 -.-> C2
+        C2 ~~~ LC
+        C2 ~~~ VLLM
+    end
+
+    subgraph SP2G["laptop-gpu · remote server"]
+        direction TB
+        RLAP(["llama.cpp"])
+        M5[("gemma-3-12b<br/>not shared")]
+        M6[("phi-4<br/>not shared")]
+        RLAP --- M5
+        RLAP --- M6
+    end
+    SP2 <-->|"rb- token · WebSocket"| SP2G
+
+    subgraph SP1["Spoke 1 — Alex"]
+        direction TB
+        U1["👤 alex<br/>👤 gina<br/>👤 hugo"]
+        C1["📋 available models<br/>• Qwen3.8-flash-next<br/>• Qwen3.8-27b · pool<br/>• llama-70b<br/>• cloud-model · local<br/>• deepseek-r1<br/>• mistral-large"]
+        OLLA(["ollama"])
+        M1[("Qwen3.8-27b-Q4")]
+        CLOUD(["Cloud"])
+        M4[("cloud-model<br/>not shared")]
+        OLLA --- M1
+        CLOUD --- M4
+        U1 -.-> C1
+        C1 ~~~ OLLA
+        C1 ~~~ CLOUD
+    end
+
+    subgraph HUB["Hub relay"]
+        direction TB
+        HU["👤 alex<br/>👤 beth<br/>👤 carl<br/>👤 dana<br/>👤 eli"]
+        CH["📋 available models<br/>• Qwen3.8-flash-next<br/>• Qwen3.8-27b · pool<br/>• llama-70b<br/>• deepseek-r1<br/>• mistral-large"]
+        POOL{{"Qwen3.8-27b<br/>pool · group"}}
+        HALO(["halogen-flash"])
+        HMOD[("Qwen3.8-flash-next")]
+        HALO --- HMOD
+        POOL ~~~ HU
+        POOL ~~~ HALO
+        HU -.-> CH
+    end
+
+    subgraph HUBG["cloud-gpu · remote server"]
+        direction TB
+        RCLO(["vllm"])
+        HREM1[("deepseek-r1")]
+        HREM2[("mistral-large")]
+        RCLO --- HREM1
+        RCLO --- HREM2
+    end
+    HUBG ==>|"rb- token · WebSocket"| HUB
+
+    SP1 ==>|"fed- token · WebSocket"| HUB
+    SP2 ==>|"fed- token · WebSocket"| HUB
+    SP1 -.->|"peer://1"| POOL
+    SP2 -.->|"peer://2"| POOL
+    SP2 -.->|"peer://2"| CH
+
+    style HUB fill:#eff6ff,stroke:#2563eb,stroke-width:2px
+    style SP1 fill:#f0fdf4,stroke:#16a34a,stroke-width:2px
+    style SP2 fill:#f0fdf4,stroke:#16a34a,stroke-width:2px
+    style SP2G fill:#fef2f2,stroke:#dc2626,stroke-width:2px
+    style HUBG fill:#fef2f2,stroke:#dc2626,stroke-width:2px
+    classDef backend fill:#e2e8f0,stroke:#475569,color:#0f172a
+    classDef model fill:#ffffff,stroke:#64748b,color:#0f172a
+    classDef local fill:#f1f5f9,stroke:#94a3b8,stroke-dasharray:5 4,color:#64748b
+    classDef pool fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#0f172a
+    classDef cat fill:#faf5ff,stroke:#9333ea,stroke-width:2px,color:#0f172a,text-align:left
+    classDef users fill:none,stroke:none,color:#0f172a,text-align:left
+    class HALO,OLLA,LC,VLLM,CLOUD,RLAP,RCLO backend
+    class HMOD,M1,M2,M3,HREM1,HREM2 model
+    class M4,M5,M6 local
+    class POOL pool
+    class C1,C2,CH cat
+    class HU,U1,U2 users
+```
+
+## Roles and connections
+
+**Roles** are set on the admin **Federation** page: `standalone` (default, no
+federation), `hub`, `spoke`. A spoke enters the hub URL + token there and sees
+its live channel status; every user mints their own `fed-…` server token on
+**My keys** and follows the **Connect server** guide (shown while the instance
+is a hub). A spoke can also attach to **several hubs at once**: the Federation
+page lists every hub connection with its own live status, and connections are
+added, edited, disabled or deleted there (the legacy single-hub form keeps
+working — it edits the primary connection). A connection's token is shown once
+when it is saved and never echoed back; later reads only say a token is set.
+A hub admin can also give the federation a human-readable name there
+(**Federation name**, optional, ≤64 characters): while it is set, every
+logged-in user sees a 🌐 name chip beside the role chip in the top bar, so
+everyone knows which federation they are on; leaving hub mode clears it.
+
+## One model, one name
+
+A federated model is addressed by the same string on
+every box: `<hub>/<owner>/<model>` — the hub's federation name (falling back
+to its address when unnamed), the name of the user who shares it, and the
+model name (`<hub>/<model>` when the model has no owner). On a spoke every
+borrowed model — and every borrowed group (`acme/pool`) — carries that
+prefix, so two hubs that both share a `llama` never collide on a shared
+spoke. On the hub the spoke rows get the same shape (a genuine clash is
+suffixed `-2`, `-3 …`), and the hub's own models keep their plain names
+there. Nothing breaks for existing clients: every borrowed row remembers the
+plain name its hub serves it under as an **alias**, so the old name keeps
+resolving everywhere it used to — only the model *listing* shows the
+canonical name. Usage follows the same rule: the by-model rollup and the
+`model` filter on the usage and History views fold alias requests into the
+canonical bucket, so one model never splits into two cost lines. An **admin
+may re-claim that alias** for a local nickname (**#52**): requests to the
+alias route and meter to the same row, the peer's wire name moved to its own
+column (`models.fed_wire_name`, what forwarding actually rewrites to) so
+serving is untouched, and re-materialization frames leave an admin alias
+alone — clearing it hands the name back to the materializer on the next
+push. Aliases are never advertised on `/v1/models`, only resolved.
+
+## Sharing
+
+**Share** is a per-model switch on the admin **Models** page and is
+about *who can use the model in the federation* — a different question from
+**Visibility** (who can see it on *this* relay): `local` (stored `off`) shares
+nothing, `all` shares it with the hub and every peer, `allowlist` shares it with
+the relays owned by the selected **users** (a spoke may use the model when its
+owner is listed), and `owner only` shares it with the backend owner's relays
+only (see the backend Owner field). On a spoke, `allowlist` and `owner only` are
+effectively local — only `all` is pushed.
+Nothing leaves the box until you opt a model in. Quickstart: hub → *My keys →
+Server token* → spoke → *Admin → Federation → spoke + hub URL + token* → spoke
+*Models* → set the models to share to `all`.
+
+## Price changes need your approval
+
+(**#59**) A borrowed row mirrors its
+provider's catalog — but a provider re-pushing it with **changed prices** does
+not silently reprice a model your users are already committed to (the gouging
+shape: undercut, then flip the price 100×). The new prices park **pending** and
+the row stops serving (clients see the normal disabled/404 path) until the
+relay's admin accepts. Gated rows carry a **price review** badge on the
+**Models** page plus a count banner; the model's drawer shows the old→new price
+table with **Accept** — applies the prices, restores serving, and can also post
+a user-facing announcement notice whose default text (model + old→new per
+field) is prefilled editable — or **Reject**, which keeps the old price and
+leaves the row disabled until the provider restores the agreed prices. A
+provider that re-pushes the stored prices clears the gate by itself; first
+shares and name-only changes are never gated.
+
+## Groups on a spoke
+
+**Groups on a spoke** work exactly like on a hub — same **Groups** panel, same
+routing — and an enabled group is shared with the hubs as **one** entry under
+the group name: the hub materializes a plain model row and never learns the
+members or that a pool stands behind the name. The shared entry carries
+conservative metadata (the smallest member's context, and prices must be
+uniform across the shared members). The spoke's **Federation** page shows the
+exact published set and flags everything the publish validation holds back —
+two shared models sharing one name (*create a model group to share them as
+one*) or a group whose members carry different prices (*align them to share*)
+— fix the line and the next push publishes it automatically. A hub request for
+the group name tunnels the name home, where the group picks one local member
+per session (the `X-Session-Id` affinity survives the hop); per-member usage
+stays on the spoke.
+
+## Security
+
+**Security**: server tokens (`fed-…`) authenticate only the federation
+channel, never `/v1/*` (and API keys never the channel); they are hashed,
+shown once, rotatable, and disabling a peer drops its live channel at once.
+Spoke-local usernames never leave the spoke — the hub stamps its own identity
+onto forwarded traffic and is the attribution authority for the ledger. The
+channel is **TLS-only**: a spoke's hub URL must be `https://`, and against a
+self-signed hub it pins the hub's certificate fingerprint (the **Hub pin**
+field, from the hub's Settings → TLS page) so an on-path attacker cannot
+steal the token. See [tls.md](tls.md).
+
+Hub↔hub **peering** (org links, share lists, depth cap) is documented in
+`docs/workflows/peering.md`; tunnels and TLS pinning in
+`docs/workflows/tunnels.md`.

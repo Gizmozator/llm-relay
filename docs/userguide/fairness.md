@@ -1,0 +1,114 @@
+# Fairness ledger and the red limit
+
+## The ledger
+
+**Users see models, admins see the cluster**: a federated model behaves like
+any other row (its health *is* the channel; groups may pool several peers'
+copies), while the admin **Federation** page — role switch, the **Servers**
+peer registry and the fairness ledger in one place — lists every peer with its
+online state, version, shared models and the served-vs-consumed ledger, per
+user and per server. Usage through a federated model is metered to the
+consuming user and credited to the serving account: fairness bookkeeping,
+not billing. The ledger tables carry the token usage itself — requests, new
+input tokens, output tokens and cost per user and per server, each entry laid
+out as a two-row pair (identity + served/consumed on line 1, the context
+columns + Net delta on line 2) so the table reads without a sideways scroll.
+The ledger counts
+**cross-account** traffic whichever transport it took: using another account's
+hosted model directly on the hub is credited just like traffic arriving through
+a connected server (own-model and unowned-backend usage stays out of the
+balance). Beside the ledger, two display-only context columns: **Own** shows
+what each account consumed on hardware it owns — "I served 50M to others but
+ran 200M myself" at a glance — and **Local** shows what it consumed on
+server-owned backends (the relay's own capacity, free inside the family, which
+the ledger deliberately never books). Neither column ever changes served,
+consumed or Net (on a spoke Own's cross-user rows are traffic the ledger
+already books), so fairness stays cross-account and the red limit still gates
+on the ledger alone. An account with nothing attributable in the window has no
+row there by design, so the page names those accounts ("nothing to attribute —
+their usage is on the Usage page") instead of leaving a blank that reads as
+missing data. The window is a
+rolling last-N-days range, a UTC calendar month, a UTC ISO week or the whole
+retained ledger (this/last month and week, plus all-time, presets on the
+page).
+
+## Crediting the hub's own hardware
+
+**Crediting the hub's own hardware**: a spoke's served capacity is credited to
+its peer's owner user, but the hub's own backends had no such owner, so hub-local
+serving left the per-user fairness table silent. An admin can now set an
+**Owner** on any backend (the **Backends** page, or `owner_user_id` on the
+backends API): usage that backend's own hardware serves to a peer is credited to
+that user's *served* total — the hub-side mirror of a spoke's capacity crediting
+its peer owner. Leaving the owner empty means the **server itself** owns the
+backend — the selector reads **"Server — free to downstream"** — and that
+capacity is **free within the server's own federation family**: the hub's users
+pay nothing for it, and a spoke consuming a hub server-owned model is charged
+nothing either (the flag rides the catalog frame; old peers keep today's
+billing). Usage crossing *into* the family from upstream — another spoke's
+models relayed by the hub, even server-owned ones — is metered normally and
+earns the fairness credit.
+
+## The spoke's view
+
+**The spoke sees its own fairness too**: a spoke's Federation page carries the
+same per-user fairness table. Your users' spending on hub-hosted models counts
+as *consumed* (the virtual **Federation** account carries the remote serving
+side), incoming hub traffic on backends you own counts as *served* for their
+owner, and the Federation row mirrors this box's account on the hub — seen from
+the other side. When the hub has set a federation name, the spoke learns it at
+the handshake and that row reads **Federation - <hub name>**; the plain
+**Federation** label returns when the hub clears its name (or predates it).
+On a multi-hub spoke each federation gets **its own row** —
+**Federation - <hub>** per connection, fed by the connection stamped on every
+served and consumed row — so a debt to one hub never hides inside another's
+black ink; rows from before per-connection stamping fold into the plain
+**Federation** bucket.
+Summed over the table, served equals consumed: the ledger
+balances exactly when every serving backend has a fairness owner — server-owned
+backends keep the balance by being free on both sides inside their own family.
+
+## My fairness
+
+**Everyone sees their own fairness**: every user gets a **My fairness** page —
+their own ledger row (what their hosted models and owned backends served to
+other accounts vs what they spent on hardware owned by others, local and
+federated alike) plus their own display-only **Local** figure — what they ran
+on hardware they own. The other users' rows and the Federation account are
+admin-only views.
+
+## The red limit
+
+**The red limit — consuming requires contributing**: fairness bookkeeping
+becomes enforcement when the admin sets a **red limit** on the Federation
+page. A user's *net* is served − consumed over a reset window (rolling 7/30
+days, UTC calendar week or month, or the whole retained ledger); when it
+falls below the configured maximum red, their `/v1` consumption is cut off
+with `429` + `Retry-After` (seconds to the next reset) until the window
+rolls over. The limit is measured in the display currency or in total
+tokens, `-1` (the default) keeps enforcement off, and admins are exempt;
+individual accounts carry their own three-state override on the **Users**
+page — `inherit` the global limit (default), an explicit limit, or
+**exempt (∞)**: never cut off whatever the global limit (#58). Only
+consumption is blocked — serving and metering
+keep running, so hosting models earns the quota back immediately. The check
+runs on the hub and on a spoke alike, each against its own ledger, and reuses
+exactly the fairness table's numbers, so the cutoff and the table can never
+disagree.
+
+## Fed performance
+
+**How much more could we handle?**: the admin **Fed performance** page reads the same
+history back as routing headroom (ticket #45): per-peer concurrency against the
+16-per-channel cap (headline per peer: "peak used X% of the routing ceiling (N×
+headroom)"), per-peer request rate against the tier-3b sustained ceiling (50/s default
+= 3000/min), latency min/avg/p95/max with fed-served overlaid on local, and an estimated
+tunnel bandwidth series (tokens × 4 B + 33 % base64 overhead). Nothing new is recorded —
+each request's busy window `[ts − latency, ts]` is reconstructed from existing usage
+rows, so the view works retroactively. The page prints the caveat: for **streamed**
+requests latency is the full stream wall time including queue wait, so the fed-vs-local
+gap is effectively the WAN+tunnel cost. Hub-side only (a spoke's rows carry no per-peer
+attribution); engine occupancy stays on the **Dashboard**.
+
+The internals of the fairness ledger and the red limit live in
+`docs/workflows/fairness.md`.

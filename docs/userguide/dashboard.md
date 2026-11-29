@@ -1,0 +1,58 @@
+# Dashboard
+
+After login every user lands on the **Dashboard**: a live server-wide view of
+the last hour — a per-minute traffic graph with a metric dropdown (requests,
+total / in new / cached / cache-write / out tokens), a per-model
+**utilization graph** (busy time per minute; the axis scales to the model's
+concurrency limit, so 4 parallel slots read as 0–400 %), how many streams are
+decoding right now per model, and which catalog models are online (backend
+health is re-probed at most once a minute). Cost stays off this view — it is
+per-user and lives on the **Usage** pages. Admins additionally see **Active
+connections** — who is on which model right now (user, key, endpoint, session,
+IP, running time), **one row per running stream**: parallel streams of one
+session (e.g. an agent's subagents) each get their own row with its own timer,
+while finished requests stay listed for a minute, **folded one dimmed row per
+session** as "done 4s ago ×N" — and a per-user **Last used** list, both as
+relative times
+("1 min ago") refreshed with the same 5 s poll. The **Backends** page shows the
+same live health verdict as its Status badge (re-probed at most once a minute,
+the page re-polls every 10 s); the **Last probe** column keeps the result of
+the last manual Probe.
+
+![llm-relay usage dashboard — per-key token metering and cost breakdown](../screenshots/dashboard.png)
+
+## Usage and History
+
+The **Usage** pages show per-user cost and token totals (the aggregate rollups),
+respecting the usage retention window ([retention.md](retention.md)).
+
+![llm-relay usage — per-user cost, tokens and cost-by-day](../screenshots/usage.png)
+
+The **History** page (admins: **All history**) lists every individual
+request — time (shown in your local clock), user, key, model, session, client
+IP, latency, status, token counts and cost — filterable by date range, user
+(admin), key, model and session, paged 100 at a time, with a **CSV export**
+of the current filter (newest first, capped at 50 000 rows; the file and the
+page both say so when it truncates). History reads the same `usage_log` as
+the aggregate Usage pages, so it obeys the usage retention window: rows a
+retention pass has purged are gone from History too.
+
+![llm-relay history — every request with tokens, latency and cost](../screenshots/history.png)
+
+## Agent API
+
+The **Agent API** page explains how to point an AI agent at the relay: hand
+your agent the public guide link (`{relay}/v1/agent-guide`), or wire the MCP
+endpoint (`{relay}/mcp`, one `check_utilization` tool) so it can check
+whether a model is `free` / `busy` / `draining` / `offline` before taking
+delegated work. The guide also shows how to use the relay as an
+OpenAI-compatible endpoint (`{relay}/v1`: list models, chat/text completions)
+once a model is free. Agents authenticate with the same `sk-` keys from **My keys**.
+
+## Draining a backend
+
+Each backend has a **Draining** switch for graceful shutdown: flip it on
+before powering the engine's server off and the relay refuses *new* sessions
+on that backend (`503` + `Retry-After`), while conversations that are
+currently running (active within 15 min) finish their remaining turns.
+Agent endpoints report it as `status: "draining"`.
