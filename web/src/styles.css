@@ -311,6 +311,28 @@ a {
   max-width: 320px;
 }
 
+/* #56: two panels side by side on wide screens (the Federation page's role
+   card + fairness red limit), stacking to one column when they no longer fit
+   side by side — auto-fit collapses the empty track, so a lone card (a
+   standalone's role card, where the red limit does not render) still fills
+   the row. */
+.panel-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(380px, 100%), 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+/* Inside the row the cards fill their grid cells instead of floating as
+   320px islands in them; the inputs keep a readable measure. */
+.panel-row > .settings-form {
+  max-width: none;
+}
+
+.panel-row .input {
+  max-width: 340px;
+}
+
 .checkbox-line {
   display: flex;
   align-items: center;
@@ -576,6 +598,26 @@ tr.model-main > td {
 tr.sub-row > td {
   padding-top: 0;
   border-bottom: 1px solid var(--border);
+}
+
+/* #56: each fairness ledger entry is a two-row pair — identity (spanning
+   both lines) + Served/Consumed on line 1, Own/Local context + Net delta on
+   line 2 — so the fifteen numeric columns read without a sideways scroll.
+   Same pairing as the model table above: no divider between the halves, a
+   full divider closing each entry; the identity cell tops-align so the
+   name sits on line 1. */
+tr.fairness-main > td {
+  border-bottom: none;
+  padding-bottom: 2px;
+}
+
+tr.fairness-sub > td {
+  padding-top: 2px;
+  border-bottom: 1px solid var(--border);
+}
+
+.fairness-table td[rowspan] {
+  vertical-align: top;
 }
 
 .model-metrics {

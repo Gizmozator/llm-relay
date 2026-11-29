@@ -65,6 +65,7 @@ export default function FairnessPage() {
           <FairnessPanel
             users={d.totals}
             localOnly={d.local_only}
+            own={d.own}
             local={d.local}
             winLabel={winLabel}
             currency={currency}
