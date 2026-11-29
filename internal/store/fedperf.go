@@ -99,6 +99,14 @@ type FedPerfPeer struct {
 	ReqPerMin   []float64         `json:"req_per_min"`
 	Bandwidth   []int64           `json:"bandwidth_bytes"`
 	Latency     []*FedPerfLatency `json:"latency"`
+	// LinkLatency is the pong round-trip distribution per bucket — true
+	// link latency on the peer's live tunnel channel, measured from the WS
+	// keepalive (ticket #54). Unlike Latency (reconstructed from usage
+	// rows) it comes from the hub's in-memory ring, which the API layer
+	// folds in after this call; the field is declared here so the JSON
+	// shape stays one aligned series per peer. Empty buckets are nil —
+	// a gap, never a zero.
+	LinkLatency []*FedPerfLatency `json:"link_latency"`
 }
 
 // FedPerfData is the reconstructed window: the bucket axis (UTC labels
@@ -249,7 +257,7 @@ func FedPerf(db *sql.DB, since, until string, bucketMinutes int) (*FedPerfData, 
 		}
 		localVals[i] = &FedPerfLatency{
 			Min: lo,
-			Avg: (total + n/2) / n, // round to nearest ms (fedPerfLatencyStats idiom)
+			Avg: (total + n/2) / n, // round to nearest ms (FedPerfLatencyStats idiom)
 			P95: p95,
 			Max: hi,
 			N:   n,
@@ -293,6 +301,7 @@ func FedPerf(db *sql.DB, since, until string, bucketMinutes int) (*FedPerfData, 
 			ReqPerMin:   make([]float64, n),
 			Bandwidth:   make([]int64, n),
 			Latency:     make([]*FedPerfLatency, n),
+			LinkLatency: make([]*FedPerfLatency, n), // filled API-side from the pong ring
 		}
 		reqs := map[int64]int64{}
 		bw := map[int64]int64{}
@@ -310,7 +319,7 @@ func FedPerf(db *sql.DB, since, until string, bucketMinutes int) (*FedPerfData, 
 			peer.Bandwidth[int(i-axisMin)] = b
 		}
 		for i, vals := range latVals {
-			peer.Latency[int(i-axisMin)] = fedPerfLatencyStats(vals)
+			peer.Latency[int(i-axisMin)] = FedPerfLatencyStats(vals)
 		}
 		peer.Concurrency, peer.Peak = fedPerfConcurrency(acc.rows, axisMin, bucketDur, n)
 		out.Peers = append(out.Peers, peer)
@@ -376,11 +385,13 @@ func fedPerfConcurrency(rows []fedPerfRow, axisMin int64, bucketDur time.Duratio
 	return series, peak
 }
 
-// fedPerfLatencyStats folds one bucket's latency values into the summary.
+// FedPerfLatencyStats folds one bucket's latency values (ms) into the
+// summary. Exported for the API layer's link-latency fold (#54) so the
+// pong series and the usage-row series share one definition.
 // P95 is nearest-rank: sort ascending, take index ceil(0.95·n) − 1 (SQLite
 // has no percentile aggregate — see the package comment for why the sort
 // lives here instead of in SQL). Avg rounds to nearest millisecond.
-func fedPerfLatencyStats(vals []int64) *FedPerfLatency {
+func FedPerfLatencyStats(vals []int64) *FedPerfLatency {
 	if len(vals) == 0 {
 		return nil
 	}

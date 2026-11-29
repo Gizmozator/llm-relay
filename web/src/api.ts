@@ -723,6 +723,24 @@ export interface FedPerfPeer {
   req_per_min: number[];
   bandwidth_bytes: number[];
   latency: (FedPerfLatency | null)[];
+  /** Pong round-trip distribution on this peer's live tunnel channel
+   *  (ticket #54): true link latency from the WS keepalive, not the
+   *  request. Same gap contract — null where no pong sample landed. */
+  link_latency: (FedPerfLatency | null)[];
+}
+
+/** This relay's own cgroup CPU/RAM folded onto the perf bucket axis
+ *  (ticket #54, #45 phase 2): peak CPU % (of one core) and peak RAM bytes
+ *  per bucket. `available` false means the sampler could not read the
+ *  cgroup (bare metal, cgroup v1) — `reason` explains and the page shows
+ *  a caption instead of the charts. Optional for API drift: an older
+ *  server simply omits it. */
+export interface FedPerfHost {
+  available: boolean;
+  reason?: string | null;
+  mem_limit_bytes?: number | null;
+  cpu_pct: (number | null)[];
+  mem_bytes: (number | null)[];
 }
 
 /** GET /api/admin/federation/perf (ticket #45): hub-side routing headroom.
@@ -739,6 +757,7 @@ export type FedPerfStats =
       buckets: string[];
       peers: FedPerfPeer[];
       local_latency: (FedPerfLatency | null)[];
+      host?: FedPerfHost;
     }
   | { role: 'spoke' | 'standalone' };
 

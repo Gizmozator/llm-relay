@@ -74,6 +74,11 @@ type Options struct {
 	// Touch, when set, is the hub-side liveness bookkeeping (TouchPeer).
 	// Called from the read pump at most once per TouchThrottle.
 	Touch func()
+	// RTT, when set, receives the round-trip time of every ping→pong pair
+	// measured on this channel (ticket #54 link latency: the pong rides the
+	// same control lane as the ping, so this is true tunnel latency at zero
+	// extra traffic). Called from the read pump once per pong; keep it cheap.
+	RTT func(d time.Duration)
 	// Log receives protocol-level notices; nil = log.Default().
 	Log *log.Logger
 }
@@ -170,6 +175,13 @@ type Conn struct {
 	// OUT (armed by the writer, see armPongWatch). Exactly one is live at
 	// a time; each new ping replaces (and stops) the previous one.
 	pongWatch atomic.Pointer[time.Timer]
+
+	// pingQ holds the write timestamps of pings still awaiting their pong,
+	// oldest first (ticket #54). WS rides TCP, so pongs answer pings in
+	// order and a FIFO matches them without a frame id; a single slot would
+	// misattribute a late pong to the newest ping. Guarded by mu, bounded
+	// by rttQueueCap (a peer that never pongs is dying, not queueing).
+	pingQ []time.Time
 
 	closeOnce sync.Once
 	closed    chan struct{}
@@ -344,14 +356,53 @@ func (c *Conn) writeFrame(rf rawFrame) bool {
 // PongTimeout, and a deadline measured from the enqueue would close a
 // perfectly healthy channel before the peer ever saw the ping.
 func (c *Conn) armPongWatch() {
-	sent := time.Now().UnixNano()
+	sent := time.Now()
 	old := c.pongWatch.Swap(time.AfterFunc(c.opts.PongTimeout, func() {
-		if c.lastInbound.Load() <= sent {
+		if c.lastInbound.Load() <= sent.UnixNano() {
 			c.Close(websocket.StatusPolicyViolation, "pong timeout")
 		}
 	}))
 	if old != nil {
 		old.Stop()
+	}
+	if c.opts.RTT != nil {
+		// Ticket #54: remember when this ping hit the wire so the pong can
+		// be matched to it. Bounded: a peer that never pongs is torn down by
+		// the watch above long before the queue fills, but the cap keeps a
+		// pathological peer from growing it.
+		c.mu.Lock()
+		c.pingQ = append(c.pingQ, sent)
+		if len(c.pingQ) > rttQueueCap {
+			c.pingQ = c.pingQ[len(c.pingQ)-rttQueueCap:]
+		}
+		c.mu.Unlock()
+	}
+}
+
+// rttQueueCap bounds the unanswered-ping FIFO (ticket #54).
+const rttQueueCap = 8
+
+// recordPongRTT matches the pong that just landed to the OLDEST unanswered
+// ping (TCP ordering ⇒ pongs answer pings in order) and reports the round
+// trip through opts.RTT. A pong with no outstanding ping (stray) and a
+// non-positive duration (clock oddity) are dropped — the chart must never
+// see a fabricated zero.
+func (c *Conn) recordPongRTT() {
+	if c.opts.RTT == nil {
+		return
+	}
+	c.mu.Lock()
+	var sent time.Time
+	if len(c.pingQ) > 0 {
+		sent = c.pingQ[0]
+		c.pingQ = c.pingQ[1:]
+	}
+	c.mu.Unlock()
+	if sent.IsZero() {
+		return
+	}
+	if rtt := time.Since(sent); rtt > 0 {
+		c.opts.RTT(rtt)
 	}
 }
 
@@ -466,7 +517,8 @@ func (c *Conn) Serve(ctx context.Context) error {
 			_ = c.Send(&Pong{T: TPong})
 			continue
 		case *Pong:
-			continue // liveness already recorded
+			c.recordPongRTT() // ticket #54: link latency rides the keepalive
+			continue          // liveness already recorded
 		}
 		c.mu.Lock()
 		h := c.handlers[typ]

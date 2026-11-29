@@ -1,0 +1,243 @@
+// Package hoststats samples this process's own cgroup v2 CPU and memory
+// usage once a minute, feeding the federation perf page's physical-
+// headroom graphs (#54, #45 phase 2). It measures the relay container/
+// process only — the cgroup the process lives in — not the host machine.
+//
+// Sources (cgroup v2): cpu.stat's usage_usec deltas between consecutive
+// samples → CPU percent of ONE core (multi-core load reads > 100, the
+// docker-stats convention; no quota normalization so the number means the
+// same thing with or without a cpu.max), and memory.current → RAM bytes.
+//
+// Degradation is the whole design: a bare-metal or cgroup-v1 run has no
+// readable files, and that must surface as a caption on the charts, never
+// as an error or a crash. The sampler therefore never returns errors —
+// a failed read records a reason string and the ring simply stops growing
+// (the chart keeps its honest gaps).
+//
+// Storage is an in-memory ring (ringCap samples at the sample interval —
+// 7 days at 1 min), same bounded-telemetry idiom as the fed pong ring:
+// this is live headroom, not ledger data, and it must not touch SQLite.
+package hoststats
+
+import (
+	"bufio"
+	"context"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// EnvCgroupPath overrides the cgroup directory (non-Docker runs, cgroup
+// namespaces with an unusual mount point).
+const EnvCgroupPath = "RELAY_CGROUP_PATH"
+
+// DefaultDir is the cgroup v2 unified mount point; inside a Docker
+// container it holds the container's own cpu.stat / memory.current at the
+// root (the namespace mounts only the container's subtree).
+const DefaultDir = "/sys/fs/cgroup"
+
+// DefaultInterval is the sampling cadence (once a minute per the ticket).
+const DefaultInterval = time.Minute
+
+// ringCap bounds the ring: 7 days at the default 1-minute interval. A var
+// so tests can shrink it (fedPerfMaxRows idiom).
+var ringCap = 10080
+
+// Sample is one observation: CPU percent (of one core) over the interval
+// since the previous sample, and resident memory bytes at sample time.
+type Sample struct {
+	At       time.Time
+	CPUPct   float64
+	MemBytes int64
+}
+
+// Reading is a snapshot of the sampler's state for the API layer.
+type Reading struct {
+	Samples  []Sample // oldest→newest
+	MemLimit int64    // memory.max in bytes; 0 = unlimited or unreadable
+	Reason   string   // "" = sampling healthy; else why the ring is dark
+}
+
+// Sampler reads the cgroup files on an interval into a bounded ring.
+// The zero value is not usable; construct with New/FromEnv.
+type Sampler struct {
+	dir      string
+	interval time.Duration
+	now      func() time.Time // test seam; nil = time.Now
+
+	mu       sync.Mutex
+	ring     []Sample
+	head     int
+	havePrev bool
+	prevUsec int64
+	prevWall time.Time
+	memLimit int64
+	reason   string
+}
+
+// New builds a sampler for the given cgroup directory and interval; zero
+// values take the defaults. now (nil = time.Now) is the clock seam tests
+// use to place samples deterministically.
+func New(dir string, interval time.Duration, now func() time.Time) *Sampler {
+	if dir == "" {
+		dir = DefaultDir
+	}
+	if interval <= 0 {
+		interval = DefaultInterval
+	}
+	if now == nil {
+		now = time.Now
+	}
+	return &Sampler{dir: dir, interval: interval, now: now}
+}
+
+// FromEnv resolves the cgroup directory from RELAY_CGROUP_PATH (falling
+// back to the unified mount) and uses the default interval.
+func FromEnv() *Sampler {
+	return New(os.Getenv(EnvCgroupPath), 0, nil)
+}
+
+// Start primes one sample immediately and samples every interval until ctx
+// ends. It returns right away; the sampler is read via Reading regardless of
+// whether Start was called (an unstarted sampler reports "no samples yet").
+func (s *Sampler) Start(ctx context.Context) {
+	go func() {
+		s.SampleNow()
+		t := time.NewTicker(s.interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				s.SampleNow()
+			}
+		}
+	}()
+}
+
+// SampleNow takes one sample synchronously. The first call only primes the
+// usage_usec baseline (a CPU percent needs two readings); every later call
+// appends a sample when the counters moved sanely, and records a reason
+// when the cgroup is unreadable. Never panics, never errors.
+func (s *Sampler) SampleNow() {
+	usec, cpuErr := readUsec(filepath.Join(s.dir, "cpu.stat"))
+	mem, memErr := readInt(filepath.Join(s.dir, "memory.current"))
+	now := s.now()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cpuErr != nil {
+		s.reason = "cpu.stat unreadable at " + s.dir + " (" + cpuErr.Error() + ")"
+		return
+	}
+	if memErr != nil {
+		s.reason = "memory.current unreadable at " + s.dir + " (" + memErr.Error() + ")"
+		return
+	}
+	s.memLimit = readMemLimit(filepath.Join(s.dir, "memory.max"))
+	if !s.havePrev {
+		s.prevUsec, s.prevWall, s.havePrev = usec, now, true
+		s.reason = ""
+		return // baseline only: no interval to divide yet
+	}
+	wallUsec := int64(now.Sub(s.prevWall) / time.Microsecond)
+	usecDelta := usec - s.prevUsec
+	s.prevUsec, s.prevWall = usec, now
+	// Bounded math (mutation-proven): a zero/negative wall delta would
+	// divide by zero (+Inf/NaN into the chart) and a usage_usec that went
+	// BACKWARD (counter reset — cgroup re-create) would fake negative CPU.
+	// Both are gaps, never points.
+	if wallUsec <= 0 || usecDelta < 0 || mem < 0 {
+		return
+	}
+	pct := 100 * float64(usecDelta) / float64(wallUsec)
+	if pct != pct { // NaN guard (belt: float math must stay finite)
+		return
+	}
+	s.reason = ""
+	s.add(Sample{At: now, CPUPct: pct, MemBytes: mem})
+}
+
+// add appends to the ring (append until full, then overwrite oldest).
+func (s *Sampler) add(sm Sample) {
+	if len(s.ring) < ringCap {
+		s.ring = append(s.ring, sm)
+	} else {
+		s.ring[s.head] = sm
+	}
+	s.head = (s.head + 1) % ringCap
+}
+
+// Reading snapshots the sampler: samples oldest→newest (a copy), the memory
+// limit, and the degradation reason ("" = healthy).
+func (s *Sampler) Reading() Reading {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Sample, 0, len(s.ring))
+	if len(s.ring) < ringCap || s.head == 0 {
+		out = append(out, s.ring...)
+	} else {
+		out = append(out, s.ring[s.head:]...)
+		out = append(out, s.ring[:s.head]...)
+	}
+	return Reading{Samples: out, MemLimit: s.memLimit, Reason: s.reason}
+}
+
+// readUsec parses "usage_usec <n>" out of a cgroup v2 cpu.stat.
+func readUsec(path string) (int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) == 2 && fields[0] == "usage_usec" {
+			v, err := strconv.ParseInt(fields[1], 10, 64)
+			if err != nil {
+				return 0, err
+			}
+			return v, nil
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return 0, err
+	}
+	return 0, os.ErrInvalid // file exists but no usage_usec line (v1 layout)
+}
+
+// readInt parses a single-integer cgroup file (memory.current).
+func readInt(path string) (int64, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	v, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+// readMemLimit parses memory.max: "max" (unlimited) or a byte count;
+// anything unreadable reports 0 (unknown) — it is display context only.
+func readMemLimit(path string) int64 {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	t := strings.TrimSpace(string(b))
+	if t == "max" {
+		return 0
+	}
+	v, err := strconv.ParseInt(t, 10, 64)
+	if err != nil || v < 0 {
+		return 0
+	}
+	return v
+}

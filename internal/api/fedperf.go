@@ -4,11 +4,19 @@
 // local) and an estimated tunnel bandwidth series. All series are
 // reconstructed from existing usage rows (store.FedPerf); the endpoint is
 // hub-side only, matching where fed_peer_id names a hosting peer.
+//
+// Ticket #54 extends the payload with two live-telemetry series that are
+// NOT usage-row reconstructions: "link_latency" per peer (pong round-trip
+// on the live WS tunnel, folded from the hub's in-memory ring) and "host"
+// (this container's own cgroup CPU %/RAM, folded from the hoststats ring).
+// Both share the bucket axis; a bucket with no sample is null — a gap in
+// the chart, never a zero.
 package api
 
 import (
 	"errors"
 	"log"
+	"math"
 	"net/http"
 	"time"
 
@@ -32,8 +40,11 @@ const fedPerfReqPerMinCeiling = 3000
 //	 "buckets":["2026-11-28T10:00",…],
 //	 "peers":[{"peer_id":3,"peer":"spoke-a","requests":42,"peak_concurrency":5,
 //	           "concurrency":[…],"req_per_min":[…],"bandwidth_bytes":[…],
-//	           "latency":[{"min":…,"avg":…,"p95":…,"max":…,"n":…}|null,…}],
-//	 "local_latency":[{…}|null,…]}
+//	           "latency":[{"min":…,"avg":…,"p95":…,"max":…,"n":…}|null,…],
+//	           "link_latency":[{…}|null,…]}],
+//	 "local_latency":[{…}|null,…],
+//	 "host":{"available":bool,"reason":…|null,"mem_limit_bytes":…|null,
+//	         "cpu_pct":[…|null,…],"mem_bytes":[…|null,…]}}
 //	{"role":"spoke"|"standalone"}
 //
 // Every per-peer series array is aligned with "buckets". "bucket" is the
@@ -42,9 +53,15 @@ const fedPerfReqPerMinCeiling = 3000
 // not ~2160, and all=1 stays bounded by retention instead of by truncation
 // (coarser buckets, never dropped points). The latency caveat: for streamed
 // requests latency_ms is the full stream wall time including queue wait, so
-// the fed-vs-local p95 gap is effectively the WAN+tunnel cost. Concurrency
-// counts one row per peer-hosted request (the 'served' mirror; see
-// store/fedperf.go for why not both double-entry halves).
+// the fed-vs-local p95 gap is effectively the WAN+tunnel cost — which is why
+// #54 renamed the chart "Request latency" and added "Link latency": the
+// per-peer "link_latency" is pong round-trip on the live tunnel channel
+// (the WS keepalive, zero extra traffic), folded from the hub's in-memory
+// ring. "host" is this container's own cgroup CPU %/RAM (peak per bucket),
+// folded from the hoststats ring; unavailable with a reason when the cgroup
+// cannot be read. Both are gaps (null), never zeros, where no sample exists.
+// Concurrency counts one row per peer-hosted request (the 'served' mirror;
+// see store/fedperf.go for why not both double-entry halves).
 func (s *Server) AdminFedPerf(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	since, until, err := fedWindow(r)
 	if err != nil {
@@ -91,11 +108,129 @@ func (s *Server) AdminFedPerf(w http.ResponseWriter, r *http.Request, c *auth.Cl
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	// Live telemetry folds (#54). The bucket axis is UTC-aligned by
+	// construction ("YYYY-MM-DDTHH:MM"), so axisMin parses straight back
+	// out of the first label; an empty axis (no rows at all in the window)
+	// folds to nothing.
+	bucketDur := time.Duration(bucketMinutes) * time.Minute
+	axisMin, axisOK := time.Parse("2006-01-02T15:04", firstBucket(data.Buckets))
+	if axisOK == nil && s.Fed != nil {
+		if sinceT, err := time.Parse(time.RFC3339, since); err == nil {
+			samples := s.Fed.PeerRTTSamples(sinceT)
+			for i := range data.Peers {
+				data.Peers[i].LinkLatency = linkLatencySeries(
+					samples[data.Peers[i].PeerID], axisMin, bucketDur, len(data.Buckets))
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"role": role, "since": since, "until": until, "bucket": bucket,
 		"max_inflight": fed.MaxInflight, "req_per_min_ceiling": fedPerfReqPerMinCeiling,
 		"buckets": data.Buckets, "peers": data.Peers, "local_latency": data.LocalLatency,
+		"host": s.fedPerfHost(axisMin, axisOK == nil, bucketDur, len(data.Buckets)),
 	})
+}
+
+// fedPerfHost folds the hoststats ring into the perf bucket axis (#54):
+// per bucket the PEAK CPU % and PEAK RAM bytes sampled inside it (peak is
+// the headroom signal — an averaged minute hides the burst that matters).
+// Buckets with no sample are null. When the sampler is unwired or its
+// latest read failed, available=false carries the reason the page captions.
+func (s *Server) fedPerfHost(axisMin time.Time, axisOK bool, bucketDur time.Duration, n int) map[string]any {
+	out := map[string]any{
+		"available": false, "reason": "host sampling is not enabled on this relay",
+		"cpu_pct": []any{}, "mem_bytes": []any{}, "mem_limit_bytes": nil,
+	}
+	if s.HostStats == nil {
+		return out
+	}
+	r := s.HostStats.Reading()
+	cpu := make([]*float64, n)
+	mem := make([]*int64, n)
+	if axisOK && n > 0 {
+		type peak struct {
+			cpu float64
+			mem int64
+			any bool
+		}
+		peaks := map[int64]*peak{}
+		for _, sm := range r.Samples {
+			i := int64(sm.At.UTC().Truncate(bucketDur).Sub(axisMin) / bucketDur)
+			if i < 0 || i >= int64(n) {
+				continue
+			}
+			p := peaks[i]
+			if p == nil {
+				p = &peak{}
+				peaks[i] = p
+			}
+			if !p.any || sm.CPUPct > p.cpu {
+				p.cpu = sm.CPUPct
+			}
+			if !p.any || sm.MemBytes > p.mem {
+				p.mem = sm.MemBytes
+			}
+			p.any = true
+		}
+		for i, p := range peaks {
+			v := math.Round(p.cpu*10) / 10
+			cpu[int(i)] = &v
+			m := p.mem
+			mem[int(i)] = &m
+		}
+	}
+	reason := r.Reason
+	if reason == "" && len(r.Samples) == 0 {
+		reason = "host sampling started; the first sample lands within a minute"
+	}
+	out["available"] = reason == ""
+	out["reason"] = reasonOrNull(reason)
+	out["cpu_pct"] = cpu
+	out["mem_bytes"] = mem
+	if r.MemLimit > 0 {
+		out["mem_limit_bytes"] = r.MemLimit
+	}
+	return out
+}
+
+func reasonOrNull(reason string) any {
+	if reason == "" {
+		return nil
+	}
+	return reason
+}
+
+// linkLatencySeries folds pong-RTT samples (the hub's live-channel ring)
+// into the perf bucket axis (#54): each bucket gets the same distribution
+// shape the usage-row latency uses (min/avg/p95/max/n, ms), and buckets
+// with no pong sample stay nil — the chart shows a gap, never a zero.
+// Sub-millisecond LAN round-trips round to 0 ms honestly (nearest ms);
+// that is a real measurement, not a fabricated gap filler.
+func linkLatencySeries(samples []fed.RTTSample, axisMin time.Time, bucketDur time.Duration, n int) []*store.FedPerfLatency {
+	out := make([]*store.FedPerfLatency, n)
+	vals := map[int64][]int64{}
+	for _, sm := range samples {
+		if sm.RTT < 0 {
+			continue
+		}
+		i := int64(sm.At.UTC().Truncate(bucketDur).Sub(axisMin) / bucketDur)
+		if i < 0 || i >= int64(n) {
+			continue
+		}
+		ms := (int64(sm.RTT) + int64(time.Millisecond)/2) / int64(time.Millisecond)
+		vals[i] = append(vals[i], ms)
+	}
+	for i, v := range vals {
+		out[int(i)] = store.FedPerfLatencyStats(v)
+	}
+	return out
+}
+
+func firstBucket(buckets []string) string {
+	if len(buckets) == 0 {
+		return ""
+	}
+	return buckets[0]
 }
 
 // fedPerfSpan is the resolved window's width: bounded windows measure

@@ -28,6 +28,7 @@ import (
 	"llm-relay/internal/config"
 	"llm-relay/internal/db"
 	"llm-relay/internal/fed"
+	"llm-relay/internal/hoststats"
 	"llm-relay/internal/proxy"
 	"llm-relay/internal/ratelimit"
 	"llm-relay/internal/remote"
@@ -179,6 +180,10 @@ func run() error {
 	apiSrv.Limits = &lim
 	apiSrv.Fed = fedMgr
 	apiSrv.Remote = remoteReg
+	// Physical headroom sampler (#54): own cgroup v2 CPU/RAM once a minute,
+	// feeding the perf page's headroom graphs. Degrades to a caption when
+	// the cgroup is unreadable (bare metal, cgroup v1) — never an error.
+	apiSrv.HostStats = hoststats.FromEnv()
 	ph := proxy.New(d, rec, cfg.TrustProxyHeaders)
 	// Per-model admission gate (ticket #33): rows with a concurrency limit
 	// queue the excess instead of piling onto the engine; the queue state is
@@ -503,6 +508,10 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	// Headroom sampling loop (#54): primes one sample now, then every minute
+	// until shutdown.
+	apiSrv.HostStats.Start(ctx)
 
 	// Usage retention (plan 2026-11-25-usage-retention-v1): one purge pass
 	// at startup, then daily. The setting is re-read every pass, so changes

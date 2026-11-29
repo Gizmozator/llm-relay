@@ -50,6 +50,17 @@ export function latencySeries(
 }
 
 /**
+ * numericSeries projects a plain nullable numeric series (the #54 host
+ * headroom arrays: CPU %, RAM bytes) for LineChart. Same gap contract as
+ * latencySeries: a null bucket (no sample) or a non-finite value on API
+ * drift becomes NaN — a gap on the chart, never a misleading 0 — and a
+ * missing array projects to no points at all.
+ */
+export function numericSeries(values: (number | null)[] | null | undefined): number[] {
+  return (values ?? []).map((v) => (typeof v === 'number' && Number.isFinite(v) ? v : NaN));
+}
+
+/**
  * nextShownWindow is the pure rule behind the perf page's window label:
  * which window the figures ON SCREEN belong to. useLoad keeps the previous
  * payload while a new window loads, and its loading flag flips one commit

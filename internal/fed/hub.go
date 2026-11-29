@@ -48,6 +48,12 @@ type Hub struct {
 	mu      sync.Mutex
 	entries map[int64]*entry
 
+	// rtts is the link-latency ring per peer id (ticket #54): fed by each
+	// live channel's pong hook, read by the perf endpoint. Survives
+	// reconnects (a gap while offline is the honest chart gap); bounded by
+	// the store's own caps.
+	rtts *rttStore
+
 	// Hooks into the Manager (task 3): onEvent fires when a peer's live
 	// channel appears or disappears; attach wires the catalog/tunnel
 	// handlers onto a freshly registered Conn. Both are set once at
@@ -65,7 +71,7 @@ func NewHub(db *sql.DB, opts Options, name, version string) *Hub {
 	// Same defaulting contract as NewManager: a zero Options must not
 	// mean nil Log or a zero HelloTimeout that rejects every peer.
 	return &Hub{db: db, opts: opts.withDefaults(), name: name, version: version,
-		entries: map[int64]*entry{}}
+		entries: map[int64]*entry{}, rtts: newRTTStore()}
 }
 
 // VersionWarnings lists the live peers whose reported version differs
@@ -314,6 +320,9 @@ func (h *Hub) ServeConn(w http.ResponseWriter, r *http.Request, peer *store.Peer
 			h.opts.Log.Printf("fed: touch peer %d: %v", peer.ID, err)
 		}
 	}
+	// Link latency (ticket #54): every pong this channel's read pump matches
+	// to one of our pings lands a sample in the hub's ring for this peer.
+	opts.RTT = func(d time.Duration) { h.rtts.record(peer.ID, time.Now().UTC(), d) }
 	conn = NewConn(ws, opts)
 	e := &entry{conn: conn, info: PeerInfo{
 		PeerID: peer.ID, Name: peer.Name, Version: ver,

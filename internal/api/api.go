@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"llm-relay/internal/auth"
+	"llm-relay/internal/hoststats"
 	"llm-relay/internal/proxy"
 	"llm-relay/internal/ratelimit"
 	"llm-relay/internal/store"
@@ -39,6 +40,11 @@ type Server struct {
 	Queue QueueSource
 	// Fed drives the federation channel (nil = federation endpoints 404).
 	Fed FedController
+	// HostStats samples this box's own cgroup CPU/RAM for the perf page's
+	// physical-headroom graphs (ticket #54). nil = not wired: the payload
+	// reports the section unavailable with a reason, the page degrades to
+	// a caption.
+	HostStats *hoststats.Sampler
 	// Remote drives remote-backend connections (nil = connect 404s and
 	// remote probes report not wired).
 	Remote RemoteController
