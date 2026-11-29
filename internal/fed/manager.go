@@ -44,10 +44,17 @@ type Manager struct {
 	reloadMu sync.Mutex
 
 	mu        sync.Mutex
-	dialers   map[int64]*dialer // one per enabled hub connection (role=spoke)
+	dialers   map[int64]*dialer     // one per enabled hub connection (role=spoke)
+	peerDial  map[int64]*peerDialer // one per enabled direction=dialer peering link (#46)
 	roleVal   atomic.Pointer[string]
 	roleKnown bool
 	serve     http.Handler // proxy mux for tunneled requests (AttachServe)
+
+	// peerLinks is the live peering-channel registry (#46): immutable
+	// snapshot reads, copy-modify-swap writes under peerLinkMu — the same
+	// shape as the spoke registry above.
+	peerLinks  atomic.Pointer[map[int64]*peerLinkState]
+	peerLinkMu sync.Mutex
 
 	// redGate gates hub transit frames with the fairness red limit
 	// (ticket #26 review): transit is consumption for the origin peer's
@@ -130,12 +137,15 @@ func NewManager(db *sql.DB, opts *Options) *Manager {
 	m := &Manager{db: db, opts: o,
 		hub:        NewHub(db, o, o.InstanceName, o.Version),
 		dialers:    map[int64]*dialer{},
+		peerDial:   map[int64]*peerDialer{},
 		served:     map[string]context.CancelFunc{},
 		transit:    map[string]*transitRoute{},
 		events:     make(chan peerEventMsg, peerEventQueue),
 		eventsDone: make(chan struct{})}
 	empty := map[int64]*spokeState{}
 	m.spokes.Store(&empty)
+	emptyLinks := map[int64]*peerLinkState{}
+	m.peerLinks.Store(&emptyLinks)
 	m.mat = &materializer{db: db, logf: o.Log.Printf}
 	m.cats = newCatalogCtl(m)
 	m.notifs = newNoticesCtl(m)
@@ -229,6 +239,30 @@ func (m *Manager) Reload() error {
 			return fmt.Errorf("fed: reload: connection list read failed: %w", err)
 		}
 	}
+	// Peering dial set (#46), read with the same no-partial-apply rule: one
+	// dialer per enabled direction=dialer link, hub role only. Listener
+	// links need no goroutine (the connect endpoint is always mounted).
+	type peerDialSpec struct {
+		link  store.PeerLink
+		token string
+	}
+	var peerSpecs []peerDialSpec
+	if f.Role == store.FedRoleHub {
+		links, perr := store.ListDialablePeerLinks(m.db)
+		if perr != nil {
+			return fmt.Errorf("fed: reload: peering link list read failed: %w", perr)
+		}
+		for _, l := range links {
+			tok, terr := store.PeerLinkPeerToken(m.db, l.ID)
+			if terr != nil {
+				// A link whose secret row vanished is broken config, not a
+				// reason to fail the whole reconcile: skip it loudly.
+				m.opts.Log.Printf("fed peering: link %d token read: %v (dialer not started)", l.ID, terr)
+				continue
+			}
+			peerSpecs = append(peerSpecs, peerDialSpec{l, tok})
+		}
+	}
 
 	// Tear live hub channels down before the purge: a dying channel's
 	// queued catalog frame must not re-materialize rows the purge is
@@ -239,6 +273,11 @@ func (m *Manager) Reload() error {
 	// async CloseAll left exactly that window open.
 	if f.Role != store.FedRoleHub {
 		m.hub.CloseAllAndWait("role changed")
+		// Peering channels (#46): same teardown rule — a dying link's
+		// queued share frame must not re-materialize rows the purge below
+		// is about to delete, and the onCatalog-style role guard cannot
+		// reject frames until the new role is committed.
+		m.closePeerLinksAndWait("role changed")
 	}
 
 	// Materialized rows are rebuilt from live catalog frames, so anything
@@ -308,6 +347,36 @@ func (m *Manager) Reload() error {
 		d.stop()
 	}
 	for _, d := range start {
+		d.start()
+	}
+
+	// Peering dialers (#46), reconciled with the same rules: reuse the live
+	// dialer when nothing it dials with has changed (a rename must not drop
+	// the channel), stop outside m.mu, start after. A role that is not hub
+	// leaves the set empty — every old dialer dies.
+	m.mu.Lock()
+	oldp := m.peerDial
+	m.peerDial = map[int64]*peerDialer{}
+	var pstart []*peerDialer
+	for _, sp := range peerSpecs {
+		if d, ok := oldp[sp.link.ID]; ok && d.sameLink(sp.link, sp.token) {
+			delete(oldp, sp.link.ID)
+			m.peerDial[sp.link.ID] = d
+			continue
+		}
+		d := newPeerDialer(m.db, sp.link, sp.token, m.opts, m)
+		m.peerDial[sp.link.ID] = d
+		pstart = append(pstart, d)
+	}
+	pstop := make([]*peerDialer, 0, len(oldp))
+	for _, d := range oldp {
+		pstop = append(pstop, d)
+	}
+	m.mu.Unlock()
+	for _, d := range pstop {
+		d.stop()
+	}
+	for _, d := range pstart {
 		d.start()
 	}
 	return nil
@@ -390,9 +459,14 @@ func (m *Manager) Close() {
 	m.mu.Lock()
 	ds := m.dialers
 	m.dialers = map[int64]*dialer{}
+	pds := m.peerDial
+	m.peerDial = map[int64]*peerDialer{}
 	m.mu.Unlock()
 	for _, d := range ds {
 		d.stop() // outside m.mu — see Reload's locking rule
+	}
+	for _, d := range pds {
+		d.stop() // peering dialers (#46): same rule, same reason
 	}
 	// CloseAllAndWait, not fire-and-forget CloseAll (scan-2 #36): a pump
 	// mid-onCatalog must have EXITED before Close returns, or its
@@ -401,6 +475,10 @@ func (m *Manager) Close() {
 	// Bounded by quiesceWait, lock-safe here — same guarantee Reload's
 	// role transition already demands.
 	m.hub.CloseAllAndWait("shutdown")
+	// Peering channels (#46): same quiesce rule — a pump mid-onPeerCatalog
+	// must have exited before Close returns, or its materialization writes
+	// race the shutdown teardown.
+	m.closePeerLinksAndWait("shutdown")
 
 	// Served tunnel requests: their sockets are gone, so their work is
 	// pointless — cancel and give them a bounded moment to drain.
@@ -486,6 +564,23 @@ func (m *Manager) PeerRemoved(peerID int64) {
 // backend-enabled and spoke group edits all re-trigger the (debounced)
 // catalog push. No-op cost on a standalone relay (no channels to push to).
 func (m *Manager) CatalogChanged() { m.cats.changed() }
+
+// PeerLinkShareChanged is the API-layer hook for a link's share-list edit
+// (ticket #46): the partner must see the new set immediately, so this
+// pushes straight at that one link (the general debounced push only
+// covers spokes). Offline link: the push is a no-op — the channel-up hook
+// re-pushes the current list when it returns.
+func (m *Manager) PeerLinkShareChanged(linkID int64) { m.cats.peerLinkChanged(linkID) }
+
+// PeerLinkRemoved tears down everything a deleted peering link owned:
+// the materialized rows (nothing will re-materialize them) and the relay
+// cache (our spokes stop seeing the partner's catalog on the next push).
+// The live channel is the API layer's kick to drop.
+func (m *Manager) PeerLinkRemoved(linkID int64) {
+	m.mat.linkRemoved(linkID)
+	m.cats.linkDied(linkID)
+	m.cats.changed()
+}
 
 // NoticesChanged is the API-layer hook for the notice surface (ticket #51):
 // a create/update/delete on this hub, or the expiry sweep retiring a row,
@@ -706,6 +801,19 @@ func (m *Manager) runPeerEvents() {
 		if m.currentRole() != store.FedRoleHub {
 			continue // role moved while the event was queued
 		}
+		if ev.peerID < 0 {
+			// Peering link liveness (#46): tell every spoke that the
+			// partner catalog it relays went up/down (Status frames carry
+			// the negative id; the spoke flips peer://c<conn>.p<link>).
+			// The local flip + relay-cache update already ran on the
+			// attach/death path, so this worker only broadcasts.
+			for _, p := range m.hub.Peers() {
+				if err := m.hub.Send(p.PeerID, &Status{T: TStatus, PeerID: ev.peerID, Online: ev.online}); err != nil {
+					m.opts.Log.Printf("fed peering: status link %d online=%v → peer %d: %v", ev.peerID, ev.online, p.PeerID, err)
+				}
+			}
+			continue
+		}
 		// Audit trail (plan 2026-11-25-audit-log-v1): machine-channel
 		// events carry actor=system; the version rides the connect line.
 		action, ver := "fed.peer.disconnect", ""
@@ -755,6 +863,16 @@ func (m *Manager) SyntheticOnline(b store.Backend) bool {
 	ref, ok := store.ParseSynthetic(b.BaseURL)
 	if !ok {
 		return true
+	}
+	if ref.LinkID != 0 {
+		// Peering link row (#46): the link channel IS the health. On a
+		// spoke the relayed partner catalog rides the hub connection
+		// named in its URL.
+		if m.currentRole() == store.FedRoleHub {
+			return m.PeerLinkOnline(ref.LinkID)
+		}
+		c := m.spokeConnFor(ref.ConnID)
+		return c != nil && !c.Closed()
 	}
 	if m.currentRole() == store.FedRoleHub {
 		return m.hub.Online(ref.PeerID)

@@ -167,6 +167,13 @@ type FedServe struct {
 	// arrived on, stamped on the spoke's served row so the fairness ledger
 	// can bucket it per federation. 0 = none (hub-side serve).
 	FedConnID int64
+	// LinkID (ticket #46) is the peering link a hub-side served request
+	// arrived on: the share gate becomes the link's share list (never the
+	// fed_visibility ladder — user allowlists are not bent to a new
+	// principal), the rate bucket keys on the link, and the org-level red
+	// limit (FedPeerRedCheck) gates the partner instead of a users row.
+	// 0 = not a peering request.
+	LinkID int64
 }
 
 type fedServeKey struct{}
@@ -229,6 +236,12 @@ func keyBucket(fs *FedServe, key *store.APIKey) string {
 	if fedIdentityActive(fs) {
 		switch fs.FedDirection {
 		case FedConsumed:
+			if fs.LinkID > 0 {
+				// Peering link (#46): one bucket per link — the partner
+				// org is the principal, and one loud partner must not
+				// drain another link's allowance.
+				return "l:" + strconv.FormatInt(fs.LinkID, 10)
+			}
 			if fs.OriginPeer > 0 {
 				return "p:" + strconv.FormatInt(fs.OriginPeer, 10)
 			}
@@ -308,7 +321,13 @@ func fedMemberFilter(fs *FedServe) func(mem store.GroupMember) bool {
 // A non-nil err is a DB failure, NOT "not shared": the caller must answer
 // 500, because a 403 for a broken query tells the peer its access was
 // revoked when nothing of the sort happened.
-func fedShareVisible(db *sql.DB, mem store.GroupMember, origin int64, localOnly bool) (bool, error) {
+//
+// Ticket #46: a peering-link request (fs.LinkID > 0) gates on the LINK's
+// share list instead of the fed_visibility ladder — the share list is the
+// explicit per-link opt-in, and user allowlists are never bent to a new
+// principal. Synthetic members stay unservable either way (LocalOnly is the
+// depth-cap backstop: a hub never routes a partner request onward).
+func fedShareVisible(db *sql.DB, mem store.GroupMember, fs *FedServe) (bool, error) {
 	if mem.Model == nil || mem.Backend == nil {
 		return false, nil
 	}
@@ -318,14 +337,21 @@ func fedShareVisible(db *sql.DB, mem store.GroupMember, origin int64, localOnly 
 		// a materialized (hub-origin) member is never servable here (ticket
 		// #24 isolation point 2). On the hub, a materialized member is
 		// shareable to everyone except its own origin.
-		if localOnly {
+		if fs.LocalOnly {
 			return false, nil
 		}
-		return kind == store.FedSchemePeer && peerID != origin, nil
+		return kind == store.FedSchemePeer && peerID != fs.OriginPeer, nil
 	}
-	ok, err := store.SharedWithPeer(db, mem.Model.ID, origin)
+	if fs.LinkID > 0 {
+		ok, err := store.PeerLinkSharesModel(db, fs.LinkID, mem.Model.ID)
+		if err != nil {
+			return false, fmt.Errorf("peering share check (model %d, link %d): %w", mem.Model.ID, fs.LinkID, err)
+		}
+		return ok, nil
+	}
+	ok, err := store.SharedWithPeer(db, mem.Model.ID, fs.OriginPeer)
 	if err != nil {
-		return false, fmt.Errorf("fed share check (model %d, peer %d): %w", mem.Model.ID, origin, err)
+		return false, fmt.Errorf("fed share check (model %d, peer %d): %w", mem.Model.ID, fs.OriginPeer, err)
 	}
 	return ok, nil
 }

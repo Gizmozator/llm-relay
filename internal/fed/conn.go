@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -54,6 +55,19 @@ type Options struct {
 	// CatalogDebounce coalesces a burst of local catalog edits (model
 	// toggles, group edits) into one catalog re-push (default 500ms).
 	CatalogDebounce time.Duration
+	// PeerInflight is the per-peering-link cap on concurrent tunneled
+	// requests (RELAY_PEER_MAX_INFLIGHT, ticket #46; 0 = MaxInflight).
+	PeerInflight int
+	// PeerDialClient overrides the HTTP client the peering dialer uses
+	// (#46). nil — the production setting — means coder/websocket's
+	// default client: NORMAL public-CA verification, no pin, no opt-out.
+	// Tests inject a client whose trust store accepts the test CA (which
+	// is exactly what "CA-valid" means to a dialer: a chain its roots
+	// accept). Never expose an InsecureSkipVerify client here.
+	PeerDialClient *http.Client
+	// InflightCap is a per-Conn override of the in-flight cap (set on the
+	// per-link Options copy; 0 = MaxInflight).
+	InflightCap int
 	// InstanceName / Version identify this instance in hello/hello_ack.
 	InstanceName string
 	Version      string
@@ -143,6 +157,11 @@ type Conn struct {
 	handlers map[string]Handler
 	inflight map[string]*inflightRoute
 	sem      chan struct{}
+	// inSem is the INBOUND mirror of sem (#46 M6): the cap on requests this
+	// box is SERVING for the far end right now. sem bounds what we OPEN
+	// (OpenRequest); without inSem a loud partner could spawn unbounded
+	// serve goroutines + upstream calls here. Sized like sem (InflightCap).
+	inSem chan struct{}
 
 	lastInbound atomic.Int64 // unix nanos of the last inbound frame
 	lastTouch   atomic.Int64
@@ -165,6 +184,10 @@ type Conn struct {
 func NewConn(ws *websocket.Conn, opts Options) *Conn {
 	o := opts.withDefaults()
 	ws.SetReadLimit(ReadLimit)
+	capN := MaxInflight
+	if o.InflightCap > 0 {
+		capN = o.InflightCap
+	}
 	c := &Conn{
 		ws:       ws,
 		opts:     o,
@@ -172,7 +195,8 @@ func NewConn(ws *websocket.Conn, opts Options) *Conn {
 		ctrl:     make(chan rawFrame, 8),
 		handlers: map[string]Handler{},
 		inflight: map[string]*inflightRoute{},
-		sem:      make(chan struct{}, MaxInflight),
+		sem:      make(chan struct{}, capN),
+		inSem:    make(chan struct{}, capN),
 		closed:   make(chan struct{}),
 		dead:     make(chan struct{}),
 	}
@@ -533,6 +557,27 @@ func (c *Conn) OpenRequest(id string) (<-chan Frame, func(), error) {
 		})
 	}
 	return ch, done, nil
+}
+
+// TryAcquireInbound claims one INBOUND serving slot (#46 M6): the cap on
+// requests this box serves for the far end at once. Non-blocking — a full
+// cap is a backpressure signal, never a queue (the caller answers the Req
+// with a busy error). Returns a release func to call when the served request
+// finishes, and false when the link is at its cap. A closed Conn reports
+// false (nothing to serve into).
+func (c *Conn) TryAcquireInbound() (func(), bool) {
+	select {
+	case <-c.closed:
+		return nil, false
+	default:
+	}
+	select {
+	case c.inSem <- struct{}{}:
+	default:
+		return nil, false
+	}
+	var once sync.Once
+	return func() { once.Do(func() { <-c.inSem }) }, true
 }
 
 // routeInflight decodes and delivers a frame to the registry entry for id.

@@ -44,6 +44,16 @@ const (
 	// converges on every event and on reconnect — a scheduled pull would
 	// re-deliver a set that cannot have drifted in between.
 	TNotices = "notices"
+	// TPeerHello / TPeerHelloAck (ticket #46): the hub↔hub peering
+	// handshake — a NEW frame pair rather than new hello/hello_ack fields,
+	// so old spokes/hubs are untouched by the wire change (they never see
+	// these types: they only travel on the /federation/v1/peer-connect
+	// endpoint, which an old relay does not even mount, and a newer peer
+	// sending them anywhere else is ignored as forward-compat noise).
+	// Each side proves possession of its link token here — the token
+	// itself never appears on the wire (see peeringproof.go).
+	TPeerHello    = "peer_hello"
+	TPeerHelloAck = "peer_hello_ack"
 )
 
 // MaxBody caps the raw bytes of one tunneled body frame: a request body
@@ -313,6 +323,42 @@ type Notice struct {
 	ExpiresAt string `json:"expires_at,omitempty"`
 }
 
+// PeerHello is the first frame of a peering handshake (ticket #46), sent
+// by the dialer and answered by PeerHelloAck. Both carry the sender's
+// identity (instance name/version + federation name for labeling) and the
+// proof-of-possession pair: a fresh random Nonce and Proof =
+// HMAC(sha256hex(presented token), TLS session binding || nonce). The
+// token itself never crosses; a rogue-cert MITM cannot compute the proof
+// (it needs the secret digest) nor relay one (it is bound to a TLS session
+// it does not hold), and captured transcripts are worthless — the nonce is
+// fresh per handshake and the binding changes per session.
+//
+// Forward-compat note: the Nonce/Proof slots can later carry Ed25519
+// signatures (keypairs replacing shared tokens) without any frame-shape
+// change — same slots, different proof scheme, negotiated by proto.
+type PeerHello struct {
+	T       string `json:"t"`
+	Proto   int    `json:"proto"`
+	Name    string `json:"name"`
+	Version string `json:"version"`
+	FedName string `json:"fed_name,omitempty"`
+	Nonce   string `json:"nonce"`
+	Proof   string `json:"proof"`
+}
+
+// PeerHelloAck is the listener's answer: same shape, same proof contract
+// in the other direction (mutual proof-of-possession — the link is usable
+// only after BOTH proofs verify).
+type PeerHelloAck struct {
+	T       string `json:"t"`
+	Proto   int    `json:"proto"`
+	Name    string `json:"name"`
+	Version string `json:"version"`
+	FedName string `json:"fed_name,omitempty"`
+	Nonce   string `json:"nonce"`
+	Proof   string `json:"proof"`
+}
+
 // Notices carries the hub's FULL active set — a snapshot, not a delta.
 // Like Catalog, the slice deliberately carries NO omitempty: JSON null
 // means "this frame carries no data" (malformed — the spoke must keep its
@@ -330,34 +376,38 @@ type Notices struct {
 // value-typed frame would satisfy Frame while frameTField read "" — a
 // confusing runtime refusal instead of a compile error. Pointer receivers
 // make the value form not satisfy Frame at all.
-func (*Hello) FrameType() string    { return THello }
-func (*HelloAck) FrameType() string { return THelloAck }
-func (*Catalog) FrameType() string  { return TCatalog }
-func (*Status) FrameType() string   { return TStatus }
-func (*Req) FrameType() string      { return TReq }
-func (*Res) FrameType() string      { return TRes }
-func (*ResBody) FrameType() string  { return TResBody }
-func (*ResEnd) FrameType() string   { return TResEnd }
-func (*Cancel) FrameType() string   { return TCancel }
-func (*Ping) FrameType() string     { return TPing }
-func (*Pong) FrameType() string     { return TPong }
-func (*Notices) FrameType() string  { return TNotices }
+func (*Hello) FrameType() string        { return THello }
+func (*HelloAck) FrameType() string     { return THelloAck }
+func (*Catalog) FrameType() string      { return TCatalog }
+func (*Status) FrameType() string       { return TStatus }
+func (*Req) FrameType() string          { return TReq }
+func (*Res) FrameType() string          { return TRes }
+func (*ResBody) FrameType() string      { return TResBody }
+func (*ResEnd) FrameType() string       { return TResEnd }
+func (*Cancel) FrameType() string       { return TCancel }
+func (*Ping) FrameType() string         { return TPing }
+func (*Pong) FrameType() string         { return TPong }
+func (*Notices) FrameType() string      { return TNotices }
+func (*PeerHello) FrameType() string    { return TPeerHello }
+func (*PeerHelloAck) FrameType() string { return TPeerHelloAck }
 
 // frameFactories is the decode registry: every wire type maps to a fresh
 // pointer of its Go type. Task 3's handlers dispatch off the same map.
 var frameFactories = map[string]func() Frame{
-	THello:    func() Frame { return &Hello{} },
-	THelloAck: func() Frame { return &HelloAck{} },
-	TCatalog:  func() Frame { return &Catalog{} },
-	TStatus:   func() Frame { return &Status{} },
-	TReq:      func() Frame { return &Req{} },
-	TRes:      func() Frame { return &Res{} },
-	TResBody:  func() Frame { return &ResBody{} },
-	TResEnd:   func() Frame { return &ResEnd{} },
-	TCancel:   func() Frame { return &Cancel{} },
-	TPing:     func() Frame { return &Ping{} },
-	TPong:     func() Frame { return &Pong{} },
-	TNotices:  func() Frame { return &Notices{} },
+	THello:        func() Frame { return &Hello{} },
+	THelloAck:     func() Frame { return &HelloAck{} },
+	TCatalog:      func() Frame { return &Catalog{} },
+	TStatus:       func() Frame { return &Status{} },
+	TReq:          func() Frame { return &Req{} },
+	TRes:          func() Frame { return &Res{} },
+	TResBody:      func() Frame { return &ResBody{} },
+	TResEnd:       func() Frame { return &ResEnd{} },
+	TCancel:       func() Frame { return &Cancel{} },
+	TPing:         func() Frame { return &Ping{} },
+	TPong:         func() Frame { return &Pong{} },
+	TNotices:      func() Frame { return &Notices{} },
+	TPeerHello:    func() Frame { return &PeerHello{} },
+	TPeerHelloAck: func() Frame { return &PeerHelloAck{} },
 }
 
 // Encode marshals a frame to its wire bytes. It REFUSES a frame whose t
@@ -409,6 +459,10 @@ func frameTField(f Frame) string {
 	case *Pong:
 		return x.T
 	case *Notices:
+		return x.T
+	case *PeerHello:
+		return x.T
+	case *PeerHelloAck:
 		return x.T
 	}
 	return ""

@@ -40,6 +40,7 @@ const AdminModelsPage = lazyPage(() => import('./pages/AdminModels'));
 const AdminAuditPage = lazyPage(() => import('./pages/AdminAudit'));
 const AdminFederationPage = lazyPage(() => import('./pages/AdminFederation'));
 const AdminFedPerfPage = lazyPage(() => import('./pages/AdminFedPerf'));
+const AdminPeeringPage = lazyPage(() => import('./pages/AdminPeering'));
 const UsersPage = lazyPage(() => import('./pages/Users'));
 const InvitesPage = lazyPage(() => import('./pages/Invites'));
 const AdminNoticesPage = lazyPage(() => import('./pages/AdminNotices'));
@@ -62,6 +63,7 @@ const ADMIN_ELEMENTS: Record<AdminPath, ReactNode> = {
   [ROUTES.adminHistory]: <HistoryPage admin={true} />,
   [ROUTES.adminFederation]: <AdminFederationPage />,
   [ROUTES.adminFedPerf]: <AdminFedPerfPage />,
+  [ROUTES.adminPeering]: <AdminPeeringPage />,
   [ROUTES.adminSettings]: <SettingsPage />,
   [ROUTES.adminAudit]: <AdminAuditPage />,
   [ROUTES.adminNotices]: <AdminNoticesPage />,

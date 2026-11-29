@@ -115,6 +115,23 @@ type FedController interface {
 	// A spoke calling it is a role-check no-op: spoke notices never
 	// travel up.
 	NoticesChanged()
+	// --- peering (ticket #46) ---
+	// PeerLinkStatus reports one peering link's live channel: connected,
+	// plus the partner's handshake identity (empty when disconnected).
+	PeerLinkStatus(linkID int64) (connected bool, partnerName, partnerVersion string)
+	// KickPeerLink drops a peering link's live channel now (config edit,
+	// revoke — the revocation sweep is the backstop, not the mechanism).
+	KickPeerLink(linkID int64, reason string)
+	// PeerLinkStop stops a peering link's dialer goroutine now (delete/
+	// update call it BEFORE the reconcile so a failed reconcile cannot
+	// leave an orphan dialer redialing a deleted link's URL+token).
+	PeerLinkStop(linkID int64)
+	// PeerLinkShareChanged re-pushes a link's share list to its partner
+	// immediately (the debounced catalog push only covers spokes).
+	PeerLinkShareChanged(linkID int64)
+	// PeerLinkRemoved drops a deleted link's materialized rows and stops
+	// relaying its catalog to this hub's own spokes.
+	PeerLinkRemoved(linkID int64)
 }
 
 // catalogChanged tells the federation manager the shareable catalog may

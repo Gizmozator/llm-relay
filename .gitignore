@@ -31,7 +31,10 @@ credentials*
 *.sqlite
 *.sqlite3
 *.db
-node_modules/
+# No trailing slash: matches the directory AND a symlink named node_modules
+# (a dev symlink into another checkout reads as a FILE to git, which the
+# `node_modules/` form would not match — that is how one slipped a commit).
+node_modules
 __pycache__/
 .venv/
 .mypy_cache/

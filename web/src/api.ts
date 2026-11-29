@@ -1091,6 +1091,43 @@ export type UsageRequestQuery = UsageQuery & {
   page_size?: number;
 };
 
+// Hub peering (ticket #46): one link = one partner org. `state` is the
+// persisted truth (pending | connected | offline); `connected` is whether a
+// channel is live THIS second.
+export interface PeerLink {
+  id: number;
+  name: string;
+  partner_url: string;
+  direction: 'dialer' | 'listener';
+  state: 'pending' | 'connected' | 'offline';
+  enabled: boolean;
+  partner_name: string;
+  last_seen: string;
+  version: string;
+  created_at: string;
+  updated_at: string;
+  peer_token_set: boolean;
+  shared_models: number;
+  shared_groups: number;
+  connected: boolean;
+}
+
+// One row a share editor can offer (local model or local group).
+export interface ShareCandidate {
+  id: number;
+  name: string;
+  enabled: boolean;
+}
+
+export interface PeerLinkShare {
+  model_ids: number[];
+  group_ids: number[];
+  shared_models: ShareCandidate[];
+  shared_groups: ShareCandidate[];
+  candidate_models: ShareCandidate[];
+  candidate_groups: ShareCandidate[];
+}
+
 export const api = {
   // auth
   login: (username: string, password: string) =>
@@ -1346,6 +1383,31 @@ export const api = {
     },
   ) => request<HubConnection>('PATCH', `/api/admin/federation/connections/${id}`, { body }),
   deleteHubConnection: (id: number) => request<void>('DELETE', `/api/admin/federation/connections/${id}`),
+  // Hub peering (ticket #46): the minted hp- token rides the create and
+  // rotate responses exactly once and never again.
+  peerLinks: () => request<PeerLink[]>('GET', '/api/admin/peering/links'),
+  createPeerLink: (body: {
+    name: string;
+    partner_url: string;
+    direction: string;
+    peer_token?: string;
+  }) => request<{ link: PeerLink; peer_token: string; warning?: string }>('POST', '/api/admin/peering/links', { body }),
+  patchPeerLink: (
+    id: number,
+    body: {
+      name?: string;
+      partner_url?: string;
+      direction?: string;
+      peer_token?: string;
+      enabled?: boolean;
+    },
+  ) => request<PeerLink>('PATCH', `/api/admin/peering/links/${id}`, { body }),
+  rotatePeerLink: (id: number) => request<{ peer_token: string }>('POST', `/api/admin/peering/links/${id}/rotate`),
+  kickPeerLink: (id: number) => request<PeerLink>('POST', `/api/admin/peering/links/${id}/kick`),
+  deletePeerLink: (id: number) => request<{ deleted: number }>('DELETE', `/api/admin/peering/links/${id}`),
+  peerLinkShare: (id: number) => request<PeerLinkShare>('GET', `/api/admin/peering/links/${id}/share`),
+  putPeerLinkShare: (id: number, body: { model_ids?: number[]; group_ids?: number[] }) =>
+    request<{ model_ids: number[]; group_ids: number[] }>('PUT', `/api/admin/peering/links/${id}/share`, { body }),
   adminPeers: () => request<{ peers: FedPeer[] }>('GET', '/api/admin/peers'),
   adminRotatePeer: (id: number) => request<{ token: string }>('POST', `/api/admin/peers/${id}/rotate`),
   adminPatchPeer: (id: number, enabled: boolean) =>

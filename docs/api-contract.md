@@ -223,6 +223,30 @@ Federation settings (JWT, admin):
 - `DELETE /api/admin/federation/connections/{id}` (ticket #24) → `204`: the dialer stops and everything this relay materialized **from that hub** is deleted (other hubs' rows are untouched). Audited as `hubconn.delete`.
 - `GET /api/admin/federation/redlimit` (ticket #26) → `{"limit":-1,"unit":"eur","window":"30d"}` — the fairness red-limit block the proxy gates `/v1` consumption on: `limit` is the maximum red (negative net = served − consumed over `window`) a non-admin user may run before being cut off, `-1` = off (the default); `unit` is `eur` (the configured display currency — costs are compared in micro-units) or `tokens` (total tokens); `window` is `7d` | `30d` (rolling) | `week` | `month` (UTC calendar) | `all` (the retained ledger). Public config, echoed back; a stored value that cannot parse falls back to its default (fail-open).
 - `PUT /api/admin/federation/redlimit` — full replacement `{"limit","unit","window"}` → the stored block (re-read). `400` when `limit` is neither `-1` nor `0..1e12`, or `unit`/`window` are not one of the documented values. Audited as `federation.redlimit` (`limit=… unit=… window=…`). Takes effect on the proxy within 30 s (verdict cache TTL).
+
+### Peering (ticket #46)
+
+Hub↔hub links between organizations — full runbook in [workflows/peering.md](workflows/peering.md).
+Each side mints an `hp-…` link token (shown **once**, stored hashed at rest as the verifier digest;
+the partner's token is kept verbatim because this side presents it — reads report `peer_token_set`
+only). All routes admin-only:
+
+- `GET /api/admin/peering/links` → every link with live `connected` (never any token).
+- `POST /api/admin/peering/links` `{name, partner_url, direction, peer_token?}` → `201`
+  `{"link","peer_token","warning?"}`. `400` when role≠hub or `fed_name` unset, `partner_url` is
+  not `https://`, a `pin`/`hub_pin` field is present (peering is CA-cert-only, pins refused), or
+  the save-time TLS probe finds a CA-invalid certificate at the endpoint. A transient probe
+  failure (DNS/refused) saves and reports `warning`.
+- `PATCH /api/admin/peering/links/{id}` — partial edit (`name`, `partner_url`, `direction`,
+  `peer_token`, `enabled`); kicks the live channel so the change lands both ways. `404` unknown id.
+- `POST /api/admin/peering/links/{id}/rotate` → `{"peer_token"}` (fresh, shown once; the old token
+  stops verifying). `POST …/kick` drops the channel. `DELETE …/{id}` deletes + kicks + purges the
+  link's materialized rows.
+- `GET /api/admin/peering/links/{id}/share` → `{model_ids, group_ids, shared_models,
+  shared_groups, candidate_models, candidate_groups}` (candidates are LOCAL rows only — the same
+  local-only rule the save enforces). `PUT` `{model_ids?, group_ids?}` replaces the list (an
+  omitted half keeps its stored values), `400` on a synthetic/federated id, and pushes the new
+  list to the partner immediately.
 - `GET /api/admin/tls` → the instance TLS cert view (plan 2026-11-24-remote-tls-v1): `{"configured":false}` when none, else `{"configured":true,"fingerprint":"sha256:…","sans":["relay.example.fi"],"not_after":"…","created_at":"…"}`. The private key is **never** returned.
 - `POST /api/admin/tls` — `{"hosts":["relay.example.fi","192.0.2.10"]}` mints (or regenerates) a self-signed cert for those SANs → `200 {"tls":{...view},"cert_pem":"-----BEGIN CERTIFICATE-----…"}` (`cert_pem` is shown once, for an optional install in an external proxy). `400` no valid host. Regenerating replaces the key pair: live channels survive, every peer must re-pin before reconnecting.
 - `DELETE /api/admin/tls` → removes the row → `200 {"configured":false}`. TLS handshakes fail until a new cert exists (deliberate — no silent fallback).

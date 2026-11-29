@@ -1,0 +1,922 @@
+// Hub↔hub peering links store layer (ticket #46): the link rows, their
+// state machine, the per-link share list, and the virtual peer account the
+// partner's consumption is charged to.
+//
+// Token model (the verbatim-storage precedent is hub_connections.fed_token,
+// the hashed-storage precedent is peers.key_hash): each side mints its own
+// hp- token and stores ONLY its SHA-256 hex digest (own_hash); the
+// partner's token is stored verbatim (peer_token) because this side must
+// present it in the handshake. The plaintext never crosses the wire: each
+// side proves possession via HMAC(sha256hex(token), session-binding ||
+// nonce), so the verifier checks the proof against the digest it already
+// holds — the hash doubles as the HMAC key, which is exactly why hashed
+// storage and proof-of-possession compose.
+//
+// The share list is explicit opt-in over LOCAL rows only: the store refuses
+// synthetic (materialized) model ids and federated groups, which is the
+// depth cap by construction — a hub can only ever advertise what it owns,
+// so link-learned models can never be re-advertised down another link.
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+	"time"
+
+	"llm-relay/internal/auth"
+)
+
+// Link row states. pending = configured locally, never handshaked;
+// connected = live channel right now; offline = handshaked before, currently
+// down. The state is explicit (set at handshake success / channel death),
+// not emergent from the live registry, so the UI can tell "never came up"
+// from "was up, fell over". A link never returns to pending: once a
+// handshake has landed, every later gap is offline.
+const (
+	PeerLinkPending   = "pending"
+	PeerLinkConnected = "connected"
+	PeerLinkOffline   = "offline"
+)
+
+// Link directions. FIXED at setup, never flips: the CA-valid, publicly
+// reachable endpoint is the listener; the other side always dials.
+const (
+	PeerDirDialer   = "dialer"
+	PeerDirListener = "listener"
+)
+
+// ErrPeerLinkConfig marks a peering-link validation failure (wrapped with
+// the reason); the API maps it to 400.
+var ErrPeerLinkConfig = errors.New("invalid peering link config")
+
+// PeerLink is one configured peering link (this side's view of it).
+// PeerToken is never a field: the verbatim secret leaves this layer only
+// at mint time; every read reports PeerTokenSet instead.
+type PeerLink struct {
+	ID          int64  `json:"id"`
+	Name        string `json:"name"`
+	PartnerURL  string `json:"partner_url"`
+	Direction   string `json:"direction"`
+	State       string `json:"state"`
+	Enabled     bool   `json:"enabled"`
+	PartnerName string `json:"partner_name"`
+	LastSeen    string `json:"last_seen"`
+	Version     string `json:"version"`
+	CreatedAt   string `json:"created_at"`
+	UpdatedAt   string `json:"updated_at"`
+	// PeerTokenSet reports that a partner token is stored (always true for
+	// rows created through this API; kept honest for hand-edited DBs).
+	PeerTokenSet bool `json:"peer_token_set"`
+	// SharedModels/SharedGroups count the link's share list (list time).
+	SharedModels int `json:"shared_models"`
+	SharedGroups int `json:"shared_groups"`
+}
+
+const peerLinkCols = `p.id, p.name, p.partner_url, p.direction, p.state,
+	p.enabled, p.partner_name, COALESCE(p.last_seen,''), p.version,
+	p.created_at, p.updated_at, (p.peer_token != '')`
+
+const peerLinkShareCounts = `(SELECT COUNT(*) FROM peering_share_models s JOIN models m ON m.id=s.model_id
+		WHERE s.link_id=p.id) + 0,
+	(SELECT COUNT(*) FROM peering_share_groups s WHERE s.link_id=p.id)`
+
+func scanPeerLink(row interface{ Scan(...any) error }) (*PeerLink, error) {
+	l := &PeerLink{}
+	var en int
+	if err := row.Scan(&l.ID, &l.Name, &l.PartnerURL, &l.Direction, &l.State,
+		&en, &l.PartnerName, &l.LastSeen, &l.Version, &l.CreatedAt, &l.UpdatedAt,
+		&l.PeerTokenSet); err != nil {
+		return nil, err
+	}
+	l.Enabled = en != 0
+	return l, nil
+}
+
+// validatePeerLinkURL canonicalizes a partner URL: https only (peering
+// crosses public networks — TLS is not optional), no userinfo (same #71
+// hole as hub_url: an @-suffix would hide the real dial target).
+func validatePeerLinkURL(raw string) (string, error) {
+	s := strings.TrimRight(strings.TrimSpace(raw), "/")
+	u, err := url.Parse(s)
+	// u.Host is NOT a hostname check: "https://:8443" parses with Host=":8443"
+	// (non-empty) but Hostname()=="" — a host-less URL that would store fine
+	// yet be permanently undialable (and, pre-fix, made the save-probe dial
+	// this box's own loopback). Hostname() is the real gate.
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.Hostname() == "" {
+		return "", fmt.Errorf("%w: partner_url must be an https:// URL — peering requires a publicly CA-valid TLS endpoint", ErrPeerLinkConfig)
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("%w: partner_url must not carry userinfo", ErrPeerLinkConfig)
+	}
+	if i := strings.Index(s, "://"); i > 0 {
+		s = "https://" + s[i+len("://"):]
+	}
+	return s, nil
+}
+
+// CreatePeerLink mints this side's hp- token, stores the link (state
+// pending) and returns the row plus the plaintext token — shown ONCE, the
+// hash is all that survives at rest. Peering requires the hub's fed_name:
+// the slug falls back to the literal "hub" when unset, which would collide
+// across orgs, so an unnamed hub is refused with a clear error.
+func CreatePeerLink(db *sql.DB, name, partnerURL, peerToken, direction string) (*PeerLink, string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, "", fmt.Errorf("%w: link name is required", ErrPeerLinkConfig)
+	}
+	switch direction {
+	case PeerDirDialer, PeerDirListener:
+	default:
+		return nil, "", fmt.Errorf("%w: direction must be dialer or listener", ErrPeerLinkConfig)
+	}
+	peerToken = strings.TrimSpace(peerToken)
+	// An empty partner token is legal and means "not swapped in yet": the
+	// FIRST side to configure the link cannot have the partner's token
+	// (it is minted at the partner's own create), so the bootstrap is
+	// create-without → hand over this side's token → PATCH the partner's
+	// in. A listener accepts without it (it verifies proofs against its
+	// own digest); a dialer without it is not dialable (see
+	// ListDialablePeerLinks) and simply waits for the swap.
+	u, err := validatePeerLinkURL(partnerURL)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := requireFedNameForPeering(db); err != nil {
+		return nil, "", err
+	}
+	plain, hash, err := auth.GeneratePeerToken()
+	if err != nil {
+		return nil, "", err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, "", err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`INSERT INTO peering_links(name, partner_url, own_hash, peer_token,
+			direction, state, enabled, created_at, updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?)`,
+		name, u, hash, peerToken, direction, PeerLinkPending, 1, now(), now())
+	if err != nil {
+		return nil, "", err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, "", err
+	}
+	l, err := peerLinkByIDQ(tx, id)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, "", err
+	}
+	return l, plain, nil
+}
+
+// requireFedNameForPeering refuses peering on a relay that is not a named
+// hub. The unnamed slug falls back to the literal "hub" (HubOwnSlug), so
+// two unnamed orgs would mint colliding <slug>/<model> namespaces; the
+// handshake also needs the name to label the virtual account.
+func requireFedNameForPeering(db *sql.DB) error {
+	role, err := GetSetting(db, SettingFedRole)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	if role != FedRoleHub {
+		return fmt.Errorf("%w: peering links require role=hub", ErrPeerLinkConfig)
+	}
+	fedName, err := GetSetting(db, SettingFedName)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	if strings.TrimSpace(fedName) == "" {
+		return fmt.Errorf("%w: peering requires fed_name to be set (the federation name namespaces every shared model)", ErrPeerLinkConfig)
+	}
+	return nil
+}
+
+func peerLinkByIDQ(q interface {
+	QueryRow(string, ...any) *sql.Row
+}, id int64) (*PeerLink, error) {
+	l, err := scanPeerLink(q.QueryRow(`SELECT `+peerLinkCols+` FROM peering_links p WHERE p.id=?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return l, err
+}
+
+func PeerLinkByID(db *sql.DB, id int64) (*PeerLink, error) { return peerLinkByIDQ(db, id) }
+
+// PeerLinkOwnHash reads the stored own digest (the handshake verifier's
+// HMAC key). Never part of the public view.
+func PeerLinkOwnHash(db *sql.DB, id int64) (string, error) {
+	var h string
+	err := db.QueryRow(`SELECT own_hash FROM peering_links WHERE id=?`, id).Scan(&h)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return h, err
+}
+
+// PeerLinkPeerToken reads the verbatim partner token — the secret this
+// side PRESENTS in the handshake. Exported for the fed package only in
+// spirit: like HubConnection's token it never rides any API view.
+func PeerLinkPeerToken(db *sql.DB, id int64) (string, error) {
+	var t string
+	err := db.QueryRow(`SELECT peer_token FROM peering_links WHERE id=?`, id).Scan(&t)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return t, err
+}
+
+func ListPeerLinks(db *sql.DB) ([]PeerLink, error) {
+	rows, err := db.Query(`SELECT ` + peerLinkCols + `, ` + peerLinkShareCounts + `
+		FROM peering_links p ORDER BY p.name, p.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []PeerLink{}
+	for rows.Next() {
+		l := &PeerLink{}
+		var en int
+		if err := rows.Scan(&l.ID, &l.Name, &l.PartnerURL, &l.Direction, &l.State,
+			&en, &l.PartnerName, &l.LastSeen, &l.Version, &l.CreatedAt, &l.UpdatedAt,
+			&l.PeerTokenSet, &l.SharedModels, &l.SharedGroups); err != nil {
+			return nil, err
+		}
+		l.Enabled = en != 0
+		out = append(out, *l)
+	}
+	return out, rows.Err()
+}
+
+// ListDialablePeerLinks returns the enabled links this side must keep a
+// dialer running for (direction=dialer).
+// ListDialablePeerLinks lists the links this side must run a dialer for:
+// enabled, direction=dialer, AND holding a partner token (a link created
+// before the token swap cannot present a proof — it starts dialing when
+// the PATCH lands the token).
+func ListDialablePeerLinks(db *sql.DB) ([]PeerLink, error) {
+	rows, err := db.Query(`SELECT `+peerLinkCols+` FROM peering_links p
+		WHERE p.enabled=1 AND p.direction=? AND p.peer_token != '' ORDER BY p.id`, PeerDirDialer)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []PeerLink{}
+	for rows.Next() {
+		l := &PeerLink{}
+		var en int
+		if err := rows.Scan(&l.ID, &l.Name, &l.PartnerURL, &l.Direction, &l.State,
+			&en, &l.PartnerName, &l.LastSeen, &l.Version, &l.CreatedAt, &l.UpdatedAt,
+			&l.PeerTokenSet); err != nil {
+			return nil, err
+		}
+		l.Enabled = en != 0
+		out = append(out, *l)
+	}
+	return out, rows.Err()
+}
+
+// PeerLinkPatch is a partial edit. Every field is optional; nil keeps the
+// stored value. An edit to URL/direction/token/enabled takes the link
+// down both ways (the API layer kicks the live channel; the partner's
+// channel then dies and its link goes offline — unilateral revocation).
+type PeerLinkPatch struct {
+	Name       *string
+	PartnerURL *string
+	Direction  *string
+	PeerToken  *string
+	Enabled    *bool
+}
+
+func UpdatePeerLink(db *sql.DB, id int64, p PeerLinkPatch) (*PeerLink, error) {
+	cur, err := peerLinkByIDQ(db, id)
+	if err != nil {
+		return nil, err
+	}
+	name, url, dir, tok, enabled := cur.Name, cur.PartnerURL, cur.Direction, "", cur.Enabled
+	if p.Name != nil {
+		name = strings.TrimSpace(*p.Name)
+		if name == "" {
+			return nil, fmt.Errorf("%w: link name is required", ErrPeerLinkConfig)
+		}
+	}
+	if p.PartnerURL != nil {
+		url, err = validatePeerLinkURL(*p.PartnerURL)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if p.Direction != nil {
+		dir = *p.Direction
+		switch dir {
+		case PeerDirDialer, PeerDirListener:
+		default:
+			return nil, fmt.Errorf("%w: direction must be dialer or listener", ErrPeerLinkConfig)
+		}
+	}
+	if p.PeerToken != nil {
+		tok = strings.TrimSpace(*p.PeerToken)
+		if tok == "" {
+			return nil, fmt.Errorf("%w: the partner's link token is required", ErrPeerLinkConfig)
+		}
+	}
+	if p.Enabled != nil {
+		enabled = *p.Enabled
+	}
+	sets := []string{"name=?", "partner_url=?", "direction=?", "enabled=?", "updated_at=?"}
+	args := []any{name, url, dir, b2i(enabled), now()}
+	if tok != "" {
+		sets = append(sets, "peer_token=?")
+		args = append(args, tok)
+	}
+	args = append(args, id)
+	if _, err := db.Exec(`UPDATE peering_links SET `+strings.Join(sets, ", ")+` WHERE id=?`, args...); err != nil {
+		return nil, err
+	}
+	return peerLinkByIDQ(db, id)
+}
+
+// RotatePeerLinkToken mints a fresh own token (shown once). The old proof
+// dies with the row update: the partner's stored copy of the OLD token no
+// longer verifies, so the API layer must kick the live channel AND the
+// partner must swap in the new token (re-link needs a fresh swap).
+func RotatePeerLinkToken(db *sql.DB, id int64) (string, error) {
+	plain, hash, err := auth.GeneratePeerToken()
+	if err != nil {
+		return "", err
+	}
+	res, err := db.Exec(`UPDATE peering_links SET own_hash=?, updated_at=? WHERE id=?`, hash, now(), id)
+	if err != nil {
+		return "", err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return "", err
+	} else if n == 0 {
+		return "", ErrNotFound
+	}
+	return plain, nil
+}
+
+func DeletePeerLink(db *sql.DB, id int64) error {
+	res, err := db.Exec(`DELETE FROM peering_links WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetPeerLinkState runs the state machine:
+//
+//	pending ──handshake ok──▶ connected ◀──rehandshake── offline
+//	                             │
+//	                             └──channel died──▶ offline
+//
+// →connected is allowed from any state (first handshake, or a reconnect;
+// same-state writes are idempotent for racing connect/disconnect events).
+// →offline is only honest from connected: a link that never handshaked
+// stays pending ("configured, never came up") — that distinction is the
+// whole point of the explicit state. →pending is never a runtime move.
+func SetPeerLinkState(db *sql.DB, id int64, state string) error {
+	switch state {
+	case PeerLinkConnected:
+		res, err := db.Exec(`UPDATE peering_links SET state=?, updated_at=? WHERE id=?`,
+			state, now(), id)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	case PeerLinkOffline:
+		res, err := db.Exec(`UPDATE peering_links SET state=?, updated_at=? WHERE id=? AND state=?`,
+			state, now(), id, PeerLinkConnected)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			return nil
+		}
+		// Zero rows: either already offline (idempotent — the death of an
+		// old channel after a fresh one came up must not error) or the
+		// link never reached connected (refused: pending must stay honest).
+		var cur string
+		if err := db.QueryRow(`SELECT state FROM peering_links WHERE id=?`, id).Scan(&cur); errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		if cur == PeerLinkOffline {
+			return nil
+		}
+		return fmt.Errorf("%w: link %d cannot go offline from %s (never handshaked)", ErrPeerLinkConfig, id, cur)
+	default:
+		return fmt.Errorf("%w: state %q cannot be set at runtime", ErrPeerLinkConfig, state)
+	}
+}
+
+// TouchPeerLink records liveness bookkeeping (channel sweep).
+func TouchPeerLink(db *sql.DB, id int64, lastSeen, version, partnerName string) error {
+	res, err := db.Exec(`UPDATE peering_links SET last_seen=?, version=?, partner_name=?, updated_at=? WHERE id=?`,
+		lastSeen, version, partnerName, now(), id)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// PeerLinkAuthState reports the live revocation facts for the ≤30 s sweep:
+// a link row that is gone or disabled closes the channel ("revoked"), the
+// same contract as PeerAuthState for spokes.
+func PeerLinkAuthState(db *sql.DB, linkID int64) (exists, enabled bool, err error) {
+	var en int
+	err = db.QueryRow(`SELECT enabled FROM peering_links WHERE id=?`, linkID).Scan(&en)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	return true, en != 0, nil
+}
+
+// ---------------------------------------------------------------- share list
+
+// SetPeerLinkShare replaces the link's share list wholesale. Every id must
+// name a LOCAL row: synthetic (materialized) models and federated groups
+// are refused — that refusal is the depth cap enforced at the write door,
+// on top of the read-side filters (a hub advertises only its local share
+// list, never link-learned rows).
+func SetPeerLinkShare(db *sql.DB, linkID int64, modelIDs, groupIDs []int64) error {
+	// Dedupe first: a body like {"model_ids":[7,7]} would otherwise hit the
+	// PRIMARY KEY (link_id, model_id) and surface a raw SQLite constraint
+	// error (which the API maps to a 500) for what is ordinary malformed
+	// admin input. A repeated id names one share, so collapsing is the honest
+	// interpretation.
+	modelIDs = dedupeIDs(modelIDs)
+	groupIDs = dedupeIDs(groupIDs)
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := peerLinkByIDQ(tx, linkID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM peering_share_models WHERE link_id=?`, linkID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM peering_share_groups WHERE link_id=?`, linkID); err != nil {
+		return err
+	}
+	for _, mid := range modelIDs {
+		var one int
+		err := tx.QueryRow(`SELECT 1 FROM models m JOIN backends b ON b.id=m.backend_id
+			WHERE m.id=? AND NOT (`+syntheticWhereB+`)`, mid).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: model %d does not exist or is a federated (materialized) row — only local models may be shared on a link", ErrPeerLinkConfig, mid)
+		} else if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO peering_share_models(link_id, model_id) VALUES(?,?)`, linkID, mid); err != nil {
+			return err
+		}
+	}
+	for _, gid := range groupIDs {
+		var one int
+		err := tx.QueryRow(`SELECT 1 FROM model_groups WHERE id=? AND federated=0`, gid).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: group %d does not exist or is a federated group — only local groups may be shared on a link", ErrPeerLinkConfig, gid)
+		} else if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO peering_share_groups(link_id, group_id) VALUES(?,?)`, linkID, gid); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// dedupeIDs collapses repeated ids preserving first-seen order (nil stays
+// nil). Used by SetPeerLinkShare so a duplicated id in the request body is
+// one share, not a PRIMARY KEY collision.
+func dedupeIDs(ids []int64) []int64 {
+	if len(ids) < 2 {
+		return ids
+	}
+	seen := make(map[int64]struct{}, len(ids))
+	out := ids[:0:0]
+	for _, id := range ids {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+// PeerLinkShare reads the link's share list (model ids, group ids).
+func PeerLinkShare(db *sql.DB, linkID int64) (modelIDs, groupIDs []int64, err error) {
+	mrows, err := db.Query(`SELECT model_id FROM peering_share_models WHERE link_id=? ORDER BY model_id`, linkID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer mrows.Close()
+	for mrows.Next() {
+		var id int64
+		if err := mrows.Scan(&id); err != nil {
+			return nil, nil, err
+		}
+		modelIDs = append(modelIDs, id)
+	}
+	if err := mrows.Err(); err != nil {
+		return nil, nil, err
+	}
+	grows, err := db.Query(`SELECT group_id FROM peering_share_groups WHERE link_id=? ORDER BY group_id`, linkID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer grows.Close()
+	for grows.Next() {
+		var id int64
+		if err := grows.Scan(&id); err != nil {
+			return nil, nil, err
+		}
+		groupIDs = append(groupIDs, id)
+	}
+	return modelIDs, groupIDs, grows.Err()
+}
+
+// ShareCandidate is one row a share editor can offer: id to store, name to
+// show, and whether it is currently enabled (disabled rows are listed —
+// the editor is an inventory, and the push filters them out).
+type ShareCandidate struct {
+	ID      int64  `json:"id"`
+	Name    string `json:"name"`
+	Enabled bool   `json:"enabled"`
+}
+
+// PeerLinkShareCandidates lists what MAY go on a link's share list: local
+// (non-synthetic) models and local (non-federated) groups — the same
+// local-only rule SetPeerLinkShare enforces at the write door, so the
+// editor can never offer a row the save would refuse.
+func PeerLinkShareCandidates(db *sql.DB) (models, groups []ShareCandidate, err error) {
+	mrows, err := db.Query(`SELECT m.id, m.name, m.enabled FROM models m
+		JOIN backends b ON b.id=m.backend_id
+		WHERE NOT (` + syntheticWhereB + `) ORDER BY m.name`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer mrows.Close()
+	for mrows.Next() {
+		var c ShareCandidate
+		var en int
+		if err := mrows.Scan(&c.ID, &c.Name, &en); err != nil {
+			return nil, nil, err
+		}
+		c.Enabled = en != 0
+		models = append(models, c)
+	}
+	if err := mrows.Err(); err != nil {
+		return nil, nil, err
+	}
+	grows, err := db.Query(`SELECT id, name, enabled FROM model_groups
+		WHERE federated=0 ORDER BY name`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer grows.Close()
+	for grows.Next() {
+		var c ShareCandidate
+		var en int
+		if err := grows.Scan(&c.ID, &c.Name, &en); err != nil {
+			return nil, nil, err
+		}
+		c.Enabled = en != 0
+		groups = append(groups, c)
+	}
+	return models, groups, grows.Err()
+}
+
+// PeerLinkSharedRows resolves a link's share list to {id,name,enabled} rows
+// for the editor's "what is ON" view (the ids come from PeerLinkShare; this
+// names them). Rows deleted out from under the list simply vanish — the FK
+// cascade makes that impossible through this API, but a hand-edited DB must
+// not 500 the editor.
+func PeerLinkSharedRows(db *sql.DB, linkID int64) (models, groups []ShareCandidate, err error) {
+	mrows, err := db.Query(`SELECT m.id, m.name, m.enabled FROM models m
+		JOIN peering_share_models s ON s.model_id=m.id WHERE s.link_id=? ORDER BY m.name`, linkID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer mrows.Close()
+	for mrows.Next() {
+		var c ShareCandidate
+		var en int
+		if err := mrows.Scan(&c.ID, &c.Name, &en); err != nil {
+			return nil, nil, err
+		}
+		c.Enabled = en != 0
+		models = append(models, c)
+	}
+	if err := mrows.Err(); err != nil {
+		return nil, nil, err
+	}
+	grows, err := db.Query(`SELECT g.id, g.name, g.enabled FROM model_groups g
+		JOIN peering_share_groups s ON s.group_id=g.id WHERE s.link_id=? ORDER BY g.name`, linkID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer grows.Close()
+	for grows.Next() {
+		var c ShareCandidate
+		var en int
+		if err := grows.Scan(&c.ID, &c.Name, &en); err != nil {
+			return nil, nil, err
+		}
+		c.Enabled = en != 0
+		groups = append(groups, c)
+	}
+	return models, groups, grows.Err()
+}
+
+// PeerLinkSharesModel is the serve-side gate: may this link use this local
+// model? (The share list replaces fed_visibility for the peering
+// principal — user allowlists are never bent to a new principal.)
+func PeerLinkSharesModel(db *sql.DB, linkID, modelID int64) (bool, error) {
+	var one int
+	err := db.QueryRow(`SELECT 1 FROM peering_share_models WHERE link_id=? AND model_id=?`,
+		linkID, modelID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// PeerLinkShareModels builds the catalog push set for one link: the shared
+// LOCAL models that are servable (model AND backend enabled). The Owner
+// column is deliberately NOT selected: usernames never cross a peering
+// link, so the frame carries no owner segment and rows land as
+// <partner-slug>/<model>.
+func PeerLinkShareModels(db *sql.DB, linkID int64) ([]CatalogShareableModel, error) {
+	rows, err := db.Query(`SELECT `+catalogModelCols+` FROM models m
+		JOIN backends b ON b.id=m.backend_id
+		LEFT JOIN users o ON o.id=b.owner_user_id
+		JOIN peering_share_models s ON s.model_id=m.id
+		WHERE s.link_id=? AND m.enabled=1 AND b.enabled=1 AND NOT (`+syntheticWhereB+`)
+		ORDER BY m.name`, linkID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []CatalogShareableModel{}
+	for rows.Next() {
+		c, err := scanCatalogModel(rows)
+		if err != nil {
+			return nil, err
+		}
+		c.Owner = ""
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// PeerLinkShareGroups builds the link's shared-group frames: only groups
+// explicitly listed, enabled, local (federated=0), with servable LOCAL
+// members only (a federated or materialized member never rides a peering
+// frame — the same depth cap as the model list).
+func PeerLinkShareGroups(db *sql.DB, linkID int64) ([]CatalogGroup, error) {
+	rows, err := db.Query(`SELECT g.name, m.name, gm.weight
+		FROM model_groups g
+		JOIN peering_share_groups s ON s.group_id=g.id
+		JOIN model_group_members gm ON gm.group_id=g.id
+		JOIN models m ON m.id=gm.model_id
+		JOIN backends b ON b.id=m.backend_id
+		WHERE s.link_id=? AND g.enabled=1 AND m.enabled=1 AND b.enabled=1
+			AND g.federated=0 AND NOT (`+syntheticWhereB+`)
+		ORDER BY g.name, gm.position, gm.model_id`, linkID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []CatalogGroup{}
+	idx := map[string]int{}
+	for rows.Next() {
+		var gname, mname string
+		var w float64
+		if err := rows.Scan(&gname, &mname, &w); err != nil {
+			return nil, err
+		}
+		i, ok := idx[gname]
+		if !ok {
+			idx[gname] = len(out)
+			out = append(out, CatalogGroup{Name: gname})
+			i = idx[gname]
+		}
+		out[i].Members = append(out[i].Members, FedGroupMember{ModelName: mname, Weight: w})
+	}
+	return out, rows.Err()
+}
+
+// ---------------------------------------------------------------- virtual account
+
+// PeerLinkVirtualID is the ledger identity of one peering partner — the
+// org on the other end of the link (the #23 FedVirtualUserID pattern: a
+// negative id, never a users row, no login, no key). The band is disjoint
+// from FedVirtualUserID (-1) and FedConnVirtualID (-1-connID, i.e. -2 and
+// down): link ids map at -1e9 and below, a range no connection id will
+// ever reach. ALL partner-side consumption charges here; the red limit on
+// the account is the org-level cap.
+func PeerLinkVirtualID(linkID int64) int64 { return -1_000_000_000 - linkID }
+
+// InPeerLinkBand reports whether a user id is a peering virtual account.
+func InPeerLinkBand(userID int64) bool { return userID <= -1_000_000_000 }
+
+// PeerLinkVirtualUser is that account's display label: "Peer: <partner>".
+// The partner's real usernames NEVER cross the link — the org is the
+// principal here, so the label is the partner hub's name, nothing more.
+func PeerLinkVirtualUser(name string) string { return "Peer: " + name }
+
+// PeerLinkNames maps link id → display name (partner name when the
+// handshake reported one, else the admin's link label).
+func PeerLinkNames(db *sql.DB) (map[int64]string, error) {
+	rows, err := db.Query(`SELECT id, name, partner_name FROM peering_links`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]string{}
+	for rows.Next() {
+		var id int64
+		var name, pname string
+		if err := rows.Scan(&id, &name, &pname); err != nil {
+			return nil, err
+		}
+		if pname != "" {
+			out[id] = pname
+		} else {
+			out[id] = name
+		}
+	}
+	return out, rows.Err()
+}
+
+// FedPeerRedCheck answers whether the partner org behind one link is over
+// the red limit right now (the org-level cap, ticket #46). The virtual
+// account has no users row, so there is no role exemption and no
+// per-account override: the GLOBAL limit applies. Net folds exactly two
+// honest sides of the link:
+//
+//   - consumed: stamped rows this box wrote charging the partner's virtual
+//     account (their consumption of our capacity), keyed by fed_link_id;
+//   - served: this box's own local consumption of the partner's capacity
+//     (plain unstamped rows on the link's synthetic backend) — the credit
+//     side that makes contribute-to-consume work across orgs.
+func FedPeerRedCheck(db *sql.DB, cfg FedRedLimitConfig, linkID int64, now time.Time) (blocked bool, retry time.Duration, err error) {
+	if cfg.Limit < 0 {
+		return false, 0, nil // red limit off
+	}
+	since, until, retry := FedRedWindowBounds(cfg.Window, now)
+	var served, consumed FedCounts
+	consumedArgs := append([]any{linkID, since}, untilArgs(until)...)
+	if err := db.QueryRow(`SELECT `+fedCountAggs+` FROM usage_log
+		WHERE fed_direction='consumed' AND fed_link_id=? AND ts>=?`+untilSQL(until),
+		consumedArgs...).Scan(&consumed.Requests, &consumed.Prompt,
+		&consumed.Completion, &consumed.Cached, &consumed.CacheWrite, &consumed.CostMicro); err != nil {
+		return false, 0, err
+	}
+	// Served folds two honest shapes of "this box consumed the partner's
+	// capacity": plain local rows on the link's synthetic backend (this
+	// box's own users routed to the partner), and stamped 'served' rows
+	// keyed by fed_link_id (this box's hub transit crediting the partner
+	// for serving one of its spokes). Both are capacity the partner gave
+	// this box; both buy the partner's cap back.
+	servedArgs := append([]any{since, PeerBackendURLLink(linkID), linkID}, untilArgs(until)...)
+	if err := db.QueryRow(`SELECT `+fedCountAggs+` FROM usage_log u
+		LEFT JOIN models m ON m.id=u.model_id
+		LEFT JOIN backends b ON b.id=m.backend_id
+		WHERE u.ts>=? AND ((u.fed_direction='' AND u.user_id>0 AND b.base_url=?)
+			OR (u.fed_direction='served' AND u.fed_link_id=?))`+untilSQL(until),
+		servedArgs...).Scan(&served.Requests, &served.Prompt,
+		&served.Completion, &served.Cached, &served.CacheWrite, &served.CostMicro); err != nil {
+		return false, 0, err
+	}
+	if cfg.Unit == FedRedUnitTokens {
+		net := float64(served.Prompt+served.Completion) - float64(consumed.Prompt+consumed.Completion)
+		return net < -cfg.Limit, retry, nil
+	}
+	netMicro := served.CostMicro - consumed.CostMicro
+	return float64(netMicro) < -cfg.Limit*1e6, retry, nil
+}
+
+func untilSQL(until string) string {
+	if until == "" {
+		return ""
+	}
+	return ` AND ts<?`
+}
+
+func untilArgs(until string) []any {
+	if until == "" {
+		return nil
+	}
+	return []any{until}
+}
+
+// LinkGlobalNames reads the materialized rows' canonical names for one
+// link's backend (frame name → global name), so the hub can relay its
+// learned entries to its own spokes under the SAME string it uses
+// (hub-side global naming, mirror of PeerGlobalNames).
+func LinkGlobalNames(db *sql.DB, linkID int64) (map[string]string, error) {
+	rows, err := db.Query(`SELECT alias, name FROM models
+		WHERE backend_id=(SELECT id FROM backends WHERE base_url=?) AND alias IS NOT NULL AND alias != ''`,
+		PeerBackendURLLink(linkID))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var alias, name string
+		if err := rows.Scan(&alias, &name); err != nil {
+			return nil, err
+		}
+		out[alias] = name
+	}
+	return out, rows.Err()
+}
+
+// LinkModel resolves a name to this box's materialized row for one
+// peering link (the peer://p<link> backend) — the link mirror of
+// FedPeerModel, used by the hub to attribute spoke→link transit traffic
+// to the row its own catalog carries. nil (no error) when no such row
+// exists: the partner may have un-shared the model mid-flight.
+func LinkModel(db *sql.DB, linkID int64, name string) (*Model, error) {
+	row := db.QueryRow(`SELECT `+modelCols+` FROM models m JOIN backends b ON b.id=m.backend_id
+		WHERE m.name=? AND b.base_url=?`, name, PeerBackendURLLink(linkID))
+	m, err := scanModel(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// PeerLinkSlug is the namespace segment a partner's models land under on
+// THIS box: the partner's federation name sanitized exactly like every
+// other federation slug (HubOwnSlug's rule), so per-org namespaces fall
+// out of the existing canonical naming. The fallback names the bucket
+// honestly when the handshake never reported a name.
+func PeerLinkSlug(name string) string {
+	if s := sanitizeSlug(name); s != "" {
+		return s
+	}
+	return "partner"
+}
+
+// PeerLinkPartnerName reads the partner's reported federation name (the
+// virtual account label; falls back to the link name at the call site).
+func PeerLinkPartnerName(db *sql.DB, linkID int64) (string, error) {
+	var name, pname string
+	err := db.QueryRow(`SELECT name, partner_name FROM peering_links WHERE id=?`, linkID).Scan(&name, &pname)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	if pname != "" {
+		return pname, nil
+	}
+	return name, nil
+}

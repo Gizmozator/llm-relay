@@ -244,13 +244,24 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	// climbing back out. Hub transit frames never reach handle() at all —
 	// the hub gates them in fed.Manager.transitFrame instead (SetRedGate),
 	// so transit cannot bypass the limit either.
-	if record && user != nil && user.ID > 0 &&
-		(fs == nil || fs.FedDirection == FedConsumed) {
-		if retry, blocked := h.redCheck(user); blocked {
-			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
-			writeError(w, http.StatusTooManyRequests,
-				"fairness red limit reached: you have consumed more than you serve; host models to earn quota back, or wait for the window to reset")
-			return
+	if record && user != nil && (fs == nil || fs.FedDirection == FedConsumed) {
+		// Peering (ticket #46): the partner org's virtual account has no
+		// users row, so the per-user gate cannot see it — the ORG-level
+		// check (FedPeerRedCheck on the link) is its red limit instead.
+		if fs != nil && fs.LinkID > 0 {
+			if retry, blocked := h.peerRedCheck(fs.LinkID); blocked {
+				w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
+				writeError(w, http.StatusTooManyRequests,
+					"fairness red limit reached for this peering partner: their org has consumed more than it serves here")
+				return
+			}
+		} else if user.ID > 0 {
+			if retry, blocked := h.redCheck(user); blocked {
+				w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
+				writeError(w, http.StatusTooManyRequests,
+					"fairness red limit reached: you have consumed more than you serve; host models to earn quota back, or wait for the window to reset")
+				return
+			}
 		}
 	}
 	// Task 4: served federation traffic is metered too — the spoke records
@@ -311,12 +322,12 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	// a clear body; for a group, invisible members are dropped before
 	// ranking (the catalog only advertises visible ones, so an invisible
 	// pick means a stale or forged request).
-	if fs != nil && (fs.OriginPeer != 0 || fs.LocalOnly) {
+	if fs != nil && (fs.OriginPeer != 0 || fs.LocalOnly || fs.LinkID > 0) {
 		switch tgt.Kind {
 		case store.TargetGroup:
 			keep := make([]store.GroupMember, 0, len(tgt.Members))
 			for _, mem := range tgt.Members {
-				vis, err := fedShareVisible(h.DB, mem, fs.OriginPeer, fs.LocalOnly)
+				vis, err := fedShareVisible(h.DB, mem, fs)
 				if err != nil {
 					log.Printf("fed serve: %v", err)
 					writeError(w, http.StatusInternalServerError, "internal error")
@@ -334,7 +345,7 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 			tgt.Members = keep
 		case store.TargetModel:
 			mem := store.GroupMember{Model: tgt.Model, Backend: tgt.Backend}
-			vis, err := fedShareVisible(h.DB, mem, fs.OriginPeer, fs.LocalOnly)
+			vis, err := fedShareVisible(h.DB, mem, fs)
 			if err != nil {
 				log.Printf("fed serve: %v", err)
 				writeError(w, http.StatusInternalServerError, "internal error")
@@ -827,10 +838,15 @@ func (h *Handler) fedAttribFor(backend *store.Backend, fs *FedServe, consumer st
 		// The usage row itself still records the nominal cost as info.
 		// User-owned hub backends keep the consumed stamp (as today), and
 		// spoke-hosted members (syn) keep theirs + the peer-owner mirror.
-		if fs.FedDirection == FedConsumed && !syn && backend.OwnerUserID == nil {
+		//
+		// The rule is a FAMILY rule (#47): it must NOT apply to peering
+		// (fs.LinkID > 0) — a partner org is not family. The partner's
+		// consumption always lands on its virtual account, owned backends
+		// and server-owned ones alike, so the org cap sees every byte.
+		if fs.FedDirection == FedConsumed && !syn && backend.OwnerUserID == nil && fs.LinkID == 0 {
 			return nil
 		}
-		a := &fedAttrib{direction: fs.FedDirection, user: fs.FedUser, connID: fs.FedConnID}
+		a := &fedAttrib{direction: fs.FedDirection, user: fs.FedUser, connID: fs.FedConnID, linkID: fs.LinkID}
 		if fs.FedDirection == FedConsumed && syn {
 			// Uniform convention: a consumed row names the peer whose
 			// hardware SERVED (the resolved member's host); hub
@@ -844,6 +860,14 @@ func (h *Handler) fedAttribFor(backend *store.Backend, fs *FedServe, consumer st
 		return a
 	}
 	if h.Fed != nil && h.Fed.IsHub() && syn {
+		// Peering link rows (peer://p<link>, #46) stay PLAIN: this box's
+		// own user consuming the PARTNER's capacity is the credit side of
+		// the org cap (FedPeerRedCheck's served fold reads these unstamped
+		// rows), not a spoke-style consumed flow — there is no local peer
+		// row to mirror and the spend belongs to no local account.
+		if ref, ok := store.ParseSynthetic(backend.BaseURL); ok && ref.LinkID != 0 {
+			return nil
+		}
 		p := hostPeer
 		return &fedAttrib{direction: FedConsumed, peerID: &p,
 			mirror: &fedMirror{hostPeer: hostPeer, consumer: consumer}}
@@ -861,6 +885,10 @@ type fedAttrib struct {
 	// row belongs to (0 = none: a hub row). Stamped as usage_log.fed_conn_id
 	// so the fairness ledger buckets spoke traffic per federation.
 	connID int64
+	// linkID (ticket #46) is the peering link a hub-side served row
+	// belongs to, stamped as usage_log.fed_link_id: the org-level red
+	// limit and the Peer-account ledger fold key on it.
+	linkID int64
 	// mirror is the hub's double-entry counterpart of a consumed row: a
 	// served row crediting the hosting peer's owner with the same counts
 	// (nil = no mirror: local members, spoke-side rows).
@@ -946,6 +974,10 @@ func (h *Handler) record(record bool, start time.Time, u *store.User, k *store.A
 		if fed.connID != 0 {
 			c := fed.connID
 			ev.FedConnID = &c
+		}
+		if fed.linkID != 0 {
+			l := fed.linkID
+			ev.FedLinkID = &l
 		}
 	}
 	// Console mirror of every error row: the usage table shows these, but a

@@ -220,9 +220,9 @@ test('useLoad generation gate: only the newest load commits (#41 ocr round)', ()
 
 test('#50[3] every page is code-split, the shell stays eager', () => {
   const app = src('./App.tsx');
-  // 19 pages, all behind lazyPage() (lazy + one retry); a new page must join
+  // 20 pages, all behind lazyPage() (lazy + one retry); a new page must join
   // the same pattern.
-  assert.equal((app.match(/lazyPage\(\(\) => import\('\.\/pages\//g) ?? []).length, 19);
+  assert.equal((app.match(/lazyPage\(\(\) => import\('\.\/pages\//g) ?? []).length, 20);
   assert.doesNotMatch(app, /^import \w+ from '\.\/pages\//m);
   // Suspense must exist both for the routes outside Layout and inside the
   // content area (the shell must not unmount while a chunk loads).
@@ -470,4 +470,16 @@ test('#50 ocr[30]/[31]/[32]/[35]/[36] route typing, empty-with-error, payload gu
   assert.match(hist, /const changeFilter = useCallback/);
   assert.doesNotMatch(hist, /useEffect\(\(\) => \{\n\s+setPage\(1\);/);
   assert.match(hist, /this empty result may be stale/);
+});
+
+// #46 ocr M7: the Peering page's modal footers use the real stylesheet class.
+// `form-actions` has no rule anywhere (AdminNotices.tsx predates the pin and
+// carries the same dead class — do NOT copy it); `.modal-actions` is the
+// right-aligned footer every other modal uses. A dead class here would render
+// the Cancel/Save buttons flush-left and glued together.
+test('AdminPeering modal footers use modal-actions, never the dead form-actions', () => {
+  const p = src('./pages/AdminPeering.tsx');
+  assert.doesNotMatch(p, /className="form-actions"/);
+  assert.ok((p.match(/className="modal-actions"/g) ?? []).length >= 3,
+    'all three Peering modal footers (minted, link, share) must use modal-actions');
 });

@@ -119,6 +119,16 @@ func newTestEnv(t *testing.T, upstream http.Handler) *testEnv {
 	mux.Handle("PUT /api/admin/federation/redlimit", s.Admin(s.AdminPutFedRedLimit))
 	mux.Handle("GET /api/federation/stats", s.Auth(s.FedStats))
 	mux.Handle("GET /api/federation/role", s.Auth(s.FedRole))
+	// Peering (ticket #46): the admin link CRUD + share editor.
+	mux.Handle("GET /api/admin/peering/links", s.Admin(s.AdminListPeerLinks))
+	mux.Handle("POST /api/admin/peering/links", s.Admin(s.AdminCreatePeerLink))
+	mux.Handle("PATCH /api/admin/peering/links/{id}", s.Admin(s.AdminUpdatePeerLink))
+	mux.Handle("DELETE /api/admin/peering/links/{id}", s.Admin(s.AdminDeletePeerLink))
+	mux.Handle("POST /api/admin/peering/links/{id}/rotate", s.Admin(s.AdminRotatePeerLinkToken))
+	mux.Handle("POST /api/admin/peering/links/{id}/kick", s.Admin(s.AdminKickPeerLink))
+	mux.Handle("GET /api/admin/peering/links/{id}/status", s.Admin(s.AdminPeerLinkStatus))
+	mux.Handle("GET /api/admin/peering/links/{id}/share", s.Admin(s.AdminGetPeerLinkShare))
+	mux.Handle("PUT /api/admin/peering/links/{id}/share", s.Admin(s.AdminSetPeerLinkShare))
 	mux.Handle("GET /federation/v1/ping", s.RequireTLS(s.PeerAuth(s.FederationPing)))
 	// Federation channel: the real Manager (production defaults) behind
 	// the same PeerAuth + role-gate wiring main.go uses.

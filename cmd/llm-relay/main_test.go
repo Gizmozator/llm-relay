@@ -61,9 +61,12 @@ func TestFedOptionsCarryBuildVersion(t *testing.T) {
 	old := version
 	defer func() { version = old }()
 	version = "v4.5.6"
-	o := fedOptions()
+	o := fedOptions(&config.Config{PeerMaxInflight: 16})
 	if o == nil || o.Version != "v4.5.6" {
 		t.Errorf("fedOptions() = %+v, want Version v4.5.6", o)
+	}
+	if o.PeerInflight != 16 {
+		t.Errorf("fedOptions().PeerInflight = %d, want 16 (RELAY_PEER_MAX_INFLIGHT)", o.PeerInflight)
 	}
 }
 

@@ -1,0 +1,109 @@
+# Peering — hub↔hub org-to-org links (ticket #46)
+
+Relay-to-relay sharing between **organizations**: two hubs link, each shares an explicit list of its
+LOCAL models with the other, and each side's users consume the partner's models as
+`<partner-slug>/<model>`. Code: `internal/fed/peering.go` (+`peeringproof.go`), `api/peering.go`,
+`store/peering.go`. Spoke↔hub federation is a different mechanism: [federation.md](federation.md);
+ledger: [fairness.md](fairness.md); tunnel frames: [tunnels.md](tunnels.md).
+
+## Fixed rules (owner decisions)
+
+- **Direction is fixed at setup and never flips.** The side with the publicly **CA-valid** HTTPS
+  endpoint is the LISTENER; the other side is the DIALER (`peering_links.direction`). A link row
+  stores one direction; nothing renegotiates it.
+- **Public CA certs only, no pins.** The dialer verifies the partner endpoint against the system
+  root pool (`nil` RootCAs — no opt-out, no `InsecureSkipVerify`, no pin field: the API refuses
+  `pin`/`hub_pin` with 400). Self-signed endpoints fail at save (probe) and at dial.
+- **Mutual HMAC proof-of-possession.** The link token (`hp-`+40hex, minted per side, shown once)
+  never crosses the wire. Each side stores `own_hash` = SHA-256 of the token IT gave the partner
+  (the verifier key) and the partner's token verbatim (the presenter secret). First frame
+  `peer_hello` {proto, name, version, fed_name, nonce, proof}: proof =
+  HMAC-SHA256(key=own_hash, session_binding ‖ fresh 32-byte nonce), session binding =
+  `tls.ConnectionState.ExportKeyingMaterial("exf:llm-relay:peering-v1", nil, 32)` — the proof is
+  bound to THIS TLS session (a captured frame cannot replay onto another connection) and to the
+  token (a wrong token fails verification with no timing oracle: the listener HMACs its own digest
+  per candidate link and constant-time compares). `peer_hello_ack` mirrors it in the other
+  direction; both sides must prove before any frame flows.
+- **Share list = explicit opt-in, local rows only.** `peering_share_models` /
+  `peering_share_groups` reference LOCAL models/groups; synthetic (materialized) models and
+  federated groups are refused at the write door. The share list replaces `fed_visibility` for the
+  peering principal — user allowlists are never bent to a new principal.
+- **Depth cap by construction: 2 hops max.** A hub advertises ONLY its local share list on a link
+  (`PeerLinkShareModels/Groups` filter `NOT synthetic`), so partner-learned rows can never hop
+  onto another link. A hub DOES relay a link's catalog down to its own SPOKES (negative-Origin
+  catalog frames, `peer://c<conn>.p<link>`), which is family access, not a further hop.
+- **Usernames never cross the link.** Frames carry the hub's own `fed_name` slug; the serve side
+  derives the metered identity from the local link row. Partner consumption charges the per-link
+  virtual account `Peer: <partner>` (id `-1_000_000_000 - linkID`, the #23 pattern).
+
+## Link lifecycle
+
+States: `pending` (configured, never handshaked) → `connected` (live channel) → `offline` (was up,
+down). A link never returns to pending. The dialer retries forever with backoff; the listener
+mounts `GET /federation/v1/peer-connect` always (404 unless role=hub) and resolves the incoming
+proof against every enabled link's `own_hash` — no link id rides the wire, so neither side can
+lie about which link it claims. Revocation is unilateral: disable/delete/rotate kicks the live
+channel immediately, and the Touch sweep (≤30 s) catches revocations that bypassed the API. The
+partner's side sees its own channel die and falls to `offline`; its dialer keeps retrying and
+stays refused (proof matches no enabled link).
+
+## Setup (both admins, out-of-band token swap)
+
+1. Both boxes: role=hub + `fed_name` set (Federation page) — required, the slug namespaces every
+   shared model.
+2. Side A (the CA-valid endpoint): Peering page → New link, direction **listener**. Response shows
+   A's token once → hand it to B's admin.
+3. Side B: New link, direction **dialer**, partner URL = A's address, paste A's token. B's
+   response shows B's token → hand it to A's admin.
+4. A: Edit link → paste B's token. The channel comes up within the dialer's backoff window; both
+   rows read `connected`.
+5. Each side: Share → tick the models/groups the partner may see. The push is live (no reconnect).
+
+## Admin API (all admin-only, `/api/admin/peering/links`)
+
+| route | meaning |
+|---|---|
+| `GET /links` | every link + live `connected` flag; tokens never echoed (`peer_token_set` only) |
+| `POST /links` `{name, partner_url, direction, peer_token?}` | create; response carries the minted `hp-` token ONCE; `400` on a CA-invalid endpoint (probe), on `pin`/`hub_pin`, on role≠hub or missing `fed_name`; transient probe failures save with a `warning` |
+| `PATCH /links/{id}` `{name?, partner_url?, direction?, peer_token?, enabled?}` | edit; kicks the live channel (the change alters handshake identity or the grant); empty `peer_token` keeps the stored one |
+| `POST /links/{id}/rotate` | fresh mint-once token; the old one stops verifying; kicks the channel |
+| `POST /links/{id}/kick` | drop the live channel now |
+| `DELETE /links/{id}` | delete + kick + purge materialized rows and the relay cache |
+| `GET /links/{id}/status` | row + live partner identity |
+| `GET /links/{id}/share` | current share list + candidate inventory (local models/groups only) |
+| `PUT /links/{id}/share` `{model_ids?, group_ids?}` | wholesale replace (omitted half keeps its stored list); pushed to the partner immediately |
+
+Audited as `peering.create/update/rotate/delete/kick/share`.
+
+## Serving & ledger
+
+A partner request arrives on the link channel and serves HERE like a tunneled request: identity =
+virtual `Peer: <partner>` account, `LocalOnly` (only this box's local models answer), key bucket
+`l:<linkID>` (per-link rate bucket), in-flight cap `RELAY_PEER_MAX_INFLIGHT` (default 16) per
+link — enforced in BOTH directions (requests this box opens toward the partner and requests the
+partner sends here, so a loud partner cannot pile unbounded serve work on this box; `0`/negative
+falls back to the federation default 16, it is not an off switch). Consumption stamps a `consumed` usage row on the virtual account with `fed_link_id=<link>`
+and `fed_user=<partner slug>`; the serving box's own users consuming the PARTNER's capacity stay
+plain local rows (the credit side of the cap). Spoke→hub→link transit meters a pair on the hub:
+`consumed` on the spoke's hub-side owner (no link stamp) + `served` on the virtual account
+(stamped) — the org cap (`FedPeerRedCheck`, folded into the same red gate as users) counts the
+capacity a partner took through this box; global limit only, `limit=-1` off.
+
+## Config
+
+| env | default | meaning |
+|---|---|---|
+| `RELAY_PEER_MAX_INFLIGHT` | `16` | concurrent tunneled requests per peering link, both directions (one partner's in-flight load on this box, and this box's outbound); `0`/negative → default 16, not off |
+
+## Troubleshooting
+
+- **`pending` forever, dialer side**: partner URL wrong/unreachable, partner's listener down, or
+  the token swap incomplete (`needs partner token`). The dialer logs each refusal reason.
+- **`no such link on this side`**: the partner presented a proof no enabled link here matches —
+  stale token (rotate happened), link disabled, or the two sides point at each other's wrong
+  instances.
+- **`certificate is not CA-valid`**: the endpoint presents a self-signed/unknown-issuer cert.
+  Peering has no pin escape; get a public CA cert (the instance self-signed cert is for spoke
+  federation pins only).
+- **Partner models missing**: check the partner's share list (explicit opt-in), that the link is
+  `connected`, and that the model is enabled on the partner's box.
