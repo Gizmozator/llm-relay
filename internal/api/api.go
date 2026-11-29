@@ -24,11 +24,17 @@ import (
 )
 
 type Server struct {
-	DB           *sql.DB
-	JWTSecret    string
-	JWTTTL       time.Duration
-	RelayURL     string
-	DashboardURL string
+	DB        *sql.DB
+	JWTSecret string
+	JWTTTL    time.Duration
+	// JWTTTLRemember is the TTL of a remember-me login token (ticket #57):
+	// the login form's checkbox opts a session into this longer lifetime.
+	// Zero (a Server built without it, e.g. in tests) falls back to
+	// DefaultRememberTTL — an unset field must never mint an instantly
+	// expired "long-lived" token. Config wires JWT_TTL_REMEMBER here.
+	JWTTTLRemember time.Duration
+	RelayURL       string
+	DashboardURL   string
 	// Version is this build's stamp (main.buildVersion): shown in the
 	// dashboard and compared against connected instances' versions
 	// (plan 2026-11-25-version-awareness).
@@ -168,8 +174,9 @@ func (s *Server) Auth(next func(w http.ResponseWriter, r *http.Request, c *auth.
 			writeErr(w, http.StatusUnauthorized, "authentication required")
 			return
 		}
-		// Re-check the live row: disabled accounts lose access immediately and
-		// role changes take effect without waiting for the JWT to expire.
+		// Re-check the live row: disabled accounts lose access immediately,
+		// and the epoch + role checks below revoke stale tokens instead of
+		// letting them ride on claims the account no longer holds.
 		user, err := store.UserByID(s.DB, c.UserID)
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusUnauthorized, "account unavailable")
@@ -183,13 +190,32 @@ func (s *Server) Auth(next func(w http.ResponseWriter, r *http.Request, c *auth.
 			writeErr(w, http.StatusForbidden, "account disabled")
 			return
 		}
-		// Tokens issued before the last password change are dead: rotating a
-		// password must revoke sessions a thief may already hold.
-		if user.PassChangedAt != "" && c.IssuedAt != nil {
-			if changed, perr := time.Parse(time.RFC3339, user.PassChangedAt); perr == nil && c.IssuedAt.Before(changed) {
-				writeErr(w, http.StatusUnauthorized, "session expired, sign in again")
-				return
+		// Token epoch (ticket #57): every dashboard JWT carries iat; if it
+		// predates the user's tokens_valid_after the session was revoked —
+		// password change, role change or admin sign-out-all bumped the
+		// epoch since. This is what bounds a stolen long-lived remember-me
+		// token: it dies at the next epoch bump, not at its one-year exp.
+		// A token with no iat cannot be placed on the timeline, so it cannot
+		// prove it postdates the epoch: reject it too (SignToken always
+		// stamps iat — only a hand-forged token lacks it).
+		if user.TokensValidAfter != "" {
+			valid, perr := time.Parse(time.RFC3339, user.TokensValidAfter)
+			if perr == nil {
+				if c.IssuedAt == nil || c.IssuedAt.Before(valid) {
+					writeErr(w, http.StatusUnauthorized, "session expired, sign in again")
+					return
+				}
 			}
+		}
+		// Role belt (ticket #57): the token's role must match the live row.
+		// A role change already bumped the epoch above, so this only fires
+		// for a token minted inside the epoch's ±1 s second boundary or a
+		// hand-crafted claim — but the dashboard must never act on a role
+		// the account no longer holds, so verify instead of silently
+		// overwriting c.Role with the DB value.
+		if c.Role != user.Role {
+			writeErr(w, http.StatusUnauthorized, "session expired, sign in again")
+			return
 		}
 		// Tier 4 (ticket #18): per-user bucket on the authenticated admin
 		// API, keyed on the resolved identity (not the socket — behind the
@@ -202,7 +228,6 @@ func (s *Server) Auth(next func(w http.ResponseWriter, r *http.Request, c *auth.
 			writeErr(w, http.StatusTooManyRequests, "too many requests, slow down")
 			return
 		}
-		c.Role = user.Role
 		next(w, r, c)
 	}
 }
@@ -258,10 +283,29 @@ func lockoutKey(ip, username string) string {
 
 // ---------------------------------------------------------------- auth
 
+// DefaultRememberTTL is the fallback remember-me token lifetime when
+// Server.JWTTTLRemember is unset (one year; config's JWT_TTL_REMEMBER
+// default matches). The revocation story is the token epoch (#57): a
+// long-lived token dies at the next password/role change or admin
+// sign-out-all, not at its exp.
+const DefaultRememberTTL = 8760 * time.Hour
+
+// rememberTTL resolves the remember-me token lifetime.
+func (s *Server) rememberTTL() time.Duration {
+	if s.JWTTTLRemember > 0 {
+		return s.JWTTTLRemember
+	}
+	return DefaultRememberTTL
+}
+
 func (s *Server) Login(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
+		// Remember opts the session into the long (JWT_TTL_REMEMBER) TTL
+		// (ticket #57). Absent/false — every older client and the signup
+		// flow — keeps the default JWTTTL.
+		Remember bool `json:"remember"`
 	}
 	if err := decode(r, &in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
@@ -311,7 +355,11 @@ func (s *Server) Login(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "account disabled")
 		return
 	}
-	tok, err := auth.SignToken(s.JWTSecret, user.ID, user.Role, s.JWTTTL)
+	ttl := s.JWTTTL
+	if in.Remember {
+		ttl = s.rememberTTL()
+	}
+	tok, err := auth.SignToken(s.JWTSecret, user.ID, user.Role, ttl)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "token signing failed")
 		return

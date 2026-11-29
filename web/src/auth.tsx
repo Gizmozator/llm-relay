@@ -14,7 +14,7 @@ import type { Session, User } from './api';
 interface AuthContextValue {
   ready: boolean;
   user: User | null;
-  login: (username: string, password: string) => Promise<void>;
+  login: (username: string, password: string, remember?: boolean) => Promise<void>;
   /** Redeem an invite code and land in the new account (ticket #25). */
   signup: (username: string, password: string, code: string) => Promise<void>;
   logout: () => void;
@@ -107,8 +107,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  const login = async (username: string, password: string) => {
-    const s = requireSession(await api.login(username, password), 'sign in');
+  const login = async (username: string, password: string, remember = false) => {
+    const s = requireSession(await api.login(username, password, remember), 'sign in');
     saveSession(s);
     setUser(s.user);
   };

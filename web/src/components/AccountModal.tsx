@@ -62,8 +62,8 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
     }
     setPwBusy(true);
     try {
-      // The server revokes every earlier JWT on a password change
-      // (pass_changed_at), so this session is already dead — the call is
+      // The server revokes every earlier JWT on a password change (the
+      // per-user token epoch, #57), so this session is already dead — the call is
       // made with noSessionClear to keep api from hijacking the logout,
       // and we sign out explicitly here instead of letting the next poll
       // 401 into a misleading "Session expired" on /login.

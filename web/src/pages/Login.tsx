@@ -22,6 +22,9 @@ export default function LoginPage() {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [code, setCode] = useState('');
+  // Remember-me (#57): default OFF — an unchecked box keeps today's short
+  // session; checked asks the server for the long JWT_TTL_REMEMBER token.
+  const [remember, setRemember] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   // Re-entrancy guard (ticket #41): the button's disabled state only lands
@@ -51,7 +54,7 @@ export default function LoginPage() {
         // Navigate above takes over, straight into the dashboard.
         await signup(username.trim(), password, code.trim());
       } else {
-        await login(username.trim(), password);
+        await login(username.trim(), password, remember);
       }
     } catch (err: unknown) {
       setError(errMsg(err));
@@ -109,6 +112,18 @@ export default function LoginPage() {
               onChange={(e) => setCode(e.target.value)}
             />
           </Field>
+        )}
+        {/* Sign-in only: signup always lands on the default TTL (#57). */}
+        {mode === 'signin' && (
+          <label className="login-remember dim">
+            <input
+              type="checkbox"
+              checked={remember}
+              disabled={!ready}
+              onChange={(e) => setRemember(e.target.checked)}
+            />
+            Remember me on this device
+          </label>
         )}
         {/* !ready: the stored token is still being revalidated — submitting
             (or typing) into a session that is about to be confirmed or

@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Remember-me login (JWT_TTL_REMEMBER, default 1 y) + per-user token epoch: password/role change and admin sign-out-all revoke every dashboard session; the 0032 upgrade itself logs out every existing dashboard session once (#57)
 - Red limit: per-user exempt (∞) override — `fed_red_exempt` API flag, three-state Users-page control, audit reads `fed_red_limit=exempt` (#58)
 - Price-change approval gate for shared models: a provider re-push with changed prices parks pending and disables serving until the admin accepts (with optional user notice) or the provider complies (#59)
 - Fairness OWN/Local rename + real server-owned Local column, two-row fairness table, federation card row (#56)

@@ -428,7 +428,7 @@ test('#50[11]/[34] session and mount guards', () => {
   // Module scope (pure guard) and mode-aware: a dropped signup reply must not
   // send the user into an "already taken" failure with "try again" (#50 ocr).
   assert.match(auth, /^function requireSession\(/m);
-  assert.match(auth, /requireSession\(await api\.login\(username, password\), 'sign in'\)/);
+  assert.match(auth, /requireSession\(await api\.login\(username, password, remember\), 'sign in'\)/);
   assert.match(auth, /requireSession\(await api\.signup\(username, password, code\), 'sign up'\)/);
   assert.match(auth, /your account may already exist/);
   // The mount call itself is guarded, so a createRoot/render throw leaves a

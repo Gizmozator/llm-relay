@@ -1523,6 +1523,24 @@ tr.row-click {
   margin-top: 4px;
 }
 
+/* Remember-me row (#57): a compact checkbox line between the fields and the
+   submit button; default OFF, checked mints the long (JWT_TTL_REMEMBER)
+   session. */
+.login-remember {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.login-remember input {
+  accent-color: var(--accent);
+  width: 15px;
+  height: 15px;
+}
+
 /* Sign in / Sign up switch on the login card: a real button (focus ring,
    click semantics) dressed as an inline link. */
 .btn.link {

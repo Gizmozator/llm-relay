@@ -51,6 +51,14 @@ type User struct {
 	CreatedAt       string  `json:"created_at"`
 	PriceMultiplier float64 `json:"price_multiplier"`
 	PassChangedAt   string  `json:"pass_changed_at"`
+	// TokensValidAfter is the per-user token epoch (ticket #57): dashboard
+	// JWTs issued before this instant are dead at the middleware regardless
+	// of their exp — the revocation anchor for long-lived remember-me
+	// tokens. Bumped on password change, role change and admin sign-out-all
+	// (see BumpUserTokenEpoch and UpdateUser). '' = no epoch (pre-0032 rows
+	// only; the migration backfills and createUser stamps, so live rows
+	// always carry one).
+	TokensValidAfter string `json:"tokens_valid_after"`
 	// FedRedLimit is the per-user fairness red-limit override (ticket #26):
 	// the maximum red (negative net) this account may run before its /v1
 	// consumption is cut off, in the global unit. nil = inherit the global
@@ -61,14 +69,14 @@ type User struct {
 }
 
 const userCols = `id, username, display_name, role, disabled, created_at, price_multiplier,
-	COALESCE(pass_changed_at,''), fed_red_limit`
+	COALESCE(pass_changed_at,''), COALESCE(tokens_valid_after,''), fed_red_limit`
 
 func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 	u := &User{}
 	var dis int
 	var red sql.NullFloat64
 	if err := row.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &dis, &u.CreatedAt,
-		&u.PriceMultiplier, &u.PassChangedAt, &red); err != nil {
+		&u.PriceMultiplier, &u.PassChangedAt, &u.TokensValidAfter, &red); err != nil {
 		return nil, err
 	}
 	u.Disabled = dis != 0
@@ -88,8 +96,8 @@ func CreateUser(db *sql.DB, username, displayName, passHash, role string) (*User
 // transaction that consumes the invite code.
 func createUser(q dbExec, username, displayName, passHash, role string) (*User, error) {
 	ts := now()
-	res, err := q.Exec(`INSERT INTO users(username, display_name, pass_hash, role, created_at) VALUES(?,?,?,?,?)`,
-		username, displayName, passHash, role, ts)
+	res, err := q.Exec(`INSERT INTO users(username, display_name, pass_hash, role, created_at, tokens_valid_after) VALUES(?,?,?,?,?,?)`,
+		username, displayName, passHash, role, ts, ts)
 	if err != nil {
 		if isUniqueErr(err) {
 			return nil, ErrExists
@@ -100,7 +108,7 @@ func createUser(q dbExec, username, displayName, passHash, role string) (*User, 
 	if err != nil {
 		return nil, err
 	}
-	return &User{ID: id, Username: username, DisplayName: displayName, Role: role, CreatedAt: ts}, nil
+	return &User{ID: id, Username: username, DisplayName: displayName, Role: role, CreatedAt: ts, TokensValidAfter: ts}, nil
 }
 
 func UserByName(db *sql.DB, username string) (*User, string, error) {
@@ -218,8 +226,11 @@ func UpdateUser(db *sql.DB, id int64, passwordHash *string, disabled *bool, role
 		}
 	}
 	if passwordHash != nil {
-		// Stamping pass_changed_at invalidates JWTs issued earlier (see Auth).
-		if _, err := tx.Exec(`UPDATE users SET pass_hash=?, pass_changed_at=? WHERE id=?`, *passwordHash, now(), id); err != nil {
+		// Stamping pass_changed_at AND the token epoch invalidates JWTs
+		// issued earlier (see Auth): rotating a password must revoke
+		// sessions a thief may already hold, remember-me tokens included.
+		ts := now()
+		if _, err := tx.Exec(`UPDATE users SET pass_hash=?, pass_changed_at=?, tokens_valid_after=? WHERE id=?`, *passwordHash, ts, ts, id); err != nil {
 			return nil, err
 		}
 	}
@@ -233,7 +244,11 @@ func UpdateUser(db *sql.DB, id int64, passwordHash *string, disabled *bool, role
 		}
 	}
 	if role != nil {
-		if _, err := tx.Exec(`UPDATE users SET role=? WHERE id=?`, *role, id); err != nil {
+		// A role change bumps the token epoch (ticket #57): the old token
+		// carries the old role, and the middleware's role belt would reject
+		// it anyway — bumping the epoch kills every stale session at once
+		// instead of only the one presenting the mismatching token.
+		if _, err := tx.Exec(`UPDATE users SET role=?, tokens_valid_after=? WHERE id=?`, *role, now(), id); err != nil {
 			return nil, err
 		}
 	}
@@ -241,6 +256,25 @@ func UpdateUser(db *sql.DB, id int64, passwordHash *string, disabled *bool, role
 		return nil, err
 	}
 	return UserByID(db, id)
+}
+
+// BumpUserTokenEpoch moves the user's token epoch to now(): every dashboard
+// JWT minted before this call is dead at the middleware, whatever its exp
+// says — the revocation path behind admin "sign out all sessions"
+// (ticket #57). Returns ErrNotFound for an unknown id.
+func BumpUserTokenEpoch(db *sql.DB, id int64) error {
+	res, err := db.Exec(`UPDATE users SET tokens_valid_after=? WHERE id=?`, now(), id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // SetUserFedRedLimit writes the per-user fairness red-limit override
