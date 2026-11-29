@@ -331,6 +331,12 @@ export default function AdminModelsPage() {
                     Owner
                   </th>
                   <th>Enabled</th>
+                  <th
+                    className="col-access"
+                    title="Read-only at a glance — visibility (who can see it here) and share (who can use it in the federation). Both are edited in the drawer."
+                  >
+                    Access
+                  </th>
                   <th className="col-metrics">Summary</th>
                 </tr>
               </thead>
@@ -382,6 +388,20 @@ export default function AdminModelsPage() {
                           onChange={(v) => patch(m.id, { enabled: v })}
                         />
                       )}
+                    </td>
+                    <td className="col-access">
+                      {/* Read-only indicators (owner final round): the two
+                          sharing states at a glance, without opening the
+                          drawer — editing stays in the drawer rows. Plain
+                          spans, so clicks bubble and the row still opens
+                          the drawer; muted .tag styling so they don't
+                          compete with the group/federation badges. */}
+                      <span className="tag" title="Visibility — who can see it on this relay (edit in the drawer)">
+                        {m.visibility}
+                      </span>
+                      <span className="tag" title="Federation sharing — who can use it (edit in the drawer)">
+                        {FED_VISIBILITY_LABELS[m.fed_visibility]}
+                      </span>
                     </td>
                     <td className="col-metrics">
                       {/* Read-only summary (one constant-height line);

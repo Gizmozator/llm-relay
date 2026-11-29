@@ -62,8 +62,10 @@ test('#53 quick toggles stay one-click in the table (Enabled only)', () => {
   // open (whole-row-click contract, owner round 2).
   assert.match(table, /<td onClick=\{\(e\) => e\.stopPropagation\(\)\}>/);
   // Share moved OUT of the table into the drawer (owner round 2): no
-  // fed_visibility control may sit in the table slice anymore…
-  assert.doesNotMatch(table, /fed_visibility/);
+  // editable control may sit in the table slice anymore (the read-only
+  // Access badges print the value but change nothing)…
+  assert.doesNotMatch(table, /<select/);
+  assert.doesNotMatch(table, /fed_visibility: e\.target/);
   // …and the drawer Share row carries the full editable path (same
   // safePatch/optimistic-merge/409-revert the old table cell had).
   const drawer = am.slice(am.indexOf('function ModelDrawer'), am.indexOf('function GroupDrawer'));
@@ -190,6 +192,29 @@ test('#53 groups get the drawer treatment', () => {
   assert.match(gt, /if \(g\.enabled \|\| g\.members\.length > 0\) e\.stopPropagation\(\)/);
 });
 
+test('#53 final owner round: read-only visibility + share indicators on each model row', () => {
+  const am = src('./pages/AdminModels.tsx');
+  const table = am.slice(
+    am.indexOf('table-scroll table-wrap'),
+    am.indexOf('<h3>Model groups</h3>'),
+  );
+  // A dedicated Access column prints BOTH states per row — glanceable
+  // without opening the drawer, editing stays in the drawer.
+  assert.match(table, /<th\s*\n?\s*className="col-access"/);
+  const accessCell = table.match(/<td className="col-access">([\s\S]*?)<\/td>/);
+  assert.ok(accessCell, 'access column cell not found');
+  assert.match(accessCell[1], /\{m\.visibility\}/);
+  assert.match(accessCell[1], /\{FED_VISIBILITY_LABELS\[m\.fed_visibility\]\}/);
+  // Read-only: plain muted tags with short tooltips, never controls — and
+  // they sit in the table, so a click still bubbles to the row handler.
+  assert.match(accessCell[1], /className="tag"/);
+  assert.doesNotMatch(accessCell[1], /<select|<input|onChange/);
+  assert.ok(
+    !/<td className="col-access"[^>]*onClick/.test(table),
+    'access cell must not stopPropagation (row click stays the trigger)',
+  );
+});
+
 test('#53 review: drawer keyboard trap yields to stacked modals', () => {
   const d = src('./components/Drawer.tsx');
   const onKey = d.slice(d.indexOf('const onKey'));
@@ -229,5 +254,5 @@ test('#53 the drawer is a focus-trapped dialog with a responsive scrim', () => {
   assert.match(narrow, /\.drawer-scrim \{\n\s*background: rgba\(0, 0, 0, 0\.55\)/);
   assert.match(narrow, /\.drawer-scrim \{[^}]*pointer-events: auto/);
   assert.match(narrow, /\.drawer \{\n\s*width: 100%/);
-  assert.match(narrow, /\.col-owner,\s*\n?\s*\.col-metrics \{\n\s*display: none/);
+  assert.match(narrow, /\.col-owner,\s*\n?\s*\.col-access,\s*\n?\s*\.col-metrics \{\n\s*display: none/);
 });

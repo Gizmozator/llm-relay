@@ -630,6 +630,12 @@ tr.row-click {
   cursor: pointer;
 }
 
+/* #53 final owner round: the read-only Access column keeps both sharing
+   tags on one constant-height line (the drawer owns the editing). */
+.col-access {
+  white-space: nowrap;
+}
+
 .model-name-link {
   background: none;
   border: none;
@@ -1591,6 +1597,7 @@ tr.row-click {
   }
 
   .col-owner,
+  .col-access,
   .col-metrics {
     display: none;
   }
