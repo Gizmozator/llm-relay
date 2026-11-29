@@ -13,7 +13,7 @@ test('every route path is absolute and unique', () => {
 
 test('ADMIN_ROUTES is the admin section: unique, absolute, /admin/ only', () => {
   const paths = ADMIN_ROUTES.map((r) => r.path);
-  assert.equal(paths.length, 11); // + Notices (#51)
+  assert.equal(paths.length, 12); // + Notices (#51) + Peering (#46)
   assert.equal(new Set(paths).size, paths.length, 'duplicate admin path');
   assert.ok(paths.every((p) => p.startsWith('/admin/')));
   assert.ok(ADMIN_ROUTES.every((r) => r.label.length > 0));

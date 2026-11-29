@@ -1,0 +1,452 @@
+// Hub↔hub peering (ticket #46): links to OTHER relay organizations. Each
+// link shares an explicit list of this box's local models with the partner
+// hub (and shows the partner's shared list as <partner>/<model>), over a
+// mutually-proven WebSocket channel. Peering requires role=hub with a
+// federation name, and a publicly CA-valid TLS endpoint on the listening
+// side — pins are not supported here.
+import { useState } from 'react';
+import type { FormEvent } from 'react';
+import { api, errMsg } from '../api';
+import type { PeerLink } from '../api';
+import { fmtDateTime } from '../format';
+import { awaitsPartnerToken, linkStatus, toggleId } from '../peering';
+import { useLoad } from '../useLoad';
+import type { LoadState } from '../useLoad';
+import { useToast, staleRefresh } from '../components/Toast';
+import { Banner, ConfirmButton, Empty, Field, Loading, Modal } from '../components/ui';
+
+export default function AdminPeeringPage() {
+  const toast = useToast();
+  const links = useLoad(() => api.peerLinks(), []);
+  const [editing, setEditing] = useState<PeerLink | 'new' | null>(null);
+  const [sharing, setSharing] = useState<PeerLink | null>(null);
+  // A mint-once token waiting to be read: the create/rotate response is
+  // the ONLY place the plaintext exists, so it gets its own modal until
+  // the operator dismisses it.
+  const [minted, setMinted] = useState<{ name: string; token: string } | null>(null);
+  const [busyId, setBusyId] = useState<Record<number, boolean>>({});
+
+  // One row action with the honest sequence: mutate → await the refetch →
+  // then toast (a fire-and-forget reload used to claim success while the
+  // stale row sat on screen — the Settings.tsx staleRefresh rule).
+  const act = async (id: number, fn: () => Promise<unknown>, msg: string) => {
+    setBusyId((b) => ({ ...b, [id]: true }));
+    try {
+      await fn();
+      try {
+        await links.reloadAsync();
+        toast.push('success', msg);
+      } catch (e: unknown) {
+        staleRefresh(toast, msg, e);
+      }
+    } catch (e: unknown) {
+      toast.push('error', errMsg(e));
+    } finally {
+      setBusyId((b) => {
+        const { [id]: _drop, ...rest } = b;
+        return rest;
+      });
+    }
+  };
+
+  // Rotate answers with the mint-once token, so it bypasses act(): the
+  // token must reach the modal even though the list reload follows.
+  const rotate = async (l: PeerLink) => {
+    setBusyId((b) => ({ ...b, [l.id]: true }));
+    try {
+      const r = await api.rotatePeerLink(l.id);
+      setMinted({ name: l.name, token: r.peer_token });
+      links.reload();
+    } catch (e: unknown) {
+      toast.push('error', errMsg(e));
+    } finally {
+      setBusyId((b) => {
+        const { [l.id]: _drop, ...rest } = b;
+        return rest;
+      });
+    }
+  };
+
+  return (
+    <div className="page">
+      <div className="page-head">
+        <h2>Peering</h2>
+        <button className="btn primary" onClick={() => setEditing('new')}>
+          New link
+        </button>
+      </div>
+      <p className="dim">
+        Links to other relay organizations. Each link shares an explicit list of THIS box&apos;s
+        models with the partner — nothing is shared until it is listed — and shows the
+        partner&apos;s shared models here as <code>partner/model</code>. The side with the publicly
+        CA-valid HTTPS endpoint listens; the other side dials. Certificates are verified against
+        public CAs; pins are not supported. Requires role = hub with a federation name set on the
+        Federation page.
+      </p>
+
+      <section className="panel">
+        <LinkPanel
+          state={links}
+          busy={busyId}
+          onEdit={setEditing}
+          onShare={setSharing}
+          onRotate={rotate}
+          onAct={act}
+        />
+      </section>
+
+      {editing && (
+        <LinkModal
+          key={editing === 'new' ? 'new' : editing.id}
+          initial={editing === 'new' ? null : editing}
+          onClose={() => setEditing(null)}
+          onMinted={(name, token) => setMinted({ name, token })}
+          onSaved={(msg) => {
+            setEditing(null);
+            toast.push('success', msg);
+            links.reload();
+          }}
+        />
+      )}
+      {sharing && (
+        <ShareModal
+          link={sharing}
+          onClose={() => setSharing(null)}
+          onSaved={(msg) => {
+            setSharing(null);
+            toast.push('success', msg);
+            links.reload();
+          }}
+        />
+      )}
+      {minted && (
+        <Modal title="Link token — shown once" onClose={() => setMinted(null)}>
+          <Banner>
+            Send this token to the partner&apos;s admin over a channel of your choice. It is stored
+            hashed and can never be read back — rotate the link to replace it.
+          </Banner>
+          <pre className="input" style={{ wordBreak: 'break-all' }}>
+            {minted.token}
+          </pre>
+          <div className="form-actions">
+            <button className="btn primary" onClick={() => setMinted(null)}>
+              I have copied it
+            </button>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}
+
+function LinkPanel({
+  state,
+  busy,
+  onEdit,
+  onShare,
+  onRotate,
+  onAct,
+}: {
+  state: LoadState<PeerLink[]>;
+  busy: Record<number, boolean>;
+  onEdit: (l: PeerLink) => void;
+  onShare: (l: PeerLink) => void;
+  onRotate: (l: PeerLink) => Promise<void>;
+  onAct: (id: number, fn: () => Promise<unknown>, msg: string) => Promise<void>;
+}) {
+  if (state.loading && !state.data) return <Loading />;
+  if (!state.data || state.data.length === 0) {
+    if (state.error) return <Banner>{state.error}</Banner>;
+    return <Empty label="No peering links." />;
+  }
+  return (
+    <>
+      {state.stale && !state.error && <p className="dim">Refreshing…</p>}
+      {state.error && <Banner>Refresh failed — showing the last loaded values. {state.error}</Banner>}
+      <div className="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Name</th>
+              <th>Partner URL</th>
+              <th>Direction</th>
+              <th>Status</th>
+              <th>Partner</th>
+              <th>Last seen</th>
+              <th>Shares</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            {state.data.map((l) => {
+              const st = linkStatus(l);
+              return (
+                <tr key={l.id}>
+                  <td>{l.name}</td>
+                  <td className="dim">{l.partner_url}</td>
+                  <td>{l.direction}</td>
+                  <td>
+                    <span className={st.cls}>{st.label}</span>
+                    {awaitsPartnerToken(l) && (
+                      <div>
+                        <span className="badge warn">needs partner token</span>
+                      </div>
+                    )}
+                  </td>
+                  <td>
+                    {l.partner_name || <span className="dim">—</span>}
+                    {l.version && <span className="dim"> · {l.version}</span>}
+                  </td>
+                  <td className="nowrap">
+                    {l.last_seen ? fmtDateTime(l.last_seen) : <span className="dim">never</span>}
+                  </td>
+                  <td>
+                    {l.shared_models}m / {l.shared_groups}g
+                  </td>
+                  <td className="actions">
+                    <button className="btn small" onClick={() => onShare(l)}>
+                      Share
+                    </button>
+                    <button className="btn small" onClick={() => onEdit(l)}>
+                      Edit
+                    </button>
+                    <ConfirmButton
+                      label="Rotate"
+                      title="Rotate this link's token? The partner must adopt the new token or its proofs stop verifying."
+                      disabled={busy[l.id]}
+                      onConfirm={() => onRotate(l)}
+                    />
+                    <ConfirmButton
+                      label="Kick"
+                      title="Drop the live channel now? The partner reconnects immediately unless the link is disabled."
+                      disabled={busy[l.id] || !l.connected}
+                      onConfirm={() => onAct(l.id, () => api.kickPeerLink(l.id), 'Channel dropped.')}
+                    />
+                    <button
+                      className="btn small"
+                      disabled={busy[l.id]}
+                      onClick={() =>
+                        onAct(
+                          l.id,
+                          () => api.patchPeerLink(l.id, { enabled: !l.enabled }),
+                          l.enabled ? 'Link disabled.' : 'Link enabled.',
+                        )
+                      }
+                    >
+                      {l.enabled ? 'Disable' : 'Enable'}
+                    </button>
+                    <ConfirmButton
+                      label="Delete"
+                      title="Delete this link? Its shared models vanish from the partner and the partner's rows are removed here."
+                      disabled={busy[l.id]}
+                      onConfirm={() => onAct(l.id, () => api.deletePeerLink(l.id), 'Link deleted.')}
+                    />
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </>
+  );
+}
+
+function LinkModal({
+  initial,
+  onClose,
+  onMinted,
+  onSaved,
+}: {
+  initial: PeerLink | null;
+  onClose: () => void;
+  onMinted: (name: string, token: string) => void;
+  onSaved: (msg: string) => void;
+}) {
+  const [name, setName] = useState(initial?.name ?? '');
+  const [url, setUrl] = useState(initial?.partner_url ?? '');
+  const [direction, setDirection] = useState<'dialer' | 'listener'>(initial?.direction ?? 'listener');
+  const [peerToken, setPeerToken] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setBusy(true);
+    try {
+      if (initial) {
+        await api.patchPeerLink(initial.id, {
+          name: name.trim(),
+          partner_url: url.trim(),
+          direction,
+          // An empty field keeps the stored partner token (it is never
+          // echoed back, so there is nothing to pre-fill).
+          peer_token: peerToken.trim() || undefined,
+        });
+        onSaved('Link updated — the live channel was dropped to apply it.');
+        return;
+      }
+      const r = await api.createPeerLink({
+        name: name.trim(),
+        partner_url: url.trim(),
+        direction,
+        peer_token: peerToken.trim() || undefined,
+      });
+      // The minted token goes to the parent FIRST: onSaved unmounts this
+      // modal, and the token must already be in the parent's state when
+      // the minted modal renders.
+      onMinted(r.link.name, r.peer_token);
+      onSaved(r.warning ? `Link created — ${r.warning}` : 'Link created.');
+    } catch (err: unknown) {
+      setError(errMsg(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      title={initial ? `Edit link: ${initial.name}` : 'New peering link'}
+      onClose={onClose}
+      dismissable={!busy}
+    >
+      <form onSubmit={submit} className="form-stack">
+        {error && <Banner>{error}</Banner>}
+        <Field label="Name (this side's label for the partner)">
+          <input className="input" value={name} onChange={(e) => setName(e.target.value)} autoFocus />
+        </Field>
+        <Field label="Partner URL (the partner hub's https:// address — its listener)">
+          <input
+            className="input"
+            value={url}
+            placeholder="https://relay.example.fi"
+            onChange={(e) => setUrl(e.target.value)}
+          />
+        </Field>
+        <Field label="Direction (fixed at setup: the CA-valid endpoint listens)">
+          <select
+            className="input"
+            value={direction}
+            onChange={(e) => setDirection(e.target.value as 'dialer' | 'listener')}
+          >
+            <option value="listener">listener — this box is dialed by the partner</option>
+            <option value="dialer">dialer — this box dials the partner</option>
+          </select>
+        </Field>
+        <Field
+          label={
+            initial
+              ? 'Partner token (leave empty to keep the stored one)'
+              : 'Partner token (optional — paste the token the partner admin handed you)'
+          }
+        >
+          <input
+            className="input"
+            value={peerToken}
+            placeholder="hp-…"
+            onChange={(e) => setPeerToken(e.target.value)}
+          />
+        </Field>
+        <div className="form-actions">
+          <button className="btn" type="button" disabled={busy} onClick={onClose}>
+            Cancel
+          </button>
+          <button className="btn primary" type="submit" disabled={busy || !name.trim() || !url.trim()}>
+            {busy ? 'Saving…' : initial ? 'Save' : 'Create'}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function ShareModal({
+  link,
+  onClose,
+  onSaved,
+}: {
+  link: PeerLink;
+  onClose: () => void;
+  onSaved: (msg: string) => void;
+}) {
+  const share = useLoad(() => api.peerLinkShare(link.id), [link.id]);
+  // null = untouched (submit sends nothing for that half — the PUT keeps
+  // the stored list when a field is omitted); an array = the edited set.
+  const [modelIds, setModelIds] = useState<number[] | null>(null);
+  const [groupIds, setGroupIds] = useState<number[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (share.loading && !share.data) return <Loading />;
+  if (!share.data) return <Banner>{share.error ?? 'Share list unavailable.'}</Banner>;
+  const models = modelIds ?? share.data.model_ids;
+  const groups = groupIds ?? share.data.group_ids;
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      await api.putPeerLinkShare(link.id, { model_ids: models, group_ids: groups });
+      onSaved('Share list updated — pushed to the partner.');
+    } catch (err: unknown) {
+      setError(errMsg(err));
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title={`Share with ${link.name}`} onClose={onClose} dismissable={!busy}>
+      <form onSubmit={submit} className="form-stack">
+        {error && <Banner>{error}</Banner>}
+        <p className="dim">
+          Only what is checked here is visible to the partner, as <code>your-name/model</code>.
+          Models learned from another hub or partner are never shareable onward — two hops is the
+          cap.
+        </p>
+        <fieldset>
+          <legend>Models</legend>
+          {share.data.candidate_models.length === 0 && <p className="dim">No local models yet.</p>}
+          {share.data.candidate_models.map((m) => (
+            <label key={m.id} className="checkbox-line">
+              <input
+                type="checkbox"
+                checked={models.includes(m.id)}
+                onChange={() => setModelIds(toggleId(models, m.id))}
+              />
+              <span>
+                {m.name}
+                {!m.enabled && <span className="dim"> (disabled)</span>}
+              </span>
+            </label>
+          ))}
+        </fieldset>
+        <fieldset>
+          <legend>Groups</legend>
+          {share.data.candidate_groups.length === 0 && <p className="dim">No local groups yet.</p>}
+          {share.data.candidate_groups.map((g) => (
+            <label key={g.id} className="checkbox-line">
+              <input
+                type="checkbox"
+                checked={groups.includes(g.id)}
+                onChange={() => setGroupIds(toggleId(groups, g.id))}
+              />
+              <span>
+                {g.name}
+                {!g.enabled && <span className="dim"> (disabled)</span>}
+              </span>
+            </label>
+          ))}
+        </fieldset>
+        <div className="form-actions">
+          <button className="btn" type="button" disabled={busy} onClick={onClose}>
+            Cancel
+          </button>
+          <button className="btn primary" type="submit" disabled={busy}>
+            {busy ? 'Saving…' : 'Save'}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}

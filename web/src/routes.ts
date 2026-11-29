@@ -28,6 +28,9 @@ export const ROUTES = {
   // Federation performance (ticket #45): separate route so the Federation nav
   // entry does not double-light.
   adminFedPerf: '/admin/fedperf',
+  // Hub↔hub peering (ticket #46): org-to-org links, its own page beside
+  // Federation (spoke links) rather than a section inside it.
+  adminPeering: '/admin/peering',
   adminSettings: '/admin/settings',
   adminAudit: '/admin/audit',
   // Admin notices (ticket #51): announcements every user sees as banners.
@@ -56,6 +59,7 @@ export const ADMIN_ROUTES = [
   { path: ROUTES.adminHistory, label: 'All history' },
   { path: ROUTES.adminFederation, label: 'Federation' },
   { path: ROUTES.adminFedPerf, label: 'Fed performance' },
+  { path: ROUTES.adminPeering, label: 'Peering' },
   { path: ROUTES.adminSettings, label: 'Settings' },
   { path: ROUTES.adminAudit, label: 'Audit log' },
   { path: ROUTES.adminNotices, label: 'Notices' },
