@@ -16,15 +16,22 @@ import (
 )
 
 type Config struct {
-	ListenAddr        string `env:"LISTEN_ADDR"`
-	Port              string `env:"PORT" envDefault:"8080"`
-	AdminListenAddr   string `env:"ADMIN_ADDR"`
-	AdminPort         string `env:"ADMIN_PORT" envDefault:"8081"`
-	DBPath            string `env:"DB_PATH" envDefault:"/data/llm-relay.db"`
-	JWTSecret         string `env:"JWT_SECRET"`
-	AdminUsername     string `env:"ADMIN_USERNAME"`
-	AdminPassword     string `env:"ADMIN_PASSWORD"`
-	TrustProxyHeaders bool   `env:"TRUST_PROXY_HEADERS" envDefault:"false"`
+	ListenAddr      string `env:"LISTEN_ADDR"`
+	Port            string `env:"PORT" envDefault:"8080"`
+	AdminListenAddr string `env:"ADMIN_ADDR"`
+	AdminPort       string `env:"ADMIN_PORT" envDefault:"8081"`
+	DBPath          string `env:"DB_PATH" envDefault:"/data/llm-relay.db"`
+	JWTSecret       string `env:"JWT_SECRET"`
+	// JWTTTLRemember is the dashboard JWT lifetime for a remember-me login
+	// (ticket #57): one year by default, so a checked "remember me" survives
+	// weeks between visits. Revocation is the per-user token epoch
+	// (users.tokens_valid_after), not the expiry: password/role change or an
+	// admin sign-out-all kills such a token at the next request. Must be
+	// positive; a Go duration ("8760h", "720h30m").
+	JWTTTLRemember    time.Duration `env:"JWT_TTL_REMEMBER" envDefault:"8760h"`
+	AdminUsername     string        `env:"ADMIN_USERNAME"`
+	AdminPassword     string        `env:"ADMIN_PASSWORD"`
+	TrustProxyHeaders bool          `env:"TRUST_PROXY_HEADERS" envDefault:"false"`
 	// URLs advertised in the dashboard copy buttons and interpolated into
 	// the agent guide, so users copy the right endpoints (behind a reverse
 	// proxy these differ from the listen ports). Used verbatim — include the
@@ -206,6 +213,13 @@ func Load() (*Config, error) {
 	}
 	if !c.Headless && c.JWTSecret == "" {
 		return nil, fmt.Errorf("config: JWT_SECRET is required (openssl rand -hex 32)")
+	}
+	// Remember-me token lifetime (#57): must be a positive duration — 0 or
+	// negative would mint an instantly-expired token on the one login path
+	// that promises the longest session. A malformed value already fails in
+	// env.Parse (time.Duration parse error).
+	if c.JWTTTLRemember <= 0 {
+		return nil, fmt.Errorf("config: JWT_TTL_REMEMBER must be a positive duration (got %s)", c.JWTTTLRemember)
 	}
 	// A headless box has no dashboard to fix a typo in: every var the
 	// connector needs must be present and non-empty at parse time, or it

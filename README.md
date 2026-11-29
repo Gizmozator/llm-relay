@@ -75,6 +75,35 @@ guessing costs the same budget as password guessing. The
 `ADMIN_USERNAME`/`ADMIN_PASSWORD` bootstrap is untouched by all this: it
 still only applies on the very first run against an empty database.
 
+## Login sessions and remember-me
+
+A dashboard login mints a JWT valid for **12 h** by default. The login form
+carries a **Remember me on this device** checkbox (default OFF): checked, the
+token gets the long `JWT_TTL_REMEMBER` lifetime instead (default **8760h** —
+one year), so a personal machine stays signed in between visits. Signup and
+invite redemption always use the default TTL.
+
+A long-lived token is only safe if it can be revoked before its expiry, so
+every user carries a **token epoch** (`users.tokens_valid_after`): any JWT
+issued before that instant is rejected at the middleware, whatever its `exp`
+says. The epoch is bumped — killing every dashboard session the account has
+— whenever the **password changes** (self-service or admin reset), the
+**role changes**, or an admin presses **Sign out** on the Users page
+(force-logout; the account itself and its `sk-` API keys are untouched, only
+dashboard sessions die). A token whose role claim no longer matches the live
+row is rejected too, so a session can never act on a stale role.
+
+**Residual exposure, honestly:** a stolen remember-me token is a bearer
+credential that survives on the stolen device **until the next epoch bump or
+its expiry** — up to a year if nobody notices. There is no per-session
+registry to revoke one browser out of many; revocation is per-account and
+all-or-nothing. If a laptop is lost, sign in as an admin and press **Sign
+out** on that user (or change their password): every session they hold dies
+at its next request. The bump granularity is one second (JWT `iat`
+precision): a token minted in the same second as the bump survives it. The
+checkbox is deliberately OFF by default and belongs on personal machines
+only — never a shared or borrowed one.
+
 ## Self-service backends
 
 By default only admins can add backends. The **Settings** toggle
@@ -717,6 +746,7 @@ Environment (or `.env`, see `.env.example`):
 | `ADMIN_PORT` / `ADMIN_ADDR` | `8081` | dashboard + `/api/*` port; same scoped `1-65535` boot check as `PORT` |
 | `DB_PATH` | `/data/llm-relay.db` | SQLite file (parent dir auto-created) |
 | `JWT_SECRET` | — **required** | dashboard JWT signing key (≥32 chars after trimming surrounding whitespace, HS256 floor; `openssl rand -hex 32`); **not needed when `HEADLESS=true`** — a connector has no dashboard to sign into |
+| `JWT_TTL_REMEMBER` | `8760h` | dashboard JWT lifetime when **Remember me on this device** is checked at login (unchecked logins always get the fixed 12 h default). Any positive Go duration (`"8760h"`, `"720h30m"`); non-positive or unparseable refuses boot. Revocation is the per-user token epoch, not the expiry — see **Login sessions and remember-me** |
 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | — | bootstrap admin, first run on empty DB only (values are trimmed); **must be set together** — a half-set pair is refused **while the DB has no users** (it would leave the server with no admin); the password must be **at least 8 characters** (the same floor both dashboard paths enforce) — a shorter one refuses to boot while the bootstrap applies; once users exist the pair is dead config and a half-set pair only logs a warning |
 | `TRUST_PROXY_HEADERS` | `false` | trust `X-Forwarded-For` on both listeners (set behind a reverse proxy): the proxy's metering and **every per-IP rate limit** key on the real client (rightmost XFF entry); without it all proxied clients share the proxy's bucket. **Also required for a TLS-terminating proxy**: with it on **and `TLS_PORT=0`**, `X-Forwarded-Proto: https` satisfies the machine-channel TLS gate (see **TLS for machine channels**) |
 | `TLS_PORT` / `TLS_ADDR` | `8443` | TLS listener for the machine channels (federation + remote-backend connect), serving the same relay mux with the dashboard-generated cert. `TLS_PORT=0` disables it (the TLS-terminating-proxy deployment, where the proxy holds the real cert); `TLS_ADDR="0"` is rejected — the sentinel is `TLS_PORT` |

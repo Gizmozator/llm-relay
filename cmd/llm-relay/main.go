@@ -168,7 +168,8 @@ func run() error {
 	defer remoteReg.CloseAll("shutdown")
 
 	apiSrv := &api.Server{DB: d, JWTSecret: cfg.JWTSecret, JWTTTL: 12 * time.Hour,
-		RelayURL: cfg.PublicRelayURL, DashboardURL: cfg.PublicDashboardURL,
+		JWTTTLRemember: cfg.JWTTTLRemember,
+		RelayURL:       cfg.PublicRelayURL, DashboardURL: cfg.PublicDashboardURL,
 		Version:    buildVersion(),
 		TrustProxy: cfg.TrustProxyHeaders, SelfTLS: cfg.TLSPort != "0",
 		UserBackendsMax: cfg.UserBackendsMax}
@@ -331,6 +332,7 @@ func run() error {
 	adminMux.Handle("GET /api/admin/users", apiSrv.Admin(apiSrv.AdminListUsers))
 	adminMux.Handle("POST /api/admin/users", apiSrv.Admin(apiSrv.AdminCreateUser))
 	adminMux.Handle("PATCH /api/admin/users/{id}", apiSrv.Admin(apiSrv.AdminUpdateUser))
+	adminMux.Handle("POST /api/admin/users/{id}/sign-out-all", apiSrv.Admin(apiSrv.AdminSignOutAll))
 	adminMux.Handle("DELETE /api/admin/users/{id}", apiSrv.Admin(apiSrv.AdminDeleteUser))
 	// Invite-only signup (ticket #25): admins mint one-time codes here...
 	adminMux.Handle("GET /api/admin/invites", apiSrv.Admin(apiSrv.AdminListInvites))

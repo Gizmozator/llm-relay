@@ -100,6 +100,27 @@ export default function UsersPage() {
     }
   };
 
+  // Force-logout (#57): bump the account's token epoch so every dashboard
+  // session it holds — remember-me tokens included — dies at its next
+  // request. Idempotent and non-destructive: the target just signs in again,
+  // API keys keep working. Allowed on your own row (sign yourself out).
+  const signOut = async (u: User) => {
+    const tag = `out-${u.id}`;
+    if (pending[tag]) return;
+    setPending((p) => ({ ...p, [tag]: true }));
+    try {
+      await api.signOutAll(u.id);
+      toast.push('success', `“${u.username}” signed out of all sessions.`);
+    } catch (e: unknown) {
+      toast.push('error', errMsg(e));
+    } finally {
+      setPending((p) => {
+        const { [tag]: _drop, ...rest } = p;
+        return rest;
+      });
+    }
+  };
+
   return (
     <div className="page">
       <div className="page-head">
@@ -259,6 +280,13 @@ export default function UsersPage() {
                         <td className="actions">
                           <button className="btn small" onClick={() => setResetFor(u.id)}>
                             Reset password
+                          </button>
+                          <button
+                            className="btn small"
+                            disabled={Boolean(pending[`out-${u.id}`])}
+                            onClick={() => signOut(u)}
+                          >
+                            {pending[`out-${u.id}`] ? 'Signing out…' : 'Sign out'}
                           </button>
                           {!isSelf && (
                             <button

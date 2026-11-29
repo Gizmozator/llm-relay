@@ -1168,8 +1168,8 @@ export interface PeerLinkShare {
 
 export const api = {
   // auth
-  login: (username: string, password: string) =>
-    request<Session>('POST', '/api/auth/login', { body: { username, password } }),
+  login: (username: string, password: string, remember = false) =>
+    request<Session>('POST', '/api/auth/login', { body: { username, password, remember } }),
   // Public invite-gated signup (ticket #25). Same response shape as login:
   // a fresh account lands straight in. Rides the login rate limiter.
   signup: (username: string, password: string, code: string) =>
@@ -1267,6 +1267,10 @@ export const api = {
     },
   ) => request<AdminUser>('PATCH', `/api/admin/users/${id}`, { body: patch }),
   deleteUser: (id: number) => request<void>('DELETE', `/api/admin/users/${id}`),
+  // Force-logout (#57): bumps the account's token epoch so every dashboard
+  // JWT it holds dies at the next request — the lever for a stolen or
+  // forgotten long-lived (remember-me) session. API keys are untouched.
+  signOutAll: (id: number) => request<{ ok: true }>('POST', `/api/admin/users/${id}/sign-out-all`),
 
   // admin — invite codes (ticket #25)
   invites: () => request<{ invites: Invite[] }>('GET', '/api/admin/invites'),

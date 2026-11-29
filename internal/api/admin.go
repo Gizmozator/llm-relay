@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -219,6 +220,37 @@ func (s *Server) AdminUpdateUser(w http.ResponseWriter, r *http.Request, c *auth
 	}
 	s.audit(c, "user.update", user.Username, strings.Join(changed, " "))
 	writeJSON(w, http.StatusOK, user)
+}
+
+// AdminSignOutAll serves POST /api/admin/users/{id}/sign-out-all: bumps the
+// account's token epoch so every dashboard JWT minted before now is dead
+// (ticket #57). This is the force-logout lever — a stolen or forgotten
+// session (remember-me tokens included) dies at the victim's next request
+// without waiting for the token's exp. The target must sign in again; API
+// keys are untouched (they authenticate /v1, not the dashboard). Allowed on
+// the admin's own account: signing yourself out is a legitimate use.
+func (s *Server) AdminSignOutAll(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
+	id, err := pathID(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad id")
+		return
+	}
+	if err := store.BumpUserTokenEpoch(s.DB, id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "user not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "sign-out failed")
+		return
+	}
+	// The epoch is committed; resolve the name for the trail (a re-read
+	// failure must not hide the commit — audit with the id as the target).
+	target := strconv.FormatInt(id, 10)
+	if u, uerr := store.UserByID(s.DB, id); uerr == nil {
+		target = u.Username
+	}
+	s.audit(c, "user.signout", target, "all dashboard sessions revoked")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // AdminDeleteUser serves DELETE /api/admin/users/{id}: permanent removal
