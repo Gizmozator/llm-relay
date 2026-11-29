@@ -1,19 +1,23 @@
-// Source-level pins for the #56 fairness naming + layout contract:
+// Source-level pins for the fairness naming + layout contract (#56 naming,
+// #60 layout):
 //
 //  1. The old "Local" column (own-hardware usage) is renamed OWN, and every
 //     sentence that claimed own usage "shows under Local" — or that server-
 //     owned usage "is not listed" / "is on the Usage page" — is gone. The
 //     real Local column now shows the server-owned consumption the ledger
 //     exempts (#47), so the copy must say exactly that.
-//  2. Each fairness entry is a two-row pair (identity spans both lines;
-//     line 1 Served/Consumed, line 2 Own/Local + Net) so the fifteen
-//     numeric columns stop overflowing one line.
+//  2. (#60) Each fairness entry is ONE compact row — USER | NET | SERVED |
+//     CONSUMED | OWN | LOCAL — and the full labeled breakdown lives in the
+//     row's explained side drawer (the #53/#55 design language). The #56
+//     two-row pair is gone: its second row sat under the first row's
+//     headers, which is exactly what this table must never do again — every
+//     figure sits under ITS OWN label, in the table or in the drawer.
 //  3. The Federation page's role card and red-limit card share a .panel-row
 //     grid that stacks on narrow screens.
 //
 // Pure copy/structure tests (no DOM harness — the same seam as
 // serverowned.test.ts): a reintroduced stale string kills pin 1, a flattened
-// table kills pin 2, a dropped grid kills pin 3.
+// or re-split table kills pin 2, a dropped grid kills pin 3.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -24,19 +28,27 @@ const personal = readFileSync(new URL('./pages/Fairness.tsx', import.meta.url), 
 const api = readFileSync(new URL('./api.ts', import.meta.url), 'utf8');
 const css = readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
 
-test('the OWN column label is present — once per table, as a header group', () => {
-  assert.equal((fp.match(/className="num">Own<\/th>/g) ?? []).length, 1,
-    'exactly one Own group header');
-  assert.match(fp, /<th colSpan=\{2\} className="num">Own<\/th>/);
+test('the OWN column label is present — once per table, as a header', () => {
+  assert.equal((fp.match(/className="num"[^>]*>\s*Own\s*<\/th>/g) ?? []).length, 1,
+    'exactly one Own header');
+  assert.match(fp, /<th className="num"[^>]*>\s*Own\s*<\/th>/);
 });
 
-test('the honest Local column exists beside Own — one group, server-owned framing', () => {
-  assert.equal((fp.match(/className="num">Local<\/th>/g) ?? []).length, 1,
-    'exactly one Local group header');
-  assert.match(fp, /<th colSpan=\{2\} className="num">Local<\/th>/);
-  // The Local footnotes must describe SERVER-OWNED capacity, per role.
-  assert.match(fp, /<b>Local<\/b> column is what the account consumed on the relay’s own\s+server-owned backends/);
-  assert.match(fp, /<b>Local<\/b> column is what the account consumed on the hub’s server-owned\s+capacity/);
+test('the honest Local column exists beside Own — one header, server-owned framing', () => {
+  assert.equal((fp.match(/className="num"[^>]*>\s*Local\s*<\/th>/g) ?? []).length, 1,
+    'exactly one Local header');
+  assert.match(fp, /<th className="num"[^>]*>\s*Local\s*<\/th>/);
+  // The Local explanations must describe SERVER-OWNED capacity, per role.
+  assert.match(fp, /<b>Local<\/b> shows what the account consumed on the relay’s own\s+server-owned backends/);
+  assert.match(fp, /<b>Local<\/b> shows what the account consumed on the hub’s server-owned\s+capacity/);
+  // #60 review: the drawer copy speaks as the section itself — the table-era
+  // "The Own/Local column is…" framing must not come back.
+  assert.doesNotMatch(fp, /The <b>(Own|Local)<\/b> column is/,
+    'drawer copy speaks as the section, not as a table column');
+  // The Local header tooltip is honest per role too (the drawer copy already
+  // was): on a spoke the server-owned capacity is the hub's, not this box's.
+  assert.match(fp, /side === 'spoke'\s*\?[\s\S]{0,140}hub’s server-owned capacity[\s\S]{0,160}relay’s own server-owned backends/,
+    'the Local header tooltip follows the role');
 });
 
 test('no sentence claims own usage "shows under Local" (the #56 rename is complete)', () => {
@@ -74,27 +86,79 @@ test('the Own/Local summary carries both halves for accounts the table omits', (
   assert.doesNotMatch(fp, /function LocalSummary/, 'the single-column summary is gone');
 });
 
-test('each fairness entry is a two-row pair: identity spans, Net rides line 2', () => {
-  // The identity cell spans both lines; the pair classes exist and are used.
-  assert.match(fp, /<td rowSpan=\{2\}>\{u\.user\}<\/td>/);
-  assert.match(fp, /<tr className="fairness-main">/);
-  assert.match(fp, /<tr className="fairness-sub">/);
-  // Line 1 carries Served/Consumed (the ledger sides); line 2 carries the
-  // Own/Local context and the Net delta — NetCells must render INSIDE the
-  // sub row, not beside the identity cell on one line.
-  assert.match(fp, /<tr className="fairness-sub">[\s\S]*?<NetCells/,
-    'the Net delta belongs on the second line of the pair');
-  // Header group order matches the cell flow: User | Served | Consumed |
-  // Own | Local | Net — the sub row fills columns the main row leaves open.
+test('#60 each fairness entry is ONE compact row — the two-row pair is gone', () => {
+  // One <tr> per user, whole-row click opens the drawer, the name link is
+  // the keyboard/AT trigger (the Models #53 / Backends #55 affordance).
+  assert.match(fp, /<tr key=\{u\.user_id\} className="row-click" onClick=\{\(\) => setOpenId\(u\.user_id\)\}>/,
+    'one row-click row per user');
+  assert.match(fp, /className="model-name-link"[\s\S]{0,120}onClick=\{\(\) => setOpenId\(u\.user_id\)\}/,
+    'the name is a button that opens the drawer');
+  // The #56 pair must stay dead: no split rows, no spanning identity cell,
+  // no Net delta riding a row of its own.
+  assert.doesNotMatch(fp, /fairness-main|fairness-sub/, 'the two-row pair classes are gone');
+  assert.doesNotMatch(fp, /rowSpan=\{2\}/, 'no identity cell spans two rows');
+  assert.doesNotMatch(fp, /NetCells/, 'the four-cell Net row component is gone');
+  assert.doesNotMatch(css, /tr\.fairness-main|tr\.fairness-sub/, 'their CSS went with them');
+  // Dead markup stays dead (#60 review): the table class lost its last rule,
+  // and drawer <dd> values must not carry td/th-scoped num/money classes.
+  assert.doesNotMatch(fp, /fairness-table/, 'the table class lost its last rule — dead markup stays dead');
+  assert.doesNotMatch(fp, /`num\$\{money/, 'drawer values carry no dead td-scoped num/money classes');
+  // Header order matches the cell flow: User | Net | Served | Consumed |
+  // Own | Local — one header row, every column labels its own cell.
   assert.match(
     fp,
-    /className="num">Served<\/th>[\s\S]*?className="num">Consumed<\/th>[\s\S]*?className="num">Own<\/th>[\s\S]*?className="num">Local<\/th>[\s\S]*?className="num">Net \(/,
+    /<th>User<\/th>[\s\S]*?className="num"[^>]*>\s*Net\s*<\/th>[\s\S]*?className="num"[^>]*>\s*Served\s*<\/th>[\s\S]*?className="num"[^>]*>\s*Consumed\s*<\/th>[\s\S]*?className="num"[^>]*>\s*Own\s*<\/th>[\s\S]*?className="num"[^>]*>\s*Local\s*<\/th>/,
   );
-  // The pair reads as ONE entry: no divider between the halves, a full
-  // divider closing each entry (the model-table pairing precedent).
-  assert.match(css, /tr\.fairness-main > td \{[\s\S]*?border-bottom: none/);
-  assert.match(css, /tr\.fairness-sub > td \{[\s\S]*?border-bottom: 1px solid var\(--border\)/);
-  assert.match(css, /\.fairness-table td\[rowspan\] \{[\s\S]*?vertical-align: top/);
+  // Net is the cost delta, colored by sign (green provider / red consumer).
+  assert.match(fp, /const net = u\.served\.cost_micro - u\.consumed\.cost_micro/);
+  assert.match(fp, /<td className=\{`num money \$\{netClass\(net\)\}`\}>\{fmtMoney\(net, currency\)\}<\/td>/);
+  // Owner decision: Own/Local ALWAYS show — em-dashes when not attributable.
+  assert.match(fp, /\{o \? `\$\{fmtInt\(totalTokens\(o\)\)\} tok` : '—'\}/);
+  assert.match(fp, /\{l \? `\$\{fmtInt\(totalTokens\(l\)\)\} tok` : '—'\}/);
+});
+
+test('#60 the row opens the explained drawer — every figure under its own label', () => {
+  // Same Drawer contract as Models (#53) / Backends (#55): keyed by user_id
+  // so it renders the LIVE row, target swap keeps the opener-ref rule, and
+  // a vanished row closes it.
+  assert.match(fp, /const \[openId, setOpenId\] = useState<number \| null>\(null\)/);
+  assert.match(fp, /users\.find\(\(u\) => u\.user_id === openId\)/, 'the drawer must look the row up live');
+  assert.match(fp, /<Drawer title=\{user\.user\} target=\{user\.user_id\} onClose=\{onClose\}/);
+  // The five labeled sections, in the ticket's order.
+  assert.match(
+    fp,
+    /title="Served"[\s\S]*?title="Consumed"[\s\S]*?title="Own"[\s\S]*?title="Local"[\s\S]*?title="Net \(served − consumed\)"/,
+  );
+  // Each section carries its OWN REQ / In new / Out / Cost labels — the
+  // whole point of the fix: no figure may ride a header that belongs to
+  // another figure.
+  assert.match(fp, /<dt>Req<\/dt>[\s\S]*?<dt>In new<\/dt>[\s\S]*?<dt>Out<\/dt>[\s\S]*?<dt>Cost<\/dt>/);
+  // The Net section colors by sign; an unattributable Own/Local keeps dashes.
+  // (Bound to the Net section: a bare /signed/ would match a doc comment or
+  // the prop declaration — mutation-proved vacuous, #60 review round.)
+  assert.match(fp, /values=\{diffValues\(served, consumed\)\}[\s\S]{0,40}signed/,
+    'the signed flag rides the Net (served − consumed) section');
+  assert.match(fp, /values=\{own \? valuesOf\(own\) : null\}/);
+  assert.match(fp, /values=\{local \? valuesOf\(local\) : null\}/);
+  // A vanished row clears openId too (openUser is derived from it, so the
+  // explicit close already cleared both; this covers the implicit close).
+  assert.match(fp, /if \(openId !== null && !users\.some\(\(u\) => u\.user_id === openId\)\) setOpenId\(null\);/,
+    'a row that disappears mid-open clears the stale openId');
+  // The Own/Local explanations moved from footnotes-under-the-table into the
+  // drawer sections beside the figures they explain.
+  assert.match(fp, /help=\{<OwnColumnFootnote role=\{side\} \/>\}/);
+  assert.match(fp, /help=\{<LocalColumnFootnote role=\{side\} \/>\}/);
+  // The drawer's breakdown blocks are styled (labeled dl grid; Net colors
+  // reach <dd> values, not just table <td>s).
+  assert.match(css, /\.fairness-breakdown dl \{[\s\S]*?display: grid/);
+  assert.match(css, /\.fairness-breakdown \.net-pos \{[\s\S]*?color: var\(--green\)/);
+  assert.match(css, /\.fairness-breakdown \.net-neg \{[\s\S]*?color: var\(--red\)/);
+  // #60 review dedupe: the drawer rides the EXISTING utilities — the num
+  // selector list and the net-color rules were extended, not copied again.
+  assert.match(css, /th\.num,[\s\S]*?td\.num,[\s\S]*?\.fairness-breakdown dd \{[\s\S]*?text-align: right/,
+    'drawer values ride the shared num utility — no fourth alignment copy');
+  assert.match(css, /td\.net-pos,\s*\.fairness-breakdown \.net-pos \{[\s\S]*?color: var\(--green\)/,
+    'one net-color rule serves table and drawer');
 });
 
 test('role card and red-limit card share a two-column row that stacks on narrow', () => {
