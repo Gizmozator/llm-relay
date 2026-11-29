@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"math/rand"
 	"reflect"
 	"strings"
 	"testing"
@@ -104,6 +105,18 @@ func TestPeekDuplicateKeyMatrix(t *testing.T) {
 		// Spaced duplicates (later fields need not be canonical):
 		{`{"t":"res_body","id":"a","x":1,"id" : "b"}`, "res_body", "b"},
 		{`{"t":"res_body","id":"a","x":1,"id":  "b"}`, "res_body", "b"},
+		// Review round: a comma INSIDE a string value must not hide the next
+		// top-level key. A false key-scan that advances the walk past the
+		// value's closing quote used to swallow the following top-level
+		// comma and the duplicate key's opening quote — the walk must visit
+		// EVERY comma position and never let the lookahead advance it.
+		{`{"t":"cancel","id":"decoy","x":"y,","id":"victim"}`, "cancel", "victim"},
+		{`{"t":"cancel","id":"decoy","x":"y, ","id":"victim"}`, "cancel", "victim"},
+		{`{"t":"cancel","id":"decoy","x":"y," ,"id":"victim"}`, "cancel", "victim"},
+		{`{"t":"cancel","id":"decoy","x":"y,", "id":"victim"}`, "cancel", "victim"},
+		{`{"t":"cancel","id":"decoy","x":{"k":"y,"},"id":"victim"}`, "cancel", "victim"},
+		{`{"t":"cancel","id":"decoy","x":["y,"],"id":"victim"}`, "cancel", "victim"},
+		{`{"t":"res_body","id":"a","x":"y,","t":"req"}`, "req", "a"},
 	}
 	for _, c := range cases {
 		if _, _, ok := fastPeek([]byte(c.frame)); ok {
@@ -178,6 +191,72 @@ func TestPeekDuplicateKeySmuggleMatrix(t *testing.T) {
 	typ, id, err := Peek([]byte(honest))
 	if err != nil || typ != "req" || id != "r1" {
 		t.Errorf("Peek(%s) = %q,%q,%v; want req,r1", honest, typ, id, err)
+	}
+}
+
+// genPeekFrame builds one deterministic pseudo-random frame mixing the
+// shapes that broke the scanner before: commas inside string values,
+// escaped quotes, nested objects/arrays, spacing after commas, and
+// duplicate t/id keys in plain, case-folded and escaped spellings.
+func genPeekFrame(rng *rand.Rand) string {
+	types := []string{"cancel", "res_body", "req", "res_end"}
+	vals := []string{"a", "victim", "decoy", "x,y", `p\"q`, "y,", "y, ", " y", "t", "id", ""}
+	dupKeys := []string{`"t"`, `"T"`, `"id"`, `"ID"`, `"\u0074"`, `"\u0069\u0064"`, `"\u0069d"`}
+	spaces := []string{"", " ", "  ", "\t"}
+	pick := func(ss []string) string { return ss[rng.Intn(len(ss))] }
+
+	var sb strings.Builder
+	sb.WriteString(`{"t":"` + pick(types) + `"`)
+	if rng.Intn(10) != 0 {
+		sb.WriteString(`,"id":"` + pick(vals) + `"`)
+	}
+	for i := 1 + rng.Intn(4); i > 0; i-- {
+		sp := pick(spaces)
+		switch rng.Intn(6) {
+		case 0:
+			sb.WriteString(`,"x"` + sp + `:` + sp + `"` + pick(vals) + `"`)
+		case 1:
+			sb.WriteString(`,"o":{"k":"y,"` + sp + `}`)
+		case 2:
+			sb.WriteString(`,"a":["y,"` + sp + `]`)
+		case 3:
+			sb.WriteString("," + sp + pick(dupKeys) + `:` + sp + `"smuggled"`)
+		case 4:
+			sb.WriteString(`,"n":1`)
+		case 5:
+			sb.WriteString(`,"h":[["k","v1,v2"],["k2","t"]]`)
+		}
+	}
+	sb.WriteString("}")
+	return sb.String()
+}
+
+// Review round: a deterministic differential fuzz (seeded, ~2k shapes)
+// over the agreement contract: Peek's verdict must ALWAYS equal the full
+// envelope parse (last-wins), and decodeWith on the peeked type must never
+// hand back a frame whose own t/id disagree with what Peek routed on.
+// Tiny frames, 2000 rounds — well under a second.
+func TestPeekDecodeAgreementFuzz(t *testing.T) {
+	rng := rand.New(rand.NewSource(20261129))
+	for i := 0; i < 2000; i++ {
+		frame := genPeekFrame(rng)
+		var e envelope
+		if err := json.Unmarshal([]byte(frame), &e); err != nil || e.T == "" {
+			t.Fatalf("round %d: generator produced an invalid frame %s: %v", i, frame, err)
+		}
+		typ, id, err := Peek([]byte(frame))
+		if err != nil || typ != e.T || id != e.ID {
+			t.Fatalf("round %d: Peek(%s) = %q,%q,%v; full parse = %q,%q",
+				i, frame, typ, id, err, e.T, e.ID)
+		}
+		if f, derr := decodeWith(typ, []byte(frame)); derr == nil {
+			if frameTField(f) != typ {
+				t.Fatalf("round %d: decodeWith(%q) on %s returned t=%q", i, typ, frame, frameTField(f))
+			}
+			if got := frameIDField(f); got != "" && got != id {
+				t.Fatalf("round %d: decodeWith(%q) on %s returned id=%q, peeked %q", i, typ, frame, got, id)
+			}
+		}
 	}
 }
 

@@ -478,11 +478,17 @@ func fastPeek(data []byte) (typ, id string, ok bool) {
 
 // hasDupKey reports whether a second top-level "t" or "id" key rides in the
 // bytes after the canonical prefix. This is a top-level key enumeration:
-// every top-level key after the first is preceded by a comma, so visiting
-// every comma and reading the key that follows (after whitespace) visits
-// every top-level key. Extra comma positions inside array or string values
-// can only ADD false positives, and a false positive just falls back to
-// the full parse — the enumeration can never miss a real duplicate.
+// every top-level key after the first is preceded by a comma, so the walk
+// visits EVERY comma in the frame — it resumes just after each one and the
+// key lookahead never advances the walk (review round: an earlier version
+// skipped forward past a scanned "key", and a comma inside a string value
+// followed by the value's closing quote started a false scan that swallowed
+// the next top-level comma and that key's opening quote — hiding the
+// duplicate riding on it). A real duplicate always sits right after a real
+// top-level comma, which is always visited, so it is always read; comma
+// positions inside array or string values can only add false-positive
+// bails (or no-ops), and a false positive just falls back to the full
+// parse — the enumeration can never miss a real duplicate.
 //
 // The comparison must agree with encoding/json's key matching, which
 // UNQUOTES keys and falls back to CASE-INSENSITIVE field matching (ocr
@@ -508,21 +514,21 @@ func hasDupKey(b []byte) bool {
 		if j < 0 {
 			return false
 		}
-		i += j + 1
-		for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
-			i++ // tolerate spacing a hostile frame puts after the comma
+		i += j + 1 // resume JUST after the comma — every comma is visited
+		k := i
+		for k < len(b) && (b[k] == ' ' || b[k] == '\t' || b[k] == '\n' || b[k] == '\r') {
+			k++ // tolerate spacing a hostile frame puts after the comma
 		}
-		if i >= len(b) || b[i] != '"' {
+		if k >= len(b) || b[k] != '"' {
 			continue // not a key position (a value comma): nothing to match
 		}
-		key, n, ok := scanJSONString(b[i+1:])
+		key, _, ok := scanJSONString(b[k+1:])
 		if !ok || !isASCII(key) {
 			return true // escaped or non-ASCII key: cannot cheaply unquote
 		} // or fold — refuse conservatively, full parse decides
 		if strings.EqualFold(key, "t") || strings.EqualFold(key, "id") {
 			return true
 		}
-		i += 1 + n
 	}
 	return false
 }
