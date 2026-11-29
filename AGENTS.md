@@ -62,6 +62,13 @@ goroutines (fed/admission/proxy/remote/store/ratelimit);
 `make ci-full-race` sweeps every package under `-race` — run it nightly and
 before releases.
 
+## Releases
+
+Version bumps: **0.0.1 (patch) by default**. A release that **breaks hub↔spoke
+compatibility** (federation protocol, frame shapes, handshake — anything that
+forces a spoke/hub upgrade pairing) is a **0.1.0 (minor)** bump instead. Owner
+may override either case explicitly. Run `make ci-full-race` before any release.
+
 ## Current work
 
 Newest plan in `docs/plans/`. When you finish or change scope, update that plan
