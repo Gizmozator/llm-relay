@@ -1,7 +1,22 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+// Admin Models page (#53 rework): the table is a pure SCAN layer — one row
+// per model at a constant height, quick toggles (Enabled, Share) and a
+// read-only metrics summary; nothing expands inline anymore. Every editable
+// setting lives in the per-model side DRAWER as a labeled row with a VISIBLE
+// one-line helper. The groups section got the same treatment: compact rows +
+// a details drawer. All edits still ride the existing PATCH endpoints with
+// the existing validation and 409 semantics — this is a UI restructure only.
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { api, errMsg, isSyntheticBackendUrl, VISIBILITIES } from '../api';
-import type { CatalogModel, GroupPatch, ModelGroup, ModelPatch, Visibility } from '../api';
+import { api, errMsg, isSyntheticBackendUrl, FASTPASS_MODES, FED_VISIBILITIES, VISIBILITIES } from '../api';
+import type {
+  CatalogModel,
+  FastpassMode,
+  FedVisibility,
+  GroupPatch,
+  ModelGroup,
+  ModelPatch,
+  Visibility,
+} from '../api';
 import { fmtDateTime, microToPerM } from '../format';
 import { groupPatchToast } from '../groupPatch';
 import { parseNumInput, parsePriceFields, posNumInput } from '../numinput';
@@ -18,8 +33,10 @@ import {
   Modal,
   Toggle,
 } from '../components/ui';
+import { Drawer, DrawerRow } from '../components/Drawer';
 import { UserAllowlistPicker } from '../components/UserAllowlistPicker';
-import { FastpassCells, PriceContextCells, ShareCell, fedShareTitle } from '../components/ModelCells';
+import { FED_VISIBILITY_LABELS, fedShareTitle, safePatch } from '../components/ModelCells';
+import type { ModelPatchFn } from '../components/ModelCells';
 
 export default function AdminModelsPage() {
   const toast = useToast();
@@ -40,22 +57,22 @@ export default function AdminModelsPage() {
   const [benching, setBenching] = useState<number | null>(null);
   // Model whose price calculator dialog is open.
   const [calcFor, setCalcFor] = useState<CatalogModel | null>(null);
-  // Rows whose metrics line is expanded into editable inputs (ticket #20
-  // follow-up: the always-editable wall of number fields is hard to read;
-  // collapsed rows show a compact read-only summary instead). Synthetic
-  // rows have nothing to edit and never expand.
-  const [openRows, setOpenRows] = useState<Set<number>>(new Set());
-  const toggleRow = (id: number) =>
-    setOpenRows((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+  // #53: the expand-swap rows are gone — rows never change height. Editing
+  // happens in a side drawer, keyed by model id so the drawer always renders
+  // the LIVE row (a PATCH merge lands through `rows`), and closes itself
+  // when the row disappears (deleted mid-flight).
+  const [drawerModelId, setDrawerModelId] = useState<number | null>(null);
+  const drawerModel =
+    drawerModelId === null ? null : (rows ?? []).find((m) => m.id === drawerModelId) ?? null;
   // Model groups: the list drives the groups section AND the per-row group
   // badge (a model belongs to at most one group — the store rejects a
   // second membership with 409).
   const groups = useLoad(() => api.groups().then((r) => r.groups), []);
+  // Group whose details drawer is open; looked up from the fresh list so a
+  // reload never edits a stale copy (same rule as the model drawer).
+  const [drawerGroupId, setDrawerGroupId] = useState<number | null>(null);
+  const drawerGroup =
+    drawerGroupId === null ? null : (groups.data ?? []).find((g) => g.id === drawerGroupId) ?? null;
   // Synthetic (federation-materialized) backends: base_url peer://… or
   // hub://…. Their model rows mirror another instance's catalog, so every
   // field is read-only here; the kill switches are the peer/backend disable
@@ -94,7 +111,9 @@ export default function AdminModelsPage() {
   const isLocked = (m: CatalogModel) =>
     backends.data === null || !knownBackendIds.has(m.backend_id) || isSynthetic(m);
   // Honest read-only copy: only true synthetic rows are peer-managed; an
-  // unknown-backend lock says what it actually is.
+  // unknown-backend lock says what it actually is. The drawer shows this as
+  // a visible banner (#53: locked rows explain their lock, never silently
+  // disable).
   const lockTitle = (m: CatalogModel) =>
     isSynthetic(m)
       ? 'Managed by the peer — to stop serving this model, disable the peer in the Servers section'
@@ -243,7 +262,7 @@ export default function AdminModelsPage() {
 
       {/* Visibility and Share sit side by side and read as duplicates without
           this: one is local visibility, the other federation sharing. The
-          column tooltips carry the per-value detail; this line only draws the
+          drawer rows carry the per-value detail; this line only draws the
           contrast so the two switches stop looking alike. */}
       <p className="dim">
         <b>Visibility</b> and <b>Share</b> are independent: Visibility is who can see a
@@ -295,222 +314,114 @@ export default function AdminModelsPage() {
         </section>
       ) : (
         <section className="panel">
+          {/* Scan layer (#53): one row per model, constant height — nothing
+              expands here. Owner rounds: the whole row opens the drawer
+              (interactive cells stopPropagation) and the name itself is
+              the focusable keyboard/AT trigger, so every trigger lives
+              in the left region the drawer never covers — no separate
+              Details button (owner round 3: redundant with row click).
+              Share moved out of the table into its drawer row; the
+              summary line carries the rest. */}
           <div className="table-scroll table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>Public name</th>
-                  <th>Backend</th>
-                  <th>Upstream id</th>
-                  <th title="Who can see it on this relay — public: listed on /v1/models and the dashboard; internal: hidden from the catalog but still directly requestable (group members are set internal)">
-                    Visibility
+                  <th>Model</th>
+                  <th className="col-owner" title="The backend serving this model; federation rows name the peer">
+                    Owner
                   </th>
                   <th>Enabled</th>
-                  <th className="num" title="Parallel streams the engine serves at once (0 = unset)">
-                    Parallel
+                  <th
+                    className="col-access"
+                    title="Read-only at a glance — visibility (who can see it here) and share (who can use it in the federation). Both are edited in the drawer."
+                  >
+                    Access
                   </th>
-                  <th className="num" title="Mean busy % at which agents see “busy” (0 = default 80; over 100 = several parallel streams)">
-                    Busy ≥ %
-                  </th>
-                  <th className="actions">Actions</th>
+                  <th className="col-metrics">Summary</th>
                 </tr>
               </thead>
               <tbody>
                 {rows.map((m) => (
-                  <Fragment key={m.id}>
-                    <tr className="model-main">
-                      <td>
-                        {isLocked(m) ? (
-                          <span className="mono">{m.name}</span>
-                        ) : (
-                          <EditableText
-                            value={m.name}
-                            ariaLabel={`Public name of ${m.name}`}
-                            onCommit={(v) => patch(m.id, { name: v })}
-                          />
-                        )}
-                        {groupOf.has(m.id) && (
-                          <span className="tag" title={`Member of group “${groupOf.get(m.id)}”`}>
-                            group:{groupOf.get(m.id)}
-                          </span>
-                        )}
-                        {isSynthetic(m) && (
-                          <span
-                            className="badge fed"
-                            title="Materialized from a federation peer — this row mirrors the peer’s catalog"
-                          >
-                            federation
-                          </span>
-                        )}
-                      </td>
-                      <td>{m.backend_name}</td>
-                      <td className="mono">{m.upstream_model}</td>
-                      <td>
-                        {isLocked(m) ? (
-                          <span title={isSynthetic(m) ? 'Set by the peer’s catalog' : lockTitle(m)}>
-                            {m.visibility}
-                          </span>
-                        ) : (
-                          <select
-                            className="input input-inline"
-                            value={m.visibility}
-                            aria-label={`Visibility of ${m.name}`}
-                            title={
-                              groupOf.has(m.id)
-                                ? 'Group member: re-exposing it is allowed, but any later membership edit of the group forces members back to internal — a manual “public” here is transient'
-                                : undefined
-                            }
-                            onChange={(e) => patch(m.id, { visibility: e.target.value as Visibility })}
-                          >
-                            {VISIBILITIES.map((v) => (
-                              <option key={v} value={v}>
-                                {v}
-                              </option>
-                            ))}
-                          </select>
-                        )}
-                      </td>
-                      <td>
-                        {isLocked(m) ? (
-                          <span title={lockTitle(m)}>
-                            {m.enabled ? 'on' : 'off'}
-                          </span>
-                        ) : (
-                          <Toggle checked={m.enabled} onChange={(v) => patch(m.id, { enabled: v })} />
-                        )}
-                      </td>
-                      <td className="num">
-                        {isLocked(m) ? (
-                          String(m.concurrency_limit)
-                        ) : (
-                          <EditableNumber
-                            display={String(m.concurrency_limit)}
-                            ariaLabel={`Concurrency limit of ${m.name}`}
-                            onCommit={(n) => patch(m.id, { concurrency_limit: Math.round(n) })}
-                          />
-                        )}
-                      </td>
-                      <td className="num">
-                        {isLocked(m) ? (
-                          String(m.busy_threshold_pct)
-                        ) : (
-                          <EditableNumber
-                            display={String(m.busy_threshold_pct)}
-                            ariaLabel={`Busy threshold (percent) of ${m.name}`}
-                            max={10000}
-                            onCommit={(n) => patch(m.id, { busy_threshold_pct: Math.round(n) })}
-                          />
-                        )}
-                      </td>
-                      <td className="actions">
-                        {!isLocked(m) && (
-                          <>
-                            <button className="btn small" onClick={() => setCalcFor(m)}>
-                              Calc prices
-                            </button>
-                            <button
-                              className="btn small"
-                              disabled={benching !== null}
-                              onClick={() => benchmark(m)}
-                            >
-                              {benching === m.id ? 'Benching…' : 'Benchmark'}
-                            </button>
-                            <ConfirmButton label="Delete" onConfirm={() => remove(m)} />
-                          </>
-                        )}
-                      </td>
-                    </tr>
-                    <tr className="sub-row">
-                      <td colSpan={8}>
-                        <div className="model-metrics">
-                          {/* Details toggle (readability follow-up to #20):
-                              collapsed, the row shows one compact read-only
-                              summary; expanded, the editable inputs appear.
-                              Synthetic rows have nothing editable, so they
-                              never get the toggle and stay summarized. */}
-                          {!isLocked(m) && (
-                            <button
-                              className="btn small metrics-toggle"
-                              aria-expanded={openRows.has(m.id)}
-                              title={openRows.has(m.id) ? 'Hide the editable values' : 'Edit prices, context and speeds'}
-                              onClick={() => toggleRow(m.id)}
-                            >
-                              {openRows.has(m.id) ? '▾' : '▸'} details
-                            </button>
-                          )}
-                          {isLocked(m) || !openRows.has(m.id) ? (
-                            <span
-                              className="model-summary"
-                              title={`${currency ? `${currency}/1M` : 'Prices per 1M'} · context in tokens · speeds in tok/s · ${m.bench_at ? `benchmarked ${fmtDateTime(m.bench_at)}` : 'speeds set manually'}`}
-                            >
-                              in {microToPerM(m.price_in)} · out {microToPerM(m.price_out)} · cache{' '}
-                              {microToPerM(m.price_cache_read)}/{microToPerM(m.price_cache_write)} · ctx {m.context_length} · tg{' '}
-                              {m.bench_tok_per_s ? m.bench_tok_per_s.toFixed(1) : '0'} · pp{' '}
-                              {m.bench_pp_tok_per_s ? m.bench_pp_tok_per_s.toFixed(0) : '0'} tok/s
-                            </span>
-                          ) : (
-                            <>
-                              <PriceContextCells m={m} currency={currency} patch={patch} />
-                              <span
-                                className="metric"
-                                title={m.bench_at ? `Benchmarked ${fmtDateTime(m.bench_at)}` : 'Manual value'}
-                              >
-                                <span className="metric-label">TG tok/s</span>
-                                <EditableNumber
-                                  display={m.bench_tok_per_s ? m.bench_tok_per_s.toFixed(1) : '0'}
-                                  ariaLabel={`Generation speed (tok/s) of ${m.name}`}
-                                  onCommit={(n) => patch(m.id, { bench_tok_per_s: n })}
-                                />
-                              </span>
-                              <span
-                                className="metric"
-                                title={m.bench_at ? `Benchmarked ${fmtDateTime(m.bench_at)}` : 'Manual value'}
-                              >
-                                <span className="metric-label">PP tok/s</span>
-                                <EditableNumber
-                                  display={m.bench_pp_tok_per_s ? m.bench_pp_tok_per_s.toFixed(0) : '0'}
-                                  ariaLabel={`Prompt-processing speed (tok/s) of ${m.name}`}
-                                  onCommit={(n) => patch(m.id, { bench_pp_tok_per_s: n })}
-                                />
-                              </span>
-                              <FastpassCells m={m} patch={patch} />
-                            </>
-                          )}
-                          {/* Share controls: hidden on synthetic rows (the
-                              server ignores fed_visibility there — the
-                              materialization scheme decides sharing) and
-                              while the role is unknown (degrade quietly). */}
-                          {fedRole.data && !isLocked(m) && (
-                            <ShareCell m={m} patch={patch} shareTitle={fedShareTitle(fedRole.data?.role)} />
-                          )}
-                          {openRows.has(m.id) && !isLocked(m) && m.fed_visibility === 'allowlist' && (
-                            <UserAllowlistPicker
-                              label="Users"
-                              title="Ctrl/⌘-click to select the users whose relays may use this model"
-                              ariaLabel={`User allowlist of ${m.name}`}
-                              ids={m.fed_user_ids}
-                              users={users.data}
-                              loading={users.loading}
-                              error={users.error}
-                              onCommit={(ids) => void patch(m.id, { fed_visibility: 'allowlist', fed_user_ids: ids })}
-                            />
-                          )}
-                          {openRows.has(m.id) && !isLocked(m) && m.fastpass_mode === 'allowlist' && (
-                            <UserAllowlistPicker
-                              label="FP users"
-                              title="Ctrl/⌘-click to select the users whose requests jump this model's queue (the backend owner is always first)"
-                              ariaLabel={`Fast-pass user allowlist of ${m.name}`}
-                              ids={m.fastpass_user_ids}
-                              users={users.data}
-                              loading={users.loading}
-                              error={users.error}
-                              onCommit={(ids) => void patch(m.id, { fastpass_mode: 'allowlist', fastpass_user_ids: ids })}
-                            />
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  </Fragment>
+                  // Whole-row click opens the drawer. Keyboard/AT access
+                  // stays on the name button (a focusable <tr> with role
+                  // games inside a data table is worse for screen readers
+                  // than one plain button; Enter on the button fires a
+                  // click that bubbles to this handler too).
+                  <tr key={m.id} className="row-click" onClick={() => setDrawerModelId(m.id)}>
+                    <td className="model-name">
+                      <button
+                        type="button"
+                        className="model-name-link mono"
+                        title="Open details"
+                        onClick={() => setDrawerModelId(m.id)}
+                      >
+                        {m.name}
+                      </button>
+                      {groupOf.has(m.id) && (
+                        <span className="tag" title={`Member of group “${groupOf.get(m.id)}”`}>
+                          group:{groupOf.get(m.id)}
+                        </span>
+                      )}
+                      {isSynthetic(m) && (
+                        <span
+                          className="badge fed"
+                          title="Materialized from a federation peer — this row mirrors the peer’s catalog"
+                        >
+                          federation
+                        </span>
+                      )}
+                    </td>
+                    <td className="col-owner">
+                      {isSynthetic(m) ? `peer: ${m.backend_name}` : m.backend_name}
+                    </td>
+                    {/* The toggle cell stops propagation: flipping Enabled
+                        must never pop the drawer open (row-click rule). */}
+                    <td onClick={(e) => e.stopPropagation()}>
+                      {isLocked(m) ? (
+                        <span className="dim" title={lockTitle(m)}>
+                          {m.enabled ? 'on' : 'off'}
+                        </span>
+                      ) : (
+                        <Toggle
+                          checked={m.enabled}
+                          ariaLabel={`Enable ${m.name}`}
+                          onChange={(v) => patch(m.id, { enabled: v })}
+                        />
+                      )}
+                    </td>
+                    <td className="col-access">
+                      {/* Read-only indicators (owner final round): the two
+                          sharing states at a glance, without opening the
+                          drawer — editing stays in the drawer rows. Plain
+                          spans, so clicks bubble and the row still opens
+                          the drawer; muted .tag styling so they don't
+                          compete with the group/federation badges. */}
+                      <span className="tag" title="Visibility — who can see it on this relay (edit in the drawer)">
+                        {m.visibility}
+                      </span>
+                      <span className="tag" title="Federation sharing — who can use it (edit in the drawer)">
+                        {FED_VISIBILITY_LABELS[m.fed_visibility]}
+                      </span>
+                    </td>
+                    <td className="col-metrics">
+                      {/* Read-only summary (one constant-height line);
+                          clicking it opens the drawer like the row does. */}
+                      <button
+                        type="button"
+                        className="model-summary"
+                        title={`${currency ? `${currency}/1M` : 'Prices per 1M'} · context in tokens · speeds in tok/s · streams = max parallel · busy = threshold % · ${m.bench_at ? `benchmarked ${fmtDateTime(m.bench_at)}` : 'speeds set manually'}`}
+                        aria-label={`Summary of ${m.name} — open details`}
+                        onClick={() => setDrawerModelId(m.id)}
+                      >
+                        in {microToPerM(m.price_in)} · out {microToPerM(m.price_out)} · cache{' '}
+                        {microToPerM(m.price_cache_read)}/{microToPerM(m.price_cache_write)} · ctx{' '}
+                        {m.context_length} · tg{' '}
+                        {m.bench_tok_per_s ? m.bench_tok_per_s.toFixed(1) : '0'} · pp{' '}
+                        {m.bench_pp_tok_per_s ? m.bench_pp_tok_per_s.toFixed(0) : '0'} tok/s ·{' '}
+                        streams {m.concurrency_limit} · busy {m.busy_threshold_pct}%
+                      </button>
+                    </td>
+                  </tr>
                 ))}
               </tbody>
             </table>
@@ -539,74 +450,80 @@ export default function AdminModelsPage() {
                 <thead>
                   <tr>
                     <th>Group</th>
-                    <th>Enabled</th>
-                    <th>Expose members</th>
                     <th>Members</th>
-                    <th className="actions">Actions</th>
+                    <th>Enabled</th>
+                    <th title="Provider pool (ticket #31): on, the members stay public beside the pool name, each billed at its own price; off (default), only the group name is public. The drawer spells it out.">
+                      Pool mode
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
-                  {groups.data.map((g) => (
-                    <tr key={g.id}>
-                      <td>
-                        <EditableText
-                          value={g.name}
-                          mono
-                          ariaLabel={`Name of group ${g.name}`}
-                          onCommit={(v) => patchGroup(g, { name: v })}
-                        />
-                      </td>
-                      <td>
-                        <span title="Disabled groups are not advertised on /v1/models; enabling needs ≥1 member">
-                          <Toggle
-                            checked={g.enabled}
-                            ariaLabel={`Enable group ${g.name}`}
-                            // A memberless group cannot be enabled (the store 409s) —
-                            // spare the round-trip. Disabling is always allowed.
-                            disabled={!g.enabled && g.members.length === 0}
-                            onChange={(v) => patchGroup(g, { enabled: v })}
-                          />
-                        </span>
-                      </td>
-                      <td>
-                        <span title="Provider pool (ticket #31): on, the members stay public — listed on /v1/models beside the pool name, each billed at its own price, and replies name the member that served. Off (default), membership hides them and only the group name is public.">
+                  {groups.data.map((g) => {
+                    const unhealthy = g.members.map(memberHealthTags).filter(Boolean);
+                    return (
+                      // Same row-click contract as the model table: the
+                      // row opens the group drawer, toggle cells stop it.
+                      <tr key={g.id} className="row-click" onClick={() => setDrawerGroupId(g.id)}>
+                        <td>
+                          <button
+                            type="button"
+                            className="model-name-link mono"
+                            title="Open details"
+                            onClick={() => setDrawerGroupId(g.id)}
+                          >
+                            {g.name}
+                          </button>
+                          {!g.enabled && <span className="tag">disabled</span>}
+                        </td>
+                        <td>
+                          {g.members.length === 0 ? (
+                            <span className="dim">no members</span>
+                          ) : (
+                            <span
+                              title={g.members
+                                .map(
+                                  (mem) =>
+                                    `${mem.model_name} @ ${mem.backend_name} · weight ${fmtWeight(mem.weight)} · position ${mem.position}`,
+                                )
+                                .join('\n')}
+                            >
+                              {g.members.length} member{g.members.length === 1 ? '' : 's'}
+                            </span>
+                          )}
+                          {unhealthy.length > 0 && (
+                            <span className="tag warn">{unhealthy.join(', ')}</span>
+                          )}
+                        </td>
+                        <td
+                          onClick={(e) => {
+                            // Review #53: a memberless group's Enabled toggle is
+                            // disabled — nothing to flip, so let the click bubble
+                            // to the row handler (opens the drawer) instead of
+                            // swallowing it. Actionable toggles still stop here.
+                            if (g.enabled || g.members.length > 0) e.stopPropagation();
+                          }}
+                        >
+                          <span title="Disabled groups are not advertised on /v1/models; enabling needs ≥1 member">
+                            <Toggle
+                              checked={g.enabled}
+                              ariaLabel={`Enable group ${g.name}`}
+                              // A memberless group cannot be enabled (the store 409s) —
+                              // spare the round-trip. Disabling is always allowed.
+                              disabled={!g.enabled && g.members.length === 0}
+                              onChange={(v) => patchGroup(g, { enabled: v })}
+                            />
+                          </span>
+                        </td>
+                        <td onClick={(e) => e.stopPropagation()}>
                           <Toggle
                             checked={g.expose_members}
                             ariaLabel={`Expose members of group ${g.name}`}
                             onChange={(v) => patchGroup(g, { expose_members: v })}
                           />
-                        </span>
-                      </td>
-                      <td>
-                        {g.members.length === 0 ? (
-                          <span className="dim">no members</span>
-                        ) : (
-                          g.members.map((mem) => {
-                            const tags = memberHealthTags(mem);
-                            const loc = syntheticBackendNames.has(mem.backend_name)
-                              ? `peer: ${mem.backend_name}`
-                              : `@ ${mem.backend_name}`;
-                            return (
-                              <span
-                                className="tag"
-                                key={mem.model_id}
-                                title={`${mem.model_name} ${loc} · weight ${fmtWeight(mem.weight)} · position ${mem.position}`}
-                              >
-                                {mem.model_name} {loc} · {fmtWeight(mem.weight)}
-                                {tags && ` (${tags})`}
-                              </span>
-                            );
-                          })
-                        )}
-                      </td>
-                      <td className="actions">
-                        <button className="btn small" onClick={() => setEditGroupId(g.id)}>
-                          Members
-                        </button>
-                        <ConfirmButton label="Delete" onConfirm={() => removeGroup(g)} />
-                      </td>
-                    </tr>
-                  ))}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -617,6 +534,38 @@ export default function AdminModelsPage() {
           <Empty label="No model groups. A group pools several model rows under one public name; sessions spread across members and stay pinned to one." />
         )}
       </section>
+
+      {drawerModel && (
+        <ModelDrawer
+          m={drawerModel}
+          currency={currency}
+          locked={isLocked(drawerModel)}
+          synthetic={isSynthetic(drawerModel)}
+          lockReason={lockTitle(drawerModel)}
+          groupName={groupOf.get(drawerModel.id)}
+          fedRole={fedRole.data?.role}
+          users={users.data}
+          usersLoading={users.loading}
+          usersError={users.error}
+          benching={benching}
+          patch={patch}
+          onBenchmark={benchmark}
+          onCalc={setCalcFor}
+          onDelete={remove}
+          onClose={() => setDrawerModelId(null)}
+        />
+      )}
+
+      {drawerGroup && (
+        <GroupDrawer
+          g={drawerGroup}
+          synthetic={syntheticBackendNames}
+          onPatch={(p) => patchGroup(drawerGroup, p)}
+          onEditMembers={() => setEditGroupId(drawerGroup.id)}
+          onDelete={removeGroup}
+          onClose={() => setDrawerGroupId(null)}
+        />
+      )}
 
       {showGroupAdd && (
         <GroupCreateModal
@@ -662,14 +611,535 @@ export default function AdminModelsPage() {
   );
 }
 
+// ---------- model details drawer ----------
+
+/**
+ * One drawer row per editable setting (#53), each with a VISIBLE one-line
+ * helper. Every commit rides the page's single `patch` path (per-field PATCH,
+ * revert-on-failure via reload, 409 semantics untouched). Locked rows render
+ * read-only values and a banner that says WHY (synthetic → peer-managed;
+ * unknown backend → waiting for the list) instead of silently disabling.
+ */
+function ModelDrawer({
+  m,
+  currency,
+  locked,
+  synthetic,
+  lockReason,
+  groupName,
+  fedRole,
+  users,
+  usersLoading,
+  usersError,
+  benching,
+  patch,
+  onBenchmark,
+  onCalc,
+  onDelete,
+  onClose,
+}: {
+  m: CatalogModel;
+  currency: string;
+  locked: boolean;
+  synthetic: boolean;
+  lockReason: string;
+  groupName?: string;
+  fedRole?: string;
+  // Shape the picker consumes (the page loads /api/admin/users — AdminUser
+  // rows are structurally this plus admin columns the picker never reads).
+  users: { id: number; username: string; display_name?: string }[] | null;
+  usersLoading: boolean;
+  usersError: string | null;
+  benching: number | null;
+  patch: ModelPatchFn;
+  onBenchmark: (m: CatalogModel) => void;
+  onCalc: (m: CatalogModel) => void;
+  onDelete: (m: CatalogModel) => void;
+  onClose: () => void;
+}) {
+  return (
+    <Drawer title={m.name} target={m.id} onClose={onClose}>
+      {locked && <Banner kind="info">{lockReason}</Banner>}
+      <p className="dim drawer-meta">
+        backend <b>{m.backend_name}</b> · upstream <span className="mono">{m.upstream_model}</span>
+      </p>
+
+      <DrawerRow label="Public name" help="The public name clients request this model by.">
+        {locked ? (
+          <span className="mono">{m.name}</span>
+        ) : (
+          <EditableText
+            value={m.name}
+            ariaLabel={`Public name of ${m.name}`}
+            onCommit={(v) => patch(m.id, { name: v })}
+          />
+        )}
+      </DrawerRow>
+
+      <DrawerRow
+        label="Visibility"
+        help={
+          groupName
+            ? `Member of group “${groupName}”: any later membership edit of the group forces members back to internal, so a manual “public” here is transient.`
+            : 'Who can see it on this relay: public = listed on /v1/models and the dashboard; internal = hidden from the catalog but still directly requestable.'
+        }
+      >
+        {locked ? (
+          <span>{m.visibility}</span>
+        ) : (
+          <select
+            className="input input-inline"
+            value={m.visibility}
+            aria-label={`Visibility of ${m.name}`}
+            onChange={(e) => patch(m.id, { visibility: e.target.value as Visibility })}
+          >
+            {VISIBILITIES.map((v) => (
+              <option key={v} value={v}>
+                {v}
+              </option>
+            ))}
+          </select>
+        )}
+      </DrawerRow>
+
+      {/* Share lives here now (owner round): the table dropped its Share
+          column, so even locked rows show the state read-only — the
+          editable select keeps the exact safePatch/409-revert path the
+          old table cell had. */}
+      {fedRole !== undefined && (
+        <DrawerRow label="Share" help={fedShareTitle(fedRole)}>
+          {locked ? (
+            <span>{FED_VISIBILITY_LABELS[m.fed_visibility]}</span>
+          ) : (
+            <select
+              className="input input-inline"
+              value={m.fed_visibility}
+              aria-label={`Federation sharing of ${m.name}`}
+              onChange={(e) => safePatch(patch, m.id, { fed_visibility: e.target.value as FedVisibility })}
+            >
+              {FED_VISIBILITIES.map((v) => (
+                <option key={v} value={v}>
+                  {FED_VISIBILITY_LABELS[v]}
+                </option>
+              ))}
+            </select>
+          )}
+        </DrawerRow>
+      )}
+
+      {m.fed_visibility === 'allowlist' && !locked && (
+        <DrawerRow
+          label="User allowlist"
+          help="Only the checked users’ relays may use this model in the federation — a spoke may use it when its owner is listed here."
+        >
+          <UserAllowlistPicker
+            title="Check the users whose relays may use this model"
+            ariaLabel={`User allowlist of ${m.name}`}
+            ids={m.fed_user_ids}
+            users={users}
+            loading={usersLoading}
+            error={usersError}
+            onCommit={(ids) => void patch(m.id, { fed_visibility: 'allowlist', fed_user_ids: ids })}
+          />
+        </DrawerRow>
+      )}
+
+      <DrawerRow
+        label={`Prices per 1M${currency ? ` (${currency})` : ''}`}
+        help="Charged per 1M tokens: input, output, cache read, cache write. 0 = free."
+      >
+        {locked ? (
+          <span className="mono">
+            in {microToPerM(m.price_in)} · out {microToPerM(m.price_out)} · read{' '}
+            {microToPerM(m.price_cache_read)} · write {microToPerM(m.price_cache_write)}
+          </span>
+        ) : (
+          <>
+            <div className="drawer-grid">
+              <span>Input</span>
+              <EditableNumber
+                display={microToPerM(m.price_in)}
+                ariaLabel={`Input price of ${m.name}`}
+                onCommit={(n) => patch(m.id, { price_in: Math.round(n * 1e6) })}
+              />
+              <span>Output</span>
+              <EditableNumber
+                display={microToPerM(m.price_out)}
+                ariaLabel={`Output price of ${m.name}`}
+                onCommit={(n) => patch(m.id, { price_out: Math.round(n * 1e6) })}
+              />
+              <span>Cache read</span>
+              <EditableNumber
+                display={microToPerM(m.price_cache_read)}
+                ariaLabel={`Cache read price of ${m.name}`}
+                onCommit={(n) => patch(m.id, { price_cache_read: Math.round(n * 1e6) })}
+              />
+              <span>Cache write</span>
+              <EditableNumber
+                display={microToPerM(m.price_cache_write)}
+                ariaLabel={`Cache write price of ${m.name}`}
+                onCommit={(n) => patch(m.id, { price_cache_write: Math.round(n * 1e6) })}
+              />
+            </div>
+            <button className="btn small" onClick={() => onCalc(m)}>
+              Calculate from power + electricity
+            </button>
+          </>
+        )}
+      </DrawerRow>
+
+      <DrawerRow
+        label="Context window"
+        help="Input window in tokens the engine advertises (0 = unset). Keep the prompt plus the output inside it."
+      >
+        {locked ? (
+          String(m.context_length)
+        ) : (
+          <EditableNumber
+            display={String(m.context_length)}
+            ariaLabel={`Context length of ${m.name}`}
+            onCommit={(n) => patch(m.id, { context_length: Math.round(n) })}
+          />
+        )}
+      </DrawerRow>
+
+      <DrawerRow
+        label="Engine output limits"
+        help="The engine’s own per-request output-token limits — the relay shows these to clients but does NOT enforce them. 0 = not set. The default must not exceed the cap."
+      >
+        {locked ? (
+          <span className="mono">
+            max output {m.max_tokens_cap} · default {m.max_tokens_default}
+          </span>
+        ) : (
+          <div className="drawer-fields">
+            <div className="drawer-field">
+              <span className="drawer-field-label">Max output cap</span>
+              <EditableNumber
+                display={String(m.max_tokens_cap)}
+                ariaLabel={`Max tokens cap of ${m.name}`}
+                onCommit={(n) => patch(m.id, { max_tokens_cap: Math.round(n) })}
+              />
+            </div>
+            <div className="drawer-field">
+              <span className="drawer-field-label">Default output</span>
+              <EditableNumber
+                display={String(m.max_tokens_default)}
+                ariaLabel={`Max tokens default of ${m.name}`}
+                onCommit={(n) => patch(m.id, { max_tokens_default: Math.round(n) })}
+              />
+            </div>
+          </div>
+        )}
+      </DrawerRow>
+
+      <DrawerRow
+        label="Speeds (tok/s)"
+        help={
+          m.bench_at
+            ? `Benchmarked ${fmtDateTime(m.bench_at)} — editing a value overrides it manually.`
+            : 'Manual values — run a benchmark to measure timed generation (TG) and prompt-processing (PP) speed.'
+        }
+      >
+        {locked ? (
+          <span className="mono">
+            tg {m.bench_tok_per_s ? m.bench_tok_per_s.toFixed(1) : '0'} · pp{' '}
+            {m.bench_pp_tok_per_s ? m.bench_pp_tok_per_s.toFixed(0) : '0'} tok/s
+          </span>
+        ) : (
+          <>
+            <div className="drawer-grid">
+              <span>TG tok/s</span>
+              <EditableNumber
+                display={m.bench_tok_per_s ? m.bench_tok_per_s.toFixed(1) : '0'}
+                ariaLabel={`Generation speed (tok/s) of ${m.name}`}
+                onCommit={(n) => patch(m.id, { bench_tok_per_s: n })}
+              />
+              <span>PP tok/s</span>
+              <EditableNumber
+                display={m.bench_pp_tok_per_s ? m.bench_pp_tok_per_s.toFixed(0) : '0'}
+                ariaLabel={`Prompt-processing speed (tok/s) of ${m.name}`}
+                onCommit={(n) => patch(m.id, { bench_pp_tok_per_s: n })}
+              />
+            </div>
+            <button
+              className="btn small"
+              disabled={benching !== null}
+              onClick={() => onBenchmark(m)}
+            >
+              {benching === m.id ? 'Benching…' : 'Benchmark'}
+            </button>
+          </>
+        )}
+      </DrawerRow>
+
+      <DrawerRow
+        label="Max parallel streams"
+        help="Streams the engine serves at once; the next request queues behind them (0 = unset)."
+      >
+        {locked ? (
+          String(m.concurrency_limit)
+        ) : (
+          <EditableNumber
+            display={String(m.concurrency_limit)}
+            ariaLabel={`Concurrency limit of ${m.name}`}
+            onCommit={(n) => patch(m.id, { concurrency_limit: Math.round(n) })}
+          />
+        )}
+      </DrawerRow>
+
+      <DrawerRow
+        label="Busy threshold (%)"
+        help="Mean busy % at which agents see “busy” (0 = default 80; over 100 = several parallel streams must be busy at once)."
+      >
+        {locked ? (
+          String(m.busy_threshold_pct)
+        ) : (
+          <EditableNumber
+            display={String(m.busy_threshold_pct)}
+            ariaLabel={`Busy threshold (percent) of ${m.name}`}
+            max={10000}
+            onCommit={(n) => patch(m.id, { busy_threshold_pct: Math.round(n) })}
+          />
+        )}
+      </DrawerRow>
+
+      <DrawerRow
+        label="Fast-pass"
+        help="Who jumps this model’s request queue when Max parallel streams is full: off = nobody (plain FIFO); owner = the backend owner’s requests go first; allowlist = the owner plus the checked users below. Needs Max parallel streams or Fast-pass limit above 0."
+      >
+        {locked ? (
+          <span>{m.fastpass_mode}</span>
+        ) : (
+          <select
+            className="input input-inline"
+            value={m.fastpass_mode}
+            aria-label={`Fast-pass mode of ${m.name}`}
+            onChange={(e) => safePatch(patch, m.id, { fastpass_mode: e.target.value as FastpassMode })}
+          >
+            {FASTPASS_MODES.map((v) => (
+              <option key={v} value={v}>
+                {v}
+              </option>
+            ))}
+          </select>
+        )}
+      </DrawerRow>
+
+      {m.fastpass_mode !== 'off' && !locked && (
+        // Owner round 4: the compound "window · limit · slots" row read as
+        // a wall of bare inputs — now three named sub-fields, each with its
+        // own visible label and a small hint under it.
+        <DrawerRow
+          label="Fast-pass settings"
+          help="Fast-pass lets selected users skip the queue during the active window."
+        >
+          <div className="drawer-fields">
+            <div className="drawer-field">
+              <span className="drawer-field-label">Active hours</span>
+              <EditableText
+                value={m.fastpass_schedule}
+                allowEmpty
+                mono
+                placeholder="all day"
+                ariaLabel={`Fast-pass schedule of ${m.name}`}
+                onCommit={(v) => patch(m.id, { fastpass_schedule: v })}
+              />
+              <span className="drawer-field-hint">
+                When fast-pass is on (server time). Empty = all day. End before start = wraps past
+                midnight.
+              </span>
+            </div>
+            <div className="drawer-field">
+              <span className="drawer-field-label">Daytime max streams</span>
+              <EditableNumber
+                display={String(m.fastpass_limit)}
+                ariaLabel={`Fast-pass limit of ${m.name}`}
+                onCommit={(n) => patch(m.id, { fastpass_limit: Math.round(n) })}
+              />
+              <span className="drawer-field-hint">
+                Parallel streams allowed while the backend owner is active (0 = use Max parallel
+                streams).
+              </span>
+            </div>
+            <div className="drawer-field">
+              <span className="drawer-field-label">Priority slots</span>
+              <EditableNumber
+                display={String(m.fastpass_slots)}
+                ariaLabel={`Fast-pass slots of ${m.name}`}
+                onCommit={(n) => patch(m.id, { fastpass_slots: Math.round(n) })}
+              />
+              <span className="drawer-field-hint">
+                How many fast-pass requests can run at once (0 = unlimited).
+              </span>
+            </div>
+          </div>
+        </DrawerRow>
+      )}
+
+      {m.fastpass_mode === 'allowlist' && !locked && (
+        <DrawerRow
+          label="Fast-pass users"
+          help="Checked users’ requests jump this model’s queue (the backend owner is always first)."
+        >
+          <UserAllowlistPicker
+            title="Check the users whose requests jump this model's queue"
+            ariaLabel={`Fast-pass user allowlist of ${m.name}`}
+            ids={m.fastpass_user_ids}
+            users={users}
+            loading={usersLoading}
+            error={usersError}
+            onCommit={(ids) => void patch(m.id, { fastpass_mode: 'allowlist', fastpass_user_ids: ids })}
+          />
+        </DrawerRow>
+      )}
+
+      {(synthetic || locked) && (
+        <DrawerRow
+          label="Federation"
+          help={
+            synthetic
+              ? 'This row mirrors the peer’s catalog: sharing and prices are decided there. To stop serving it, disable the peer in the Servers section.'
+              : 'Editing unlocks as soon as the backend list loads.'
+          }
+        >
+          {synthetic ? (
+            <span>
+              Materialized mirror of peer <b>{m.backend_name}</b>
+            </span>
+          ) : (
+            <span>Backend not in the loaded list</span>
+          )}
+        </DrawerRow>
+      )}
+
+      {!locked && (
+        <div className="danger-zone">
+          <span className="drawer-row-label">Danger zone</span>
+          <ConfirmButton label="Delete model" onConfirm={() => onDelete(m)} />
+          <p className="drawer-help">
+            Removes this row from the catalog. The backend keeps serving the upstream model; a
+            re-sync can add it back.
+          </p>
+        </div>
+      )}
+    </Drawer>
+  );
+}
+
+// ---------- group details drawer ----------
+
+/**
+ * Group details (#53): compact table row + this drawer. Name, Enabled and
+ * Pool mode are edited per-field through the page's single patchGroup path
+ * (409s — e.g. enabling an empty group — toast and revert via the groups
+ * reload). Members are listed read-only with weight and position; the
+ * full-weight member editor stays the existing modal (one draft, one PATCH).
+ */
+function GroupDrawer({
+  g,
+  synthetic,
+  onPatch,
+  onEditMembers,
+  onDelete,
+  onClose,
+}: {
+  g: ModelGroup;
+  /** Backend names belonging to federation (synthetic) backends: member
+   *  locations read “peer: <name>” instead of “@ <name>”. */
+  synthetic: Set<string>;
+  onPatch: (p: GroupPatch) => Promise<boolean>;
+  onEditMembers: () => void;
+  onDelete: (g: ModelGroup) => void;
+  onClose: () => void;
+}) {
+  return (
+    <Drawer title={`Group — ${g.name}`} target={g.id} onClose={onClose}>
+      <DrawerRow
+        label="Public name"
+        help="The group owns this public name: it must not collide with a public model or another group."
+      >
+        <EditableText
+          value={g.name}
+          mono
+          ariaLabel={`Name of group ${g.name}`}
+          onCommit={(v) => onPatch({ name: v })}
+        />
+      </DrawerRow>
+
+      <DrawerRow
+        label="Enabled"
+        help="Disabled groups are not advertised on /v1/models. Enabling needs at least one member — the store refuses an empty pool with a 409."
+      >
+        <Toggle
+          checked={g.enabled}
+          ariaLabel={`Enable group ${g.name}`}
+          disabled={!g.enabled && g.members.length === 0}
+          onChange={(v) => void onPatch({ enabled: v })}
+        />
+      </DrawerRow>
+
+      <DrawerRow
+        label="Pool mode (expose members)"
+        help="Provider pool (#31): on, the members stay public — listed on /v1/models beside the pool name, each billed at its own price, and replies name the member that served. Off (default), membership hides them and only the group name is public."
+      >
+        <Toggle
+          checked={g.expose_members}
+          ariaLabel={`Expose members of group ${g.name}`}
+          onChange={(v) => void onPatch({ expose_members: v })}
+        />
+      </DrawerRow>
+
+      <DrawerRow
+        label={`Members (${g.members.length})`}
+        help="Sessions spread across members by weight and stay pinned to one; position breaks ties. Weights and order are edited in the member editor."
+      >
+        <div className="group-members">
+          {g.members.length === 0 ? (
+            <span className="dim">no members</span>
+          ) : (
+            g.members.map((mem) => {
+              const tags = memberHealthTags(mem);
+              const loc = synthetic.has(mem.backend_name)
+                ? `peer: ${mem.backend_name}`
+                : `@ ${mem.backend_name}`;
+              return (
+                <span
+                  className="tag"
+                  key={mem.model_id}
+                  title={`${mem.model_name} ${loc} · weight ${fmtWeight(mem.weight)} · position ${mem.position}`}
+                >
+                  {mem.model_name} {loc} · w {fmtWeight(mem.weight)} · pos {mem.position}
+                  {tags && ` (${tags})`}
+                </span>
+              );
+            })
+          )}
+        </div>
+        <button className="btn small" onClick={onEditMembers}>
+          Edit members
+        </button>
+      </DrawerRow>
+
+      <div className="danger-zone">
+        <span className="drawer-row-label">Danger zone</span>
+        <ConfirmButton label="Delete group" onConfirm={() => onDelete(g)} />
+        <p className="drawer-help">
+          Deleting releases every member: their visibility flips back to public.
+        </p>
+      </div>
+    </Drawer>
+  );
+}
+
 // ---------- price calculator ----------
 //
 // Cost-recovery pricing from electricity: energy per token is W / tok/s
 // joules, 1 kWh is 3.6 MJ, so the cost of 1M tokens in micro-currency is
-// elec × W × 1e6 / (3.6 × tok/s). Output tokens are priced from the
-// generation pair (power, tok/s); input and cache-write from the prompt-
-// processing pair (writing cache is prefilling new content); cache read is
-// 0 — cached tokens skip prefill. Values round up to whole cents per 1M.
+// elec × W × 1e6 / (3.6 × tok/s). Output tokens are priced from the generation
+// pair (power, tok/s); input and cache-write from the prompt-processing pair
+// (writing cache is prefilling new content); cache read is 0 — cached tokens
+// skip prefill. Values round up to whole cents per 1M.
 
 type PriceSet = {
   price_in: number;
@@ -879,8 +1349,8 @@ function PriceCalcModal({
 // decimals instead of printing 42.50000000000001-style noise.
 const fmtWeight = (w: number) => String(Math.round(w * 100) / 100);
 
-// One health wording for every member listing (groups-table chips and the
-// member editor); "" when the member is fully servable.
+// One health wording for every member listing (groups-table tags, the group
+// drawer and the member editor); "" when the member is fully servable.
 const memberHealthTags = (m: {
   model_enabled: boolean;
   backend_enabled: boolean;
@@ -958,8 +1428,8 @@ function GroupCreateModal({
         </Field>
         <p className="dim">
           The group owns this public name: it must not collide with a public model or another
-          group. New groups start disabled: add members first, then flip the Enabled toggle
-          in the groups table — a group without members cannot be enabled.
+          group. New groups start disabled: add members first, then flip its Enabled toggle
+          in the details drawer — a group without members cannot be enabled.
         </p>
         <div className="modal-actions">
           <button type="button" className="btn" onClick={onClose} disabled={busy}>
@@ -1265,7 +1735,7 @@ function GroupMembersModal({
           the member position — use ↑/↓ to move a member.
         </p>
         {!group.enabled && (
-          <p className="dim">This group is disabled — enable it from the groups table after saving.</p>
+          <p className="dim">This group is disabled — enable it from the group drawer after saving.</p>
         )}
         {emptyDanger && armedEmpty && (
           <Banner kind="info">
