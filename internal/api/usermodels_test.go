@@ -148,10 +148,10 @@ func TestUserModelsSelfService(t *testing.T) {
 	}
 
 	// Platform fields on an OWN row are refused with 400 when mentioned
-	// (never silently dropped): name, alias, bench speeds, backend
-	// reassignment, group.
+	// (never silently dropped): name, bench speeds, backend reassignment,
+	// group. (#52: alias left this list — owners set it on their own rows.)
 	for _, body := range []string{
-		`{"name":"renamed"}`, `{"alias":"compat"}`, `{"bench_tok_per_s":10}`,
+		`{"name":"renamed"}`, `{"bench_tok_per_s":10}`,
 		`{"bench_pp_tok_per_s":100}`, `{"backend_id":2}`, `{"group":"g1"}`,
 		`{"price_in":5,"name":"sneaky"}`,
 	} {

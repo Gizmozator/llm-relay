@@ -121,9 +121,18 @@ func withQuery(url, query string) string {
 // The row's alias IS the name the serving relay's catalog carries, so the
 // alias is the wire name whenever a synthetic row has one (hub-side rows
 // keep plain names and carry no alias).
+//
+// Ticket #52 moved the wire name to its own column: an admin may now set a
+// local alias on a materialized row, and the row must keep serving under
+// the peer's name regardless. fed_wire_name is what the materializer
+// recorded as the peer-side name; the alias arm stays as the fallback for
+// rows predating the column (and the migration backfill).
 func upstreamFor(cand store.GroupMember) string {
 	if cand.Backend != nil {
 		if _, _, syn := store.SyntheticBaseURL(cand.Backend.BaseURL); syn {
+			if cand.Model.FedWireName != "" {
+				return cand.Model.FedWireName
+			}
 			if cand.Model.Alias != "" {
 				return cand.Model.Alias
 			}

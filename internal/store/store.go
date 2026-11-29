@@ -748,6 +748,11 @@ type Model struct {
 	// row's old name here so old clients keep resolving; admins may set it on
 	// local models to rename without breaking callers. "" = none.
 	Alias string `json:"alias"`
+	// FedWireName is the peer's wire name for a materialized row (ticket
+	// #52): what forwarding rewrites to, kept separate from Alias so an
+	// admin can re-claim the alias for a local nickname without breaking
+	// serving. "" on local rows (no peer, no wire name).
+	FedWireName string `json:"fed_wire_name"`
 	// Admission fast-pass config (ticket #33) — concurrency_limit above is
 	// the permanent gate; these knobs shape the priority side. Mode:
 	// 'off' | 'owner' | 'allowlist' (who jumps the batch queue).
@@ -769,7 +774,7 @@ const modelCols = `m.id, m.backend_id, b.name, m.name, m.upstream_model, m.visib
 	m.max_tokens_cap, m.max_tokens_default, m.bench_tok_per_s,
 	m.bench_pp_tok_per_s, COALESCE(m.bench_at,''), m.fed_visibility,
 	COALESCE((SELECT GROUP_CONCAT(fa.user_id) FROM fed_allowlist fa WHERE fa.model_id=m.id), ''),
-	COALESCE(m.alias,''), m.fastpass_mode, m.fastpass_user_ids,
+	COALESCE(m.alias,''), COALESCE(m.fed_wire_name,''), m.fastpass_mode, m.fastpass_user_ids,
 	m.fastpass_schedule, m.fastpass_limit, m.fastpass_slots`
 
 // backendJoinCols is backendCols qualified for joins where backends is b.
@@ -799,6 +804,7 @@ func modelScanTargets(m *Model) (targets []any, finalize func()) {
 		&m.ContextLength, &m.ConcurrencyLimit, &m.BusyThresholdPct,
 		&m.MaxTokensCap, &m.MaxTokensDefault, &m.BenchTokPerS,
 		&m.BenchPPTokPerS, &m.BenchAt, &m.FedVisibility, &fedUsers, &m.Alias,
+		&m.FedWireName,
 		&m.FastpassMode, &fpUsers, &m.FastpassSchedule, &m.FastpassLimit, &m.FastpassSlots,
 	}
 	finalize = func() {
