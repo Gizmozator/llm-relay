@@ -1,31 +1,35 @@
-// The fairness Local column (ticket #29): what an account consumed on
-// locally-owned hardware over the window, shown beside the served/consumed
-// ledger so "I served 50M to others but ran 200M myself" reads at a glance.
+// The fairness OWN column (ticket #29 as the "Local" column; renamed OWN in
+// ticket #56 so the name says what the data is): what an account consumed on
+// hardware it OWNS over the window, shown beside the served/consumed ledger
+// so "I served 50M to others but ran 200M myself" reads at a glance. The
+// real Local column — server-owned capacity, the relay's own engines free
+// inside the family — is the sibling read in fedserverowned.go.
 //
-// HARD RULE: Local is display-only — a separate read path that nothing folds
+// HARD RULE: OWN is display-only — a separate read path that nothing folds
 // into the ledger, so it never CHANGES served, consumed or net anywhere, and
-// the red limit keeps gating on that net alone. (On a hub the Local set is
+// the red limit keeps gating on that net alone. (On a hub the OWN set is
 // also disjoint from the ledger — self-use is excluded there by definition.
 // On a spoke it deliberately overlaps the cross-user local traffic the
 // ledger already books as served/consumed: same rows, shown as context,
 // never double-entered by this column.)
 //
-// What counts as "local" differs by role, matching how each box's ledger
+// What counts as "own" differs by role, matching how each box's ledger
 // already treats its hardware:
 //
-//   - Hub (FedLocalUsageHub): self-use rows — a plain (unstamped) row whose
+//   - Hub (FedOwnUsageHub): self-use rows — a plain (unstamped) row whose
 //     backend has a fairness owner and the owner IS the consuming user.
 //     Exactly the set FedUserTotals' local pass deliberately excludes from
 //     the net ("serving yourself is neither contribution nor consumption").
-//     Cross-user local traffic is NOT Local here — the ledger already shows
+//     Cross-user local traffic is NOT Own here — the ledger already shows
 //     it as served/consumed, and double-listing it would read as extra
-//     context it does not carry. Ownerless backends are out (no owner whose
-//     hardware this was), and so are synthetic backends even when owned:
-//     their owner's hardware never served the traffic, the remote side did.
+//     context it does not carry. Ownerless (server-owned) backends are out
+//     (no owner whose hardware this was — that is the Local column's set),
+//     and so are synthetic backends even when owned: their owner's hardware
+//     never served the traffic, the remote side did.
 //
-//   - Spoke (FedLocalUsageSpoke): the account's usage on this box's own
+//   - Spoke (FedOwnUsageSpoke): the account's usage on this box's own
 //     (non-synthetic) backends, whoever owns them — self-use AND cross-user
-//     local traffic AND ownerless backends. On a spoke "local" is box-scoped:
+//     local traffic AND ownerless backends. On a spoke "own" is box-scoped:
 //     the spoke's own engines vs the federated (hub-hosted) ones, and the
 //     spoke rollup already carries cross-user local traffic in its ledger,
 //     so the column follows the same box-local boundary: the only exclusion
@@ -44,34 +48,34 @@ package store
 
 import "database/sql"
 
-// FedLocalUsageEntry is one account's Local rollup for the fairness column.
+// FedOwnUsageEntry is one account's OWN rollup for the fairness column.
 // UserID distinguishes entries whose label collapsed to '(deleted user)'.
-type FedLocalUsageEntry struct {
+type FedOwnUsageEntry struct {
 	UserID int64     `json:"user_id"`
 	User   string    `json:"user"`
 	Counts FedCounts `json:"counts"`
 }
 
-// FedLocalUsageHub is the hub variant of the Local column: per-account
+// FedOwnUsageHub is the hub variant of the OWN column: per-account
 // self-use (plain rows on a backend owned by the consuming user). See the
-// package comment for the definition and the display-only rule.
-func FedLocalUsageHub(db *sql.DB, since, until string, userID int64) ([]FedLocalUsageEntry, error) {
-	return fedLocalUsage(db, since, until, userID, true)
+// package comment for the definition and the display-only hard rule.
+func FedOwnUsageHub(db *sql.DB, since, until string, userID int64) ([]FedOwnUsageEntry, error) {
+	return fedOwnUsage(db, since, until, userID, true)
 }
 
-// FedLocalUsageSpoke is the spoke variant of the Local column: per-account
+// FedOwnUsageSpoke is the spoke variant of the OWN column: per-account
 // usage on this box's own (non-synthetic) backends, including cross-user
 // local traffic. See the package comment for the definition and the
-// display-only rule.
-func FedLocalUsageSpoke(db *sql.DB, since, until string, userID int64) ([]FedLocalUsageEntry, error) {
-	return fedLocalUsage(db, since, until, userID, false)
+// display-only hard rule.
+func FedOwnUsageSpoke(db *sql.DB, since, until string, userID int64) ([]FedOwnUsageEntry, error) {
+	return fedOwnUsage(db, since, until, userID, false)
 }
 
-// fedLocalUsage is the shared rollup behind both variants: one range scan +
+// fedOwnUsage is the shared rollup behind both variants: one range scan +
 // join + GROUP BY over the window (the same shape as the FedUserTotals
 // passes — no per-row subquery), folding per consuming account.
 // selfUseOnly narrows the hub variant to owner == consumer rows.
-func fedLocalUsage(db *sql.DB, since, until string, userID int64, selfUseOnly bool) ([]FedLocalUsageEntry, error) {
+func fedOwnUsage(db *sql.DB, since, until string, userID int64, selfUseOnly bool) ([]FedOwnUsageEntry, error) {
 	where := `u.fed_direction = '' AND u.ts >= ? AND u.user_id IS NOT NULL AND u.user_id > 0`
 	args := []any{since}
 	uClause, uArgs := untilBound("u.ts", until)
@@ -89,7 +93,7 @@ func fedLocalUsage(db *sql.DB, since, until string, userID int64, selfUseOnly bo
 		// Spoke: the join only serves the synthetic-backend exclusion, so it
 		// LEFT joins — a row whose model or backend was hard-deleted has no
 		// synthetic backend, so the traffic still ran on this box's own
-		// engines and stays Local (b.id IS NULL).
+		// engines and stays Own (b.id IS NULL).
 		join = `LEFT JOIN models m ON m.id = u.model_id
 		LEFT JOIN backends b ON b.id = m.backend_id`
 		where += ` AND (b.id IS NULL OR NOT (` + syntheticWhereB + `))`
@@ -108,9 +112,9 @@ func fedLocalUsage(db *sql.DB, since, until string, userID int64, selfUseOnly bo
 		return nil, err
 	}
 	defer rows.Close()
-	out := []FedLocalUsageEntry{}
+	out := []FedOwnUsageEntry{}
 	for rows.Next() {
-		var e FedLocalUsageEntry
+		var e FedOwnUsageEntry
 		if err := rows.Scan(&e.UserID, &e.User, &e.Counts.Requests, &e.Counts.Prompt,
 			&e.Counts.Completion, &e.Counts.Cached, &e.Counts.CacheWrite,
 			&e.Counts.CostMicro); err != nil {

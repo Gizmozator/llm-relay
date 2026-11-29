@@ -271,7 +271,9 @@ test('#50[10]/[12]/[13]/[20]/[21] modal and cell backstops', () => {
 test('#50[14]/[15]/[16]/[17]/[18]/[19]/[22]/[23] panel, cells and chart hygiene', () => {
   const fp = src('./components/FairnessPanel.tsx');
   // The deep ternary chains became early-return components (#7 pattern).
-  for (const fn of ['VariantIntro', 'NoFedActivityNote', 'LocalOnlyFootnote', 'LocalColumnFootnote']) {
+  // #56 added OwnColumnFootnote beside LocalColumnFootnote (the old "Local"
+  // column became Own, and Local became the server-owned read).
+  for (const fn of ['VariantIntro', 'NoFedActivityNote', 'LocalOnlyFootnote', 'OwnColumnFootnote', 'LocalColumnFootnote']) {
     assert.match(fp, new RegExp(`function ${fn}`));
   }
   // The unreachable personal copy of the ledger-state footnote is gone.

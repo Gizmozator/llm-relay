@@ -363,66 +363,77 @@ export default function AdminFederationPage() {
             </Banner>
           )}
 
-          {/* ---- Section 1: Role & connection ---- */}
-          <form className="panel form-stack settings-form" onSubmit={save}>
-            <h3>Instance role</h3>
-            <Field label="This relay acts as">
-              <select
-                className="input"
-                value={curRole}
-                onChange={(e) => setRole(e.target.value as FedRole)}
-              >
-                {FED_ROLES.map((r) => (
-                  <option key={r} value={r}>
-                    {r}
-                  </option>
-                ))}
-              </select>
-            </Field>
-            <p className="dim">
-              <b>standalone</b> — no federation. <b>hub</b> — accepts other relays
-              (servers) connecting here; manage them in the <b>Servers</b> section
-              below. <b>spoke</b> — this box dials a hub and shares its opted-in
-              models there.
-            </p>
-
-            {curRole === 'hub' && (
-              <>
-                <Field label="Federation name (required — shown to every user in the top bar)">
-                  <input
-                    className="input"
-                    maxLength={FED_NAME_MAX_LEN}
-                    placeholder="My Federation"
-                    value={curName}
-                    onChange={(e) => setFedName(e.target.value)}
-                  />
-                </Field>
-                <p className="dim">
-                  A human-readable name for this federation (max{' '}
-                  {FED_NAME_MAX_LEN} characters).
-                  While set, every logged-in user sees it beside the role chip in
-                  the top bar. Clearing it hides the chip; leaving hub mode clears
-                  it automatically.
-                </p>
-              </>
-            )}
-
-            {curRole === 'spoke' && (
+          {/* ---- Section 1: Role & connection ---- (#56: the role card and
+              the fairness red limit share a row on wide screens — the page
+              used to stack two short cards into a long scroll; the grid
+              collapses to one column when they no longer fit side by side.) */}
+          <div className="panel-row">
+            <form className="panel form-stack settings-form" onSubmit={save}>
+              <h3>Instance role</h3>
+              <Field label="This relay acts as">
+                <select
+                  className="input"
+                  value={curRole}
+                  onChange={(e) => setRole(e.target.value as FedRole)}
+                >
+                  {FED_ROLES.map((r) => (
+                    <option key={r} value={r}>
+                      {r}
+                    </option>
+                  ))}
+                </select>
+              </Field>
               <p className="dim">
-                A spoke dials a <b>list</b> of hubs — manage them in the{' '}
-                <b>Hub connections</b> section below (add at least one before
-                saving the role). Each hub gets its own channel, its own
-                namespace prefix for the models it shares with you, and its own
-                on/off switch.
+                <b>standalone</b> — no federation. <b>hub</b> — accepts other relays
+                (servers) connecting here; manage them in the <b>Servers</b> section
+                below. <b>spoke</b> — this box dials a hub and shares its opted-in
+                models there.
               </p>
-            )}
 
-            <div>
-              <button className="btn primary" type="submit" disabled={busy || !dirty}>
-                {busy ? 'Saving…' : 'Save'}
-              </button>
-            </div>
-          </form>
+              {curRole === 'hub' && (
+                <>
+                  <Field label="Federation name (required — shown to every user in the top bar)">
+                    <input
+                      className="input"
+                      maxLength={FED_NAME_MAX_LEN}
+                      placeholder="My Federation"
+                      value={curName}
+                      onChange={(e) => setFedName(e.target.value)}
+                    />
+                  </Field>
+                  <p className="dim">
+                    A human-readable name for this federation (max{' '}
+                    {FED_NAME_MAX_LEN} characters).
+                    While set, every logged-in user sees it beside the role chip in
+                    the top bar. Clearing it hides the chip; leaving hub mode clears
+                    it automatically.
+                  </p>
+                </>
+              )}
+
+              {curRole === 'spoke' && (
+                <p className="dim">
+                  A spoke dials a <b>list</b> of hubs — manage them in the{' '}
+                  <b>Hub connections</b> section below (add at least one before
+                  saving the role). Each hub gets its own channel, its own
+                  namespace prefix for the models it shares with you, and its own
+                  on/off switch.
+                </p>
+              )}
+
+              <div>
+                <button className="btn primary" type="submit" disabled={busy || !dirty}>
+                  {busy ? 'Saving…' : 'Save'}
+                </button>
+              </div>
+            </form>
+
+            {/* Fairness red limit — hub and spoke both gate their own
+                consumers on their own ledger (ticket #26); #56 moved it up
+                beside the role card, where the instance's fairness posture
+                reads as one block. */}
+            {curRole !== 'standalone' && <RedLimitPanel currency={currency} />}
+          </div>
 
           {curRole === 'spoke' && (
             <section className="panel">
@@ -728,11 +739,9 @@ export default function AdminFederationPage() {
             </section>
           )}
 
-          {/* ---- Section 2½: fairness red limit — hub and spoke both gate
-              their own consumers on their own ledger (ticket #26) ---- */}
-          {curRole !== 'standalone' && <RedLimitPanel currency={currency} />}
-
-          {/* ---- Section 3: Ledger — hub and spoke (standalone has none) ---- */}
+          {/* ---- Section 3: Ledger — hub and spoke (standalone has none) ----
+              (the fairness red limit card moved up beside the role card in
+              #56; it is no longer a standalone section here.) */}
           {curRole !== 'standalone' && <Ledger stats={stats} win={win} currency={currency} />}
         </>
       )}
@@ -878,6 +887,7 @@ function Ledger({
         <FairnessPanel
           users={stats.data.users}
           localOnly={stats.data.local_only}
+          own={stats.data.own}
           local={stats.data.local}
           winLabel={winLabel}
           currency={currency}
@@ -943,6 +953,7 @@ function Ledger({
         <FairnessPanel
           users={stats.data.users}
           localOnly={stats.data.local_only}
+          own={stats.data.own}
           local={stats.data.local}
           winLabel={winLabel}
           currency={currency}

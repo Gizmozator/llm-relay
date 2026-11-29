@@ -340,14 +340,19 @@ online state, version, shared models and the served-vs-consumed ledger, per
 user and per server. Usage through a federated model is metered to the
 consuming user and credited to the serving account: fairness bookkeeping,
 not billing. The ledger tables carry the token usage itself — requests, new
-input tokens, output tokens and cost per user and per server. The ledger counts
+input tokens, output tokens and cost per user and per server, each entry laid
+out as a two-row pair (identity + served/consumed on line 1, the context
+columns + Net delta on line 2) so the table reads without a sideways scroll.
+The ledger counts
 **cross-account** traffic whichever transport it took: using another account's
 hosted model directly on the hub is credited just like traffic arriving through
 a connected server (own-model and unowned-backend usage stays out of the
-balance). Beside it a display-only **Local** column shows what each account
-consumed on its own hardware in the same window — "I served 50M to others but
-ran 200M myself" at a glance — for context only: the column never changes
-served, consumed or Net (on a spoke its cross-user rows are traffic the ledger
+balance). Beside the ledger, two display-only context columns: **Own** shows
+what each account consumed on hardware it owns — "I served 50M to others but
+ran 200M myself" at a glance — and **Local** shows what it consumed on
+server-owned backends (the relay's own capacity, free inside the family, which
+the ledger deliberately never books). Neither column ever changes served,
+consumed or Net (on a spoke Own's cross-user rows are traffic the ledger
 already books), so fairness stays cross-account and the red limit still gates
 on the ledger alone. An account with nothing attributable in the window has no
 row there by design, so the page names those accounts ("nothing to attribute —

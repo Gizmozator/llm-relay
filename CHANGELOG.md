@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Fairness OWN/Local rename + real server-owned Local column, two-row fairness table, federation card row (#56)
 - Admin-set model aliases on all model types (drawer UI; `fed_wire_name` keeps relay naming safe) (#52)
 - Admin Models catalog rework: compact table + explained side drawer (#53)
 - Fed performance: link-latency chart from tunnel pong RTT + cgroup CPU/RAM headroom graphs (#54)

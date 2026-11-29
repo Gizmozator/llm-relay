@@ -29,17 +29,33 @@ export function localOnlyLabel(r: { user: string; counts: { requests: number } }
 }
 
 /**
- * The Local entries for accounts the fairness table does NOT show — the
- * local-only accounts (ticket #29 review): their own-hardware usage must
- * still get a Local figure in every panel state, so the panel renders these
- * as a summary table below the ledger, or in place of it when the ledger is
- * empty (the no-fed-activity state). Entries whose account is already a
- * table row are dropped — that row carries their Local cells.
+ * The Own/Local entries for accounts the fairness table does NOT show — the
+ * local-only accounts (ticket #29 review): their own-hardware and
+ * server-owned usage must still get figures in every panel state, so the
+ * panel renders these as a summary table below the ledger, or in place of
+ * it when the ledger is empty (the no-fed-activity state). Entries whose
+ * account is already a table row are dropped — that row carries their Own
+ * and Local cells. One row per account across BOTH lists (a local-only
+ * account may appear in either or both), first-seen order kept (both lists
+ * arrive sorted by username). (#56: this replaced localSummaryRows, which
+ * merged only the old single "Local" list.)
  */
-export function localSummaryRows<L extends { user_id: number }>(
-  local: L[],
+export function contextSummaryRows<C>(
+  own: { user_id: number; user: string; counts: C }[],
+  local: { user_id: number; user: string; counts: C }[],
   tableUserIds: Iterable<number>,
-): L[] {
+): { user_id: number; user: string; own: C | null; local: C | null }[] {
   const shown = new Set(tableUserIds);
-  return local.filter((l) => !shown.has(l.user_id));
+  const byId = new Map<number, { user_id: number; user: string; own: C | null; local: C | null }>();
+  for (const e of own) {
+    if (shown.has(e.user_id)) continue;
+    byId.set(e.user_id, { user_id: e.user_id, user: e.user, own: e.counts, local: null });
+  }
+  for (const e of local) {
+    if (shown.has(e.user_id)) continue;
+    const row = byId.get(e.user_id);
+    if (row) row.local = e.counts;
+    else byId.set(e.user_id, { user_id: e.user_id, user: e.user, own: null, local: e.counts });
+  }
+  return [...byId.values()];
 }

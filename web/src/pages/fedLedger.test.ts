@@ -4,7 +4,7 @@
 // logic it pins is exactly what AdminFederation.tsx renders (ticket #13).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fedLedgerState, localOnlyLabel, localSummaryRows } from './fedLedger.ts';
+import { contextSummaryRows, fedLedgerState, localOnlyLabel } from './fedLedger.ts';
 
 test('ledger rows win: the table renders whatever else is around', () => {
   assert.equal(fedLedgerState(3, 0), 'rows');
@@ -26,16 +26,25 @@ test('local-only label carries the account and its request count', () => {
   assert.equal(localOnlyLabel({ user: 'alice', counts: { requests: 12 } }), 'alice (12 req)');
 });
 
-test('Local summary covers exactly the accounts the table does not show (#29)', () => {
-  const local = [
-    { user_id: 1, user: 'alice' },
-    { user_id: 2, user: 'bob' },
+test('Own/Local summary covers exactly the accounts the table does not show (#29/#56)', () => {
+  const own = [
+    { user_id: 1, user: 'alice', counts: { p: 1 } },
+    { user_id: 2, user: 'bob', counts: { p: 2 } },
   ];
-  // A ledger row exists for alice: only bob (local-only) needs the summary.
-  assert.deepEqual(localSummaryRows(local, [1]), [{ user_id: 2, user: 'bob' }]);
-  // Empty ledger (the no-fed-activity state): every Local entry is summarized,
-  // so own-hardware usage is never silently dropped.
-  assert.equal(localSummaryRows(local, []).length, 2);
+  const local = [
+    { user_id: 2, user: 'bob', counts: { p: 20 } },
+    { user_id: 3, user: 'carol', counts: { p: 30 } },
+  ];
+  // A ledger row exists for alice: only bob (present in BOTH lists — merged
+  // into one row carrying both halves) and carol (Local only) need the
+  // summary.
+  assert.deepEqual(contextSummaryRows(own, local, [1]), [
+    { user_id: 2, user: 'bob', own: { p: 2 }, local: { p: 20 } },
+    { user_id: 3, user: 'carol', own: null, local: { p: 30 } },
+  ]);
+  // Empty ledger (the no-fed-activity state): every account is summarized,
+  // so own-hardware and server-owned usage is never silently dropped.
+  assert.equal(contextSummaryRows(own, local, []).length, 3);
   // Every account already has a table row: nothing extra to show.
-  assert.deepEqual(localSummaryRows(local, [1, 2]), []);
+  assert.deepEqual(contextSummaryRows(own, local, [1, 2, 3]), []);
 });
