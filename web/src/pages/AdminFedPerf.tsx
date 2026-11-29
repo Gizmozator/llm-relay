@@ -16,7 +16,7 @@ import {
   windowToQuery,
 } from '../components/ui';
 import type { StatsWindow } from '../components/ui';
-import { perfHeadline, latencySeries, chartBucketLabel, concurrencyAxisMax } from '../fedperf';
+import { perfHeadline, latencySeries, chartBucketLabel, concurrencyAxisMax, nextShownWindow } from '../fedperf';
 import type { LatencyStat } from '../fedperf';
 
 /**
@@ -42,16 +42,23 @@ export default function AdminFedPerfPage() {
   const [stat, setStat] = useState<LatencyStat>('p95');
   const perf = useLoad(() => api.fedAdminPerf(windowToQuery(win)), [win]);
 
-  // Label the figures from the window that PRODUCED them (attack scan):
-  // useLoad deliberately keeps the previous payload on screen while a new
-  // window loads — and after a failed refresh — so the live selection would
-  // mislabel old numbers. The label flips only when fresh data arrives;
-  // while stale, headings keep naming the window actually on screen.
-  const [shownWin, setShownWin] = useState<StatsWindow>(win);
+  // Label the figures from the window that PRODUCED them (attack scan,
+  // ocr round): useLoad keeps the previous payload on screen while a new
+  // window loads, and its loading flag flips one commit AFTER the
+  // selection changes — an effect keyed on the selection would flip the
+  // label the instant the user switches, while the old figures are still
+  // up. nextShownWindow (pure, tested) adopts {win, data} only when a
+  // fresh payload LANDS, so the label flips with the figures, never ahead
+  // of them; a failed refresh keeps naming the window actually on screen.
+  const [shown, setShown] = useState<{ win: StatsWindow; data: FedPerfStats | null }>({
+    win,
+    data: null,
+  });
   useEffect(() => {
-    if (perf.data && !perf.stale) setShownWin(win);
-  }, [perf.data, perf.stale, win]);
-  const winLabel = windowLabel(shownWin);
+    const next = nextShownWindow(shown, win, perf.data, perf.stale);
+    if (next) setShown(next);
+  }, [shown, win, perf.data, perf.stale]);
+  const winLabel = windowLabel(shown.win);
 
   return (
     <div className="page">
@@ -191,7 +198,10 @@ function Body({
         note={
           <span className="dim">
             requests/min per peer · sustained ceiling {fmtInt(perf.req_per_min_ceiling)}/min (
-            {(perf.req_per_min_ceiling / 60).toFixed(1)}/s, as configured server-side)
+            {Number.isFinite(perf.req_per_min_ceiling)
+              ? (perf.req_per_min_ceiling / 60).toFixed(1)
+              : '—'}
+            /s, as configured server-side)
             {perf.bucket !== 'minute' && ` · ${perf.bucket} buckets show the ${perf.bucket}’s average`}
           </span>
         }

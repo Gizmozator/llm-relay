@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 )
 
 // Protocol is the wire protocol version negotiated in hello/hello_ack.
@@ -431,7 +432,9 @@ func Peek(data []byte) (typ, id string, err error) {
 // NOT an error verdict. A value containing a backslash escape bails to the
 // slow path so escape semantics stay identical to encoding/json's. A
 // duplicate top-level "t" or "id" riding after the prefix also bails
-// (attack scan): the fast path reads the FIRST key while the full parse
+// (attack scan, ocr round: including escaped and case-folded spellings
+// like "\u0074" or "ID", which encoding/json decodes to the same field):
+// the fast path reads the FIRST key while the full parse
 // lets the LAST win, and a frame whose peeked header disagrees with its
 // decoded body is exactly the cross-stream injection this codec refuses —
 // so the fast path must never produce a first-wins verdict the full parse
@@ -474,13 +477,31 @@ func fastPeek(data []byte) (typ, id string, ok bool) {
 }
 
 // hasDupKey reports whether a second top-level "t" or "id" key rides in the
-// bytes after the canonical prefix. JSON escapes the quotes inside every
-// string value, so a raw `,"t"` / `,"id"` byte sequence can only be an
-// actual key — and every top-level key after the first is preceded by a
-// comma, so scanning comma positions is exact (a key nested inside an
-// object is preceded by "{", not ","). The scan walks commas with
-// IndexByte — SIMD-fast, and base64 body chunks contain no commas at all,
-// so the hot path pays one pass over the body and nothing more.
+// bytes after the canonical prefix. This is a top-level key enumeration:
+// every top-level key after the first is preceded by a comma, so visiting
+// every comma and reading the key that follows (after whitespace) visits
+// every top-level key. Extra comma positions inside array or string values
+// can only ADD false positives, and a false positive just falls back to
+// the full parse — the enumeration can never miss a real duplicate.
+//
+// The comparison must agree with encoding/json's key matching, which
+// UNQUOTES keys and falls back to CASE-INSENSITIVE field matching (ocr
+// round): {"t":"a","T":"b"} and {"t":"a","\u0074":"b"} both decode
+// last-wins to t="b". So a plain ASCII key is compared with EqualFold, and
+// a key carrying a backslash escape or a non-ASCII byte is refused
+// CONSERVATIVELY (treated as a duplicate) rather than reimplementing
+// encoding/json's unquote and Unicode fold here — honest frames never
+// write escaped or non-ASCII keys, so the conservative arm costs the hot
+// path nothing.
+//
+// The walk stays allocation-free and SIMD-friendly: IndexByte finds the
+// commas (base64 body chunks contain none, so an honest streamed chunk is
+// one pass over the body) and keys are compared in place. A
+// map[string]json.RawMessage top-level parse was considered and rejected:
+// RawMessage COPIES every value — a 4 MiB body copy per streamed chunk —
+// and the check must run inside the fast path (it is what decides whether
+// the fast path may be trusted), so it cannot be deferred to a mismatch
+// only the check itself could reveal.
 func hasDupKey(b []byte) bool {
 	for i := 0; i < len(b); {
 		j := bytes.IndexByte(b[i:], ',')
@@ -491,15 +512,28 @@ func hasDupKey(b []byte) bool {
 		for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
 			i++ // tolerate spacing a hostile frame puts after the comma
 		}
-		if hasAt(b, i, `"t"`) || hasAt(b, i, `"id"`) {
+		if i >= len(b) || b[i] != '"' {
+			continue // not a key position (a value comma): nothing to match
+		}
+		key, n, ok := scanJSONString(b[i+1:])
+		if !ok || !isASCII(key) {
+			return true // escaped or non-ASCII key: cannot cheaply unquote
+		} // or fold — refuse conservatively, full parse decides
+		if strings.EqualFold(key, "t") || strings.EqualFold(key, "id") {
 			return true
 		}
+		i += 1 + n
 	}
 	return false
 }
 
-func hasAt(b []byte, at int, s string) bool {
-	return at+len(s) <= len(b) && string(b[at:at+len(s)]) == s
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 // scanJSONString reads a plain JSON string body (the opening quote is

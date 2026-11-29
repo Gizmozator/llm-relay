@@ -116,6 +116,71 @@ func TestPeekDuplicateKeyMatrix(t *testing.T) {
 	}
 }
 
+// ocr round: encoding/json UNQUOTES object keys and falls back to
+// CASE-INSENSITIVE field matching, so a duplicate t/id can ride past a
+// literal-byte scanner as "\u0074", "\u0054", "T", "ID" or a mix of these.
+// The enumeration must bail on every one of them (escaped keys cannot be
+// cheaply unquoted here, so they are refused conservatively) and Peek must
+// then agree with the full parse — last-wins, both directions.
+func TestPeekDuplicateKeySmuggleMatrix(t *testing.T) {
+	cases := []struct {
+		frame string
+		typ   string
+		id    string
+	}{
+		{`{"t":"res_body","id":"a","\u0074":"req"}`, "req", "a"},
+		{`{"t":"res_body","id":"a","\u0054":"req"}`, "req", "a"},
+		{`{"t":"res_body","id":"a","\u0074":"req","x":1}`, "req", "a"},
+		{`{"t":"res_body","id":"a","T":"req"}`, "req", "a"},
+		{`{"t":"res_body","id":"a","t":"req"}`, "req", "a"}, // canonical dup (regression pin)
+		{`{"t":"cancel","id":"decoy","\u0069\u0064":"victim"}`, "cancel", "victim"},
+		{`{"t":"cancel","id":"decoy","\u0069d":"victim"}`, "cancel", "victim"},
+		{`{"t":"cancel","id":"decoy","ID":"victim"}`, "cancel", "victim"},
+		{`{"t":"cancel","id":"decoy","Id":"victim"}`, "cancel", "victim"},
+	}
+	for _, c := range cases {
+		if _, _, ok := fastPeek([]byte(c.frame)); ok {
+			t.Errorf("fastPeek(%s) accepted a smuggled duplicate-key frame", c.frame)
+		}
+		typ, id, err := Peek([]byte(c.frame))
+		if err != nil || typ != c.typ || id != c.id {
+			t.Errorf("Peek(%s) = %q,%q,%v; want %q,%q (last-wins)", c.frame, typ, id, err, c.typ, c.id)
+		}
+	}
+	// Non-ASCII key spellings fold unpredictably (Go's Unicode case fold is
+	// not reimplemented here), so the enumeration refuses them
+	// conservatively — escaped and raw alike — and whatever the full parse
+	// decides is what Peek must return.
+	for _, frame := range []string{
+		`{"t":"cancel","id":"decoy","\u0130d":"victim"}`,
+		`{"t":"cancel","id":"decoy","İd":"victim"}`,
+	} {
+		if _, _, ok := fastPeek([]byte(frame)); ok {
+			t.Errorf("fastPeek(%s) accepted a non-ASCII-key frame", frame)
+		}
+		var e struct {
+			T  string `json:"t"`
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal([]byte(frame), &e); err != nil {
+			t.Fatalf("%s: %v", frame, err)
+		}
+		typ, id, err := Peek([]byte(frame))
+		if err != nil || typ != e.T || id != e.ID {
+			t.Errorf("Peek(%s) = %q,%q,%v; full parse = %q,%q", frame, typ, id, err, e.T, e.ID)
+		}
+	}
+	// The enumeration is over-conservative rather than unsound for honest
+	// frames: an array element equal to "t"/"id" (a header pair
+	// ["x","t"]) trips a false-positive bail. Safe direction — the full
+	// parse decides and the verdict is unchanged.
+	honest := `{"t":"req","id":"r1","headers":[["x","t"],["y","id"]],"body":"eA=="}`
+	typ, id, err := Peek([]byte(honest))
+	if err != nil || typ != "req" || id != "r1" {
+		t.Errorf("Peek(%s) = %q,%q,%v; want req,r1", honest, typ, id, err)
+	}
+}
+
 // The duplicate-key guard must not cost the honest hot path: canonical
 // frames — including a base64 body and header values full of commas —
 // still take the fast path.

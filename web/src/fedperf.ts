@@ -42,9 +42,34 @@ export function latencySeries(
   stat: LatencyStat,
 ): number[] {
   return (latency ?? []).map((l) => {
-    const v = l === null ? NaN : l[stat];
+    // Nullish bucket (null per contract, undefined on API drift): a gap,
+    // never a throw during render (ocr round).
+    const v = l === null || l === undefined ? NaN : l[stat];
     return Number.isFinite(v) ? v : NaN;
   });
+}
+
+/**
+ * nextShownWindow is the pure rule behind the perf page's window label:
+ * which window the figures ON SCREEN belong to. useLoad keeps the previous
+ * payload while a new window loads, and its loading flag flips one commit
+ * AFTER the selection changes — so neither the live selection nor `!stale`
+ * alone proves the figures are fresh (ocr round: the label used to jump to
+ * the new window in the very commit the selection changed). A payload only
+ * ever changes identity when a load LANDS (useLoad discards superseded
+ * generations), so a fresh payload whose object is not yet the shown one
+ * was produced by the current selection: adopt the pair together. Anything
+ * else keeps the shown pair — the label flips with the data, never before.
+ */
+export function nextShownWindow<W, D>(
+  shown: { win: W; data: D | null },
+  win: W,
+  data: D | null,
+  stale: boolean,
+): { win: W; data: D } | null {
+  if (data === null || stale) return null; // nothing fresh to adopt
+  if (data === shown.data) return null; // same payload — label already correct
+  return { win, data }; // fresh payload landed: flip label with the figures
 }
 
 /**

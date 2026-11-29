@@ -8,6 +8,7 @@ import {
   chartBucketLabel,
   concurrencyAxisMax,
   CONC_AXIS_FALLBACK,
+  nextShownWindow,
 } from './fedperf.ts';
 
 test('perfHeadline: share of ceiling and headroom multiple, one decimal', () => {
@@ -63,6 +64,35 @@ test('latencySeries: a bucket missing the stat is a gap, not undefined (attack s
   // A missing array projects to no points instead of throwing.
   assert.deepEqual(latencySeries(undefined, 'avg'), []);
   assert.deepEqual(latencySeries(null, 'avg'), []);
+});
+
+test('latencySeries: a nullish bucket ELEMENT (undefined) is a gap, not a throw (ocr round)', () => {
+  // A hole in the array (sparse or undefined element, API drift) must not
+  // throw on l[stat] during render and blank the page — gap like null.
+  assert.deepEqual(latencySeries([undefined] as never, 'p95'), [NaN]);
+  assert.deepEqual(latencySeries([null, undefined, { p95: 7 }] as never, 'p95'), [NaN, NaN, 7]);
+});
+
+test('nextShownWindow: the label flips only when a fresh payload LANDS (ocr round)', () => {
+  const winA = { kind: 'days', days: 7 } as const;
+  const winB = { kind: 'days', days: 30 } as const;
+  const dataA = { role: 'hub' } as never;
+  const dataB = { role: 'hub' } as never;
+  const shown = { win: winA, data: dataA as unknown };
+  // THE BUG CASE: selection changed but useLoad has not even started —
+  // same (old) payload, stale still false → the label must NOT flip.
+  assert.equal(nextShownWindow(shown, winB, dataA, false), null);
+  // Load in flight: stale → no flip.
+  assert.equal(nextShownWindow(shown, winB, dataA, true), null);
+  // The new payload lands fresh → label flips WITH the figures.
+  assert.deepEqual(nextShownWindow(shown, winB, dataB, false), { win: winB, data: dataB });
+  // Failed refresh keeps the old window (figures never re-fetched).
+  assert.equal(nextShownWindow(shown, winB, dataA, true), null);
+  // Nothing loaded yet.
+  assert.equal(nextShownWindow({ win: winA, data: null }, winA, null, false), null);
+  // A fresh reload of the SAME window re-adopts (same label, new figures).
+  const dataA2 = { role: 'hub' } as never;
+  assert.deepEqual(nextShownWindow(shown, winA, dataA2, false), { win: winA, data: dataA2 });
 });
 
 test('chartBucketLabel: hour/day axes carry the date (ocr #45)', () => {
