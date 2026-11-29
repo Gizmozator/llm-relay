@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import {
   perfHeadline,
   latencySeries,
+  numericSeries,
   chartBucketLabel,
   concurrencyAxisMax,
   CONC_AXIS_FALLBACK,
@@ -122,4 +123,15 @@ test('concurrencyAxisMax: floors at the cap, raises for excursions, guards drift
   assert.equal(concurrencyAxisMax(16, [Number.NaN, undefined as unknown as number]), 16);
   assert.equal(concurrencyAxisMax(Number.NaN, [Number.NaN]), CONC_AXIS_FALLBACK);
   assert.equal(concurrencyAxisMax(Number.POSITIVE_INFINITY, [1]), 1); // infinite cap dropped, peak kept
+});
+
+test('numericSeries: nulls and drift become NaN gaps (#54)', () => {
+  assert.deepEqual(numericSeries([1.5, null, 3]), [1.5, NaN, 3]);
+  assert.deepEqual(numericSeries([]), []);
+  assert.deepEqual(numericSeries(null), []);
+  assert.deepEqual(numericSeries(undefined), []);
+  // API drift: undefined entries, strings, non-finite numbers — all gaps,
+  // never a 0 that would fake a headroom reading.
+  assert.deepEqual(numericSeries([undefined as unknown as number, 'x' as unknown as number, Number.NaN]), [NaN, NaN, NaN]);
+  assert.deepEqual(numericSeries([Number.POSITIVE_INFINITY]), [NaN]);
 });

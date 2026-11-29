@@ -16,23 +16,30 @@ import {
   windowToQuery,
 } from '../components/ui';
 import type { StatsWindow } from '../components/ui';
-import { perfHeadline, latencySeries, chartBucketLabel, concurrencyAxisMax, nextShownWindow } from '../fedperf';
+import { perfHeadline, latencySeries, numericSeries, chartBucketLabel, concurrencyAxisMax, nextShownWindow } from '../fedperf';
 import type { LatencyStat } from '../fedperf';
+import type { FedPerfHost } from '../api';
 
 /**
  * Federation performance (admin, hub-side) — how much routing capacity is
  * still free. The engines' occupancy lives on the Dashboard; this page
  * covers the relay's own routing layer and the fed tunnels: per-peer
  * concurrency against the per-channel MaxInflight cap, request rate against
- * the server-configured sustained ceiling, latency (fed-served vs local overlaid) and
- * an estimated bandwidth series. Everything is reconstructed from existing
- * usage rows (GET /api/admin/federation/perf), so it reads retroactively.
+ * the server-configured sustained ceiling, request latency (fed-served vs
+ * local overlaid), true link latency (pong round-trip on the live tunnel,
+ * ticket #54), an estimated bandwidth series, and the relay container's own
+ * CPU/RAM headroom (#54, #45 phase 2). The usage-row series are all
+ * reconstructed from existing usage rows (GET /api/admin/federation/perf),
+ * so they read retroactively; the link-latency and headroom series come from
+ * bounded in-memory rings (live telemetry, gaps where no sample exists).
  *
  * The headline per peer: "peak used X% of the routing ceiling (N×
  * headroom)" — the honest reading is the peak SIMULTANEOUS count (the cap
  * counts requests, not busy time). The streamed-latency caveat: latency_ms
  * for a streamed request is the full stream wall time including queue wait,
- * so the fed-vs-local p95 gap is effectively the WAN+tunnel cost. The server
+ * so the fed-vs-local p95 gap is effectively the WAN+tunnel cost — the
+ * chart is named "Request latency" for exactly that reason (#54), and
+ * "Link latency" beside it is the pure wire round-trip. The server
  * downsamples adaptively (minute ≤ 24 h, hour ≤ 31 d, day beyond) so a
  * year-long window ships hundreds of buckets, not tens of thousands; the
  * payload's `bucket` drives both the axis labels and the averaging copy.
@@ -40,6 +47,7 @@ import type { LatencyStat } from '../fedperf';
 export default function AdminFedPerfPage() {
   const [win, setWin] = useState<StatsWindow>({ kind: 'days', days: 7 });
   const [stat, setStat] = useState<LatencyStat>('p95');
+  const [linkStat, setLinkStat] = useState<LatencyStat>('avg');
   const perf = useLoad(() => api.fedAdminPerf(windowToQuery(win)), [win]);
 
   // Label the figures from the window that PRODUCED them (attack scan,
@@ -81,7 +89,14 @@ export default function AdminFedPerfPage() {
         <Banner kind="info">Refresh failed — figures are from the last successful load. {perf.error}</Banner>
       )}
 
-      <PerfPanel perf={perf} winLabel={winLabel} stat={stat} setStat={setStat} />
+      <PerfPanel
+        perf={perf}
+        winLabel={winLabel}
+        stat={stat}
+        setStat={setStat}
+        linkStat={linkStat}
+        setLinkStat={setLinkStat}
+      />
     </div>
   );
 }
@@ -93,11 +108,15 @@ function PerfPanel({
   winLabel,
   stat,
   setStat,
+  linkStat,
+  setLinkStat,
 }: {
   perf: LoadState<FedPerfStats>;
   winLabel: string;
   stat: LatencyStat;
   setStat: (s: LatencyStat) => void;
+  linkStat: LatencyStat;
+  setLinkStat: (s: LatencyStat) => void;
 }) {
   if (perf.loading && !perf.data) return <Loading />;
   if (!perf.data) return <Banner>{perf.error ?? 'Could not load federation performance.'}</Banner>;
@@ -109,26 +128,45 @@ function PerfPanel({
     );
   }
   if (perf.data.peers.length === 0) {
+    // No fed traffic — but the machine's own headroom (#54) is still worth
+    // showing; it does not depend on peer traffic (only the shared time
+    // axis does, hence the empty labels).
     return (
-      <section className="panel">
-        <Empty label={`No federation traffic in this window (${winLabel}).`} />
-      </section>
+      <>
+        <section className="panel">
+          <Empty label={`No federation traffic in this window (${winLabel}).`} />
+        </section>
+        <HostHeadroom host={perf.data.host} labels={[]} winLabel={winLabel} />
+      </>
     );
   }
-  return <Body perf={perf.data} winLabel={winLabel} stat={stat} setStat={setStat} />;
+  return (
+    <Body
+      perf={perf.data}
+      winLabel={winLabel}
+      stat={stat}
+      setStat={setStat}
+      linkStat={linkStat}
+      setLinkStat={setLinkStat}
+    />
+  );
 }
 
-/** The four charts + the per-peer headline cards, from one hub payload. */
+/** The charts + the per-peer headline cards, from one hub payload. */
 function Body({
   perf,
   winLabel,
   stat,
   setStat,
+  linkStat,
+  setLinkStat,
 }: {
   perf: Extract<FedPerfStats, { role: 'hub' }>;
   winLabel: string;
   stat: LatencyStat;
   setStat: (s: LatencyStat) => void;
+  linkStat: LatencyStat;
+  setLinkStat: (s: LatencyStat) => void;
 }) {
   // Date-aware labels (ocr #45): hour/day axes repeat HH:MM daily otherwise.
   const labels = perf.buckets.map((b) => chartBucketLabel(perf.bucket, b));
@@ -211,7 +249,7 @@ function Body({
       />
 
       <PerfChartPanel
-        title={`Latency — fed-served vs local (${winLabel})`}
+        title={`Request latency — fed-served vs local (${winLabel})`}
         note={
           <label className="field">
             <select
@@ -235,12 +273,41 @@ function Body({
       />
 
       <PerfChartPanel
+        title={`Link latency (ms) (${winLabel})`}
+        note={
+          <label className="field">
+            <select
+              className="input"
+              value={linkStat}
+              onChange={(e) => setLinkStat(e.target.value as LatencyStat)}
+            >
+              <option value="min">min</option>
+              <option value="avg">avg</option>
+              <option value="p95">p95</option>
+              <option value="max">max</option>
+            </select>
+          </label>
+        }
+        labels={labels}
+        format={fmtLatencyMs}
+        series={perf.peers.map((p) => ({ label: p.peer, values: latencySeries(p.link_latency, linkStat) }))}
+      />
+      <p className="dim footnote">
+        Link latency is the WS keepalive <b>pong round-trip</b> on each peer's live tunnel
+        channel — the wire cost alone, no request work in it (the request-time view above
+        includes generation and queue wait). Samples come from the hub's live ring: a gap
+        means no pong landed in that bucket (link down, or history older than the ring).
+      </p>
+
+      <PerfChartPanel
         title={`Estimated tunnel bandwidth (${winLabel})`}
         note={<span className="dim">tokens × ~4 B plus base64 overhead — an estimate, not a wire counter</span>}
         labels={labels}
         format={fmtBytes}
         series={perf.peers.map((p) => ({ label: p.peer, values: p.bandwidth_bytes }))}
       />
+
+      <HostHeadroom host={perf.host} labels={labels} winLabel={winLabel} />
 
       <p className="dim footnote">
         Latency caveat: for <b>streamed</b> requests latency_ms is the full stream wall time{' '}
@@ -250,6 +317,77 @@ function Body({
         {perf.max_inflight} concurrent per channel, {fmtInt(perf.req_per_min_ceiling)}/min
         sustained per peer) are policy, not physics.
       </p>
+    </>
+  );
+}
+
+/** The relay's own physical headroom (#54, #45 phase 2): cgroup CPU % and RAM
+ *  beside the policy headroom. Degrades to a caption when the sampler cannot
+ *  read the cgroup (bare metal, cgroup v1) — never an error state. */
+function HostHeadroom({
+  host,
+  labels,
+  winLabel,
+}: {
+  host?: FedPerfHost;
+  labels: string[];
+  winLabel: string;
+}) {
+  if (!host || !host.available) {
+    return (
+      <section className="panel">
+        <div className="panel-head">
+          <h3>Physical headroom — CPU / RAM</h3>
+        </div>
+        <p className="dim">
+          Host sampling is unavailable on this machine{host?.reason ? `: ${host.reason}` : ''}.
+          The graphs need cgroup v2 (the Docker default); on other setups point{' '}
+          <code>RELAY_CGROUP_PATH</code> at the cgroup directory.
+        </p>
+      </section>
+    );
+  }
+  if (labels.length === 0) {
+    return (
+      <section className="panel">
+        <div className="panel-head">
+          <h3>Physical headroom — CPU / RAM</h3>
+        </div>
+        <p className="dim">
+          No time axis in this window (the axis follows fed traffic); widen the window to see
+          the CPU/RAM headroom.
+        </p>
+      </section>
+    );
+  }
+  return (
+    <>
+      <PerfChartPanel
+        title={`CPU headroom (${winLabel})`}
+        note={
+          <span className="dim">
+            peak per bucket · percent of one core (&gt;100% = several cores busy) · measures the
+            relay container/process only, not the host machine
+          </span>
+        }
+        labels={labels}
+        format={(v) => `${v.toFixed(0)}%`}
+        series={[{ label: 'CPU %', values: numericSeries(host.cpu_pct) }]}
+      />
+      <PerfChartPanel
+        title={`RAM headroom (${winLabel})`}
+        note={
+          <span className="dim">
+            peak per bucket · {host.mem_limit_bytes
+              ? `container limit ${fmtBytes(host.mem_limit_bytes)}`
+              : 'no container memory limit set'}{' '}
+            · measures the relay container/process only, not the host machine
+          </span>
+        }
+        labels={labels}
+        format={fmtBytes}
+        series={[{ label: 'RAM', values: numericSeries(host.mem_bytes) }]}
+      />
     </>
   );
 }
