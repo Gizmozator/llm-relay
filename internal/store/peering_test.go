@@ -79,9 +79,9 @@ func TestPeerLinkValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, bad := range []struct{ url, dir string }{
-		{"http://relay-b.example", store.PeerDirDialer},   // TLS hard rule
+		{"http://relay-b.example", store.PeerDirDialer},       // TLS hard rule
 		{"https://relay-b.example@evil", store.PeerDirDialer}, // userinfo (#71 shape)
-		{"https://relay-b.example", "both"},               // direction enum
+		{"https://relay-b.example", "both"},                   // direction enum
 	} {
 		if _, _, err := store.CreatePeerLink(d, "x", bad.url, "tok", bad.dir); !errors.Is(err, store.ErrPeerLinkConfig) {
 			t.Errorf("create url=%q dir=%q err = %v, want ErrPeerLinkConfig", bad.url, bad.dir, err)
@@ -279,10 +279,10 @@ func TestPeerLinkShareListLocalOnly(t *testing.T) {
 
 func TestParseSyntheticLinkForms(t *testing.T) {
 	for _, tc := range []struct {
-		url          string
-		kind         string
-		conn, peer   int64
-		link         int64
+		url        string
+		kind       string
+		conn, peer int64
+		link       int64
 	}{
 		{"peer://p7/v1/chat/completions", store.FedSchemePeer, 0, 0, 7},
 		{"peer://c3.p12", store.FedSchemePeer, 3, 0, 12},

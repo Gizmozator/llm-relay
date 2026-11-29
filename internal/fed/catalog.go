@@ -67,7 +67,7 @@ type catalogCtl struct {
 func newCatalogCtl(mgr *Manager) *catalogCtl {
 	return &catalogCtl{db: mgr.db, mgr: mgr,
 		debounce: mgr.opts.CatalogDebounce, spoke: map[int64][]CatalogModel{},
-		link: map[int64][]CatalogModel{},
+		link:       map[int64][]CatalogModel{},
 		sendBudget: pushSendBudget}
 }
 

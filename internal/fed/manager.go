@@ -44,7 +44,7 @@ type Manager struct {
 	reloadMu sync.Mutex
 
 	mu        sync.Mutex
-	dialers   map[int64]*dialer // one per enabled hub connection (role=spoke)
+	dialers   map[int64]*dialer     // one per enabled hub connection (role=spoke)
 	peerDial  map[int64]*peerDialer // one per enabled direction=dialer peering link (#46)
 	roleVal   atomic.Pointer[string]
 	roleKnown bool

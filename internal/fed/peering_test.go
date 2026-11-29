@@ -522,7 +522,8 @@ func TestPeerOrgRedLimit(t *testing.T) {
 	if _, err := a.db.Exec(`DELETE FROM usage_log WHERE fed_direction='consumed'`); err != nil {
 		t.Fatal(err)
 	}
-	reopen: for i := 0; i < 200; i++ {
+reopen:
+	for i := 0; i < 200; i++ {
 		resp, _ = b.chat("relay-a/alpha", "")
 		if resp.StatusCode == 200 {
 			break reopen
