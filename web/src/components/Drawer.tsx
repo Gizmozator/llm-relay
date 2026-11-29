@@ -11,11 +11,16 @@ import type { ReactNode } from 'react';
 
 export function Drawer({
   title,
+  target,
   onClose,
   children,
   dismissable = true,
 }: {
   title: string;
+  /** Identity of the shown content (model/group id). When the parent swaps
+   * it while open — clicking another row — the opener ref follows, so close
+   * returns focus to the row last clicked, not the first one opened. */
+  target?: string | number;
   onClose: () => void;
   children: ReactNode;
   /** Set false while a commit must not be walked away from (Modal's rule). */
@@ -59,6 +64,12 @@ export function Drawer({
     }
 
     const onKey = (e: globalThis.KeyboardEvent) => {
+      // Review #53: a modal opened from the drawer (price calculator, member
+      // editor) registers its own document-level trap. If both acted, Tab
+      // ping-pongs between the two boxes (each yanks focus back to its own
+      // first element) and one Escape closes BOTH dialogs — so the drawer's
+      // trap goes fully inert while any modal overlay is mounted.
+      if (document.querySelector('.modal-overlay')) return;
       if (e.key === 'Escape') {
         if (dismissRef.current) closeRef.current();
         return;
@@ -94,6 +105,20 @@ export function Drawer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Review #53: when the parent swaps the shown row while the drawer stays
+  // open (clicking another row's name), re-capture the opener — the click
+  // that switched the content left focus on the NEW row's trigger, and close
+  // must restore focus there, not to the first row opened. Only adopt
+  // activeElement when it sits outside the drawer (a row trigger); if focus
+  // is still inside the panel the original opener stands.
+  const targetRef = useRef(target);
+  useEffect(() => {
+    if (targetRef.current === target) return;
+    targetRef.current = target;
+    const el = document.activeElement as HTMLElement | null;
+    if (el && !boxRef.current?.contains(el)) openerRef.current = el;
+  }, [target]);
+
   return (
     <div className="drawer-overlay">
       {/* Scrim: inert on wide screens (pointer-events: none in styles.css —
@@ -105,6 +130,11 @@ export function Drawer({
         ref={boxRef}
         className="drawer"
         role="dialog"
+        // aria-modal while the table stays mouse-browsable is a deliberate
+        // trade (review #53): AT users get a proper dialog (table hidden from
+        // the a11y tree while open); the row-switch browsing flow is mouse
+        // driven, and keyboard users reach the next row via Escape + the name
+        // link. Accepted.
         aria-modal="true"
         aria-labelledby={titleId}
         tabIndex={-1}

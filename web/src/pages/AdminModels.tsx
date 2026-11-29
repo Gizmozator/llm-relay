@@ -474,7 +474,15 @@ export default function AdminModelsPage() {
                             <span className="tag warn">{unhealthy.join(', ')}</span>
                           )}
                         </td>
-                        <td onClick={(e) => e.stopPropagation()}>
+                        <td
+                          onClick={(e) => {
+                            // Review #53: a memberless group's Enabled toggle is
+                            // disabled — nothing to flip, so let the click bubble
+                            // to the row handler (opens the drawer) instead of
+                            // swallowing it. Actionable toggles still stop here.
+                            if (g.enabled || g.members.length > 0) e.stopPropagation();
+                          }}
+                        >
                           <span title="Disabled groups are not advertised on /v1/models; enabling needs ≥1 member">
                             <Toggle
                               checked={g.enabled}
@@ -630,7 +638,7 @@ function ModelDrawer({
   onClose: () => void;
 }) {
   return (
-    <Drawer title={m.name} onClose={onClose}>
+    <Drawer title={m.name} target={m.id} onClose={onClose}>
       {locked && <Banner kind="info">{lockReason}</Banner>}
       <p className="dim drawer-meta">
         backend <b>{m.backend_name}</b> · upstream <span className="mono">{m.upstream_model}</span>
@@ -1026,7 +1034,7 @@ function GroupDrawer({
   onClose: () => void;
 }) {
   return (
-    <Drawer title={`Group — ${g.name}`} onClose={onClose}>
+    <Drawer title={`Group — ${g.name}`} target={g.id} onClose={onClose}>
       <DrawerRow
         label="Public name"
         help="The group owns this public name: it must not collide with a public model or another group."

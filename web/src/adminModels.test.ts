@@ -180,10 +180,30 @@ test('#53 groups get the drawer treatment', () => {
   assert.match(gt, /className="model-name-link mono"/);
   assert.doesNotMatch(gt, /Details for group \$\{g\.name\}/);
   assert.doesNotMatch(gt, /<th className="actions">Details/);
+  // Pool-mode is always actionable → plain stopPropagation; the Enabled cell
+  // stops only when its toggle can actually flip (review #53: a disabled
+  // toggle must let the click bubble so the row opens the drawer).
   assert.ok(
-    (gt.match(/onClick=\{\(e\) => e\.stopPropagation\(\)\}/g) ?? []).length >= 2,
-    'group toggle cells must stopPropagation',
+    (gt.match(/onClick=\{\(e\) => e\.stopPropagation\(\)\}/g) ?? []).length >= 1,
+    'pool-mode cell must stopPropagation',
   );
+  assert.match(gt, /if \(g\.enabled \|\| g\.members\.length > 0\) e\.stopPropagation\(\)/);
+});
+
+test('#53 review: drawer keyboard trap yields to stacked modals', () => {
+  const d = src('./components/Drawer.tsx');
+  const onKey = d.slice(d.indexOf('const onKey'));
+  // While a modal is mounted the drawer trap must go fully inert — the guard
+  // sits BEFORE the Escape/Tab logic, else the two traps fight over Tab and
+  // one Escape closes both dialogs.
+  const guard = onKey.indexOf("document.querySelector('.modal-overlay')");
+  assert.ok(guard >= 0, 'modal guard missing');
+  assert.ok(guard < onKey.indexOf("e.key === 'Escape'"), 'guard must precede Escape handling');
+  // Opener ref follows the row switch (focus returns to the LAST trigger).
+  assert.match(d, /target\?: string \| number/);
+  assert.match(d, /\}, \[target\]\);/);
+  // The aria-modal trade-off is a recorded decision, not an accident.
+  assert.match(d, /aria-modal while the table stays mouse-browsable/);
 });
 
 test('#53 the drawer is a focus-trapped dialog with a responsive scrim', () => {
