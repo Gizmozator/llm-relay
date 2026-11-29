@@ -1,4 +1,4 @@
-// Hub↔hub peering (ticket #46): links to OTHER relay organizations. Each
+// Hub↔hub peering (ticket #46): links to OTHER federation hubs. Each
 // link shares an explicit list of this box's local models with the partner
 // hub (and shows the partner's shared list as <partner>/<model>), over a
 // mutually-proven WebSocket channel. Peering requires role=hub with a
@@ -76,7 +76,7 @@ export default function AdminPeeringPage() {
         </button>
       </div>
       <p className="dim">
-        Links to other relay organizations. Each link shares an explicit list of THIS box&apos;s
+        Links to other federation hubs. Each link shares an explicit list of THIS box&apos;s
         models with the partner — nothing is shared until it is listed — and shows the
         partner&apos;s shared models here as <code>partner/model</code>. The side with the publicly
         CA-valid HTTPS endpoint listens; the other side dials. Certificates are verified against
