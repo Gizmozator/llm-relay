@@ -318,6 +318,20 @@ Nothing leaves the box until you opt a model in. Quickstart: hub → *My keys �
 Server token* → spoke → *Admin → Federation → spoke + hub URL + token* → spoke
 *Models* → set the models to share to `all`.
 
+**Price changes need your approval.** (**#59**) A borrowed row mirrors its
+provider's catalog — but a provider re-pushing it with **changed prices** does
+not silently reprice a model your users are already committed to (the gouging
+shape: undercut, then flip the price 100×). The new prices park **pending** and
+the row stops serving (clients see the normal disabled/404 path) until the
+relay's admin accepts. Gated rows carry a **price review** badge on the
+**Models** page plus a count banner; the model's drawer shows the old→new price
+table with **Accept** — applies the prices, restores serving, and can also post
+a user-facing announcement notice whose default text (model + old→new per
+field) is prefilled editable — or **Reject**, which keeps the old price and
+leaves the row disabled until the provider restores the agreed prices. A
+provider that re-pushes the stored prices clears the gate by itself; first
+shares and name-only changes are never gated.
+
 **Groups on a spoke** work exactly like on a hub — same **Groups** panel, same
 routing — and an enabled group is shared with the hubs as **one** entry under
 the group name: the hub materializes a plain model row and never learns the

@@ -200,6 +200,28 @@ func TestPriceGateAcceptValidation(t *testing.T) {
 	}
 }
 
+// The body is optional (contract): a bodyless POST is a plain accept, and
+// notice-text validation only runs when notify is actually requested — a
+// stray over-long title beside a silent accept must not 400 a decision that
+// posts nothing.
+func TestPriceGateAcceptBodyOptional(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	tok := login(t, e)
+
+	m := seedGatedModel(t, e, "hub/alice/nobody")
+	if status, out := doGate(t, e, tok, m.ID, "accept", ``); status != 200 ||
+		out.Model.PricePending || out.Notice != nil {
+		t.Fatalf("bodyless accept = %d %+v", status, out)
+	}
+
+	m2 := seedGatedModel(t, e, "hub/alice/silentjunk")
+	long := `{"title":"` + strings.Repeat("x", 201) + `"}`
+	if status, out := doGate(t, e, tok, m2.ID, "accept", long); status != 200 ||
+		out.Model.PricePending || out.Notice != nil {
+		t.Fatalf("silent accept with junk title = %d %+v", status, out)
+	}
+}
+
 func TestPriceGateRejectFlow(t *testing.T) {
 	e := newTestEnv(t, http.NotFoundHandler())
 	tok := login(t, e)

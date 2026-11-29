@@ -11,6 +11,7 @@ package api
 import (
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"strconv"
@@ -92,21 +93,27 @@ func (s *Server) AdminAcceptModelPrice(w http.ResponseWriter, r *http.Request, c
 		Title  *string `json:"title"`
 		Body   *string `json:"body"`
 	}
-	if err := decode(r, &in); err != nil {
+	// The body is optional (see the contract): a bodyless POST decodes to
+	// io.EOF, which means "no fields" — a plain accept — not "bad JSON".
+	if err := decode(r, &in); err != nil && !errors.Is(err, io.EOF) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
 	// Validate the announcement text BEFORE applying anything: a title that
-	// is too long must not cost the admin their accept.
+	// is too long must not cost the admin their accept. Only when a notice
+	// is actually being created — a stray over-long title beside a silent
+	// accept must not 400 a decision that posts nothing.
 	var title, body *string
-	if in.Title != nil {
-		t := strings.TrimSpace(*in.Title)
-		title = &t
-	}
-	body = in.Body
-	if err := validateNoticeText(title, body, nil); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
+	if in.Notify != nil && *in.Notify {
+		if in.Title != nil {
+			t := strings.TrimSpace(*in.Title)
+			title = &t
+		}
+		body = in.Body
+		if err := validateNoticeText(title, body, nil); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	pc, err := store.AcceptFedModelPrice(s.DB, id)
 	if err != nil {
