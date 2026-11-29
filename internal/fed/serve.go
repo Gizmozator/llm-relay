@@ -34,6 +34,7 @@ import (
 	"fmt"
 	"net/http"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -105,6 +106,74 @@ func (m *Manager) onCatalog(c *Conn, peer *store.Peer, connID int64, f Frame) {
 	m.mat.hubFrame(connID, m.spokeSlug(connID), cat)
 }
 
+// onPeerCatalog applies one partner share frame on its link (ticket #46).
+// The same role/channel re-checks onCatalog runs guard a dying channel's
+// queued frames: the link must still be live on THIS channel, or the frame
+// is dropped (a replaced channel re-pushes fresh data).
+func (m *Manager) onPeerCatalog(c *Conn, linkID int64, f Frame) {
+	cat, ok := f.(*Catalog)
+	if !ok {
+		return
+	}
+	if m.currentRole() != store.FedRoleHub {
+		m.opts.Log.Printf("fed peering: catalog from link %d dropped: no longer hub", linkID)
+		return
+	}
+	if m.peerLinkConn(linkID) != c {
+		m.opts.Log.Printf("fed peering: catalog from link %d dropped: channel replaced", linkID)
+		return
+	}
+	// Cache the raw set (the relay source for our own spokes, stamped
+	// with global names at push time) and materialize the local rows.
+	m.cats.setLink(linkID, cat.Models)
+	slug := store.PeerLinkSlug(m.peerLinkPartner(linkID))
+	m.mat.linkFrame(linkID, slug, m.peerLinkLabel(linkID), cat)
+	// Our spokes must see the partner's entries (and stale ones pruned).
+	m.cats.changed()
+}
+
+// onPeerReq handles a tunneled request arriving on a peering link. A link
+// NEVER transits: the partner has no spokes of ours to reach, and routing a
+// partner request onward would break the depth cap. TargetPeer must be 0
+// (serve here); anything else is an honest refusal.
+func (m *Manager) onPeerReq(c *Conn, linkID int64, f Frame) {
+	req, ok := f.(*Req)
+	if !ok {
+		return
+	}
+	if len(req.Body) > MaxBody {
+		_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID,
+			Error: fmt.Sprintf("request body %d bytes over the %d cap", len(req.Body), MaxBody)})
+		return
+	}
+	if req.TargetPeer != 0 {
+		_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: "peering links do not transit requests"})
+		return
+	}
+	go m.servePeerFrame(c, linkID, req)
+}
+
+// peerLinkPartner / peerLinkLabel read the live-registry identity for
+// materialization naming (partner fed_name → slug; link name → backend
+// label). Both fall back to the stored row when the registry entry is gone
+// (a frame racing channel teardown).
+func (m *Manager) peerLinkPartner(linkID int64) string {
+	if _, pname, _ := m.PeerLinkStatus(linkID); pname != "" {
+		return pname
+	}
+	if name, err := store.PeerLinkPartnerName(m.db, linkID); err == nil {
+		return name
+	}
+	return "partner"
+}
+
+func (m *Manager) peerLinkLabel(linkID int64) string {
+	if l, err := store.PeerLinkByID(m.db, linkID); err == nil {
+		return l.Name
+	}
+	return strconv.FormatInt(linkID, 10)
+}
+
 func (m *Manager) onStatus(c *Conn, connID int64, f Frame) {
 	st, ok := f.(*Status)
 	if !ok {
@@ -127,6 +196,14 @@ func (m *Manager) onStatus(c *Conn, connID int64, f Frame) {
 	// online/offline — flip its synthetic backend. Rows stay for id
 	// stability. On a spoke the relayed peer rides THIS connection
 	// (peer://c<conn>.<peer>), so the flip is connection-scoped.
+	//
+	// Ticket #46: a NEGATIVE PeerID names one of the hub's peering links
+	// (-linkID) whose partner went up/down — the spoke flips THAT link's
+	// relayed rows on this connection (peer://c<conn>.p<link>).
+	if st.PeerID < 0 {
+		m.mat.connPeerLinkOnline(connID, -st.PeerID, st.Online)
+		return
+	}
 	m.mat.connPeerOnline(connID, st.PeerID, st.Online)
 }
 
@@ -207,6 +284,12 @@ func (m *Manager) onReq(c *Conn, peer *store.Peer, connID int64, f Frame) {
 	case peer != nil && req.TargetPeer == peer.ID:
 		// Loop guard: never route a request back to where it came from.
 		_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: "loop guard: request returned to its origin"})
+	case peer != nil && req.TargetPeer < 0:
+		// Ticket #46: a spoke asks the hub to forward to one of the hub's
+		// PEERING links (TargetPeer = -linkID, the negative band no spoke
+		// id ever occupies). The hub is the only side that knows the link;
+		// transitFrame routes negative targets onto the link channel.
+		go m.transitFrame(peer.ID, origin, req)
 	case peer != nil:
 		go m.transitFrame(peer.ID, origin, req)
 	default:
@@ -219,6 +302,69 @@ func (m *Manager) onReq(c *Conn, peer *store.Peer, connID int64, f Frame) {
 // pumps the answer back as frames on c. connID is the spoke's hub-connection
 // row the request arrived on (0 on a hub channel), stamped on the served row.
 func (m *Manager) serveFrame(c *Conn, peer *store.Peer, origin int64, connID int64, req *Req) {
+	fs := &proxy.FedServe{OriginPeer: origin}
+	if peer != nil {
+		// Hub side: meter against the peer's owner user with a synthetic
+		// key (usage_log.api_key_id has no FK); the row is the peer's
+		// account CONSUMING capacity — fed_peer_id = the hosting peer
+		// when the resolved member is synthetic, NULL when hub hardware
+		// served (the hub has no peer row for itself; see proxy.fedOf).
+		owner, err := store.UserByID(m.db, peer.OwnerUserID)
+		if err != nil {
+			m.opts.Log.Printf("fed: peer %d owner lookup: %v", peer.ID, err)
+			_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: "peer owner unavailable"})
+			return
+		}
+		fs.User = owner
+		fs.Key = &store.APIKey{ID: 0, Name: "federation"}
+		fs.FedDirection = proxy.FedConsumed
+	} else {
+		// Spoke side: the federation user identity meters this box's
+		// SERVED rows; the hub-stamped consumer name rides the frame
+		// (fed_user) so the spoke can say who it served without ever
+		// seeing a spoke-local username from anyone else. Local engines
+		// only.
+		fs.User = &store.User{ID: 0, Username: "federation", PriceMultiplier: 1}
+		fs.Key = &store.APIKey{ID: 0, Name: "federation"}
+		fs.LocalOnly = true
+		fs.FedDirection = proxy.FedServed
+		fs.FedUser = req.FedUser
+		fs.FedConnID = connID
+	}
+	m.runServed(c, fs, req)
+}
+
+// servePeerFrame runs one partner request on a peering link (ticket #46).
+// The serve identity is the PARTNER ORG: the link's virtual account (no
+// users row, no login, no key — the #23 pattern), direction 'consumed'
+// (their consumption of our capacity, stamped fed_link_id + fed_user = the
+// partner slug), LocalOnly (the depth-cap backstop: a partner request can
+// never route onward into another federation), and the share gate is the
+// link's share list (proxy.fedShareVisible's LinkID branch). The frame's
+// FedUser is IGNORED here: usernames never cross a link, so the identity
+// is derived from the local link row, never from anything the wire carries.
+func (m *Manager) servePeerFrame(c *Conn, linkID int64, req *Req) {
+	name, err := store.PeerLinkPartnerName(m.db, linkID)
+	if err != nil {
+		m.opts.Log.Printf("fed peering: link %d partner name lookup: %v", linkID, err)
+		_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: "link config unavailable"})
+		return
+	}
+	fs := &proxy.FedServe{
+		User:         &store.User{ID: store.PeerLinkVirtualID(linkID), Username: store.PeerLinkVirtualUser(name), PriceMultiplier: 1},
+		Key:          &store.APIKey{ID: 0, Name: "federation"},
+		FedDirection: proxy.FedConsumed,
+		LocalOnly:    true,
+		LinkID:       linkID,
+		FedUser:      name,
+	}
+	m.runServed(c, fs, req)
+}
+
+// runServed is the shared body of serveFrame/servePeerFrame: register the
+// served request, rebuild the HTTP call from the frame, run the /v1
+// pipeline, pump res/res_body/res_end back on c.
+func (m *Manager) runServed(c *Conn, fs *proxy.FedServe, req *Req) {
 	handler := m.serveHandler()
 	if handler == nil {
 		_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: "federation serving not wired"})
@@ -253,36 +399,6 @@ func (m *Manager) serveFrame(c *Conn, peer *store.Peer, origin int64, connID int
 		m.unregisterServed(req.ID)
 		cancel()
 	}()
-
-	fs := &proxy.FedServe{OriginPeer: origin}
-	if peer != nil {
-		// Hub side: meter against the peer's owner user with a synthetic
-		// key (usage_log.api_key_id has no FK); the row is the peer's
-		// account CONSUMING capacity — fed_peer_id = the hosting peer
-		// when the resolved member is synthetic, NULL when hub hardware
-		// served (the hub has no peer row for itself; see proxy.fedOf).
-		owner, err := store.UserByID(m.db, peer.OwnerUserID)
-		if err != nil {
-			m.opts.Log.Printf("fed: peer %d owner lookup: %v", peer.ID, err)
-			_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: "peer owner unavailable"})
-			return
-		}
-		fs.User = owner
-		fs.Key = &store.APIKey{ID: 0, Name: "federation"}
-		fs.FedDirection = proxy.FedConsumed
-	} else {
-		// Spoke side: the federation user identity meters this box's
-		// SERVED rows; the hub-stamped consumer name rides the frame
-		// (fed_user) so the spoke can say who it served without ever
-		// seeing a spoke-local username from anyone else. Local engines
-		// only.
-		fs.User = &store.User{ID: 0, Username: "federation", PriceMultiplier: 1}
-		fs.Key = &store.APIKey{ID: 0, Name: "federation"}
-		fs.LocalOnly = true
-		fs.FedDirection = proxy.FedServed
-		fs.FedUser = req.FedUser
-		fs.FedConnID = connID
-	}
 
 	// The query string rides its own frame field: re-attach it so handlers
 	// that read r.URL.Query() see what the original client sent. The gates
@@ -415,7 +531,7 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 			}
 		}
 	}
-	ch, rel, err := m.hub.OpenRequest(req.TargetPeer, req.ID)
+	ch, rel, err := m.openOnTarget(req.TargetPeer, req.ID)
 	if err != nil {
 		m.unregisterTransit(req.ID)
 		_ = m.hub.Send(fromPeer, &ResEnd{T: TResEnd, ID: req.ID, Error: err.Error()})
@@ -439,7 +555,12 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 	// closed so a transient lookup blip cannot deny legitimate transit.
 	fwd.OriginPeer = 0
 	fwd.FedUser = ""
-	if name, err := m.peerOwnerName(fromPeer); err == nil {
+	if req.TargetPeer < 0 {
+		// Peering transit (#46): usernames NEVER cross a link. The partner
+		// sees only this hub's own federation slug; the serve side derives
+		// the metered identity from the link row, not from this field.
+		fwd.FedUser = store.GetHubFedName(m.db)
+	} else if name, err := m.peerOwnerName(fromPeer); err == nil {
 		fwd.FedUser = name
 	} else {
 		m.opts.Log.Printf("fed: transit attribution peer %d: %v", fromPeer, err)
@@ -467,7 +588,7 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 		}
 	}
 	mt := &transitMeter{start: time.Now(), path: req.Path, reqBody: req.Body}
-	if err := m.hub.Send(req.TargetPeer, &fwd); err != nil {
+	if err := m.sendToTarget(req.TargetPeer, &fwd); err != nil {
 		m.unregisterTransit(req.ID)
 		release()
 		_ = m.hub.Send(fromPeer, &ResEnd{T: TResEnd, ID: req.ID, Error: err.Error()})
@@ -479,7 +600,7 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 		// arrived yet — so forward it now. The fed channel is ordered: this
 		// Cancel lands behind the request frame and the target unwinds the
 		// stream exactly as it would for a mid-stream cancel.
-		_ = m.hub.Send(req.TargetPeer, &Cancel{T: TCancel, ID: req.ID})
+		_ = m.sendToTarget(req.TargetPeer, &Cancel{T: TCancel, ID: req.ID})
 	}
 	from := m.hub.connFor(fromPeer)
 	// ch was opened on the TARGET's Conn, and a request channel receives no
@@ -489,7 +610,7 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 	// leaks the goroutine, the target's in-flight slot and the transit
 	// registration. Captured ONCE: a later reconnect swaps the Conn, and
 	// the death that matters is the one on the channel that owns ch.
-	targetDone := m.hub.connDone(req.TargetPeer)
+	targetDone := m.targetDone(req.TargetPeer)
 	// Captured ONCE for exactly the same reason (scan-2 #43): a requester
 	// reconnect swaps a fresh open channel into the registry, and a
 	// per-iteration re-resolve would watch the NEW channel — the death
@@ -529,7 +650,7 @@ func (m *Manager) pumpTransit(from *Conn, fromPeer int64, req *Req, ch <-chan Fr
 				_ = from.Send(&ResEnd{T: TResEnd, ID: req.ID,
 					Error: fmt.Sprintf("internal error: %v", r)})
 			}
-			_ = m.hub.Send(req.TargetPeer, &Cancel{T: TCancel, ID: req.ID})
+			_ = m.sendToTarget(req.TargetPeer, &Cancel{T: TCancel, ID: req.ID})
 		}
 	}()
 	for {
@@ -552,7 +673,7 @@ func (m *Manager) pumpTransit(from *Conn, fromPeer int64, req *Req, ch <-chan Fr
 				// from generating into the void (a clean ResEnd means
 				// the answer was complete, nothing to abort).
 				if !done {
-					_ = m.hub.Send(req.TargetPeer, &Cancel{T: TCancel, ID: req.ID})
+					_ = m.sendToTarget(req.TargetPeer, &Cancel{T: TCancel, ID: req.ID})
 				}
 				return
 			}
@@ -659,6 +780,12 @@ func (w *tailWindow) bytes() []byte {
 // are nominal (no user multiplier): the fairness ledger compares capacity,
 // not billed money.
 func (m *Manager) meterTransit(fromPeer, targetPeer int64, mt *transitMeter) {
+	if targetPeer < 0 {
+		// Peering transit (#46): the spoke spent a PARTNER ORG's capacity
+		// through this hub — different identities, different stamping.
+		m.meterTransitLink(fromPeer, -targetPeer, mt)
+		return
+	}
 	endpoint := fedEndpointFor(mt.path)
 	if endpoint == "" {
 		return // not a metered endpoint (defensive: serveFrame gates /v1/*)
@@ -746,6 +873,94 @@ func (m *Manager) meterTransit(fromPeer, targetPeer int64, mt *transitMeter) {
 	}
 }
 
+// meterTransitLink writes this hub's ledger pair for one completed
+// spoke→link request (ticket #46). The spoke's hub-side owner is charged
+// CONSUMED (their spend of the partner's capacity — same fairness
+// semantics as spoke→spoke transit: transit is consumption for the
+// origin's local account), and the PARTNER ORG is credited SERVED on its
+// virtual account, keyed by fed_link_id so the org cap (FedPeerRedCheck)
+// counts the capacity it gave out through this hub. No fed_peer_id: the
+// partner has no peers row here — the link IS the identity — and the
+// consumed row deliberately carries no fed_link_id (the spoke's spend is
+// not the partner's consumption).
+func (m *Manager) meterTransitLink(fromPeer, linkID int64, mt *transitMeter) {
+	endpoint := fedEndpointFor(mt.path)
+	if endpoint == "" {
+		return
+	}
+	var tok pricing.Tokens
+	var ok bool
+	if mt.stream {
+		tok, ok = proxy.StreamUsage(endpoint, mt.tail.bytes())
+	} else {
+		tok, ok = proxy.ExtractUsage(endpoint, mt.tail.bytes())
+	}
+	if !ok {
+		m.opts.Log.Printf("fed peering: transit %s: no usage in response, no ledger rows", mt.path)
+		return
+	}
+	var in struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(mt.reqBody, &in); err != nil || in.Model == "" {
+		m.opts.Log.Printf("fed peering: transit %s: request model name unreadable, no ledger rows", mt.path)
+		return
+	}
+	mdl, err := store.LinkModel(m.db, linkID, in.Model)
+	if err != nil || mdl == nil {
+		m.opts.Log.Printf("fed peering: transit %s: no materialized row for %q on link %d: %v",
+			mt.path, in.Model, linkID, err)
+		return
+	}
+	fromP, err := store.PeerByID(m.db, fromPeer)
+	if err != nil {
+		m.opts.Log.Printf("fed peering: transit origin peer %d: %v", fromPeer, err)
+		return
+	}
+	fromU, err := store.UserByID(m.db, fromP.OwnerUserID)
+	if err != nil {
+		m.opts.Log.Printf("fed peering: transit origin owner: %v", err)
+		return
+	}
+	costs := pricing.Compute(mdl, tok)
+	base := store.UsageEvent{
+		TS:            time.Now().UTC().Format(time.RFC3339),
+		KeyID:         0,
+		ClientIP:      "federation:0",
+		Endpoint:      endpoint,
+		ModelID:       mdl.ID,
+		ModelRequ:     in.Model,
+		ModelUpstream: mdl.UpstreamModel,
+		Prompt:        tok.Prompt,
+		Completion:    tok.Completion,
+		Cached:        tok.Cached,
+		CacheWrite:    tok.CacheWrite,
+		CostIn:        costs.In,
+		CostOut:       costs.Out,
+		CostCache:     costs.Cache,
+		CostWrite:     costs.Write,
+		CostTotal:     costs.Total,
+		Streamed:      mt.stream,
+		Status:        mt.status,
+		LatencyMS:     time.Since(mt.start).Milliseconds(),
+	}
+	consumed := base
+	consumed.UserID = fromU.ID
+	consumed.FedDirection = proxy.FedConsumed
+	served := base
+	served.UserID = store.PeerLinkVirtualID(linkID)
+	served.FedDirection = proxy.FedServed
+	l := linkID
+	served.FedLinkID = &l
+	served.FedUser = fromU.Username
+	if err := store.InsertUsage(m.db, &consumed); err != nil {
+		m.opts.Log.Printf("fed peering: transit consumed row: %v", err)
+	}
+	if err := store.InsertUsage(m.db, &served); err != nil {
+		m.opts.Log.Printf("fed peering: transit served row: %v", err)
+	}
+}
+
 // fedEndpointFor maps a served path to the usage_log endpoint name
 // (mirrors the proxy's own endpoint constants; "" = not metered).
 func fedEndpointFor(path string) string {
@@ -794,11 +1009,56 @@ func (m *Manager) onCancel(f Frame) {
 	}
 	// Transit cancel (hub side): forward along the path the request took,
 	// and mark the route so a cancel that outran the forward is re-sent
-	// once the request is on the wire (see transitRoute).
+	// once the request is on the wire (see transitRoute). A negative
+	// target is a peering link (#46): the cancel rides the link channel.
 	if route := m.takeTransit(cancel.ID); route != nil {
 		route.canceled.Store(true)
-		_ = m.hub.Send(route.target, &Cancel{T: TCancel, ID: cancel.ID})
+		_ = m.sendToTarget(route.target, &Cancel{T: TCancel, ID: cancel.ID})
 	}
+}
+
+// sendToTarget routes one frame to a transit target: a positive id is a
+// spoke of this hub, a negative id (-linkID, ticket #46) is one of this
+// hub's peering links. A gone channel answers with an error, never a
+// panic — cancels race channel teardown routinely.
+func (m *Manager) sendToTarget(target int64, f Frame) error {
+	if target < 0 {
+		c := m.peerLinkConn(-target)
+		if c == nil {
+			return ErrNotOnline
+		}
+		return c.Send(f)
+	}
+	return m.hub.Send(target, f)
+}
+
+// openOnTarget opens a request-id stream on a transit target's channel
+// (see sendToTarget for the id bands): the link channel for -linkID, the
+// spoke channel for a positive peer id.
+func (m *Manager) openOnTarget(target int64, id string) (<-chan Frame, func(), error) {
+	if target < 0 {
+		c := m.peerLinkConn(-target)
+		if c == nil {
+			return nil, nil, ErrNotOnline
+		}
+		return c.OpenRequest(id)
+	}
+	return m.hub.OpenRequest(target, id)
+}
+
+// targetDone reports the death channel of a transit target (see
+// sendToTarget for the id bands).
+func (m *Manager) targetDone(target int64) <-chan struct{} {
+	if target < 0 {
+		c := m.peerLinkConn(-target)
+		if c == nil {
+			ch := make(chan struct{})
+			close(ch)
+			return ch
+		}
+		return c.Done()
+	}
+	return m.hub.connDone(target)
 }
 
 // ------------------------------------------------------------- registries

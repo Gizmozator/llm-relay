@@ -54,6 +54,12 @@ type Options struct {
 	// CatalogDebounce coalesces a burst of local catalog edits (model
 	// toggles, group edits) into one catalog re-push (default 500ms).
 	CatalogDebounce time.Duration
+	// PeerInflight is the per-peering-link cap on concurrent tunneled
+	// requests (RELAY_PEER_MAX_INFLIGHT, ticket #46; 0 = MaxInflight).
+	PeerInflight int
+	// InflightCap is a per-Conn override of the in-flight cap (set on the
+	// per-link Options copy; 0 = MaxInflight).
+	InflightCap int
 	// InstanceName / Version identify this instance in hello/hello_ack.
 	InstanceName string
 	Version      string
@@ -165,6 +171,10 @@ type Conn struct {
 func NewConn(ws *websocket.Conn, opts Options) *Conn {
 	o := opts.withDefaults()
 	ws.SetReadLimit(ReadLimit)
+	capN := MaxInflight
+	if o.InflightCap > 0 {
+		capN = o.InflightCap
+	}
 	c := &Conn{
 		ws:       ws,
 		opts:     o,
@@ -172,7 +182,7 @@ func NewConn(ws *websocket.Conn, opts Options) *Conn {
 		ctrl:     make(chan rawFrame, 8),
 		handlers: map[string]Handler{},
 		inflight: map[string]*inflightRoute{},
-		sem:      make(chan struct{}, MaxInflight),
+		sem:      make(chan struct{}, capN),
 		closed:   make(chan struct{}),
 		dead:     make(chan struct{}),
 	}

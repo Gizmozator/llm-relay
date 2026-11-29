@@ -148,7 +148,10 @@ type tunnel struct {
 	send   func(Frame) error
 	open   func(id string) (<-chan Frame, func(), error)
 	done   <-chan struct{}
-	target int64 // Req.TargetPeer: 0 = serve at the far end
+	target int64 // Req.TargetPeer: 0 = serve at the far end, -linkID = transit to a peering link
+	// peering marks a route that ends on (or transits to) a peering link
+	// (#46): the FedUser stamp is the hub's own slug, never a username.
+	peering bool
 }
 
 // tunnelRoute resolves a synthetic URL to its tunnel, ErrNotOnline when
@@ -171,6 +174,26 @@ func (m *Manager) tunnelRoute(u *url.URL) (*tunnel, error) {
 		}
 		return &tunnel{send: conn.Send, open: conn.OpenRequest, done: conn.Done()}, nil
 	case store.FedSchemePeer:
+		if ref.LinkID != 0 {
+			// Peering link rows (ticket #46). Hub side: peer://p<link>
+			// rides the link channel itself, serve at the partner. Spoke
+			// side: peer://c<conn>.p<link> rides the hub connection and
+			// transits onward (TargetPeer = -linkID).
+			if m.currentRole() == store.FedRoleHub {
+				conn := m.peerLinkConn(ref.LinkID)
+				if conn == nil || conn.Closed() {
+					return nil, ErrNotOnline
+				}
+				return &tunnel{send: conn.Send, open: conn.OpenRequest,
+					done: conn.Done(), peering: true}, nil
+			}
+			conn := m.spokeConnFor(ref.ConnID)
+			if conn == nil || conn.Closed() {
+				return nil, ErrNotOnline
+			}
+			return &tunnel{send: conn.Send, open: conn.OpenRequest, done: conn.Done(),
+				target: -ref.LinkID, peering: true}, nil
+		}
 		if ref.PeerID <= 0 {
 			return nil, fmt.Errorf("bad peer backend %q", u.String())
 		}
@@ -233,10 +256,18 @@ func (m *Manager) RoundTripFed(req *http.Request) (*http.Response, error) {
 		release()
 		return nil, fmt.Errorf("federation tunnel: request body %d bytes over the %d cap", len(body), MaxBody)
 	}
+	fedUser := m.attributionFor(req.Context())
+	if tun.peering {
+		// Peering frames carry the hub's own federation slug, never a
+		// username (#46): real usernames never cross a link. The serve
+		// side derives the metered identity from the local link row and
+		// ignores this field — it exists for logs only.
+		fedUser = store.GetHubFedName(m.db)
+	}
 	frame := &Req{T: TReq, ID: id, TargetPeer: tun.target, Method: req.Method,
 		Path: req.URL.Path, Query: req.URL.RawQuery,
 		Headers: StripRequestHeaders(req.Header), Body: body,
-		FedUser: m.attributionFor(req.Context())}
+		FedUser: fedUser}
 	if err := tun.send(frame); err != nil {
 		release()
 		return nil, err

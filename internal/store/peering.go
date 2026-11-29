@@ -203,9 +203,9 @@ func peerLinkByIDQ(q interface {
 
 func PeerLinkByID(db *sql.DB, id int64) (*PeerLink, error) { return peerLinkByIDQ(db, id) }
 
-// peerLinkOwnHash reads the stored own digest (the handshake verifier's
+// PeerLinkOwnHash reads the stored own digest (the handshake verifier's
 // HMAC key). Never part of the public view.
-func peerLinkOwnHash(db *sql.DB, id int64) (string, error) {
+func PeerLinkOwnHash(db *sql.DB, id int64) (string, error) {
 	var h string
 	err := db.QueryRow(`SELECT own_hash FROM peering_links WHERE id=?`, id).Scan(&h)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -682,11 +682,18 @@ func FedPeerRedCheck(db *sql.DB, cfg FedRedLimitConfig, linkID int64, now time.T
 		&consumed.Completion, &consumed.Cached, &consumed.CacheWrite, &consumed.CostMicro); err != nil {
 		return false, 0, err
 	}
-	servedArgs := append([]any{PeerBackendURLLink(linkID), since}, untilArgs(until)...)
+	// Served folds two honest shapes of "this box consumed the partner's
+	// capacity": plain local rows on the link's synthetic backend (this
+	// box's own users routed to the partner), and stamped 'served' rows
+	// keyed by fed_link_id (this box's hub transit crediting the partner
+	// for serving one of its spokes). Both are capacity the partner gave
+	// this box; both buy the partner's cap back.
+	servedArgs := append([]any{since, PeerBackendURLLink(linkID), linkID}, untilArgs(until)...)
 	if err := db.QueryRow(`SELECT `+fedCountAggs+` FROM usage_log u
-		JOIN models m ON m.id=u.model_id
-		JOIN backends b ON b.id=m.backend_id
-		WHERE u.fed_direction='' AND u.user_id>0 AND b.base_url=? AND u.ts>=?`+untilSQL(until),
+		LEFT JOIN models m ON m.id=u.model_id
+		LEFT JOIN backends b ON b.id=m.backend_id
+		WHERE u.ts>=? AND ((u.fed_direction='' AND u.user_id>0 AND b.base_url=?)
+			OR (u.fed_direction='served' AND u.fed_link_id=?))`+untilSQL(until),
 		servedArgs...).Scan(&served.Requests, &served.Prompt,
 		&served.Completion, &served.Cached, &served.CacheWrite, &served.CostMicro); err != nil {
 		return false, 0, err
@@ -734,6 +741,36 @@ func LinkGlobalNames(db *sql.DB, linkID int64) (map[string]string, error) {
 		out[alias] = name
 	}
 	return out, rows.Err()
+}
+
+// LinkModel resolves a name to this box's materialized row for one
+// peering link (the peer://p<link> backend) — the link mirror of
+// FedPeerModel, used by the hub to attribute spoke→link transit traffic
+// to the row its own catalog carries. nil (no error) when no such row
+// exists: the partner may have un-shared the model mid-flight.
+func LinkModel(db *sql.DB, linkID int64, name string) (*Model, error) {
+	row := db.QueryRow(`SELECT `+modelCols+` FROM models m JOIN backends b ON b.id=m.backend_id
+		WHERE m.name=? AND b.base_url=?`, name, PeerBackendURLLink(linkID))
+	m, err := scanModel(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// PeerLinkSlug is the namespace segment a partner's models land under on
+// THIS box: the partner's federation name sanitized exactly like every
+// other federation slug (HubOwnSlug's rule), so per-org namespaces fall
+// out of the existing canonical naming. The fallback names the bucket
+// honestly when the handshake never reported a name.
+func PeerLinkSlug(name string) string {
+	if s := sanitizeSlug(name); s != "" {
+		return s
+	}
+	return "partner"
 }
 
 // PeerLinkPartnerName reads the partner's reported federation name (the

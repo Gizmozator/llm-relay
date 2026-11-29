@@ -30,6 +30,10 @@ type catalogCtl struct {
 
 	mu    sync.Mutex
 	spoke map[int64][]CatalogModel // hub side: last catalog per peer
+	// link (ticket #46): the last share catalog learned over each live
+	// peering link — the relay source for re-advertising the partner's
+	// models down this hub's own spoke channels (negative Origin frames).
+	link  map[int64][]CatalogModel
 	timer *time.Timer
 	// timerGen counts debounce arms: a fired callback may clear cc.timer
 	// only if it still owns the current arm (see fire). Guarded by mu.
@@ -63,6 +67,7 @@ type catalogCtl struct {
 func newCatalogCtl(mgr *Manager) *catalogCtl {
 	return &catalogCtl{db: mgr.db, mgr: mgr,
 		debounce: mgr.opts.CatalogDebounce, spoke: map[int64][]CatalogModel{},
+		link: map[int64][]CatalogModel{},
 		sendBudget: pushSendBudget}
 }
 
@@ -107,14 +112,96 @@ func (cc *catalogCtl) set(peerID int64, models []CatalogModel) {
 	cc.mu.Unlock()
 }
 
+// setLink records (or clears, on nil) what a peering link advertises
+// (ticket #46). The cached set is the relay source for this hub's own
+// spokes; clearing on channel death is what makes the offline partner
+// disappear from the relayed view (its materialized rows go disabled and
+// the relay frame stops flowing — offline at origin, no detour routing).
+func (cc *catalogCtl) setLink(linkID int64, models []CatalogModel) {
+	cc.mu.Lock()
+	if models == nil {
+		delete(cc.link, linkID)
+	} else {
+		cc.link[linkID] = models
+	}
+	cc.mu.Unlock()
+}
+
+// linkDied drops a link's relayed catalog when its channel dies.
+func (cc *catalogCtl) linkDied(linkID int64) { cc.setLink(linkID, nil) }
+
+// peerLinkChanged schedules the debounced push that (re)advertises THIS
+// hub's share list to one partner link (channel-up, or a share-list edit).
+func (cc *catalogCtl) peerLinkChanged(linkID int64) {
+	cc.pushPeerLink(linkID)
+}
+
+// pushPeerLink sends this link its share list (models + groups, local
+// rows only — the depth cap by construction: the share query cannot
+// return synthetic rows, so link-learned models are NEVER re-advertised).
+func (cc *catalogCtl) pushPeerLink(linkID int64) {
+	cc.pushMu.Lock()
+	defer cc.pushMu.Unlock()
+	cc.pushPeerLinkLocked(linkID)
+}
+
+func (cc *catalogCtl) pushPeerLinkLocked(linkID int64) bool {
+	conn := cc.mgr.peerLinkConn(linkID)
+	if conn == nil || conn.Closed() {
+		return false
+	}
+	models, err := store.PeerLinkShareModels(cc.db, linkID)
+	if err != nil {
+		cc.mgr.opts.Log.Printf("fed peering: share list for link %d: %v", linkID, err)
+		return false
+	}
+	groups, err := store.PeerLinkShareGroups(cc.db, linkID)
+	if err != nil {
+		cc.mgr.opts.Log.Printf("fed peering: share groups for link %d: %v", linkID, err)
+		return false
+	}
+	frame := &Catalog{T: TCatalog, Models: catalogModels(models),
+		Groups: peerLinkGroups(groups)}
+	if err := conn.SendTimeout(frame, cc.sendBudget); err != nil {
+		cc.mgr.opts.Log.Printf("fed peering: share push → link %d: %v", linkID, err)
+		return false
+	}
+	return true
+}
+
+// peerLinkGroups converts the share-list group rows to the wire shape
+// (members by name; ids never cross the wire).
+func peerLinkGroups(groups []store.CatalogGroup) []CatalogGroup {
+	out := []CatalogGroup{}
+	for _, g := range groups {
+		members := make([]CatalogGroupMember, 0, len(g.Members))
+		for _, mem := range g.Members {
+			members = append(members, CatalogGroupMember{ModelName: mem.ModelName, Weight: mem.Weight})
+		}
+		out = append(out, CatalogGroup{Name: g.Name, Members: members})
+	}
+	return out
+}
+
+// others returns the relay sources for one destination's push: every
+// OTHER spoke's catalog (keyed by its positive peer id) plus every live
+// peering link's share catalog keyed by NEGATIVE id (-linkID, ticket #46
+// — the band no spoke id occupies). A receiving spoke materializes the
+// negative-origin frames on peer://c<conn>.p<link>: the hub's spokes see
+// the partner's models (family access); the depth cap lives on the LINK
+// side (pushPeerLink only ever reads local rows), so partner rows can
+// never hop from one link to another.
 func (cc *catalogCtl) others(except int64) map[int64][]CatalogModel {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	out := make(map[int64][]CatalogModel, len(cc.spoke))
+	out := make(map[int64][]CatalogModel, len(cc.spoke)+len(cc.link))
 	for id, m := range cc.spoke {
 		if id != except {
 			out[id] = m
 		}
+	}
+	for id, m := range cc.link {
+		out[-id] = m
 	}
 	return out
 }
@@ -259,27 +346,16 @@ func (cc *catalogCtl) hubPushData() hubPushData {
 		globals: map[int64]map[string]string{},
 	}
 	cc.mu.Lock()
-	origins := make([]int64, 0, len(cc.spoke))
+	origins := make([]int64, 0, len(cc.spoke)+len(cc.link))
 	for origin := range cc.spoke {
 		origins = append(origins, origin)
 	}
+	for linkID := range cc.link {
+		origins = append(origins, -linkID)
+	}
 	cc.mu.Unlock()
 	for _, origin := range origins {
-		owner, oerr := cc.mgr.peerOwnerName(origin)
-		if oerr != nil {
-			// A real lookup failure (peer row gone, DB busy) must not hide
-			// behind the ordinary ownerless case: the frame still goes out
-			// two-segment, and the next push corrects — same convention as
-			// the GlobalName read below.
-			cc.mgr.opts.Log.Printf("fed: owner name for origin %d: %v (relaying ownerless)", origin, oerr)
-		}
-		pre.owners[origin] = owner
-		globals, gerr := store.PeerGlobalNames(cc.db, origin)
-		if gerr != nil {
-			cc.mgr.opts.Log.Printf("fed: relay global names for origin %d: %v (relaying without)", origin, gerr)
-			globals = nil
-		}
-		pre.globals[origin] = globals
+		pre.owners[origin], pre.globals[origin] = cc.originNaming(origin)
 	}
 	groups, err := store.ListHubGroups(cc.db)
 	if err != nil {
@@ -290,6 +366,38 @@ func (cc *catalogCtl) hubPushData() hubPushData {
 	return pre
 }
 
+// originNaming computes one relay origin's (owner, globals) pair. A
+// positive origin is a spoke: the owner segment is the hub-side peer-owner
+// name (the spoke never sends its local usernames). A NEGATIVE origin is
+// a peering link (ticket #46): NO owner segment — usernames never cross a
+// link, and the partner slug is already inside the canonical names — and
+// the globals come from the link's materialized rows (the hub is the
+// naming authority for its spokes, links included).
+func (cc *catalogCtl) originNaming(origin int64) (string, map[string]string) {
+	if origin < 0 {
+		globals, gerr := store.LinkGlobalNames(cc.db, -origin)
+		if gerr != nil {
+			cc.mgr.opts.Log.Printf("fed: relay global names for link %d: %v (relaying without)", -origin, gerr)
+			globals = nil
+		}
+		return "", globals
+	}
+	owner, oerr := cc.mgr.peerOwnerName(origin)
+	if oerr != nil {
+		// A real lookup failure (peer row gone, DB busy) must not hide
+		// behind the ordinary ownerless case: the frame still goes out
+		// two-segment, and the next push corrects — same convention as
+		// the GlobalName read below.
+		cc.mgr.opts.Log.Printf("fed: owner name for origin %d: %v (relaying ownerless)", origin, oerr)
+	}
+	globals, gerr := store.PeerGlobalNames(cc.db, origin)
+	if gerr != nil {
+		cc.mgr.opts.Log.Printf("fed: relay global names for origin %d: %v (relaying without)", origin, gerr)
+		globals = nil
+	}
+	return owner, globals
+}
+
 // fillOrigin computes one snapshot entry lazily for an origin that landed
 // mid-push (see pushHubCatalog). The maps are shared across the whole push
 // (hubPushData is passed by value but holds references), so one fill serves
@@ -297,16 +405,8 @@ func (cc *catalogCtl) hubPushData() hubPushData {
 // a lookup error relays ownerless/without-globals with a loud log, and the
 // next push corrects.
 func (cc *catalogCtl) fillOrigin(pre *hubPushData, origin int64) string {
-	owner, oerr := cc.mgr.peerOwnerName(origin)
-	if oerr != nil {
-		cc.mgr.opts.Log.Printf("fed: owner name for origin %d: %v (relaying ownerless)", origin, oerr)
-	}
+	owner, globals := cc.originNaming(origin)
 	pre.owners[origin] = owner
-	globals, gerr := store.PeerGlobalNames(cc.db, origin)
-	if gerr != nil {
-		cc.mgr.opts.Log.Printf("fed: relay global names for origin %d: %v (relaying without)", origin, gerr)
-		globals = nil
-	}
 	pre.globals[origin] = globals
 	return owner
 }

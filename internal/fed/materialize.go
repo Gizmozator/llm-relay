@@ -234,6 +234,15 @@ func (m *materializer) hubFrame(connID int64, slug string, cat *Catalog) {
 	if cat.Origin == 0 {
 		b, err = store.EnsureSyntheticBackend(m.db, "federation: hub "+strconv.FormatInt(connID, 10),
 			store.HubBackendURL(connID))
+	} else if cat.Origin < 0 {
+		// Ticket #46: a NEGATIVE origin is one of the hub's PEERING links
+		// (-linkID) whose catalog the hub relays to its own spokes. The
+		// rows land on peer://c<conn>.p<link> under the hub's canonical
+		// names (GlobalName verbatim — the partner slug is already in
+		// them); requests ride the hub connection and transit onward.
+		b, err = store.EnsureSyntheticBackend(m.db,
+			"peering: link "+strconv.FormatInt(-cat.Origin, 10),
+			store.PeerBackendURLViaLink(connID, -cat.Origin))
 	} else {
 		// The frame carries no name for a relayed peer; the id is all the
 		// spoke has to label it.
@@ -424,6 +433,59 @@ func (m *materializer) applyGroups(groups []CatalogGroup, slug string) {
 	}
 }
 
+// linkFrame applies one partner hub's share frame on a peering link
+// (ticket #46): the learned catalog lands on the link's own synthetic
+// backend peer://p<link>, namespaced <partner-slug>/<model> with the
+// frame's plain name kept as the alias (the wire name the partner serves
+// it under). The partner slug comes from the partner's federation name —
+// per-org namespaces fall out of the existing canonical naming.
+func (m *materializer) linkFrame(linkID int64, partnerSlug, linkName string, cat *Catalog) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, err := store.EnsureSyntheticBackend(m.db, "peering: "+linkName,
+		store.PeerBackendURLLink(linkID))
+	if err != nil {
+		m.logf("fed peering: materialize link %d backend: %v", linkID, err)
+		return
+	}
+	m.applyModels(b.ID, cat.Models, partnerSlug, true)
+	if err := store.SetBackendEnabled(m.db, b.ID, true); err != nil {
+		m.logf("fed peering: enable link %d backend: %v", linkID, err)
+	}
+	if cat.Groups != nil {
+		m.applyGroups(cat.Groups, partnerSlug)
+	}
+}
+
+// linkOnline/linkOffline flip one peering link's synthetic backend as its
+// channel comes up / dies. Rows are kept either way (model-id stability);
+// offline semantics match a dead spoke channel: disabled-kept, auto-recover
+// on reconnect when the next frames re-materialize what still exists.
+func (m *materializer) linkOnline(linkID int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := store.SetPeerLinkBackendEnabled(m.db, linkID, true); err != nil {
+		m.logf("fed peering: enable link %d backend: %v", linkID, err)
+	}
+}
+
+func (m *materializer) linkOffline(linkID int64) {
+	if err := store.SetPeerLinkBackendEnabled(m.db, linkID, false); err != nil {
+		m.logf("fed peering: disable link %d backend: %v", linkID, err)
+	}
+}
+
+// linkRemoved deletes everything learned over one link (the link row was
+// deleted: nothing will re-materialize it). Under the materializer mutex
+// for the same orphan-window reason as removePeer.
+func (m *materializer) linkRemoved(linkID int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := store.DeleteLinkSynthetic(m.db, linkID); err != nil {
+		m.logf("fed peering: remove link %d synthetic rows: %v", linkID, err)
+	}
+}
+
 // setPeerOnline enables/disables one peer's synthetic backend (hub side:
 // channel came up / died; spoke side: a hub StatusFrame about a third
 // spoke). Rows are kept either way — model ids stay stable across a
@@ -448,6 +510,16 @@ func (m *materializer) setPeerOnline(peerID int64, online bool) {
 func (m *materializer) connPeerOnline(connID, peerID int64, online bool) {
 	if err := store.SetConnPeerBackendEnabled(m.db, connID, peerID, online); err != nil {
 		m.logf("fed: set conn %d peer %d backend online=%v: %v", connID, peerID, online, err)
+	}
+}
+
+// connPeerLinkOnline enables/disables one relayed partner hub's synthetic
+// backend as it rides ONE hub connection (peer://c<conn>.p<link>, ticket
+// #46): a spoke received a Status frame about one of its hub's peering
+// links, so only this connection's copy of that partner's catalog flips.
+func (m *materializer) connPeerLinkOnline(connID, linkID int64, online bool) {
+	if err := store.SetConnPeerLinkBackendEnabled(m.db, connID, linkID, online); err != nil {
+		m.logf("fed peering: set conn %d link %d backend online=%v: %v", connID, linkID, online, err)
 	}
 }
 

@@ -156,6 +156,26 @@ func (h *Handler) redCheck(u *store.User) (time.Duration, bool) {
 	return h.red.verdict(u, cfg)
 }
 
+// peerRedCheck reports whether the partner ORG behind one peering link is
+// over the red limit right now (ticket #46). The virtual account has no
+// users row — no admin exemption and no per-account override exist, so the
+// GLOBAL limit applies and a disabled global limit means "off" for every
+// link. The verdict cache is shared with the per-user gate (keyed by the
+// link's virtual id, a band no user id ever reaches): one ledger walk per
+// link per TTL, same singleflight, same fail-open contract.
+func (h *Handler) peerRedCheck(linkID int64) (time.Duration, bool) {
+	cfg, ok := h.red.config()
+	if !ok {
+		return 0, false
+	}
+	if cfg.Limit < 0 {
+		return 0, false // global red limit off: no per-link override exists
+	}
+	return h.red.verdictKeyed(store.PeerLinkVirtualID(linkID), cfg, func() (bool, time.Duration, error) {
+		return store.FedPeerRedCheck(h.red.db, cfg, linkID, time.Now())
+	})
+}
+
 // transitCooling reports whether this user's red check sits in the
 // post-timeout cooldown (ocr round on #52, same class as the verdict
 // path's cool): during a sustained pool stall every transit frame would
@@ -282,35 +302,52 @@ func (g *redGate) refreshConfig(ch chan struct{}) (cfg store.FedRedLimitConfig, 
 	return cfg, ok
 }
 
-// verdict runs store.FedRedCheck at most once per user per TTL: the first
-// miss registers itself as the runner and computes outside the lock; any
-// concurrent request for the same user waits on the runner's channel and
+// verdict runs the per-user ledger walk (the shape every user caller
+// uses); the generic singleflight lives in verdictKeyed.
+func (g *redGate) verdict(u *store.User, cfg store.FedRedLimitConfig) (time.Duration, bool) {
+	return g.verdictKeyed(u.ID, cfg, func() (bool, time.Duration, error) {
+		if redCheckProbe != nil {
+			redCheckProbe()
+		}
+		return store.FedRedCheck(g.db, cfg, u.ID, time.Now())
+	})
+}
+
+// verdictKeyed runs the ledger walk at most once per identity per TTL: the
+// first miss registers itself as the runner and computes outside the lock;
+// any concurrent request for the same id waits on the runner's channel and
 // then reads the published verdict. A failed check is NOT cached (fail
 // open for this request; the next one may retry).
-func (g *redGate) verdict(u *store.User, cfg store.FedRedLimitConfig) (time.Duration, bool) {
+//
+// The id is a user id OR a peering virtual id (#46) — both are int64 keys
+// into the same maps and the bands are disjoint by construction. check is
+// the store call (FedRedCheck for users, FedPeerRedCheck for links); it
+// runs exactly once per miss, outside every lock.
+func (g *redGate) verdictKeyed(id int64, cfg store.FedRedLimitConfig,
+	check func() (blocked bool, retry time.Duration, err error)) (time.Duration, bool) {
 	for {
 		now := time.Now()
 		g.mu.Lock()
-		if v, ok := g.verdicts[u.ID]; ok && now.Sub(v.at) < RedTTL {
+		if v, ok := g.verdicts[id]; ok && now.Sub(v.at) < RedTTL {
 			g.mu.Unlock()
 			return v.retry, v.blocked
 		}
-		if t, ok := g.cool[u.ID]; ok && now.Sub(t) < redTimeoutCooldown {
-			// The last check for this user timed out; the store is
+		if t, ok := g.cool[id]; ok && now.Sub(t) < redTimeoutCooldown {
+			// The last check for this id timed out; the store is
 			// wedged — fail open without arming another doomed runner
 			// (#40 ocr round).
 			g.mu.Unlock()
 			return 0, false
 		}
-		if ch, ok := g.inflight[u.ID]; ok {
+		if ch, ok := g.inflight[id]; ok {
 			g.mu.Unlock()
 			<-ch // runner publishes (or fails); loop re-reads or becomes the runner
 			continue
 		}
 		ch := make(chan struct{})
-		g.inflight[u.ID] = ch
+		g.inflight[id] = ch
 		g.mu.Unlock()
-		return g.runCheck(u, cfg, ch)
+		return g.runCheck(id, cfg, ch, check)
 	}
 }
 
@@ -336,40 +373,38 @@ type verdictRes struct {
 	retry   time.Duration
 }
 
-func (g *redGate) runCheck(u *store.User, cfg store.FedRedLimitConfig, ch chan struct{}) (retry time.Duration, blocked bool) {
+func (g *redGate) runCheck(id int64, cfg store.FedRedLimitConfig, ch chan struct{},
+	check func() (blocked bool, retry time.Duration, err error)) (retry time.Duration, blocked bool) {
 	var err error
 	defer func() {
 		failed := err != nil
 		if r := recover(); r != nil {
-			log.Printf("relay: red limit check user %d panicked: %v", u.ID, r)
+			log.Printf("relay: red limit check %d panicked: %v", id, r)
 			failed = true
 			retry, blocked = 0, false
 		}
 		g.mu.Lock()
 		if failed {
 			if errors.Is(err, errBoundedTimeout) {
-				// A stall, not a transient query error: hold this user's
+				// A stall, not a transient query error: hold this id's
 				// runner off for the cooldown so a sustained wedge cannot
 				// spawn a runner+goroutine per request (#40 ocr round).
-				g.cool[u.ID] = time.Now()
+				g.cool[id] = time.Now()
 			}
 			if err != nil {
-				// Fail open: a broken check is not evidence the user is in the red.
-				log.Printf("relay: red limit check user %d failed: %v", u.ID, err)
+				// Fail open: a broken check is not evidence the account is in the red.
+				log.Printf("relay: red limit check %d failed: %v", id, err)
 			}
 		} else if g.cfg != nil && g.cfg.cfg == cfg {
 			g.pruneLocked(time.Now())
-			g.verdicts[u.ID] = redVerdict{blocked: blocked, retry: retry, at: time.Now()}
+			g.verdicts[id] = redVerdict{blocked: blocked, retry: retry, at: time.Now()}
 		}
 		close(ch)
-		delete(g.inflight, u.ID)
+		delete(g.inflight, id)
 		g.mu.Unlock()
 	}()
 	v, err := callBounded("red limit check", func() (verdictRes, error) {
-		if redCheckProbe != nil {
-			redCheckProbe()
-		}
-		b, rt, e := store.FedRedCheck(g.db, cfg, u.ID, time.Now())
+		b, rt, e := check()
 		return verdictRes{blocked: b, retry: rt}, e
 	})
 	if err != nil {
