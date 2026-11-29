@@ -13,7 +13,7 @@ import { awaitsPartnerToken, linkStatus, toggleId } from '../peering';
 import { useLoad } from '../useLoad';
 import type { LoadState } from '../useLoad';
 import { useToast, staleRefresh } from '../components/Toast';
-import { Banner, ConfirmButton, Empty, Field, Loading, Modal } from '../components/ui';
+import { Banner, ConfirmButton, CopyField, Empty, Field, Loading, Modal } from '../components/ui';
 
 export default function AdminPeeringPage() {
   const toast = useToast();
@@ -121,14 +121,12 @@ export default function AdminPeeringPage() {
       )}
       {minted && (
         <Modal title="Link token — shown once" onClose={() => setMinted(null)}>
-          <Banner>
+          <Banner kind="info">
             Send this token to the partner&apos;s admin over a channel of your choice. It is stored
             hashed and can never be read back — rotate the link to replace it.
           </Banner>
-          <pre className="input" style={{ wordBreak: 'break-all' }}>
-            {minted.token}
-          </pre>
-          <div className="form-actions">
+          <CopyField value={minted.token} hint="" label="Link token" />
+          <div className="modal-actions">
             <button className="btn primary" onClick={() => setMinted(null)}>
               I have copied it
             </button>
@@ -348,7 +346,7 @@ function LinkModal({
             onChange={(e) => setPeerToken(e.target.value)}
           />
         </Field>
-        <div className="form-actions">
+        <div className="modal-actions">
           <button className="btn" type="button" disabled={busy} onClick={onClose}>
             Cancel
           </button>
@@ -371,8 +369,9 @@ function ShareModal({
   onSaved: (msg: string) => void;
 }) {
   const share = useLoad(() => api.peerLinkShare(link.id), [link.id]);
-  // null = untouched (submit sends nothing for that half — the PUT keeps
-  // the stored list when a field is omitted); an array = the edited set.
+  // null = untouched (the loaded list is submitted unchanged); an array =
+  // the edited set. Both halves are always PUT, so the server's "omitted
+  // field keeps the stored half" rule never applies from this editor.
   const [modelIds, setModelIds] = useState<number[] | null>(null);
   const [groupIds, setGroupIds] = useState<number[] | null>(null);
   const [busy, setBusy] = useState(false);
@@ -391,6 +390,10 @@ function ShareModal({
       onSaved('Share list updated — pushed to the partner.');
     } catch (err: unknown) {
       setError(errMsg(err));
+    } finally {
+      // Clear busy on BOTH paths (the LinkModal does the same): a throw out
+      // of onSaved must not strand the modal with busy=true and a dead
+      // dismissable={!busy} — the user could not close it.
       setBusy(false);
     }
   };
@@ -438,7 +441,7 @@ function ShareModal({
             </label>
           ))}
         </fieldset>
-        <div className="form-actions">
+        <div className="modal-actions">
           <button className="btn" type="button" disabled={busy} onClick={onClose}>
             Cancel
           </button>
