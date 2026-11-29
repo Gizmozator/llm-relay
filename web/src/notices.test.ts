@@ -5,6 +5,8 @@ import {
   addDismissed,
   capVisible,
   DISMISS_STORE_CAP,
+  expirySubmitValue,
+  expiryUnreadable,
   filterActive,
   filterDismissed,
   nextExpiryDelay,
@@ -139,4 +141,82 @@ test('addDismissed dedupes, appends and trims the oldest over the cap', () => {
   assert.equal(keys.length, DISMISS_STORE_CAP);
   assert.equal(keys[keys.length - 1], `k${DISMISS_STORE_CAP + 4}`);
   assert.ok(!keys.includes('a'), 'the oldest entries fell off the store');
+});
+
+// --- #51 attack scan: one parse rule, bounded delays, honest caps ---
+
+test('filterActive and nextExpiryDelay share ONE parse rule for malformed stamps', () => {
+  // "soon" sorts lexicographically ABOVE any ISO string — the old string
+  // compare rendered such a row active forever while the timer scheduler
+  // (Date.parse) never armed for it: no reload, no removal. The unified
+  // rule agrees on the shape: malformed = never-expiring (visible, no
+  // timer) — exactly what a legitimate null expiry looks like.
+  const items = [notice(1, { expires_at: 'soon' })];
+  assert.deepEqual(filterActive(items, NOW).map((n) => n.id), [1]);
+  assert.equal(nextExpiryDelay(items, NOW), null);
+});
+
+test('filterActive parses offsets numerically, not lexicographically', () => {
+  // 01:00+05:00 is 2026-05-31T20:00Z — already past NOW (12:00Z), though
+  // the raw string compares "above" the UTC form.
+  const past = notice(1, { expires_at: '2026-06-01T01:00:00+05:00' });
+  assert.deepEqual(filterActive([past], NOW), []);
+  // 17:00:01+05:00 is 12:00:01Z — one second ahead of NOW, still active.
+  const future = notice(2, { expires_at: '2026-06-01T17:00:01+05:00' });
+  assert.deepEqual(filterActive([future], NOW).map((n) => n.id), [2]);
+});
+
+test('filterActive drops at the exact expiry instant (no sub-second grace)', () => {
+  // The old ISO-string compare kept a row for up to ~1s past its expiry
+  // ('Z' (0x5A) > '.' (0x2E) against the injected now's toISOString).
+  // Numeric compare: t === nowMs is expired.
+  const exact = notice(1, { expires_at: '2026-06-01T12:00:00Z' }); // === NOW
+  assert.deepEqual(filterActive([exact], NOW), []);
+});
+
+test('nextExpiryDelay clamps to the setTimeout ceiling', () => {
+  // A far expiry (a year out) exceeds setTimeout's 32-bit ceiling; an
+  // unclamped delay wraps negative and fires immediately — a render spin
+  // at the caller. The function owns the math, so it clamps for everyone.
+  const far = notice(1, { expires_at: '2027-06-01T12:00:00Z' });
+  assert.equal(nextExpiryDelay([far], NOW), 2 ** 31 - 1);
+  // Under the ceiling: untouched (the 30-minute case above still holds).
+  assert.equal(nextExpiryDelay([notice(2, { expires_at: '2026-06-01T12:30:00Z' })], NOW), 30 * 60 * 1000);
+});
+
+test('addDismissed keeps the new key even at a non-positive cap', () => {
+  // cap<=0 used to drop the fresh dismissal along with everything else:
+  // the caller believed the dismissal was recorded, the banner resurrected
+  // on the next reload.
+  assert.deepEqual(addDismissed(['a', 'b'], 'c', 0), ['c']);
+  assert.deepEqual(addDismissed(['a'], 'b', -5), ['b']);
+});
+
+test('expiryUnreadable flags only a stored-but-unparseable stamp', () => {
+  assert.equal(expiryUnreadable(null), false); // unset is not unreadable
+  assert.equal(expiryUnreadable(''), false); // '' is "unset", not unreadable
+  assert.equal(expiryUnreadable('2026-06-01T12:00:00Z'), false);
+  assert.equal(expiryUnreadable('soon'), true);
+});
+
+test('expirySubmitValue: only a real change or an explicit remove ships', () => {
+  // Title-only edit: the field still holds the ORIGINAL pre-fill, so the
+  // PATCH must omit expires_at — re-sending the pre-fill would silently
+  // truncate the stored stamp to the minute (toLocalInput drops seconds:
+  // a ≤59 s shift earlier, and a <60 s-from-expiry stamp truncates into
+  // the past → server 400). changed=false pins that.
+  assert.equal(expirySubmitValue('2026-07-01T10:00:00.000Z', false, false), undefined);
+  // The unreadable-stored deadlock case: no date picked, no remove →
+  // undefined → the PATCH omits expires_at and the save goes through.
+  assert.equal(expirySubmitValue(undefined, false, false), undefined);
+  // A genuinely picked date (field differs from the pre-fill) ships.
+  assert.equal(expirySubmitValue('2026-07-01T10:00:00.000Z', true, false), '2026-07-01T10:00:00.000Z');
+  // Pick-then-clear: field differs from the pre-fill but holds no value —
+  // emptiness never clears, so omit (the stored expiry survives).
+  assert.equal(expirySubmitValue(undefined, true, false), undefined);
+  // Explicit remove → null (clears) — and it BEATS a pre-filled/picked
+  // value: the readable-stored remove case must ship null, not the date
+  // the field still shows.
+  assert.equal(expirySubmitValue('2026-07-01T10:00:00.000Z', true, true), null);
+  assert.equal(expirySubmitValue(undefined, false, true), null);
 });

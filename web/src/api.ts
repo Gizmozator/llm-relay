@@ -472,6 +472,12 @@ export interface VersionInfo {
  *  of hard-coding it (#51 ocr). */
 export const NOTICE_CAP = 10;
 
+/** Notice text bounds the server enforces — mirror store.NoticeTitleMaxRunes
+ *  / store.NoticeBodyMaxRunes (same pairing as NOTICE_CAP above): the admin
+ *  form's maxLength and the API validation cannot drift apart (#51 ocr). */
+export const NOTICE_TITLE_MAX = 200;
+export const NOTICE_BODY_MAX = 4000;
+
 /** One active notice (ticket #51), mirrors store.Notice. `source` tags
  *  where it came from ("local" = this server, "hub" = the hub-cache every
  *  hub member keeps); `key` is the stable dismissal identity

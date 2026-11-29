@@ -35,7 +35,10 @@ var (
 	ErrCapFull = errors.New("cap reached")
 )
 
-func now() string { return time.Now().UTC().Format(time.RFC3339) }
+// now is the store's clock. A variable (not a func) so tests can freeze or
+// step it — CreateNotice pins ONE sample per transaction and its invariant
+// test needs the clock to move between statements (see notices.go).
+var now = func() string { return time.Now().UTC().Format(time.RFC3339) }
 
 // ---------------------------------------------------------------- users
 

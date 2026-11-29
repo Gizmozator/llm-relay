@@ -107,3 +107,15 @@ export function useToast(): ToastContextValue {
   if (!ctx) throw new Error('useToast must be used inside ToastProvider');
   return ctx;
 }
+
+/**
+ * One helper for every "the write landed but the re-read failed" path
+ * (#41 ocr round): the console keeps the real error (401 vs timeout vs
+ * 500) for diagnosis, the toast stays one shared sentence that cannot
+ * drift across its call sites (Settings since #41; the notices admin
+ * delete joined in the #51 review — two hand-rolled copies drift).
+ */
+export function staleRefresh(toast: ReturnType<typeof useToast>, what: string, err: unknown): void {
+  console.error(`${what} refresh failed:`, err);
+  toast.push('error', `${what}, but the view could not refresh — the values shown may be stale.`);
+}

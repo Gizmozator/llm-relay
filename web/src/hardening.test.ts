@@ -126,9 +126,13 @@ test('#18 settings mutations await their refresh; the form survives a failed re-
   // describe a form that is actually on screen (#41 ocr round).
   assert.match(settings, /!settings\.data \? \(\n\s+<Banner>\{settings\.error \?\? 'Could not load settings\.'\}<\/Banner>/);
   assert.match(settings, /Refresh failed — showing the last loaded settings/);
-  // One shared stale-refresh helper, error logged not discarded.
-  assert.match(settings, /function staleRefresh/);
-  assert.match(settings, /console\.error\(`\$\{what\} refresh failed:`, err\)/);
+  // One shared stale-refresh helper, error logged not discarded. It moved
+  // to components/Toast.tsx in the #51 review (the notices admin delete
+  // joined as a second caller — two hand-rolled copies drift); the pages
+  // import it instead of re-implementing the sentence.
+  assert.match(src('./components/Toast.tsx'), /export function staleRefresh/);
+  assert.match(src('./components/Toast.tsx'), /console\.error\(`\$\{what\} refresh failed:`, err\)/);
+  assert.match(settings, /import \{ useToast, staleRefresh \} from '\.\.\/components\/Toast'/);
 });
 
 test('#19 no checkbox-line label nests inside a Field label; shared CheckboxField', () => {

@@ -45,11 +45,22 @@ export function sortByNewest(items: NoticeItem[]): NoticeItem[] {
   });
 }
 
-/** Drop notices whose expires_at has passed (null = never). String compare
- *  on RFC3339 UTC is chronological; nowMs is injected for testability. */
+/** Drop notices whose expires_at has passed (null = never). ONE parse rule
+ *  shared with nextExpiryDelay: Date.parse, numeric compare. A malformed
+ *  stamp is treated as never-expiring — the server normalizes every stamp
+ *  it serves (store writes canonical UTC RFC3339, the fed normalizer drops
+ *  untrustworthy ones), so this is a can't-happen shape client-side; failing
+ *  open keeps an announcement visible rather than silently hiding it, and
+ *  matches nextExpiryDelay's skip, so the two functions can never disagree
+ *  (the old lexicographic compare kept "soon" as active forever while no
+ *  timer was ever armed for it, and kept a row ~1s past its expiry because
+ *  'Z' > '.'). nowMs is injected for testability. */
 export function filterActive(items: NoticeItem[], nowMs: number): NoticeItem[] {
-  const now = new Date(nowMs).toISOString();
-  return items.filter((n) => n.expires_at === null || n.expires_at > now);
+  return items.filter((n) => {
+    if (n.expires_at === null) return true;
+    const t = Date.parse(n.expires_at);
+    return Number.isNaN(t) || t > nowMs;
+  });
 }
 
 /** Milliseconds until the EARLIEST future expiry among items — the
@@ -67,7 +78,15 @@ export function nextExpiryDelay(items: NoticeItem[], nowMs: number): number | nu
     if (Number.isNaN(t) || t <= nowMs) continue;
     if (earliest === null || t < earliest) earliest = t;
   }
-  return earliest === null ? null : earliest - nowMs;
+  return earliest === null
+    ? null
+    : // Clamp to the setTimeout ceiling (~24.8 days): callers pass this
+      // straight to setTimeout, and an overflowing delay wraps negative and
+      // fires immediately — with the caller's now-advance re-arm that is a
+      // render spin. Clamping here makes every caller safe by construction;
+      // a far expiry simply fires early, re-arms from the fresh now, and
+      // converges.
+      Math.min(earliest - nowMs, 2 ** 31 - 1);
 }
 
 /** Drop the keys the browser has dismissed. */
@@ -118,9 +137,45 @@ export function serializeDismissed(keys: string[]): string {
 }
 
 /** Record a dismissal: dedupe, append (newest last), trim the oldest over
- *  the store cap. */
+ *  the store cap. A non-positive cap still keeps the new key (the caller
+ *  asked to record a dismissal — silently dropping it would resurrect the
+ *  banner on the next reload). */
 export function addDismissed(keys: string[], key: string, cap = DISMISS_STORE_CAP): string[] {
+  const limit = Math.max(1, cap);
   const next = keys.filter((k) => k !== key);
   next.push(key);
-  return next.slice(Math.max(0, next.length - cap));
+  return next.slice(Math.max(0, next.length - limit));
+}
+
+/** True when a stored expires_at exists but cannot be parsed — the shape a
+ *  datetime-local cannot display (it renders the field empty). Shared by
+ *  the modal's banner and the submit rule so the two can never disagree
+ *  (one parse rule, same discipline as filterActive/nextExpiryDelay). */
+export function expiryUnreadable(stored: string | null): boolean {
+  return !!stored && Number.isNaN(Date.parse(stored));
+}
+
+/** The expires_at a PATCH should carry. Two rules, one purpose — the
+ *  expiry only moves when the admin actually moved it:
+ *  - removed (the explicit "Remove stored expiry" action) → null (clears);
+ *    it BEATS any field value, so a pre-filled field can never re-send the
+ *    date the banner just promised to remove;
+ *  - changed (the field differs from its ORIGINAL pre-fill) and a complete
+ *    date is in it → that instant (set/change). An UNTOUCHED pre-fill must
+ *    not ship: re-sending it truncates the stored stamp to the minute
+ *    (toLocalInput drops seconds — a silent ≤59 s shift earlier, and a
+ *    <60 s-from-expiry stamp truncates into the past → server 400);
+ *  - otherwise → undefined = leave the stored expiry alone. The field being
+ *    empty is NOT an intent to clear: an already-empty datetime-local
+ *    cannot fire change at all (so an emptiness heuristic would deadlock an
+ *    unrelated title fix), and a PARTIALLY filled one reports '' while
+ *    firing change (so a stray keystroke would otherwise silently delete
+ *    the expiry — the exact accident this guards). */
+export function expirySubmitValue(
+  pickedIso: string | undefined,
+  changed: boolean,
+  removed: boolean,
+): string | null | undefined {
+  if (removed) return null;
+  return changed && pickedIso ? pickedIso : undefined;
 }
