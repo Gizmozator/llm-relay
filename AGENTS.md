@@ -69,6 +69,13 @@ compatibility** (federation protocol, frame shapes, handshake — anything that
 forces a spoke/hub upgrade pairing) is a **0.1.0 (minor)** bump instead. Owner
 may override either case explicitly. Run `make ci-full-race` before any release.
 
+**CHANGELOG.md**: every commit that changes behavior adds **one line** describing
+what changed, inserted at the **top of the `## Unreleased` section** (reference
+the ticket, e.g. `(#52)`). Doc-only/test-only commits skip it. When a release is
+cut, rename `## Unreleased` to `## vX.X.X — YYYY-MM-DD` and start a fresh empty
+`## Unreleased` above it — so a release is exactly one version header with all
+its lines under it.
+
 ## Current work
 
 Newest plan in `docs/plans/`. When you finish or change scope, update that plan

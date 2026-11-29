@@ -1,0 +1,46 @@
+# Changelog
+
+All notable changes to this project are documented here. Newest entries at the
+top. Every behavior-changing commit adds one line under **Unreleased** (see
+AGENTS.md → Releases). When a release is cut, the Unreleased block is renamed
+to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
+
+## Unreleased
+
+- Fairness OWN/Local rename + real server-owned Local column, two-row fairness table, federation card row (#56)
+- Admin-set model aliases on all model types (drawer UI; `fed_wire_name` keeps relay naming safe) (#52)
+- Admin Models catalog rework: compact table + explained side drawer (#53)
+- Fed performance: link-latency chart from tunnel pong RTT + cgroup CPU/RAM headroom graphs (#54)
+- Backends page adopts the compact table + explained drawer design (#55)
+- Federation name label now states it is required (peering needs it)
+- Peering intro copy: "links to other federation hubs"
+
+## v0.3.4 — 2026-11-29
+
+- Hub↔hub peering links: org-to-org model sharing with HMAC handshake, share lists, virtual peer accounts (#46)
+- Attack-scan fixes: fed frame scanner (duplicate-key decode consistency) (#atk1)
+- Attack-scan fixes: notices atomicity + bounded shutdown (#atk2)
+
+## v0.3.3 — 2026-11-29
+
+- Admin notices: dashboard banners + hub→spoke broadcast (#51)
+
+## v0.3.2 — 2026-11-28
+
+- Server-owned backends: free inside the federation family (#47)
+- Scan-2 hardening batches: fed/remote/config (#48), api/proxy/store (#49), web (#50)
+- Scan-2 real-bug batches: 27 Go fixes, 12 web fixes
+
+## v0.3.1 — 2026-11-28
+
+- Federation performance page: routing headroom + latency graphs (#45)
+- Filter usage by API key on My/All usage views (#44)
+- Web UI hardening sweep (#41), perf batch (#42), api/proxy/store hardening (#40), federation/remote robustness (#39)
+
+## v0.3.0 — 2026-11-27
+
+- Tickets #22–#38 era: federation naming + alias layer, multi-hub spokes, model groups, provider pools, admission queue, fairness ledger, user backends/models, dashboard active connections, and related hardening (see `git log`)
+
+## v0.1.0 – v0.2.1 — 2026-11-25
+
+- Initial releases (see `git log`)
