@@ -166,13 +166,22 @@ func TestUserFedRedExemptAPI(t *testing.T) {
 		r.Body.Close()
 		return r
 	}
+	// Safe formatting for failure lines: a Fatalf that dereferences the
+	// nil it just detected would panic instead of reporting (#58 mutation
+	// run proved this is not hypothetical).
+	deref := func(p *float64) string {
+		if p == nil {
+			return "null"
+		}
+		return strconv.FormatFloat(*p, 'g', -1, 64)
+	}
 
 	// Set exempt: the response carries the stored sentinel back.
 	if r := patch(`{"fed_red_exempt":true}`); r.StatusCode != 200 {
 		t.Fatalf("set exempt → %d, want 200", r.StatusCode)
 	}
 	if u.FedRedLimit == nil || *u.FedRedLimit != -1 {
-		t.Fatalf("override after exempt = %v, want -1 (sentinel)", *u.FedRedLimit)
+		t.Fatalf("override after exempt = %s, want -1 (sentinel)", deref(u.FedRedLimit))
 	}
 	// The audit line reads the STATE, never the raw sentinel.
 	resp = e.do(t, "GET", "/api/admin/audit?q=fed_red_limit%3Dexempt", "", tok)
@@ -204,7 +213,7 @@ func TestUserFedRedExemptAPI(t *testing.T) {
 	resp.Body.Close()
 	patch(`{}`)
 	if u.FedRedLimit == nil || *u.FedRedLimit != -1 {
-		t.Fatalf("rejected PATCH changed the override: %v", *u.FedRedLimit)
+		t.Fatalf("rejected PATCH changed the override: %s", deref(u.FedRedLimit))
 	}
 
 	// exempt=false clears back to inherit (same landing spot as the legacy
@@ -225,7 +234,7 @@ func TestUserFedRedExemptAPI(t *testing.T) {
 	// exempt=false over an explicit limit also lands on inherit.
 	patch(`{"fed_red_limit":7}`)
 	if u.FedRedLimit == nil || *u.FedRedLimit != 7 {
-		t.Fatalf("set limit 7 → %v", *u.FedRedLimit)
+		t.Fatalf("set limit 7 → %s", deref(u.FedRedLimit))
 	}
 	patch(`{"fed_red_exempt":false}`)
 	if u.FedRedLimit != nil {
