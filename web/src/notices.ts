@@ -155,10 +155,16 @@ export function expiryUnreadable(stored: string | null): boolean {
   return !!stored && Number.isNaN(Date.parse(stored));
 }
 
-/** The expires_at a PATCH should carry. Clearing a stored expiry is an
- *  EXPLICIT action, never an inference from an empty field:
- *  - pickedIso (a complete date in the field) → that instant (set/change);
+/** The expires_at a PATCH should carry. Two rules, one purpose — the
+ *  expiry only moves when the admin actually moved it:
  *  - removed (the explicit "Remove stored expiry" action) → null (clears);
+ *    it BEATS any field value, so a pre-filled field can never re-send the
+ *    date the banner just promised to remove;
+ *  - changed (the field differs from its ORIGINAL pre-fill) and a complete
+ *    date is in it → that instant (set/change). An UNTOUCHED pre-fill must
+ *    not ship: re-sending it truncates the stored stamp to the minute
+ *    (toLocalInput drops seconds — a silent ≤59 s shift earlier, and a
+ *    <60 s-from-expiry stamp truncates into the past → server 400);
  *  - otherwise → undefined = leave the stored expiry alone. The field being
  *    empty is NOT an intent to clear: an already-empty datetime-local
  *    cannot fire change at all (so an emptiness heuristic would deadlock an
@@ -167,8 +173,9 @@ export function expiryUnreadable(stored: string | null): boolean {
  *    the expiry — the exact accident this guards). */
 export function expirySubmitValue(
   pickedIso: string | undefined,
+  changed: boolean,
   removed: boolean,
 ): string | null | undefined {
-  if (pickedIso) return pickedIso;
-  return removed ? null : undefined;
+  if (removed) return null;
+  return changed && pickedIso ? pickedIso : undefined;
 }

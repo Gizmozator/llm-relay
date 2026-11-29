@@ -73,6 +73,17 @@ func (cc *catalogCtl) stop() {
 	}
 	cc.timerGen++ // any in-flight fire() no longer owns the arm
 	cc.mu.Unlock()
+	// Wait out a push that already passed the stopped check (the R7 residual
+	// noticesCtl.stop closes): it may still be inside hubPushData /
+	// SpokePublishSet / a Send, and main closes the sql.DB the moment Close
+	// returns. pushAll holds pushMu for its whole run and only takes cc.mu
+	// briefly, so acquiring it here waits for exactly that push — bounded
+	// (the spoke-side sends are SendTimeout-bounded; a hub-side Send
+	// unblocks when the Conn dies, which CloseAllAndWait forces). No lock
+	// inversion: stop never holds cc.mu while acquiring pushMu, and
+	// pushAll's order is pushMu → cc.mu.
+	cc.pushMu.Lock()
+	cc.pushMu.Unlock()
 }
 
 // spokeCatalog records (or clears, on nil) what a peer advertises.

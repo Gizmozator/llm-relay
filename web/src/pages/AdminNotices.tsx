@@ -175,7 +175,12 @@ function NoticeModal({
   const [title, setTitle] = useState(initial?.title ?? '');
   const [body, setBody] = useState(initial?.body ?? '');
   const [severity, setSeverity] = useState<Notice['severity']>(initial?.severity ?? 'info');
-  const [expiry, setExpiry] = useState(toLocalInput(initial?.expires_at ?? null));
+  // The ORIGINAL pre-fill: submit's change test compares against this, so
+  // an untouched field never re-sends the stored stamp truncated to the
+  // minute (toLocalInput drops seconds — a silent ≤59 s shift, and <60 s
+  // from expiry it truncates into the past → server 400).
+  const expirySeed = toLocalInput(initial?.expires_at ?? null);
+  const [expiry, setExpiry] = useState(expirySeed);
   // The ONLY way a stored expiry gets cleared: the explicit button below.
   // Field emptiness is never an intent to clear — an already-empty
   // datetime-local cannot fire change (an emptiness heuristic would
@@ -208,9 +213,10 @@ function NoticeModal({
           title: title.trim(),
           body,
           severity,
-          // undefined (no date picked, no explicit remove) omits the field:
-          // the stored expiry — readable or not — is left exactly as stored.
-          expires_at: expirySubmitValue(iso, expiryRemoved),
+          // undefined (field untouched or empty, no explicit remove) omits
+          // the field: the stored expiry — readable or not — is left
+          // exactly as stored, seconds included.
+          expires_at: expirySubmitValue(iso, expiry !== expirySeed, expiryRemoved),
         });
         onSaved('Notice updated.');
         return;
@@ -282,7 +288,17 @@ function NoticeModal({
         )}
         {initial && storedExpiry !== null && !expiryRemoved && (
           <div>
-            <button type="button" className="btn small" onClick={() => setExpiryRemoved(true)}>
+            <button
+              type="button"
+              className="btn small"
+              onClick={() => {
+                setExpiryRemoved(true);
+                // Clear the field too: with a READABLE stored expiry it is
+                // pre-filled, and submit would compute iso from it and
+                // re-send the date the banner just promised to remove.
+                setExpiry('');
+              }}
+            >
               Remove stored expiry
             </button>
           </div>

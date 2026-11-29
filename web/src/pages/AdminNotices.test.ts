@@ -30,13 +30,27 @@ test('the modal clears a stored expiry only through the explicit remove action',
   // The touched heuristic is gone: an already-empty datetime-local cannot
   // fire change (deadlock), and a partially-filled one reports '' while
   // firing change (stray keystroke would arm a silent clear). Emptiness
-  // never clears — the PATCH carries expires_at only for a picked date or
-  // an explicit Remove.
+  // never clears — the PATCH carries expires_at only for a field the admin
+  // actually changed, or an explicit Remove.
   assert.doesNotMatch(src, /expiryTouched/);
-  assert.match(src, /expires_at: expirySubmitValue\(iso, expiryRemoved\)/);
+  assert.match(src, /expires_at: expirySubmitValue\(iso, expiry !== expirySeed, expiryRemoved\)/);
   assert.match(src, /Remove stored expiry/);
   // Picking a date supersedes a pending remove.
   assert.match(src, /if \(e\.target\.value\) setExpiryRemoved\(false\)/);
+});
+
+test('Remove stored expiry clears the pre-filled field (readable-stored remove ships null)', () => {
+  // The readable-stored case: the field is pre-filled from the stored
+  // stamp, so Remove must blank the field too — otherwise submit computes
+  // iso from it and the PATCH re-sends the date the banner promised to
+  // remove.
+  assert.match(src, /setExpiryRemoved\(true\);\s*(?:\/\/[^\n]*\n\s*)*setExpiry\(''\)/);
+  // The untouched pre-fill must not count as "picked": the change test
+  // compares against the ORIGINAL seed, not against emptiness (a re-sent
+  // pre-fill truncates the stored stamp to the minute — silent ≤59 s
+  // shift, and <60 s from expiry it truncates into the past → 400).
+  assert.match(src, /const expirySeed = toLocalInput\(initial\?\.expires_at \?\? null\)/);
+  assert.match(src, /useState\(expirySeed\)/);
 });
 
 test('no Banner is nested inside a Field label (invalid HTML, CheckboxField rule)', () => {

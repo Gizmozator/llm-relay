@@ -199,19 +199,24 @@ test('expiryUnreadable flags only a stored-but-unparseable stamp', () => {
   assert.equal(expiryUnreadable('soon'), true);
 });
 
-test('expirySubmitValue: clearing is explicit, emptiness never clears', () => {
-  // The deadlock case (unreadable stored expiry, empty field, admin only
-  // fixes the title): no date picked, no explicit remove → undefined → the
-  // PATCH omits expires_at and the save goes through with the expiry
-  // intact. The escape from the old touched-heuristic deadlock.
-  assert.equal(expirySubmitValue(undefined, false), undefined);
-  // Partial-segment keystroke: datetime-local reports '' while incomplete
-  // (yet still fires change) — indistinguishable from empty at this level,
-  // and answered the same way: leave the stored expiry alone. A stray
-  // keystroke can never arm a clear.
-  assert.equal(expirySubmitValue(undefined, false), undefined);
-  // Explicit remove → null (clears).
-  assert.equal(expirySubmitValue(undefined, true), null);
-  // A picked date wins over a pending remove.
-  assert.equal(expirySubmitValue('2026-07-01T10:00:00.000Z', true), '2026-07-01T10:00:00.000Z');
+test('expirySubmitValue: only a real change or an explicit remove ships', () => {
+  // Title-only edit: the field still holds the ORIGINAL pre-fill, so the
+  // PATCH must omit expires_at — re-sending the pre-fill would silently
+  // truncate the stored stamp to the minute (toLocalInput drops seconds:
+  // a ≤59 s shift earlier, and a <60 s-from-expiry stamp truncates into
+  // the past → server 400). changed=false pins that.
+  assert.equal(expirySubmitValue('2026-07-01T10:00:00.000Z', false, false), undefined);
+  // The unreadable-stored deadlock case: no date picked, no remove →
+  // undefined → the PATCH omits expires_at and the save goes through.
+  assert.equal(expirySubmitValue(undefined, false, false), undefined);
+  // A genuinely picked date (field differs from the pre-fill) ships.
+  assert.equal(expirySubmitValue('2026-07-01T10:00:00.000Z', true, false), '2026-07-01T10:00:00.000Z');
+  // Pick-then-clear: field differs from the pre-fill but holds no value —
+  // emptiness never clears, so omit (the stored expiry survives).
+  assert.equal(expirySubmitValue(undefined, true, false), undefined);
+  // Explicit remove → null (clears) — and it BEATS a pre-filled/picked
+  // value: the readable-stored remove case must ship null, not the date
+  // the field still shows.
+  assert.equal(expirySubmitValue('2026-07-01T10:00:00.000Z', true, true), null);
+  assert.equal(expirySubmitValue(undefined, false, true), null);
 });
