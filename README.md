@@ -323,7 +323,7 @@ everyone knows which federation they are on; leaving hub mode clears it.
 every box: `<hub>/<owner>/<model>` — the hub's federation name (falling back
 to its address when unnamed), the name of the user who shares it, and the
 model name (`<hub>/<model>` when the model has no owner). On a spoke every
-borrowed model — and every borrowed group (`ranta/pool`) — carries that
+borrowed model — and every borrowed group (`acme/pool`) — carries that
 prefix, so two hubs that both share a `llama` never collide on a shared
 spoke. On the hub the spoke rows get the same shape (a genuine clash is
 suffixed `-2`, `-3 …`), and the hub's own models keep their plain names
