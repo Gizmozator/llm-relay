@@ -599,6 +599,28 @@ tr.sub-row > td {
   font-variant-numeric: tabular-nums;
 }
 
+/* #53: on the admin table the summary line is the drawer opener — text-
+   styled so it stays subtle (the Details button is the loud affordance). */
+button.model-summary {
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+button.model-summary:hover {
+  color: var(--text);
+  text-decoration: underline dotted;
+}
+
+button.model-summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .metrics-toggle {
   padding: 1px 8px;
   font-size: 11px;
@@ -684,12 +706,37 @@ tr.sub-row > td {
   margin-left: 6px;
 }
 
-/* User allowlist picker in the model metrics row: compact, sits where an
-   inline editor would. */
-.fed-user-select {
+/* User allowlist picker (#53): a checkbox list replaced the ctrl+click
+   multi-select — compact, scrollable, one row per user. */
+.user-check-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   min-width: 170px;
+  max-height: 180px;
+  overflow-y: auto;
   font-size: 12px;
-  padding: 2px 4px;
+}
+
+.user-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.user-check.ghost {
+  cursor: default;
+}
+
+.user-check input {
+  accent-color: var(--accent);
+}
+
+.user-check-search {
+  display: block;
+  margin-bottom: 4px;
+  max-width: 170px;
 }
 
 /* Explanatory line under a table (the owner-level marker on the Servers
@@ -1054,6 +1101,132 @@ tr.sub-row > td {
   gap: 12px;
 }
 
+/* ---------- side drawer (#53) ----------
+   The per-model / per-group editor: slides in from the right while the
+   table stays visible. The scrim is transparent on wide screens (it only
+   catches the click-away close) and darkens under 720px, where the panel
+   goes full-width. z-index sits under .modal-overlay (50) so a dialog
+   opened from the drawer (price calculator, member editor) stacks above
+   it, and under the toasts (100). */
+.drawer-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.drawer-scrim {
+  position: absolute;
+  inset: 0;
+  background: transparent;
+}
+
+.drawer {
+  position: relative;
+  width: min(460px, 92vw);
+  height: 100%;
+  background: var(--panel);
+  border-left: 1px solid var(--border);
+  box-shadow: -12px 0 40px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  animation: drawer-slide 160ms ease-out;
+}
+
+@keyframes drawer-slide {
+  from {
+    transform: translateX(30%);
+    opacity: 0.4;
+  }
+  to {
+    transform: none;
+    opacity: 1;
+  }
+}
+
+.drawer-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.drawer-head h3 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.drawer-body {
+  padding: 4px 16px 24px;
+  overflow-y: auto;
+  flex: 1;
+}
+
+.drawer-meta {
+  margin: 10px 0 0;
+  font-size: 12px;
+}
+
+/* One labeled setting row: label, control(s), visible helper. */
+.drawer-row {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.drawer-row-label {
+  display: block;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+
+.drawer-row-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.drawer-help {
+  margin: 6px 0 0;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+/* Label/control pairs inside a row (the four price fields, the speed
+   pair, …): a compact two-column grid instead of a wall of inputs. */
+.drawer-grid {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 10px;
+  align-items: center;
+}
+
+.group-members {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  width: 100%;
+}
+
+/* Destructive actions sit in a visibly separate block at the bottom of
+   a drawer — never inline with the settings above them. */
+.danger-zone {
+  margin-top: 18px;
+  padding: 12px;
+  border: 1px solid rgba(244, 63, 94, 0.4);
+  border-radius: 8px;
+}
+
+.danger-zone .drawer-row-label {
+  color: var(--red);
+}
+
 .account-section h4 {
   font-size: 12px;
   text-transform: uppercase;
@@ -1342,6 +1515,22 @@ tr.sub-row > td {
 
   .modal-overlay {
     padding: 16px 10px;
+  }
+
+  /* #53: on narrow widths the drawer takes the full width and the scrim
+     darkens (there is nothing left to keep visible behind it), and the
+     table drops its non-essential columns to spare the scan row. */
+  .drawer-scrim {
+    background: rgba(0, 0, 0, 0.55);
+  }
+
+  .drawer {
+    width: 100%;
+  }
+
+  .col-owner,
+  .col-metrics {
+    display: none;
   }
 }
 

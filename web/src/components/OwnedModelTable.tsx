@@ -155,7 +155,7 @@ export function OwnedModelTable({
                     {openRows.has(m.id) && m.fed_visibility === 'allowlist' && (
                       <UserAllowlistPicker
                         label="Users"
-                        title="Ctrl/⌘-click to select the users whose relays may use this model"
+                        title="Check the users whose relays may use this model"
                         ariaLabel={`User allowlist of ${m.name}`}
                         ids={m.fed_user_ids}
                         users={users}
@@ -167,7 +167,7 @@ export function OwnedModelTable({
                     {openRows.has(m.id) && m.fastpass_mode === 'allowlist' && (
                       <UserAllowlistPicker
                         label="FP users"
-                        title="Ctrl/⌘-click to select the users whose requests jump this model's queue (you, the backend owner, are always first)"
+                        title="Check the users whose requests jump this model's queue (you, the backend owner, are always first)"
                         ariaLabel={`Fast-pass user allowlist of ${m.name}`}
                         ids={m.fastpass_user_ids}
                         users={users}
