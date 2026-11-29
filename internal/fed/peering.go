@@ -467,6 +467,13 @@ func (m *Manager) publishPeerChannel(ws *websocket.Conn, linkID int64, partnerNa
 	}
 	conn = NewConn(ws, opts)
 	m.attachPeerHandlers(conn, linkID)
+	// Stamp the partner's identity NOW, at the proven handshake — not on
+	// the throttled Touch (which may not fire for 30 s): the row must read
+	// honest the moment the state says connected (the dialer side already
+	// does this on hello_ack).
+	if err := store.TouchPeerLink(m.db, linkID, time.Now().UTC().Format(time.RFC3339), ver, partnerName); err != nil {
+		m.opts.Log.Printf("fed peering: stamp partner (link %d): %v", linkID, err)
+	}
 	if err := store.SetPeerLinkState(m.db, linkID, store.PeerLinkConnected); err != nil {
 		m.opts.Log.Printf("fed peering: state connected (link %d): %v", linkID, err)
 	}
