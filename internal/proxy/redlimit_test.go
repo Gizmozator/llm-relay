@@ -89,6 +89,33 @@ func TestRedLimitBlocksConsumption(t *testing.T) {
 	}
 }
 
+// Exempt override (#58): a user whose per-user override is the negative
+// sentinel is never cut off — deep red under an active global limit
+// included. This proves the sentinel survives the whole proxy path (gate →
+// FedRedCheck reads the column), not just the store function. The override
+// is written BEFORE the first request so no stale verdict can mask it.
+func TestRedLimitExemptOverridePasses(t *testing.T) {
+	h := newHarness(t, chatUpstream(t))
+	uid := harnessUserID(t, h, "bob")
+	if err := store.PutFedRedLimitConfig(h.db, store.FedRedLimitConfig{
+		Limit: 1, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetUserFedRedLimit(h.db, uid, fptr(store.FedRedOff)); err != nil {
+		t.Fatal(err)
+	}
+	redConsume(t, h, uid, 100_000_000) // net −100 EUR: deep red under limit 1
+
+	resp := h.post(t, "/v1/chat/completions",
+		`{"model":"pub-model","messages":[{"role":"user","content":"hello world this is a test prompt"}]}`, nil)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200 (exempt override must never block)", resp.StatusCode)
+	}
+	// And it meters normally — exempt from the cutoff, not from the ledger.
+	waitUsageRows(t, h, 2)
+}
+
 func TestRedLimitUnderLimitPassesAndMeters(t *testing.T) {
 	h := newHarness(t, chatUpstream(t))
 	uid := harnessUserID(t, h, "bob")

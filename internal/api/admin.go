@@ -105,6 +105,16 @@ func (s *Server) AdminUpdateUser(w http.ResponseWriter, r *http.Request, c *auth
 		// inherit the global limit; ≥ 0 = the maximum red for this account,
 		// in the global unit.
 		FedRedLimit *float64 `json:"fed_red_limit"`
+		// FedRedExempt is the explicit exempt switch for the same override
+		// (ticket #58): true stores the negative sentinel (the account is
+		// never cut off, whatever the global limit), false clears back to
+		// inherit. Exempt is an explicit flag rather than a fed_red_limit
+		// value because the documented meaning of a negative fed_red_limit
+		// is "clear to inherit" (api-contract): repurposing -1 would
+		// silently turn every old clear call into an unlimited grant —
+		// the worst possible inversion. Mutually exclusive with
+		// fed_red_limit in the same PATCH.
+		FedRedExempt *bool `json:"fed_red_exempt"`
 	}
 	if err := decode(r, &in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
@@ -116,6 +126,12 @@ func (s *Server) AdminUpdateUser(w http.ResponseWriter, r *http.Request, c *auth
 	}
 	if in.FedRedLimit != nil && *in.FedRedLimit >= 0 && *in.FedRedLimit > 1e12 {
 		writeErr(w, http.StatusBadRequest, "fed_red_limit must be at most 1e12 (negative clears the override)")
+		return
+	}
+	// Exempt and an explicit limit are contradictory instructions in one
+	// PATCH (#58); refuse rather than pick a winner by field order.
+	if in.FedRedExempt != nil && *in.FedRedExempt && in.FedRedLimit != nil {
+		writeErr(w, http.StatusBadRequest, "fed_red_exempt and fed_red_limit are mutually exclusive")
 		return
 	}
 	// An admin must not lock themselves out.
@@ -185,9 +201,21 @@ func (s *Server) AdminUpdateUser(w http.ResponseWriter, r *http.Request, c *auth
 	// and the admin retries — but the landed edits are audited FIRST: a
 	// committed password/role/disable change must never sit unaudited just
 	// because a later field in the same PATCH failed (review #4).
-	if in.FedRedLimit != nil {
+	//
+	// The column holds three states (#58): NULL = inherit, ≥ 0 = explicit
+	// limit, the negative sentinel = exempt (FedRedCheck treats any
+	// negative effective limit as off). fed_red_exempt=true writes the
+	// sentinel; fed_red_exempt=false behaves exactly like a negative
+	// fed_red_limit (clear to inherit), so both spellings of "inherit"
+	// land in the same place.
+	if in.FedRedLimit != nil || in.FedRedExempt != nil {
+		exempt := in.FedRedExempt != nil && *in.FedRedExempt
 		var lim *float64
-		if *in.FedRedLimit >= 0 {
+		switch {
+		case exempt:
+			off := store.FedRedOff
+			lim = &off
+		case in.FedRedLimit != nil && *in.FedRedLimit >= 0:
 			lim = in.FedRedLimit
 		}
 		if err := store.SetUserFedRedLimit(s.DB, id, lim); err != nil {
@@ -200,10 +228,15 @@ func (s *Server) AdminUpdateUser(w http.ResponseWriter, r *http.Request, c *auth
 			}
 			return
 		}
-		if *in.FedRedLimit < 0 {
+		// Audit wording names the STATE, never the raw sentinel: an audit
+		// reader must see "exempt", not decode "-1" (#58).
+		switch {
+		case exempt:
+			changed = append(changed, "fed_red_limit=exempt")
+		case lim == nil:
 			changed = append(changed, "fed_red_limit=inherit")
-		} else {
-			changed = append(changed, fmt.Sprintf("fed_red_limit=%g", *in.FedRedLimit))
+		default:
+			changed = append(changed, fmt.Sprintf("fed_red_limit=%g", *lim))
 		}
 		if fresh, uerr := store.UserByID(s.DB, id); uerr != nil {
 			// The override write committed; the re-read only failed. The

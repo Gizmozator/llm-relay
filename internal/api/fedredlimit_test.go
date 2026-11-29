@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -137,4 +138,115 @@ func TestUserFedRedLimitOverrideAPI(t *testing.T) {
 		t.Errorf("override 1e13 → %d, want 400", resp.StatusCode)
 	}
 	resp.Body.Close()
+}
+
+// The exempt override (#58): the explicit fed_red_exempt flag stores the
+// negative sentinel, the audit names the state, and every legacy spelling
+// of the other two states keeps working unchanged.
+func TestUserFedRedExemptAPI(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	tok := login(t, e)
+
+	resp := e.do(t, "POST", "/api/admin/users",
+		`{"username":"carol","password":"carolpass1","role":"user"}`, tok)
+	if resp.StatusCode != 201 {
+		t.Fatalf("create status %d", resp.StatusCode)
+	}
+	var u struct {
+		ID          int64    `json:"id"`
+		FedRedLimit *float64 `json:"fed_red_limit"`
+	}
+	json.NewDecoder(resp.Body).Decode(&u)
+	resp.Body.Close()
+	id := strconv.FormatInt(u.ID, 10)
+	patch := func(body string) *http.Response {
+		r := e.do(t, "PATCH", "/api/admin/users/"+id, body, tok)
+		u.FedRedLimit = nil
+		json.NewDecoder(r.Body).Decode(&u)
+		r.Body.Close()
+		return r
+	}
+	// Safe formatting for failure lines: a Fatalf that dereferences the
+	// nil it just detected would panic instead of reporting (#58 mutation
+	// run proved this is not hypothetical).
+	deref := func(p *float64) string {
+		if p == nil {
+			return "null"
+		}
+		return strconv.FormatFloat(*p, 'g', -1, 64)
+	}
+
+	// Set exempt: the response carries the stored sentinel back.
+	if r := patch(`{"fed_red_exempt":true}`); r.StatusCode != 200 {
+		t.Fatalf("set exempt → %d, want 200", r.StatusCode)
+	}
+	if u.FedRedLimit == nil || *u.FedRedLimit != -1 {
+		t.Fatalf("override after exempt = %s, want -1 (sentinel)", deref(u.FedRedLimit))
+	}
+	// The audit line reads the STATE, never the raw sentinel.
+	resp = e.do(t, "GET", "/api/admin/audit?q=fed_red_limit%3Dexempt", "", tok)
+	var audit struct {
+		Entries []struct {
+			Action string `json:"action"`
+			Detail string `json:"detail"`
+		} `json:"entries"`
+		Total int `json:"total"`
+	}
+	json.NewDecoder(resp.Body).Decode(&audit)
+	resp.Body.Close()
+	if audit.Total == 0 || audit.Entries[0].Action != "user.update" {
+		t.Fatalf("audit entries for exempt = %+v", audit.Entries)
+	}
+	if !strings.Contains(audit.Entries[0].Detail, "fed_red_limit=exempt") {
+		t.Fatalf("audit detail = %q, want fed_red_limit=exempt", audit.Entries[0].Detail)
+	}
+	if strings.Contains(audit.Entries[0].Detail, "-1") {
+		t.Fatalf("audit detail leaks the sentinel: %q", audit.Entries[0].Detail)
+	}
+
+	// Exempt and an explicit limit in one PATCH is a contradiction → 400,
+	// and the stored exempt survives untouched.
+	resp = e.do(t, "PATCH", "/api/admin/users/"+id, `{"fed_red_exempt":true,"fed_red_limit":5}`, tok)
+	if resp.StatusCode != 400 {
+		t.Errorf("exempt+limit → %d, want 400", resp.StatusCode)
+	}
+	resp.Body.Close()
+	patch(`{}`)
+	if u.FedRedLimit == nil || *u.FedRedLimit != -1 {
+		t.Fatalf("rejected PATCH changed the override: %s", deref(u.FedRedLimit))
+	}
+
+	// exempt=false clears back to inherit (same landing spot as the legacy
+	// negative fed_red_limit), audited as inherit.
+	if r := patch(`{"fed_red_exempt":false}`); r.StatusCode != 200 {
+		t.Fatalf("clear exempt → %d, want 200", r.StatusCode)
+	}
+	if u.FedRedLimit != nil {
+		t.Fatalf("override after clear = %v, want null (inherit)", *u.FedRedLimit)
+	}
+	resp = e.do(t, "GET", "/api/admin/audit?q=fed_red_limit%3Dinherit", "", tok)
+	json.NewDecoder(resp.Body).Decode(&audit)
+	resp.Body.Close()
+	if audit.Total == 0 || !strings.Contains(audit.Entries[0].Detail, "fed_red_limit=inherit") {
+		t.Fatalf("audit entries for inherit = %+v", audit.Entries)
+	}
+
+	// exempt=false over an explicit limit also lands on inherit.
+	patch(`{"fed_red_limit":7}`)
+	if u.FedRedLimit == nil || *u.FedRedLimit != 7 {
+		t.Fatalf("set limit 7 → %s", deref(u.FedRedLimit))
+	}
+	patch(`{"fed_red_exempt":false}`)
+	if u.FedRedLimit != nil {
+		t.Fatalf("exempt=false over a limit → %v, want null", *u.FedRedLimit)
+	}
+
+	// Invalid values are still rejected (the exempt flag changed nothing).
+	for _, bad := range []string{`{"fed_red_limit":1e13}`, `{"fed_red_limit":-3,"fed_red_exempt":true}`} {
+		resp := e.do(t, "PATCH", "/api/admin/users/"+id, bad, tok)
+		if resp.StatusCode != 400 {
+			t.Errorf("PATCH %s → %d, want 400", bad, resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
 }

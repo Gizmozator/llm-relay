@@ -253,6 +253,48 @@ func TestFedRedCheckOverridePrecedence(t *testing.T) {
 	}
 }
 
+// The exempt override (#58): the negative sentinel in the column means the
+// account is never cut off, no matter how deep the red or how strict the
+// global limit — FedRedCheck's existing "negative effective limit = off"
+// rule is what honors it, so this test pins that the rule keeps applying to
+// the OVERRIDE value, not just the global one.
+func TestFedRedCheckExemptOverride(t *testing.T) {
+	d := migratedDB(t)
+	uid := fedUser(t, d, "alice")
+	// Deep red: −1000 EUR consumed, nothing served.
+	insertFed(t, d, &store.UsageEvent{UserID: uid, ModelID: 1, FedDirection: "consumed",
+		CostTotal: 1_000_000_000})
+	now := time.Now()
+	if err := store.SetUserFedRedLimit(d, uid, ptrFloat(store.FedRedOff)); err != nil {
+		t.Fatal(err)
+	}
+	for _, global := range []float64{0, 1, store.FedRedOff} {
+		cfg := store.FedRedLimitConfig{Limit: global, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}
+		blocked, retry, err := store.FedRedCheck(d, cfg, uid, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			t.Fatalf("exempt override must never block (global limit %v)", global)
+		}
+		if retry != 0 {
+			t.Errorf("exempt retry = %v, want 0 (never blocked)", retry)
+		}
+	}
+	// Clearing back to NULL re-inherits: the global 1 blocks the −1000 net.
+	if err := store.SetUserFedRedLimit(d, uid, nil); err != nil {
+		t.Fatal(err)
+	}
+	cfg := store.FedRedLimitConfig{Limit: 1, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}
+	blocked, _, err := store.FedRedCheck(d, cfg, uid, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !blocked {
+		t.Fatal("cleared exempt must inherit the global limit again")
+	}
+}
+
 func TestFedRedCheckAdminExempt(t *testing.T) {
 	d := migratedDB(t)
 	admin, err := store.CreateUser(d, "root", "", "hash", "admin")

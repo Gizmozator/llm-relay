@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Red limit: per-user exempt (∞) override — `fed_red_exempt` API flag, three-state Users-page control, audit reads `fed_red_limit=exempt` (#58)
 - Price-change approval gate for shared models: a provider re-push with changed prices parks pending and disables serving until the admin accepts (with optional user notice) or the provider complies (#59)
 - Fairness OWN/Local rename + real server-owned Local column, two-row fairness table, federation card row (#56)
 - Admin-set model aliases on all model types (drawer UI; `fed_wire_name` keeps relay naming safe) (#52)

@@ -7,7 +7,8 @@
 //
 // The global limit + unit + reset window live in the settings table (the
 // same idiom as the other federation settings); the per-user override is a
-// nullable column on users (migration 0021, NULL = inherit). Admins are
+// nullable column on users (migration 0021, NULL = inherit; since #58 the
+// negative sentinel in that column means exempt). Admins are
 // exempt. The net itself is computed by FedUserTotals over the window — the
 // exact fairness ledger the stats pages show, so the cutoff and the table
 // can never disagree (hub and spoke alike: FedUserTotals is role-agnostic).
@@ -51,6 +52,9 @@ const (
 // and the value the UI writes to disable enforcement. Any limit ≥ 0 is
 // active: it is the MAXIMUM red allowed, so net < −limit trips the cutoff
 // (limit 0 = must never be net negative; limit 50 = up to 50 in the red).
+// Since #58 it doubles as the per-user EXEMPT marker: users.fed_red_limit
+// stores it to mean "this account is never cut off", which FedRedCheck
+// honors for free — it already treats any negative effective limit as off.
 const FedRedOff = -1.0
 
 // fedRedLimitMax bounds a configured limit (both units). Above it a float
@@ -238,11 +242,12 @@ func ISOWeekStart(s string) (time.Time, error) {
 
 // FedRedCheck answers whether userID is over the red limit right now, and
 // what Retry-After to hand them when they are. The effective limit is the
-// user's override when set (the column can only hold ≥ 0 — clearing it
-// means inherit), else the global limit; a negative effective limit (the
-// off sentinel) disables the check. Admins are exempt. The net is folded
-// from FedUserTotals scoped to the user — the same double-entry ledger the
-// fairness pages render, on a hub and on a spoke alike.
+// user's override when set (≥ 0 = explicit limit; the negative exempt
+// sentinel = never cut off, #58), else the global limit; a negative
+// effective limit (the off sentinel) disables the check. Admins are exempt.
+// The net is folded from FedUserTotals scoped to the user — the same
+// double-entry ledger the fairness pages render, on a hub and on a spoke
+// alike.
 func FedRedCheck(db *sql.DB, cfg FedRedLimitConfig, userID int64, now time.Time) (blocked bool, retry time.Duration, err error) {
 	var role string
 	var lim sql.NullFloat64
