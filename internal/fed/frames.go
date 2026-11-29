@@ -12,8 +12,12 @@
 package fed
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"reflect"
+	"strings"
 )
 
 // Protocol is the wire protocol version negotiated in hello/hello_ack.
@@ -321,18 +325,23 @@ type Notices struct {
 	Notices []Notice `json:"notices"`
 }
 
-func (Hello) FrameType() string    { return THello }
-func (HelloAck) FrameType() string { return THelloAck }
-func (Catalog) FrameType() string  { return TCatalog }
-func (Status) FrameType() string   { return TStatus }
-func (Req) FrameType() string      { return TReq }
-func (Res) FrameType() string      { return TRes }
-func (ResBody) FrameType() string  { return TResBody }
-func (ResEnd) FrameType() string   { return TResEnd }
-func (Cancel) FrameType() string   { return TCancel }
-func (Ping) FrameType() string     { return TPing }
-func (Pong) FrameType() string     { return TPong }
-func (Notices) FrameType() string  { return TNotices }
+// FrameType is declared on POINTER receivers on purpose (attack scan): the
+// codec (frameTField, frameFactories) only ever handles *T frames, so a
+// value-typed frame would satisfy Frame while frameTField read "" — a
+// confusing runtime refusal instead of a compile error. Pointer receivers
+// make the value form not satisfy Frame at all.
+func (*Hello) FrameType() string    { return THello }
+func (*HelloAck) FrameType() string { return THelloAck }
+func (*Catalog) FrameType() string  { return TCatalog }
+func (*Status) FrameType() string   { return TStatus }
+func (*Req) FrameType() string      { return TReq }
+func (*Res) FrameType() string      { return TRes }
+func (*ResBody) FrameType() string  { return TResBody }
+func (*ResEnd) FrameType() string   { return TResEnd }
+func (*Cancel) FrameType() string   { return TCancel }
+func (*Ping) FrameType() string     { return TPing }
+func (*Pong) FrameType() string     { return TPong }
+func (*Notices) FrameType() string  { return TNotices }
 
 // frameFactories is the decode registry: every wire type maps to a fresh
 // pointer of its Go type. Task 3's handlers dispatch off the same map.
@@ -355,8 +364,17 @@ var frameFactories = map[string]func() Frame{
 // tag is missing or wrong for its Go type (ticket #39): such a frame would
 // make the PEER's Peek fail and tear down the whole channel with a 1008 —
 // a local bug must not be able to poison a healthy channel, so it fails
-// at the call site instead, where the bug actually is.
+// at the call site instead, where the bug actually is. A nil or typed-nil
+// frame is refused the same way (attack scan): frameTField would panic on
+// the nil pointer's T field, and a panic on a send path is a worse local
+// bug than an error at the call site.
 func Encode(f Frame) ([]byte, error) {
+	if f == nil {
+		return nil, errors.New("fed: refusing to encode a nil frame")
+	}
+	if rv := reflect.ValueOf(f); rv.Kind() == reflect.Ptr && rv.IsNil() {
+		return nil, fmt.Errorf("fed: refusing to encode a nil %T frame", f)
+	}
 	if t := frameTField(f); t != f.FrameType() {
 		return nil, fmt.Errorf("fed: refusing to encode %T with t=%q (want %q)", f, t, f.FrameType())
 	}
@@ -426,9 +444,11 @@ type envelope struct {
 // prefix scan reads both without touching the (up to ~4 MiB base64) body
 // — the read pump then does exactly ONE full parse (decodeWith) per
 // streamed chunk instead of two. Any deviation — different field order,
-// escapes, spacing, duplicate keys riding later — falls back to the full
-// envelope unmarshal, which keeps last-duplicate-key semantics identical
-// to decodeWith's parse.
+// escapes, spacing, or a duplicate "t"/"id" key riding later (fastPeek
+// detects those and bails) — falls back to the full envelope unmarshal,
+// which keeps last-duplicate-key semantics identical to decodeWith's
+// parse. So Peek's verdict always agrees with decodeWith's: callers never
+// see the fast path's first-key read disagree with the decoded frame.
 func Peek(data []byte) (typ, id string, err error) {
 	if t, i, ok := fastPeek(data); ok {
 		return t, i, nil
@@ -446,7 +466,15 @@ func Peek(data []byte) (typ, id string, err error) {
 // fastPeek extracts t (and id when it follows in canonical encoder order)
 // from the canonical prefix. ok=false means "use the full parse" — it is
 // NOT an error verdict. A value containing a backslash escape bails to the
-// slow path so escape semantics stay identical to encoding/json's.
+// slow path so escape semantics stay identical to encoding/json's. A
+// duplicate top-level "t" or "id" riding after the prefix also bails
+// (attack scan, ocr round: including escaped and case-folded spellings
+// like "\u0074" or "ID", which encoding/json decodes to the same field):
+// the fast path reads the FIRST key while the full parse
+// lets the LAST win, and a frame whose peeked header disagrees with its
+// decoded body is exactly the cross-stream injection this codec refuses —
+// so the fast path must never produce a first-wins verdict the full parse
+// would contradict.
 func fastPeek(data []byte) (typ, id string, ok bool) {
 	const tag = `{"t":"`
 	if len(data) < len(tag)+1 || string(data[:len(tag)]) != tag {
@@ -478,7 +506,76 @@ func fastPeek(data []byte) (typ, id string, ok bool) {
 	if len(end) == 0 || (end[0] != ',' && end[0] != '}') {
 		return "", "", false
 	}
+	if hasDupKey(end) {
+		return "", "", false // a second t/id rides later: full parse decides
+	}
 	return t, id, true
+}
+
+// hasDupKey reports whether a second top-level "t" or "id" key rides in the
+// bytes after the canonical prefix. This is a top-level key enumeration:
+// every top-level key after the first is preceded by a comma, so the walk
+// visits EVERY comma in the frame — it resumes just after each one and the
+// key lookahead never advances the walk (review round: an earlier version
+// skipped forward past a scanned "key", and a comma inside a string value
+// followed by the value's closing quote started a false scan that swallowed
+// the next top-level comma and that key's opening quote — hiding the
+// duplicate riding on it). A real duplicate always sits right after a real
+// top-level comma, which is always visited, so it is always read; comma
+// positions inside array or string values can only add false-positive
+// bails (or no-ops), and a false positive just falls back to the full
+// parse — the enumeration can never miss a real duplicate.
+//
+// The comparison must agree with encoding/json's key matching, which
+// UNQUOTES keys and falls back to CASE-INSENSITIVE field matching (ocr
+// round): {"t":"a","T":"b"} and {"t":"a","\u0074":"b"} both decode
+// last-wins to t="b". So a plain ASCII key is compared with EqualFold, and
+// a key carrying a backslash escape or a non-ASCII byte is refused
+// CONSERVATIVELY (treated as a duplicate) rather than reimplementing
+// encoding/json's unquote and Unicode fold here — honest frames never
+// write escaped or non-ASCII keys, so the conservative arm costs the hot
+// path nothing.
+//
+// The walk stays allocation-free and SIMD-friendly: IndexByte finds the
+// commas (base64 body chunks contain none, so an honest streamed chunk is
+// one pass over the body) and keys are compared in place. A
+// map[string]json.RawMessage top-level parse was considered and rejected:
+// RawMessage COPIES every value — a 4 MiB body copy per streamed chunk —
+// and the check must run inside the fast path (it is what decides whether
+// the fast path may be trusted), so it cannot be deferred to a mismatch
+// only the check itself could reveal.
+func hasDupKey(b []byte) bool {
+	for i := 0; i < len(b); {
+		j := bytes.IndexByte(b[i:], ',')
+		if j < 0 {
+			return false
+		}
+		i += j + 1 // resume JUST after the comma — every comma is visited
+		k := i
+		for k < len(b) && (b[k] == ' ' || b[k] == '\t' || b[k] == '\n' || b[k] == '\r') {
+			k++ // tolerate spacing a hostile frame puts after the comma
+		}
+		if k >= len(b) || b[k] != '"' {
+			continue // not a key position (a value comma): nothing to match
+		}
+		key, _, ok := scanJSONString(b[k+1:])
+		if !ok || !isASCII(key) {
+			return true // escaped or non-ASCII key: cannot cheaply unquote
+		} // or fold — refuse conservatively, full parse decides
+		if strings.EqualFold(key, "t") || strings.EqualFold(key, "id") {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 // scanJSONString reads a plain JSON string body (the opening quote is

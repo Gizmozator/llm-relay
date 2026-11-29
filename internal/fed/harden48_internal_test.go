@@ -209,11 +209,18 @@ func TestOpenRequestClosedConnIsDeterministicallyErrClosed(t *testing.T) {
 	}
 }
 
-// [33] Mirror of decodeWith's t-check onto the id: the peek routes on the
-// FIRST "id" while encoding/json lets a duplicate key win, so
-// {"t":"cancel","id":"decoy","id":"victim"} must never reach onCancel with
-// id=victim.
-func TestServeDropsDuplicateIDSpoof(t *testing.T) {
+// [33] Mirror of decodeWith's t-check onto the id. The attack-scan fix
+// changed HOW the spoof is closed: the peek fast path now BAILS on
+// duplicate-id frames, so Peek resolves them with the same last-wins
+// verdict as the full parse. The crafted
+// {"t":"cancel","id":"decoy","id":"victim"} is therefore handled exactly as
+// its full-parse content — a cancel for "victim", which the peer could have
+// sent as {"t":"cancel","id":"victim"} directly. The security property is
+// unchanged: no frame is ever delivered under an identity that disagrees
+// with its decoded body — the old first-wins/last-wins SPLIT was the spoof,
+// and consistency removes it at the source. The pump's peeked-vs-parsed id
+// guard stays in place as defense in depth for any stale-peek caller.
+func TestServeResolvesDuplicateIDLastWins(t *testing.T) {
 	server, client := wsPair(t)
 	buf := &syncBuf{}
 	c := NewConn(server, Options{Log: log.New(buf, "", 0),
@@ -229,13 +236,19 @@ func TestServeDropsDuplicateIDSpoof(t *testing.T) {
 		[]byte(`{"t":"cancel","id":"decoy","id":"victim"}`)); err != nil {
 		t.Fatal(err)
 	}
+	// The frame resolves last-wins: it arrives as a plain cancel for
+	// "victim" — identical to what the peer could send honestly — and is
+	// never delivered under the first-wins id "decoy".
 	select {
 	case id := <-seen:
-		t.Fatalf("crafted duplicate-id frame reached the handler with id %q", id)
-	case <-time.After(500 * time.Millisecond):
+		if id != "victim" {
+			t.Fatalf("duplicate-id frame arrived as %q, want last-wins %q", id, "victim")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("duplicate-id frame was neither resolved nor dropped")
 	}
-	if !strings.Contains(buf.String(), "peeked id") {
-		t.Fatalf("no drop logged:\n%s", buf.String())
+	if strings.Contains(buf.String(), "peeked id") {
+		t.Fatalf("consistent frame tripped the id-divergence guard:\n%s", buf.String())
 	}
 	// Honest frames are untouched.
 	if err := client.Write(wctx, websocket.MessageText,
