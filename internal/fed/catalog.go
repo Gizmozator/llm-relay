@@ -38,6 +38,13 @@ type catalogCtl struct {
 	// failed pushes double it up to pushRetryMax, a fully delivered push
 	// clears it (see rearmAfterFailure). Guarded by mu.
 	retry time.Duration
+	// sendBudget bounds one peer's queue wait per send (see pushSendBudget).
+	// A field, not just the const, so a test can shrink it (the noticesCtl
+	// precedent: set before any push starts, so the go statement orders the
+	// write before the push goroutine's read). It is what bounds stop()'s
+	// pushMu wait: EVERY send under pushMu — hub and spoke side alike —
+	// goes through SendTimeout with it.
+	sendBudget time.Duration
 	// stopped is set by stop() (Manager.Close): the debounce/retry loop must
 	// not fire after shutdown — a late pushAll reads the DB (hubPushData /
 	// SpokePublishSet) against a store main closes right after Close
@@ -55,7 +62,8 @@ type catalogCtl struct {
 
 func newCatalogCtl(mgr *Manager) *catalogCtl {
 	return &catalogCtl{db: mgr.db, mgr: mgr,
-		debounce: mgr.opts.CatalogDebounce, spoke: map[int64][]CatalogModel{}}
+		debounce: mgr.opts.CatalogDebounce, spoke: map[int64][]CatalogModel{},
+		sendBudget: pushSendBudget}
 }
 
 // stop cancels any pending debounce/retry arm and refuses every later one
@@ -77,11 +85,13 @@ func (cc *catalogCtl) stop() {
 	// noticesCtl.stop closes): it may still be inside hubPushData /
 	// SpokePublishSet / a Send, and main closes the sql.DB the moment Close
 	// returns. pushAll holds pushMu for its whole run and only takes cc.mu
-	// briefly, so acquiring it here waits for exactly that push — bounded
-	// (the spoke-side sends are SendTimeout-bounded; a hub-side Send
-	// unblocks when the Conn dies, which CloseAllAndWait forces). No lock
-	// inversion: stop never holds cc.mu while acquiring pushMu, and
-	// pushAll's order is pushMu → cc.mu.
+	// briefly, so acquiring it here waits for exactly that push. Bounded:
+	// Close runs stop() BEFORE hub.CloseAllAndWait, so nothing kills a Conn
+	// while this waits — the bound is the sends themselves, and EVERY send
+	// under pushMu (hub side via pushHubCatalog, spoke side via
+	// sendSpokeCatalog) is a SendTimeout(cc.sendBudget), never a bare
+	// Hub.Send. No lock inversion: stop never holds cc.mu while acquiring
+	// pushMu, and pushAll's order is pushMu → cc.mu.
 	cc.pushMu.Lock()
 	cc.pushMu.Unlock()
 }
@@ -315,6 +325,23 @@ func (cc *catalogCtl) fillOrigin(pre *hubPushData, origin int64) string {
 // whether the peer's push delivered completely (a false feeds pushAll's
 // re-arm).
 func (cc *catalogCtl) pushHubCatalog(peerID int64, pre hubPushData) bool {
+	// Bounded queue wait per frame (the #29 rule the notices push mirrors,
+	// and the bound Manager.Close's stop-wait depends on): hub.Send →
+	// Conn.Send blocks on the out queue with NO timer, so a slow-but-live
+	// peer (frames still landing inside the per-frame write deadline, queue
+	// never drains) parks this send indefinitely — holding pushMu from every
+	// other destination, and parking stop() (which runs BEFORE
+	// CloseAllAndWait) forever at shutdown. A timed-out or dropped send is
+	// not data loss: the failure re-arm re-pushes the full catalog next
+	// window.
+	conn := cc.mgr.hub.connFor(peerID)
+	if conn == nil {
+		// Gone since the Peers() snapshot: a miss, not a success — the
+		// re-arm ends once it leaves the registry (a reconnect re-pushes
+		// via the channel-up hook).
+		cc.mgr.opts.Log.Printf("fed: hub catalog → peer %d: channel gone", peerID)
+		return false
+	}
 	ok := true
 	for origin, models := range cc.others(peerID) {
 		// Stamp each relayed model's Owner with the advertising peer's
@@ -353,7 +380,7 @@ func (cc *catalogCtl) pushHubCatalog(peerID int64, pre hubPushData) bool {
 			}
 			relayed = append(relayed, mdl)
 		}
-		if err := cc.mgr.hub.Send(peerID, &Catalog{T: TCatalog, Origin: origin, Models: relayed}); err != nil {
+		if err := conn.SendTimeout(&Catalog{T: TCatalog, Origin: origin, Models: relayed}, cc.sendBudget); err != nil {
 			cc.mgr.opts.Log.Printf("fed: relay catalog origin %d → peer %d: %v", origin, peerID, err)
 			ok = false
 		}
@@ -373,7 +400,7 @@ func (cc *catalogCtl) pushHubCatalog(peerID int64, pre hubPushData) bool {
 	}
 	frame := &Catalog{T: TCatalog, Models: catalogModels(models),
 		Groups: visibleGroups(pre.groups, peerID, vis)}
-	if err := cc.mgr.hub.Send(peerID, frame); err != nil {
+	if err := conn.SendTimeout(frame, cc.sendBudget); err != nil {
 		cc.mgr.opts.Log.Printf("fed: hub catalog → peer %d: %v", peerID, err)
 		ok = false
 	}
@@ -531,7 +558,7 @@ func spokeFrame(models []store.CatalogShareableModel) []CatalogModel {
 }
 
 // sendSpokeCatalog delivers one already-built frame to one connection. The
-// queue wait is bounded (pushSendBudget): a stalled hub connection must not
+// queue wait is bounded (cc.sendBudget): a stalled hub connection must not
 // hold pushMu hostage for every other destination (#29). A connection that
 // is already gone is not a failure — the dialer's next post-connect push
 // covers it.
@@ -540,7 +567,7 @@ func (cc *catalogCtl) sendSpokeCatalog(connID int64, frame []CatalogModel) error
 	if conn == nil || conn.Closed() {
 		return nil
 	}
-	return conn.SendTimeout(&Catalog{T: TCatalog, Models: frame}, pushSendBudget)
+	return conn.SendTimeout(&Catalog{T: TCatalog, Models: frame}, cc.sendBudget)
 }
 
 func catalogModels(rows []store.CatalogShareableModel) []CatalogModel {
