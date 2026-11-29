@@ -256,3 +256,79 @@ func TestAdminAliasUsageFold(t *testing.T) {
 		}
 	}
 }
+
+// The relay's GlobalName-stamp maps (PeerGlobalNames / LinkGlobalNames)
+// key the hub's naming map by the frame's WIRE name — the hub stamps
+// relayed entries by looking the frame's plain name up. When an admin
+// re-claims the alias (#52) the maps must follow the wire name, not the
+// nickname: a missed stamp breaks the hub-as-naming-authority invariant
+// on the relay path (receiving spokes rebuild names and diverge past a
+// uniquify suffix), and a nickname key would mis-stamp any future entry
+// sharing that plain name. (#52 review blocker: both maps read the alias.)
+func TestGlobalNameMapsKeyWireName(t *testing.T) {
+	d := migratedDB(t)
+
+	// spoke side: a peer backend's materialized row
+	pb, err := store.EnsureSyntheticBackend(d, "federation: peer 3", store.PeerBackendURL(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertFedModel(d, pb.ID, store.FedModelInput{
+		Name: "ranta/alice/alpha", UpstreamModel: "alpha", Alias: "alpha", Owner: "alice",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var rowID int64
+	if err := d.QueryRow(`SELECT id FROM models WHERE name='ranta/alice/alpha'`).Scan(&rowID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateModelPatch(d, rowID, store.ModelPatch{Alias: ptrStr("nick")}); err != nil {
+		t.Fatal(err)
+	}
+	g, err := store.PeerGlobalNames(d, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g["alpha"] != "ranta/alice/alpha" {
+		t.Errorf("PeerGlobalNames lost the wire-name key after the admin claim: %+v", g)
+	}
+	if _, leaked := g["nick"]; leaked {
+		t.Errorf("PeerGlobalNames keyed by the admin nickname: %+v", g)
+	}
+
+	// peering side: a link backend's materialized row, same rule
+	lb, err := store.EnsureSyntheticBackend(d, "peering: link 4", store.PeerBackendURLLink(4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertFedModel(d, lb.ID, store.FedModelInput{
+		Name: "ranta/bob/llama", UpstreamModel: "llama", Alias: "llama", Owner: "bob",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var linkRow int64
+	if err := d.QueryRow(`SELECT id FROM models WHERE name='ranta/bob/llama'`).Scan(&linkRow); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateModelPatch(d, linkRow, store.ModelPatch{Alias: ptrStr("lnick")}); err != nil {
+		t.Fatal(err)
+	}
+	// A row with NO wire name at all (neither column) stays out of the map
+	// — the old `alias != ''` filter semantics, kept.
+	if _, err := store.CreateModel(d, lb.ID, "up", "no-wire-row"); err != nil {
+		t.Fatal(err)
+	}
+	l, err := store.LinkGlobalNames(d, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l["llama"] != "ranta/bob/llama" {
+		t.Errorf("LinkGlobalNames lost the wire-name key after the admin claim: %+v", l)
+	}
+	if _, leaked := l["lnick"]; leaked {
+		t.Errorf("LinkGlobalNames keyed by the admin nickname: %+v", l)
+	}
+	if _, in := l["no-wire-row"]; in {
+		t.Errorf("rows with no wire name must stay out of the map: %+v", l)
+	}
+}

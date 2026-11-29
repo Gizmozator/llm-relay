@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"llm-relay/internal/auth"
 	"llm-relay/internal/store"
 )
 
@@ -71,3 +72,80 @@ func TestAdminAliasSurvivesRepushAndStillServes(t *testing.T) {
 
 func ptrStr52(s string) *string { return &s }
 func ptrI6452(v int64) *int64   { return &v }
+
+// Relay-path GlobalName stamp after an admin alias claim (#52 review
+// blocker): the hub stamps relayed entries by looking the frame's plain
+// name up in the wire-name map. If that map follows the re-claimed alias
+// instead of fed_wire_name, relayed entries lose their stamp and every
+// receiving spoke rebuilds the name locally — which can never produce the
+// hub's uniquify -2 suffix, so the spoke's row diverges from the hub's
+// canonical and routing breaks. Three relays: A and B (same owner) both
+// share "llama", B is uniquified to ranta/alice/llama-2; the admin then
+// claims B's row's alias; spoke C connects AFTER the claim and must still
+// materialize both rows under the hub's exact strings — the -2 can only
+// come from a stamped frame.
+func TestAdminAliasKeepsRelayGlobalNameStamp(t *testing.T) {
+	hub := newRelay(t, "hub")
+	if err := store.PutFederationSettings(hub.db, store.FederationSettings{
+		Role: store.FedRoleHub, FedName: "ranta"}); err != nil {
+		t.Fatal(err)
+	}
+	hub.mgr.Reload()
+	hash, _ := auth.HashPassword("x")
+	alice, err := store.CreateUser(hub.db, "alice", "", hash, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pa, tokA := hub.enrollAs("spoke-a", alice.ID)
+	_, tokB := hub.enrollAs("spoke-b", alice.ID)
+	hub.serveConnect()
+
+	spokeA := newRelay(t, "spoke-a")
+	spokeA.shareLocal("llama", "spoke-a-llama")
+	spokeA.becomeSpoke(hub, tokA)
+	poll(t, "A online", func() bool { return hub.mgr.Online(pa.ID) })
+	poll(t, "A under the plain global name", func() bool {
+		return countRows(hub.db, `SELECT COUNT(*) FROM models WHERE name='ranta/alice/llama'`) == 1
+	})
+
+	spokeB := newRelay(t, "spoke-b")
+	spokeB.shareLocal("llama", "spoke-b-llama")
+	spokeB.becomeSpoke(hub, tokB)
+	poll(t, "B uniquified to -2", func() bool {
+		return countRows(hub.db, `SELECT COUNT(*) FROM models
+			WHERE name='ranta/alice/llama-2' AND alias='llama'`) == 1
+	})
+
+	// The admin claims B's alias locally — the map lookup key for B's
+	// frames is the wire name "llama", which must now come from
+	// fed_wire_name, not the alias.
+	var bRow int64
+	if err := hub.db.QueryRow(`SELECT id FROM models WHERE name='ranta/alice/llama-2'`).Scan(&bRow); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateModelPatch(hub.db, bRow, store.ModelPatch{Alias: ptrStr52("fast")}); err != nil {
+		t.Fatalf("admin alias: %v", err)
+	}
+
+	// C connects AFTER the claim: every relayed frame it ever receives
+	// must carry the stamp read from the wire-name column.
+	pc, tokC := hub.enroll("spoke-c")
+	spokeC := newRelay(t, "spoke-c")
+	spokeC.becomeSpoke(hub, tokC)
+	poll(t, "C online", func() bool { return hub.mgr.Online(pc.ID) })
+	poll(t, "C materializes both global names verbatim", func() bool {
+		return countRows(spokeC.db, `SELECT COUNT(*) FROM models WHERE name='ranta/alice/llama'`) == 1 &&
+			countRows(spokeC.db, `SELECT COUNT(*) FROM models WHERE name='ranta/alice/llama-2'`) == 1
+	})
+	// The suffixed name routes end-to-end: C → hub → B, the hub rewriting
+	// the last hop to B's wire name — never the admin nickname.
+	if resp, body := spokeC.chat("ranta/alice/llama-2", ""); resp.StatusCode != 200 ||
+		!strings.Contains(string(body), "from-spoke-b-llama") {
+		t.Fatalf("C chat on the suffixed name = %d %s", resp.StatusCode, body)
+	}
+	// And the hub-side admin alias serves the same row.
+	if resp, body := hub.chat("fast", ""); resp.StatusCode != 200 ||
+		!strings.Contains(string(body), "from-spoke-b-llama") {
+		t.Fatalf("hub chat by admin alias = %d %s", resp.StatusCode, body)
+	}
+}

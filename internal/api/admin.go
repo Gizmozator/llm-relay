@@ -13,6 +13,7 @@ import (
 	"log"
 	"math/rand"
 	"net/http"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -691,6 +692,10 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 		writeErr(w, http.StatusBadRequest, "bad id")
 		return
 	}
+	// Every field must be a pointer (nil = not mentioned by the PATCH):
+	// the federated freeze below reflection-scans ALL fields, so any field
+	// added here is automatically peer-owned on a federated row unless it
+	// is Alias (#52).
 	var in struct {
 		Name *string `json:"name"`
 		// Alias (ticket #52): the admin-set local second name. nil = leave
@@ -771,18 +776,22 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 			writeErr(w, http.StatusBadRequest, "cannot edit a federated model's settings - managed by the peer")
 			return
 		}
-		if in.Name != nil || in.Enabled != nil || in.Visibility != nil ||
-			in.PriceIn != nil || in.PriceOut != nil || in.PriceCacheRead != nil ||
-			in.PriceCacheWrite != nil || in.ContextLength != nil ||
-			in.ConcurrencyLimit != nil || in.BusyThresholdPct != nil ||
-			in.MaxTokensCap != nil || in.MaxTokensDefault != nil ||
-			in.BenchTokPerS != nil || in.BenchPPTokPerS != nil ||
-			in.FedVisibility != nil || in.FedUserIDs != nil ||
-			in.FastpassMode != nil || in.FastpassUserIDs != nil ||
-			in.FastpassSchedule != nil || in.FastpassLimit != nil || in.FastpassSlots != nil {
-			writeErr(w, http.StatusBadRequest,
-				"only the alias can be edited on a federated model - every other field is managed by the peer")
-			return
+		// The freeze is enforced by REFLECTION over the request struct, not
+		// a hand-list (#52 review): every pointer field except Alias is
+		// peer-owned, so a field added to the struct above can never be
+		// silently writable on a federated row — it is refused the day it
+		// exists. Every field is a pointer (nil = not mentioned), which is
+		// what makes the IsNil sweep total.
+		v := reflect.ValueOf(in)
+		for i := range v.NumField() {
+			if v.Type().Field(i).Name == "Alias" {
+				continue
+			}
+			if !v.Field(i).IsNil() {
+				writeErr(w, http.StatusBadRequest,
+					"only the alias can be edited on a federated model - every other field is managed by the peer")
+				return
+			}
 		}
 	}
 	for _, p := range []*int64{in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite} {

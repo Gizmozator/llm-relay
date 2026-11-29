@@ -821,11 +821,15 @@ func LocalFederatedNames(db *sql.DB, slug string) (map[string]bool, error) {
 // PeerModelRowByName finds the row one spoke-frame entry refers to on the
 // hub side: the canonical candidate first (already migrated/uniquified),
 // then the plain frame name (a pre-namespacing row awaiting migration on
-// this backend). found=false means the frame entry is new.
+// this backend), then the plain name as the row's WIRE name — fed_wire_name
+// since #52, alias before that: an admin may have re-claimed the alias
+// (the headline #52 case), and without this arm the hub would treat the
+// frame as a NEW row and hand out a fresh uniquified name beside the
+// existing one. found=false means the frame entry is new.
 func PeerModelRowByName(db *sql.DB, backendID int64, canonical, plain string) (id int64, name string, found bool, err error) {
-	err = db.QueryRow(`SELECT id, name FROM models WHERE backend_id=? AND (name=? OR name=? OR alias=?)
+	err = db.QueryRow(`SELECT id, name FROM models WHERE backend_id=? AND (name=? OR name=? OR alias=? OR fed_wire_name=?)
 		ORDER BY CASE WHEN name=? THEN 0 ELSE 1 END LIMIT 1`,
-		backendID, canonical, plain, plain, canonical).Scan(&id, &name)
+		backendID, canonical, plain, plain, plain, canonical).Scan(&id, &name)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, "", false, nil
 	}
@@ -836,12 +840,14 @@ func PeerModelRowByName(db *sql.DB, backendID int64, canonical, plain string) (i
 }
 
 // PeerGlobalNames maps one peer's wire names to the hub's canonical names
-// for its materialized backend: COALESCE(alias, name) → name. The hub's
-// relay stamps GlobalName from this map, so every spoke materializes the
-// hub's exact string — uniquify suffixes included — instead of rebuilding
-// (and possibly diverging from) it.
+// for its materialized backend: wire name → name, where the wire name is
+// fed_wire_name since #52 (alias/name on pre-#52 rows — the alias may have
+// been re-claimed by an admin, and stamping from it would leak the
+// nickname into every spoke). The hub's relay stamps GlobalName from this
+// map, so every spoke materializes the hub's exact string — uniquify
+// suffixes included — instead of rebuilding (and possibly diverging from) it.
 func PeerGlobalNames(db *sql.DB, peerID int64) (map[string]string, error) {
-	rows, err := db.Query(`SELECT COALESCE(m.alias, m.name), m.name FROM models m
+	rows, err := db.Query(`SELECT COALESCE(NULLIF(m.fed_wire_name,''), m.alias, m.name), m.name FROM models m
 		JOIN backends b ON b.id=m.backend_id WHERE b.base_url=?`, PeerBackendURL(peerID))
 	if err != nil {
 		return nil, err
