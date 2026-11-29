@@ -38,12 +38,14 @@ const (
 
 // SyntheticRef is a parsed synthetic backend URL: which side of the
 // federation it names, the hub connection it rides (0 = none: a hub-side
-// peer:// row or a pre-#24 row), and the origin peer id (0 for a hub's own
-// catalog).
+// peer:// row or a pre-#24 row), the origin peer id (0 for a hub's own
+// catalog), and the peering link id (ticket #46: the p<id> form — a
+// partner hub's catalog learned over one peering link; 0 = not a link row).
 type SyntheticRef struct {
 	Kind   string
 	ConnID int64
 	PeerID int64
+	LinkID int64
 }
 
 // SyntheticBaseURL parses a synthetic base_url back into its scheme and peer
@@ -73,15 +75,26 @@ func ParseSynthetic(baseURL string) (SyntheticRef, bool) {
 	}
 	if rest, found := strings.CutPrefix(baseURL, "peer://"); found {
 		id := idPart(rest)
-		// Spoke form: peer://c<conn>.<peer> (relayed by one hub connection).
-		// Hub form: peer://<peer>.
+		// Spoke form: peer://c<conn>.<peer> (relayed by one hub connection),
+		// or peer://c<conn>.p<link> (a partner hub's catalog relayed by one
+		// hub connection, ticket #46).
+		// Hub form: peer://<peer>, or peer://p<link> (learned over a link).
 		if head, tail, found := strings.Cut(id, "."); found && strings.HasPrefix(head, "c") {
 			conn, err := strconv.ParseInt(strings.TrimPrefix(head, "c"), 10, 64)
+			if err != nil || conn <= 0 {
+				return SyntheticRef{}, false
+			}
+			if link, ok := parseLinkSeg(tail); ok {
+				return SyntheticRef{Kind: FedSchemePeer, ConnID: conn, LinkID: link}, true
+			}
 			peer, perr := strconv.ParseInt(tail, 10, 64)
-			if err == nil && perr == nil && conn > 0 && peer > 0 {
+			if perr == nil && peer > 0 {
 				return SyntheticRef{Kind: FedSchemePeer, ConnID: conn, PeerID: peer}, true
 			}
 			return SyntheticRef{}, false
+		}
+		if link, ok := parseLinkSeg(id); ok {
+			return SyntheticRef{Kind: FedSchemePeer, LinkID: link}, true
 		}
 		n, err := strconv.ParseInt(id, 10, 64)
 		if err == nil && n > 0 {
@@ -89,6 +102,20 @@ func ParseSynthetic(baseURL string) (SyntheticRef, bool) {
 		}
 	}
 	return SyntheticRef{}, false
+}
+
+// parseLinkSeg reads the p<id> link segment of a peering synthetic URL
+// (ticket #46). The p prefix keeps the link id space disjoint from the
+// numeric peer ids a plain peer:// authority carries.
+func parseLinkSeg(s string) (int64, bool) {
+	if !strings.HasPrefix(s, "p") {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(s[1:], 10, 64)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 // idPart returns s up to its first '/': the identity segment of a synthetic
@@ -125,6 +152,21 @@ func HubBackendURL(connID int64) string {
 // relay dispatches on ("peer://c1.2/v1/chat/completions").
 func PeerBackendURLVia(connID, peerID int64) string {
 	return "peer://c" + strconv.FormatInt(connID, 10) + "." + strconv.FormatInt(peerID, 10)
+}
+
+// PeerBackendURLLink is the synthetic base_url for one peering link's
+// learned catalog (hub side, ticket #46): peer://p<link-id>. The p prefix
+// keeps the authority disjoint from numeric spoke peer ids.
+func PeerBackendURLLink(linkID int64) string {
+	return "peer://p" + strconv.FormatInt(linkID, 10)
+}
+
+// PeerBackendURLViaLink is a spoke's synthetic backend for a partner hub's
+// catalog as relayed by one hub connection (ticket #46): the hub forwards
+// its link-learned entries down its own spoke channels, and the spoke
+// materializes them under this per-connection identity.
+func PeerBackendURLViaLink(connID, linkID int64) string {
+	return "peer://c" + strconv.FormatInt(connID, 10) + ".p" + strconv.FormatInt(linkID, 10)
 }
 
 // syntheticWhere matches synthetic backends in SQL (mirrors
@@ -272,6 +314,56 @@ func SetConnPeerBackendEnabled(db *sql.DB, connID, peerID int64, enabled bool) e
 	_, err := db.Exec(`UPDATE backends SET enabled=? WHERE base_url=?`,
 		b2i(enabled), PeerBackendURLVia(connID, peerID))
 	return err
+}
+
+// SetPeerLinkBackendEnabled enables/disables one peering link's synthetic
+// backend (peer://p<id>): the link channel died → disabled (rows kept for
+// model-id stability), channel came back → re-enabled. No-op when the
+// backend does not exist yet.
+func SetPeerLinkBackendEnabled(db *sql.DB, linkID int64, enabled bool) error {
+	_, err := db.Exec(`UPDATE backends SET enabled=? WHERE base_url=?`,
+		b2i(enabled), PeerBackendURLLink(linkID))
+	return err
+}
+
+// SetConnPeerLinkBackendEnabled enables/disables one relayed link's
+// synthetic backend as it rides ONE hub connection (peer://c<conn>.p<id>):
+// a spoke received a Status frame about a link of its hub, so only THIS
+// connection's copy of that partner's catalog flips (mirror of
+// SetConnPeerBackendEnabled, ticket #46).
+func SetConnPeerLinkBackendEnabled(db *sql.DB, connID, linkID int64, enabled bool) error {
+	_, err := db.Exec(`UPDATE backends SET enabled=? WHERE base_url=?`,
+		b2i(enabled), PeerBackendURLViaLink(connID, linkID))
+	return err
+}
+
+// DeleteLinkSynthetic removes every materialized row learned over ONE
+// peering link (the link was deleted: nothing will re-materialize it).
+func DeleteLinkSynthetic(db *sql.DB, linkID int64) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	mods := `SELECT id FROM models WHERE backend_id IN
+		(SELECT id FROM backends WHERE base_url=?)`
+	if _, err := tx.Exec(`DELETE FROM model_group_members WHERE model_id IN (`+mods+`)`,
+		PeerBackendURLLink(linkID)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM fed_allowlist WHERE model_id IN (`+mods+`)`,
+		PeerBackendURLLink(linkID)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM models WHERE backend_id IN (`+mods+`)`,
+		PeerBackendURLLink(linkID)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM backends WHERE base_url=?`,
+		PeerBackendURLLink(linkID)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // DeleteBackendCascade removes a backend with every model row hanging off

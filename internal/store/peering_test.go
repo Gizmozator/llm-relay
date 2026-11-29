@@ -1,0 +1,391 @@
+// Peering link store tests (ticket #46): CRUD, the explicit state machine,
+// hashed-at-rest token storage, the local-only share list (the depth-cap
+// write door), the synthetic link URL forms, and the virtual peer account's
+// ledger fold + org red limit.
+package store_test
+
+import (
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"llm-relay/internal/auth"
+	"llm-relay/internal/store"
+)
+
+func TestPeerLinkCreateHashesOwnToken(t *testing.T) {
+	d := migratedDB(t)
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub, FedName: "relay-a"}); err != nil {
+		t.Fatal(err)
+	}
+	link, plain, err := store.CreatePeerLink(d, "to-b", "https://relay-b.example", "hp-partnertoken", store.PeerDirDialer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// hp- prefix + 160 bits of hex (40 chars), shown once.
+	if !strings.HasPrefix(plain, "hp-") || !regexp.MustCompile(`^hp-[0-9a-f]{40}$`).MatchString(plain) {
+		t.Fatalf("minted token %q is not hp-+40hex", plain)
+	}
+	if link.State != store.PeerLinkPending {
+		t.Fatalf("new link state = %q, want pending", link.State)
+	}
+	if link.PeerTokenSet != true {
+		t.Fatal("peer token should read as set")
+	}
+	// At rest: own_hash is the SHA-256 hex of the minted token, NEVER the
+	// plaintext; the partner token is stored verbatim (it must be
+	// presentable). Mutation-prove target: reverting to plaintext storage
+	// dies here.
+	var ownHash, peerTok string
+	if err := d.QueryRow(`SELECT own_hash, peer_token FROM peering_links WHERE id=?`, link.ID).Scan(&ownHash, &peerTok); err != nil {
+		t.Fatal(err)
+	}
+	if ownHash == plain {
+		t.Fatal("own token stored in plaintext — must be hashed at rest")
+	}
+	if ownHash != auth.HashKey(plain) {
+		t.Fatalf("own_hash = %q, want sha256hex of the minted token", ownHash)
+	}
+	if peerTok != "hp-partnertoken" {
+		t.Fatalf("peer_token = %q, want verbatim storage (needed to present)", peerTok)
+	}
+	// The public view never carries either secret.
+	got, err := store.PeerLinkByID(d, link.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(fmt.Sprintf("%+v", got), plain) || strings.Contains(fmt.Sprintf("%+v", got), "hp-partnertoken") {
+		t.Fatal("link view leaked a token")
+	}
+}
+
+func TestPeerLinkValidation(t *testing.T) {
+	d := migratedDB(t)
+	// No role / no fed_name: refused with a clear error (the unnamed slug
+	// falls back to literal "hub" → cross-org collision).
+	if _, _, err := store.CreatePeerLink(d, "x", "https://relay-b.example", "tok", store.PeerDirDialer); !errors.Is(err, store.ErrPeerLinkConfig) {
+		t.Fatalf("create on unnamed/roleless box err = %v, want ErrPeerLinkConfig", err)
+	}
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.CreatePeerLink(d, "x", "https://relay-b.example", "tok", store.PeerDirDialer); err == nil || !strings.Contains(err.Error(), "fed_name") {
+		t.Fatalf("create without fed_name err = %v, want fed_name refusal", err)
+	}
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub, FedName: "relay-a"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []struct{ url, dir string }{
+		{"http://relay-b.example", store.PeerDirDialer},   // TLS hard rule
+		{"https://relay-b.example@evil", store.PeerDirDialer}, // userinfo (#71 shape)
+		{"https://relay-b.example", "both"},               // direction enum
+	} {
+		if _, _, err := store.CreatePeerLink(d, "x", bad.url, "tok", bad.dir); !errors.Is(err, store.ErrPeerLinkConfig) {
+			t.Errorf("create url=%q dir=%q err = %v, want ErrPeerLinkConfig", bad.url, bad.dir, err)
+		}
+	}
+	if _, _, err := store.CreatePeerLink(d, "x", "https://relay-b.example", "", store.PeerDirListener); !errors.Is(err, store.ErrPeerLinkConfig) {
+		t.Errorf("empty peer token err = %v, want ErrPeerLinkConfig", err)
+	}
+}
+
+func TestPeerLinkStateMachine(t *testing.T) {
+	d := migratedDB(t)
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub, FedName: "relay-a"}); err != nil {
+		t.Fatal(err)
+	}
+	link, _, err := store.CreatePeerLink(d, "to-b", "https://relay-b.example", "tok", store.PeerDirDialer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// pending → connected (first handshake) → offline (channel died) →
+	// connected (rehandshake).
+	if err := store.SetPeerLinkState(d, link.ID, store.PeerLinkConnected); err != nil {
+		t.Fatalf("pending→connected: %v", err)
+	}
+	if err := store.SetPeerLinkState(d, link.ID, store.PeerLinkOffline); err != nil {
+		t.Fatalf("connected→offline: %v", err)
+	}
+	if err := store.SetPeerLinkState(d, link.ID, store.PeerLinkConnected); err != nil {
+		t.Fatalf("offline→connected: %v", err)
+	}
+	// Idempotent same-state write succeeds (racing connect/disconnect).
+	if err := store.SetPeerLinkState(d, link.ID, store.PeerLinkConnected); err != nil {
+		t.Fatalf("connected→connected: %v", err)
+	}
+	// Never back to pending: a link that once handshaked does not claim
+	// "never came up" again.
+	if err := store.SetPeerLinkState(d, link.ID, store.PeerLinkPending); !errors.Is(err, store.ErrPeerLinkConfig) {
+		t.Fatalf("→pending err = %v, want refusal", err)
+	}
+	var state string
+	if err := d.QueryRow(`SELECT state FROM peering_links WHERE id=?`, link.ID).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != store.PeerLinkConnected {
+		t.Fatalf("state after refused transition = %q, want connected", state)
+	}
+	// A pending link never went connected: connected→offline→… only after
+	// a handshake. A fresh pending row refuses offline (never came up).
+	l2, _, err := store.CreatePeerLink(d, "to-c", "https://relay-c.example", "tok", store.PeerDirListener)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetPeerLinkState(d, l2.ID, store.PeerLinkOffline); errors.Is(err, nil) {
+		t.Fatal("pending→offline must be refused (never handshaked)")
+	}
+}
+
+func TestPeerLinkRotateAndEdit(t *testing.T) {
+	d := migratedDB(t)
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub, FedName: "relay-a"}); err != nil {
+		t.Fatal(err)
+	}
+	link, old, err := store.CreatePeerLink(d, "to-b", "https://relay-b.example", "tok", store.PeerDirDialer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	new, err := store.RotatePeerLinkToken(d, link.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if new == old {
+		t.Fatal("rotate returned the same token")
+	}
+	var h string
+	if err := d.QueryRow(`SELECT own_hash FROM peering_links WHERE id=?`, link.ID).Scan(&h); err != nil {
+		t.Fatal(err)
+	}
+	if h != auth.HashKey(new) || h == auth.HashKey(old) {
+		t.Fatal("rotate did not replace the stored digest")
+	}
+	// Edits: URL canonicalized, direction enum enforced, enabled toggles.
+	up, err := store.UpdatePeerLink(d, link.ID, store.PeerLinkPatch{
+		PartnerURL: ptr("https://relay-b.example/new/"), Enabled: ptr(false)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if up.PartnerURL != "https://relay-b.example/new" || up.Enabled {
+		t.Fatalf("edit result %+v", up)
+	}
+	if _, err := store.UpdatePeerLink(d, link.ID, store.PeerLinkPatch{Direction: ptr("flip")}); !errors.Is(err, store.ErrPeerLinkConfig) {
+		t.Fatalf("bad direction edit err = %v", err)
+	}
+	// Dialable list: only enabled dialer rows.
+	if _, err := store.UpdatePeerLink(d, link.ID, store.PeerLinkPatch{Enabled: ptr(true)}); err != nil {
+		t.Fatal(err)
+	}
+	dial, err := store.ListDialablePeerLinks(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dial) != 1 || dial[0].ID != link.ID {
+		t.Fatalf("dialable = %+v, want the one dialer link", dial)
+	}
+	if err := store.DeletePeerLink(d, link.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeletePeerLink(d, link.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("delete twice err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestPeerLinkShareListLocalOnly(t *testing.T) {
+	d := migratedDB(t)
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub, FedName: "relay-a"}); err != nil {
+		t.Fatal(err)
+	}
+	link, _, err := store.CreatePeerLink(d, "to-b", "https://relay-b.example", "tok", store.PeerDirListener)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := store.CreateBackend(d, "local", "http://127.0.0.1:9", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.CreateModel(d, b.ID, "up-a", "alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A synthetic (materialized) model is REFUSED: the depth cap by write
+	// door — link-learned rows can never enter a share list.
+	sb, err := store.EnsureSyntheticBackend(d, "learned", store.PeerBackendURLLink(99))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sm, err := store.CreateModel(d, sb.ID, "up-x", "borrowed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetPeerLinkShare(d, link.ID, []int64{m.ID, sm.ID}, nil); !errors.Is(err, store.ErrPeerLinkConfig) {
+		t.Fatalf("sharing a synthetic model err = %v, want refusal", err)
+	}
+	// Nothing half-written by the refused call.
+	mids, gids, err := store.PeerLinkShare(d, link.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mids) != 0 || len(gids) != 0 {
+		t.Fatalf("refused share write left %v/%v", mids, gids)
+	}
+	if err := store.SetPeerLinkShare(d, link.ID, []int64{m.ID}, nil); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := store.PeerLinkSharesModel(d, link.ID, m.ID)
+	if err != nil || !ok {
+		t.Fatalf("share gate = %v/%v, want true", ok, err)
+	}
+	if ok, err := store.PeerLinkSharesModel(d, link.ID, sm.ID); err != nil || ok {
+		t.Fatalf("non-shared gate = %v/%v, want false", ok, err)
+	}
+	// Push set: local, enabled, owner CLEARED (usernames never cross).
+	set, err := store.PeerLinkShareModels(d, link.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(set) != 1 || set[0].Name != "alpha" || set[0].Owner != "" {
+		t.Fatalf("push set = %+v", set)
+	}
+	// Replace wholesale with empty = shares nothing.
+	if err := store.SetPeerLinkShare(d, link.ID, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if set, err := store.PeerLinkShareModels(d, link.ID); err != nil || len(set) != 0 {
+		t.Fatalf("after clear: %v/%v", set, err)
+	}
+	// Deleting the model cascades its share rows away (no orphans).
+	if err := store.SetPeerLinkShare(d, link.ID, []int64{m.ID}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteBackendCascade(d, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM peering_share_models WHERE link_id=?`, link.ID).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("%d orphan share rows after model delete", n)
+	}
+}
+
+func TestParseSyntheticLinkForms(t *testing.T) {
+	for _, tc := range []struct {
+		url          string
+		kind         string
+		conn, peer   int64
+		link         int64
+	}{
+		{"peer://p7/v1/chat/completions", store.FedSchemePeer, 0, 0, 7},
+		{"peer://c3.p12", store.FedSchemePeer, 3, 0, 12},
+		{"peer://4", store.FedSchemePeer, 0, 4, 0},
+		{"peer://c3.4", store.FedSchemePeer, 3, 4, 0},
+		{"hub://c2", store.FedSchemeHub, 2, 0, 0},
+	} {
+		ref, ok := store.ParseSynthetic(tc.url)
+		if !ok {
+			t.Fatalf("ParseSynthetic(%q) not synthetic", tc.url)
+		}
+		if ref.Kind != tc.kind || ref.ConnID != tc.conn || ref.PeerID != tc.peer || ref.LinkID != tc.link {
+			t.Errorf("ParseSynthetic(%q) = %+v, want kind=%s conn=%d peer=%d link=%d",
+				tc.url, ref, tc.kind, tc.conn, tc.peer, tc.link)
+		}
+	}
+}
+
+func TestFedPeerRedCheckOrgCap(t *testing.T) {
+	d := migratedDB(t)
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub, FedName: "relay-a"}); err != nil {
+		t.Fatal(err)
+	}
+	link, _, err := store.CreatePeerLink(d, "to-b", "https://relay-b.example", "tok", store.PeerDirListener)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := store.FedRedLimitConfig{Limit: 1, Unit: store.FedRedUnitEUR, Window: "month"}
+	now := time.Now().UTC()
+	// Off by default (negative limit = off sentinel).
+	if off, _, err := store.FedPeerRedCheck(d, store.FedRedLimitConfig{Limit: -1, Window: "month"}, link.ID, now); err != nil || off {
+		t.Fatalf("off sentinel = %v/%v", off, err)
+	}
+	// Partner consumes 2 EUR of our capacity (stamped to the virtual
+	// account) with no credit → net −2 < −1 → blocked.
+	own, err := store.CreateUser(d, "local", "", "x", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := store.CreateBackend(d, "local", "http://127.0.0.1:9", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.CreateModel(d, b.ID, "up", "alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vid := store.PeerLinkVirtualID(link.ID)
+	if !store.InPeerLinkBand(vid) {
+		t.Fatal("virtual id must live in the peering band")
+	}
+	ins := func(user int64, cost int64, dir string, linkID *int64) {
+		t.Helper()
+		ev := store.UsageEvent{TS: now.Format(time.RFC3339), UserID: user, KeyID: 0,
+			Endpoint: "chat", ModelID: m.ID, CostTotal: cost, FedDirection: dir, FedLinkID: linkID}
+		if err := store.InsertUsage(d, &ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linkID := link.ID
+	ins(vid, 2_000_000, "consumed", &linkID)
+	blocked, retry, err := store.FedPeerRedCheck(d, cfg, link.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !blocked || retry <= 0 {
+		t.Fatalf("over-limit partner not blocked: blocked=%v retry=%v", blocked, retry)
+	}
+	// Our own users consuming the partner's capacity (plain rows on the
+	// link's synthetic backend) is the credit side: contribute-to-consume
+	// across orgs. 1.5 EUR back → net −0.5 → unblocked.
+	pb, err := store.EnsureSyntheticBackend(d, "peer", store.PeerBackendURLLink(link.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pm, err := store.CreateModel(d, pb.ID, "up-p", "beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = pm
+	ev := store.UsageEvent{TS: now.Format(time.RFC3339), UserID: own.ID, KeyID: 0,
+		Endpoint: "chat", ModelID: pm.ID, CostTotal: 1_500_000}
+	if err := store.InsertUsage(d, &ev); err != nil {
+		t.Fatal(err)
+	}
+	if blocked, _, err := store.FedPeerRedCheck(d, cfg, link.ID, now); err != nil || blocked {
+		t.Fatalf("credit did not lift the cap: blocked=%v err=%v", blocked, err)
+	}
+	// FedUserTotals: the Peer account shows BOTH sides — consumed from the
+	// stamped rows (pass 1 band), served from the local-consumption fold
+	// (pass 4 link identity).
+	totals, err := store.FedUserTotals(d, "2000-01-01T00:00:00Z", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var peer *store.FedUserTotal
+	for i := range totals {
+		if totals[i].UserID == vid {
+			peer = &totals[i]
+		}
+	}
+	if peer == nil {
+		t.Fatalf("no Peer account entry in ledger: %+v", totals)
+	}
+	if peer.User != "Peer: relay-a" && peer.User != "Peer: to-b" {
+		t.Fatalf("peer label = %q", peer.User)
+	}
+	if peer.Consumed.CostMicro != 2_000_000 || peer.Served.CostMicro != 1_500_000 {
+		t.Fatalf("peer totals = %+v, want consumed 2.0 / served 1.5", peer)
+	}
+}

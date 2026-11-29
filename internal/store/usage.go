@@ -43,6 +43,11 @@ type UsageEvent struct {
 	FedDirection string
 	FedPeerID    *int64
 	FedUser      string
+	// FedLinkID (ticket #46, migration 0029) is the peering link a stamped
+	// row belongs to: the partner org's consumption charged to its virtual
+	// account keys the ledger fold and the org red limit on this column.
+	// NULL for every non-peering row.
+	FedLinkID *int64
 	// FedConnID (ticket #24, migration 0022) is the spoke's hub-connection
 	// row a spoke-side federation row belongs to — the per-federation bucket
 	// the fairness ledger groups by. nil on a hub row and on pre-#24 rows.
@@ -116,14 +121,14 @@ func InsertUsageContext(ctx context.Context, db *sql.DB, e *UsageEvent) error {
 			prompt_tokens, completion_tokens, cached_tokens, cache_write_tokens,
 			cost_in, cost_out, cost_cache, cost_write, cost_total,
 			streamed, usage_estimated, status_code, latency_ms, error,
-			fed_direction, fed_peer_id, fed_user, fed_conn_id)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			fed_direction, fed_peer_id, fed_user, fed_conn_id, fed_link_id)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		e.TS, e.UserID, e.KeyID, e.ClientIP, nullable(e.SessionID), e.Endpoint,
 		e.ModelID, e.ModelRequ, e.ModelUpstream,
 		clampTokens(e.Prompt), clampTokens(e.Completion), clampTokens(e.Cached), clampTokens(e.CacheWrite),
 		clampCost(e.CostIn), clampCost(e.CostOut), clampCost(e.CostCache), clampCost(e.CostWrite), clampCost(e.CostTotal),
 		b2i(e.Streamed), b2i(e.Estimated), e.Status, e.LatencyMS, nullable(e.Error),
-		e.FedDirection, e.FedPeerID, e.FedUser, e.FedConnID)
+		e.FedDirection, e.FedPeerID, e.FedUser, e.FedConnID, e.FedLinkID)
 	return err
 }
 

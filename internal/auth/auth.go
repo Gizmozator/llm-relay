@@ -67,6 +67,21 @@ func GenerateServerToken() (plain, hash string, err error) {
 	return plain, HashKey(plain), nil
 }
 
+// GeneratePeerToken returns a fresh hub↔hub peering link token ("hp-" +
+// 40 hex chars = 160 bits of randomness) and its SHA-256 hex digest. Only
+// the hash is ever stored on the minting side; the partner stores the
+// plaintext verbatim (it must present it in the proof-of-possession
+// handshake). The prefix keeps the surface self-describing like the tokens
+// above: hp- tokens only ever appear on peering links (#46).
+func GeneratePeerToken() (plain, hash string, err error) {
+	buf := make([]byte, 20)
+	if _, err = rand.Read(buf); err != nil {
+		return "", "", fmt.Errorf("token rand: %w", err)
+	}
+	plain = "hp-" + hex.EncodeToString(buf)
+	return plain, HashKey(plain), nil
+}
+
 // GenerateRemoteToken returns a fresh remote-backend connect token
 // ("rb-" + 40 hex chars) and its SHA-256 hex digest. Only the hash is ever
 // stored; the raw token is shown once at create/rotate. The prefix keeps the

@@ -148,7 +148,14 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 	selfUse := `NOT (u.fed_peer_id IS NULL AND EXISTS (
 		SELECT 1 FROM models m JOIN backends b ON b.id = m.backend_id
 		WHERE m.id = u.model_id AND b.owner_user_id = u.user_id))`
-	where := `u.fed_direction != '' AND u.user_id IS NOT NULL AND u.user_id > 0 AND u.ts >= ?
+	// Peering virtual accounts (ticket #46): a stamped row whose user_id is
+	// negative AND whose fed_link_id names a peering link is the PARTNER
+	// ORG consuming this box's capacity. The band is disjoint from every
+	// real user (users.id ≥ 1) and from the spoke-side Federation buckets
+	// (those rows are unstamped or conn-keyed, never fed_link_id), so the
+	// extension cannot pull anything else in. The label names the partner
+	// org — real usernames never cross a link, the org IS the principal.
+	where := `u.fed_direction != '' AND u.user_id IS NOT NULL AND (u.user_id > 0 OR u.fed_link_id IS NOT NULL) AND u.ts >= ?
 		AND ` + selfUse
 	args := []any{since}
 	uClause, uArgs := untilBound("u.ts", until)
@@ -162,10 +169,16 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 	// share the '(deleted user)' label and must not collapse into one
 	// entry (their totals would overwrite each other).
 	byUser := map[int64]*FedUserTotal{}
-	rows, err := db.Query(`SELECT u.user_id, COALESCE(us.username,'(deleted user)'), u.fed_direction, `+fedCountAggs+`
-		FROM usage_log u LEFT JOIN users us ON us.id = u.user_id
+	rows, err := db.Query(`SELECT u.user_id,
+			CASE WHEN u.user_id < 0
+				THEN 'Peer: ' || COALESCE(NULLIF(pl.partner_name,''), pl.name, 'partner')
+				ELSE COALESCE(us.username,'(deleted user)') END,
+			u.fed_direction, `+fedCountAggs+`
+		FROM usage_log u
+		LEFT JOIN users us ON us.id = u.user_id
+		LEFT JOIN peering_links pl ON pl.id = u.fed_link_id
 		WHERE `+where+`
-		GROUP BY u.user_id, us.username, u.fed_direction`, args...)
+		GROUP BY u.user_id, 2, u.fed_direction`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -349,9 +362,29 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 	if err != nil {
 		return nil, err
 	}
+	// Peering links (ticket #46): a consumed row that rode a link's
+	// synthetic backend (peer://p<link>, or the relayed peer://c<conn>.p<link>)
+	// spent the PARTNER ORG's capacity — the served half of the double
+	// entry lands on that link's virtual account, the exact mirror of the
+	// stamped rows the partner's consumption writes on this box. That
+	// pairing is what makes contribute-to-consume work across orgs.
+	linkNames, err := PeerLinkNames(db)
+	if err != nil {
+		return nil, err
+	}
 	fedIdent := func(baseURL string) (int64, string) {
 		ref, ok := ParseSynthetic(baseURL)
-		if !ok || ref.ConnID == 0 {
+		if !ok {
+			return FedVirtualUserID, FedVirtualUser
+		}
+		if ref.LinkID != 0 {
+			name := linkNames[ref.LinkID]
+			if name == "" {
+				name = "link " + strconv.FormatInt(ref.LinkID, 10)
+			}
+			return PeerLinkVirtualID(ref.LinkID), PeerLinkVirtualUser(name)
+		}
+		if ref.ConnID == 0 {
 			return FedVirtualUserID, FedVirtualUser
 		}
 		name := connNames[ref.ConnID]
