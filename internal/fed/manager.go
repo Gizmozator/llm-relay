@@ -565,6 +565,23 @@ func (m *Manager) PeerRemoved(peerID int64) {
 // catalog push. No-op cost on a standalone relay (no channels to push to).
 func (m *Manager) CatalogChanged() { m.cats.changed() }
 
+// PeerLinkShareChanged is the API-layer hook for a link's share-list edit
+// (ticket #46): the partner must see the new set immediately, so this
+// pushes straight at that one link (the general debounced push only
+// covers spokes). Offline link: the push is a no-op — the channel-up hook
+// re-pushes the current list when it returns.
+func (m *Manager) PeerLinkShareChanged(linkID int64) { m.cats.peerLinkChanged(linkID) }
+
+// PeerLinkRemoved tears down everything a deleted peering link owned:
+// the materialized rows (nothing will re-materialize them) and the relay
+// cache (our spokes stop seeing the partner's catalog on the next push).
+// The live channel is the API layer's kick to drop.
+func (m *Manager) PeerLinkRemoved(linkID int64) {
+	m.mat.linkRemoved(linkID)
+	m.cats.linkDied(linkID)
+	m.cats.changed()
+}
+
 // NoticesChanged is the API-layer hook for the notice surface (ticket #51):
 // a create/update/delete on this hub, or the expiry sweep retiring a row,
 // re-triggers the (debounced) full-set push to every spoke. Hub-role only

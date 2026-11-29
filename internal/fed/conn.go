@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -57,6 +58,13 @@ type Options struct {
 	// PeerInflight is the per-peering-link cap on concurrent tunneled
 	// requests (RELAY_PEER_MAX_INFLIGHT, ticket #46; 0 = MaxInflight).
 	PeerInflight int
+	// PeerDialClient overrides the HTTP client the peering dialer uses
+	// (#46). nil — the production setting — means coder/websocket's
+	// default client: NORMAL public-CA verification, no pin, no opt-out.
+	// Tests inject a client whose trust store accepts the test CA (which
+	// is exactly what "CA-valid" means to a dialer: a chain its roots
+	// accept). Never expose an InsecureSkipVerify client here.
+	PeerDialClient *http.Client
 	// InflightCap is a per-Conn override of the in-flight cap (set on the
 	// per-link Options copy; 0 = MaxInflight).
 	InflightCap int

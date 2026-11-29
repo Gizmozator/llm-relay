@@ -123,6 +123,13 @@ type relay struct {
 }
 
 func newRelay(t *testing.T, name string) *relay {
+	return newRelayOpts(t, name, nil)
+}
+
+// newRelayOpts builds a relay with a hook to tune the fed.Options before
+// the manager is constructed (ticket #46: a peering dialer needs its
+// partner's TLS-trusting client baked into Options).
+func newRelayOpts(t *testing.T, name string, tune func(*fed.Options)) *relay {
 	t.Helper()
 	d := migratedDB(t)
 	hash, _ := auth.HashPassword("x")
@@ -138,7 +145,7 @@ func newRelay(t *testing.T, name string) *relay {
 	rec.Start()
 	logs := &safeBuf{}
 	ph := proxy.New(d, rec, false)
-	mgr := fed.NewManager(d, &fed.Options{
+	o := fed.Options{
 		Log:             log.New(logs, "", 0),
 		PingInterval:    500 * time.Millisecond,
 		PongTimeout:     400 * time.Millisecond,
@@ -149,7 +156,11 @@ func newRelay(t *testing.T, name string) *relay {
 		StableAfter:     time.Hour,
 		InstanceName:    name,
 		Version:         "test",
-	})
+	}
+	if tune != nil {
+		tune(&o)
+	}
+	mgr := fed.NewManager(d, &o)
 	ph.Fed = mgr
 	ph.Health.Synthetic = mgr.SyntheticOnline
 	// Hub transit frames consult the proxy's cached red verdict (ticket

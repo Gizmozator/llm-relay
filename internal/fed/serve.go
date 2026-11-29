@@ -559,7 +559,7 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 		// Peering transit (#46): usernames NEVER cross a link. The partner
 		// sees only this hub's own federation slug; the serve side derives
 		// the metered identity from the link row, not from this field.
-		fwd.FedUser = store.GetHubFedName(m.db)
+		fwd.FedUser = m.ownFedName()
 	} else if name, err := m.peerOwnerName(fromPeer); err == nil {
 		fwd.FedUser = name
 	} else {

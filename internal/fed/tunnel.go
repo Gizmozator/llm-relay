@@ -262,7 +262,7 @@ func (m *Manager) RoundTripFed(req *http.Request) (*http.Response, error) {
 		// username (#46): real usernames never cross a link. The serve
 		// side derives the metered identity from the local link row and
 		// ignores this field — it exists for logs only.
-		fedUser = store.GetHubFedName(m.db)
+		fedUser = m.ownFedName()
 	}
 	frame := &Req{T: TReq, ID: id, TargetPeer: tun.target, Method: req.Method,
 		Path: req.URL.Path, Query: req.URL.RawQuery,

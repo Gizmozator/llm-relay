@@ -172,6 +172,19 @@ func (m *Manager) KickPeerLink(linkID int64, reason string) {
 	}
 }
 
+// ownFedName is this box's federation slug for peering frames (#46): the
+// hub's configured federation name (ticket #22 — required for link
+// creation, so production frames always carry it). The instance name is
+// the fallback label when no name is set; usernames never ride this field,
+// and the serve side derives the metered identity from the local link row
+// rather than trusting it.
+func (m *Manager) ownFedName() string {
+	if f, err := store.GetFederationSettings(m.db); err == nil && f.FedName != "" {
+		return f.FedName
+	}
+	return m.opts.InstanceName
+}
+
 // closePeerLinksAndWait tears down every live peering channel and waits
 // (bounded) for the registry to empty — the peering mirror of
 // Hub.CloseAllAndWait: a pump mid-onPeerCatalog must have EXITED before
@@ -284,7 +297,7 @@ func (m *Manager) peerAccept(ws *websocket.Conn, cs *tls.ConnectionState) error 
 		_ = ws.Close(websocket.StatusInternalError, "nonce")
 		return err
 	}
-	fedName := store.GetHubFedName(m.db)
+	fedName := m.ownFedName()
 	ack := &PeerHelloAck{T: TPeerHelloAck, Proto: Protocol, Name: m.opts.InstanceName,
 		Version: m.opts.Version, FedName: fedName, Nonce: nonce,
 		Proof: peerProofMAC(presentKey, bind, nonce)}
@@ -537,13 +550,6 @@ func (d *peerDialer) run() {
 	}
 }
 
-// peerDialClient is the dial-time HTTP client seam. Production is nil =
-// coder/websocket's default client = NORMAL CA VERIFICATION, always: no
-// pin, no InsecureSkipVerify, no opt-out. Tests inject a client trusting a
-// test CA (which is exactly what "CA-valid" means — a chain the client's
-// trust store accepts).
-var peerDialClient *http.Client
-
 func (d *peerDialer) dialOnce() error {
 	// Hard TLS rule (same spirit as https://-only federation): a stored
 	// non-https URL must never be dialed in the clear.
@@ -551,7 +557,9 @@ func (d *peerDialer) dialOnce() error {
 		return fmt.Errorf("partner_url %q is not https://: peering requires TLS", d.url)
 	}
 	url := strings.TrimSuffix(d.url, "/") + "/federation/v1/peer-connect"
-	dialOpts := &websocket.DialOptions{HTTPClient: peerDialClient}
+	// Production: nil client = coder/websocket's default = NORMAL CA
+	// VERIFICATION, always: no pin, no InsecureSkipVerify, no opt-out.
+	dialOpts := &websocket.DialOptions{HTTPClient: d.opts.PeerDialClient}
 	dctx, dcancel := context.WithTimeout(d.ctx, d.opts.DialTimeout)
 	ws, resp, err := websocket.Dial(dctx, url, dialOpts)
 	dcancel()
@@ -588,7 +596,7 @@ func (d *peerDialer) handshake(ws *websocket.Conn, resp *http.Response) error {
 	if err != nil {
 		return err
 	}
-	fedName := store.GetHubFedName(d.db)
+	fedName := d.mgr.ownFedName()
 	hello := &PeerHello{T: TPeerHello, Proto: Protocol, Name: d.opts.InstanceName,
 		Version: d.opts.Version, FedName: fedName, Nonce: nonce,
 		Proof: peerProofMAC(presentKey, bind, nonce)}
