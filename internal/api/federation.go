@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"llm-relay/internal/auth"
+	"llm-relay/internal/fed"
 	"llm-relay/internal/ratelimit"
 	"llm-relay/internal/store"
 	"llm-relay/internal/version"
@@ -132,6 +133,11 @@ type FedController interface {
 	// PeerLinkRemoved drops a deleted link's materialized rows and stops
 	// relaying its catalog to this hub's own spokes.
 	PeerLinkRemoved(linkID int64)
+	// PeerRTTSamples copies the hub's in-memory pong-RTT ring (ticket #54
+	// link latency): samples at or after since, per peer id, oldest→newest.
+	// Peers with no samples in the window are absent — a chart gap, never
+	// a zero.
+	PeerRTTSamples(since time.Time) map[int64][]fed.RTTSample
 }
 
 // catalogChanged tells the federation manager the shareable catalog may

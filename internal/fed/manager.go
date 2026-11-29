@@ -538,6 +538,22 @@ func (m *Manager) Online(peerID int64) bool         { return m.hub.Online(peerID
 func (m *Manager) Peers() []PeerInfo                { return m.hub.Peers() }
 func (m *Manager) Send(peerID int64, f Frame) error { return m.hub.Send(peerID, f) }
 
+// PeerRTTSamples copies out the hub's pong-RTT ring (ticket #54 link
+// latency): samples at or after since, per peer id, oldest→newest. The
+// perf endpoint folds them into its bucket axis; a peer with no samples
+// simply has no entry (chart gap, never a zero).
+func (m *Manager) PeerRTTSamples(since time.Time) map[int64][]RTTSample {
+	return m.hub.rtts.snapshotSince(since)
+}
+
+// RecordPeerRTT appends one link-latency sample for a peer. Production
+// feeds the ring through the live channel's pong hook (see Hub.ServeConn's
+// opts.RTT); this exported path exists for tests and diagnostics that must
+// seed the ring without a socket.
+func (m *Manager) RecordPeerRTT(peerID int64, at time.Time, d time.Duration) {
+	m.hub.rtts.record(peerID, at.UTC(), d)
+}
+
 // KickPeer drops a peer's live channel (disable/rotate/delete on the
 // peer endpoints route through here).
 func (m *Manager) KickPeer(peerID int64, reason string) { m.hub.Kick(peerID, reason) }
