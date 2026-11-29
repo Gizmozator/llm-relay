@@ -177,18 +177,24 @@ const syntheticWhere = `base_url LIKE 'peer://%' OR base_url LIKE 'hub://%'`
 
 const syntheticWhereB = `b.base_url LIKE 'peer://%' OR b.base_url LIKE 'hub://%'`
 
+// serverOwnedWhereB (ticket #47): the POSITIVE server-owned claim on a
+// spoke — a hub:// row whose frame carried the server-owned flag is the
+// hub's OWN capacity, free within the hub's federation family. The fairness
+// Local column (#56) reads exactly this set: the consumption the ledger
+// stays silent about.
+const serverOwnedWhereB = `m.server_owned=1 AND b.base_url LIKE 'hub://%'`
+
 // serverOwnedFreeWhereB (ticket #47): the canonical server-owned exemption —
-// a hub:// row whose frame carried the server-owned flag is the hub's OWN
-// capacity, free within the hub's federation family, so it moves neither
-// side of the fairness double entry. FedUserTotals pass 4 and
-// FedConsumedSlice are two views of this ONE fold and interpolate this ONE
-// predicate: hand-copied variants could silently desynchronize the ledger
-// net from its consumed view (SQL strings are opaque to the compiler), so
-// the single-definition rule is pinned by TestServerOwnedPredicateShared.
-// Scheme-scoped on purpose: a peer://c<conn>.<p> row flagged server-owned is
-// ANOTHER spoke's capacity — reaching it crossed this box's boundary, so it
-// is billed normally.
-const serverOwnedFreeWhereB = `NOT (m.server_owned=1 AND b.base_url LIKE 'hub://%')`
+// NOT(serverOwnedWhereB), composed from it so the two halves of the same
+// fold can never drift: the ledger excludes exactly what the Local column
+// shows. FedUserTotals pass 4 and FedConsumedSlice are two views of this
+// ONE fold and interpolate this ONE predicate: hand-copied variants could
+// silently desynchronize the ledger net from its consumed view (SQL strings
+// are opaque to the compiler), so the single-definition rule is pinned by
+// TestServerOwnedPredicateShared. Scheme-scoped on purpose: a
+// peer://c<conn>.<p> row flagged server-owned is ANOTHER spoke's capacity —
+// reaching it crossed this box's boundary, so it is billed normally.
+const serverOwnedFreeWhereB = `NOT (` + serverOwnedWhereB + `)`
 
 // connSyntheticWhere matches the synthetic backends that ride ONE hub
 // connection (ticket #24: a channel died, so only ITS materialized rows go

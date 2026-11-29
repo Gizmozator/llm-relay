@@ -1,7 +1,7 @@
-// Store-level tests for the fairness Local column (ticket #29): the
-// self-use (hub) and box-local (spoke) rollups, their window parity with
-// FedUserTotals, and the display-only hard rule — the ledger must not move
-// when local traffic appears.
+// Store-level tests for the fairness OWN column (ticket #29 as "Local",
+// renamed OWN in #56): the self-use (hub) and box-local (spoke) rollups,
+// their window parity with FedUserTotals, and the display-only hard rule —
+// the ledger must not move when own-hardware traffic appears.
 package store_test
 
 import (
@@ -13,7 +13,7 @@ import (
 	"llm-relay/internal/store"
 )
 
-func TestFedLocalUsageHubSelfUse(t *testing.T) {
+func TestFedOwnUsageHubSelfUse(t *testing.T) {
 	d := migratedDB(t)
 	host := fedUser(t, d, "host")
 	spender := fedUser(t, d, "spender")
@@ -44,11 +44,11 @@ func TestFedLocalUsageHubSelfUse(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// host self-use: THE Local row (every FedCounts field distinct so a
+	// host self-use: THE Own row (every FedCounts field distinct so a
 	// dropped or crossed column cannot pass by coincidence).
 	insertFed(t, d, &store.UsageEvent{UserID: host, ModelID: mOwned.ID,
 		Prompt: 100, Completion: 20, Cached: 40, CacheWrite: 5, CostTotal: 300})
-	// cross-user local traffic: ledger material, NOT hub Local.
+	// cross-user local traffic: ledger material, NOT hub Own.
 	insertFed(t, d, &store.UsageEvent{UserID: spender, ModelID: mOwned.ID, Prompt: 999})
 	// ownerless backend: nobody's owned hardware.
 	insertFed(t, d, &store.UsageEvent{UserID: host, ModelID: mPlain.ID, Prompt: 999})
@@ -68,30 +68,30 @@ func TestFedLocalUsageHubSelfUse(t *testing.T) {
 		TS: ago(40 * 24 * time.Hour), Prompt: 999})
 
 	since := ago(30 * 24 * time.Hour)
-	all, err := store.FedLocalUsageHub(d, since, "", 0)
+	all, err := store.FedOwnUsageHub(d, since, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(all) != 1 {
 		t.Fatalf("entries = %d, want only the self-use host: %+v", len(all), all)
 	}
-	want := store.FedLocalUsageEntry{UserID: host, User: "host",
+	want := store.FedOwnUsageEntry{UserID: host, User: "host",
 		Counts: store.FedCounts{Requests: 1, Prompt: 100, Completion: 20,
 			Cached: 40, CacheWrite: 5, CostMicro: 300}}
 	if all[0] != want {
-		t.Errorf("host local = %+v, want %+v", all[0], want)
+		t.Errorf("host own = %+v, want %+v", all[0], want)
 	}
 
 	// Scoped: the spender has no self-use rows → no entry; the host gets
 	// their own.
-	one, err := store.FedLocalUsageHub(d, since, "", spender)
+	one, err := store.FedOwnUsageHub(d, since, "", spender)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(one) != 0 {
 		t.Errorf("scoped spender = %+v, want empty", one)
 	}
-	one, err = store.FedLocalUsageHub(d, since, "", host)
+	one, err = store.FedOwnUsageHub(d, since, "", host)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,7 @@ func TestFedLocalUsageHubSelfUse(t *testing.T) {
 	// the mid-window self-use row.
 	insertFed(t, d, &store.UsageEvent{UserID: host, ModelID: mOwned.ID,
 		TS: ago(15 * 24 * time.Hour), Prompt: 7})
-	bounded, err := store.FedLocalUsageHub(d, since, ago(10*24*time.Hour), 0)
+	bounded, err := store.FedOwnUsageHub(d, since, ago(10*24*time.Hour), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,11 +112,11 @@ func TestFedLocalUsageHubSelfUse(t *testing.T) {
 	}
 }
 
-// TestFedLocalUsageWindowParity pins the window math against FedUserTotals:
+// TestFedOwnUsageWindowParity pins the window math against FedUserTotals:
 // the same [since, until) bounds must keep exactly the same rows on both
-// query families — a self-use row (Local only) and a cross-user row (ledger
+// query families — a self-use row (Own only) and a cross-user row (ledger
 // only) at identical timestamps.
-func TestFedLocalUsageWindowParity(t *testing.T) {
+func TestFedOwnUsageWindowParity(t *testing.T) {
 	d := migratedDB(t)
 	host := fedUser(t, d, "host")
 	spender := fedUser(t, d, "spender")
@@ -134,12 +134,12 @@ func TestFedLocalUsageWindowParity(t *testing.T) {
 	}
 	since, until := ago(30*24*time.Hour), ago(10*24*time.Hour)
 
-	local, err := store.FedLocalUsageHub(d, since, until, 0)
+	local, err := store.FedOwnUsageHub(d, since, until, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(local) != 1 || local[0].UserID != host || local[0].Counts.Requests != 1 {
-		t.Fatalf("local = %+v, want only the mid-window self-use row", local)
+		t.Fatalf("own = %+v, want only the mid-window self-use row", local)
 	}
 	ledger, err := store.FedUserTotals(d, since, until, 0)
 	if err != nil {
@@ -155,7 +155,7 @@ func TestFedLocalUsageWindowParity(t *testing.T) {
 	}
 }
 
-func TestFedLocalUsageSpokeLocalBackends(t *testing.T) {
+func TestFedOwnUsageSpokeLocalBackends(t *testing.T) {
 	d := migratedDB(t)
 	host := fedUser(t, d, "host")
 	alice := fedUser(t, d, "alice")
@@ -185,7 +185,7 @@ func TestFedLocalUsageSpokeLocalBackends(t *testing.T) {
 	}
 
 	// alice: cross-user local (host's engine) + ownerless local engine both
-	// count as her Local on a spoke; the hub-hosted model does not.
+	// count as her Own on a spoke; the hub-hosted model does not.
 	insertFed(t, d, &store.UsageEvent{UserID: alice, ModelID: mOwned.ID,
 		Prompt: 30, Completion: 10, CostTotal: 300})
 	insertFed(t, d, &store.UsageEvent{UserID: alice, ModelID: mPlain.ID,
@@ -205,28 +205,28 @@ func TestFedLocalUsageSpokeLocalBackends(t *testing.T) {
 		TS: ago(40 * 24 * time.Hour), Prompt: 999})
 
 	since := ago(30 * 24 * time.Hour)
-	all, err := store.FedLocalUsageSpoke(d, since, "", 0)
+	all, err := store.FedOwnUsageSpoke(d, since, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(all) != 2 {
 		t.Fatalf("entries = %d, want alice + host: %+v", len(all), all)
 	}
-	byName := map[string]store.FedLocalUsageEntry{}
+	byName := map[string]store.FedOwnUsageEntry{}
 	for _, e := range all {
 		byName[e.User] = e
 	}
 	a := byName["alice"]
 	if a.UserID != alice || a.Counts.Requests != 3 || a.Counts.Prompt != 43 ||
 		a.Counts.Completion != 12 || a.Counts.CostMicro != 350 {
-		t.Errorf("alice local = %+v, want 3req/43p/12c/350micro (dangling model counted)", a)
+		t.Errorf("alice own = %+v, want 3req/43p/12c/350micro (dangling model counted)", a)
 	}
 	h := byName["host"]
 	if h.UserID != host || h.Counts.Prompt != 40 {
-		t.Errorf("host local = %+v, want 40p", h)
+		t.Errorf("host own = %+v, want 40p", h)
 	}
 
-	one, err := store.FedLocalUsageSpoke(d, since, "", alice)
+	one, err := store.FedOwnUsageSpoke(d, since, "", alice)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +235,7 @@ func TestFedLocalUsageSpokeLocalBackends(t *testing.T) {
 	}
 
 	// Bounded window: [30d ago, 10d ago) excludes the "now" rows entirely.
-	bounded, err := store.FedLocalUsageSpoke(d, since, ago(10*24*time.Hour), 0)
+	bounded, err := store.FedOwnUsageSpoke(d, since, ago(10*24*time.Hour), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,10 +244,10 @@ func TestFedLocalUsageSpokeLocalBackends(t *testing.T) {
 	}
 }
 
-// HARD RULE pin: Local is display-only. Adding self-use traffic (the exact
-// set the Local column shows) must leave the fairness ledger byte-identical
+// HARD RULE pin: Own is display-only. Adding self-use traffic (the exact
+// set the Own column shows) must leave the fairness ledger byte-identical
 // — served, consumed and therefore net never move. If a mutation folds
-// Local into the ledger, this test dies.
+// Own into the ledger, this test dies.
 func TestFedUserTotalsUnchangedBySelfUse(t *testing.T) {
 	d := migratedDB(t)
 	host := fedUser(t, d, "host")
@@ -289,21 +289,21 @@ func TestFedUserTotalsUnchangedBySelfUse(t *testing.T) {
 	if string(before) != string(after) {
 		t.Errorf("ledger moved when local traffic appeared:\nbefore: %s\nafter:  %s", before, after)
 	}
-	// And the Local column really does see that traffic (the pin is not
+	// And the Own column really does see that traffic (the pin is not
 	// passing because nothing was inserted).
-	local, err := store.FedLocalUsageHub(d, since, "", 0)
+	local, err := store.FedOwnUsageHub(d, since, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(local) != 1 || local[0].UserID != host || local[0].Counts.Prompt != 500 {
-		t.Errorf("hub local = %+v, want the host self-use row", local)
+		t.Errorf("hub own = %+v, want the host self-use row", local)
 	}
-	spokeLocal, err := store.FedLocalUsageSpoke(d, since, "", 0)
+	spokeLocal, err := store.FedOwnUsageSpoke(d, since, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(spokeLocal) != 2 {
-		t.Errorf("spoke local = %+v, want host + spender", spokeLocal)
+		t.Errorf("spoke own = %+v, want host + spender", spokeLocal)
 	}
 }
 

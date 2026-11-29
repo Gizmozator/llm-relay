@@ -275,7 +275,7 @@ all-time windows).
     `{"role":"hub","since":"…","until":"","users":[{"user_id":4,"user":"alice",
     "served":{…},"consumed":{…}}],"peers":[{"peer_id":3,"peer":"home-server",
     "served":{…},"consumed":{…}}],"local_only":[{"user_id":7,"user":"bob",
-    "counts":{…}}],"local":[{"user_id":4,"user":"alice","counts":{…}}]}` — user entries are keyed by `user_id`
+    "counts":{…}}],"own":[{"user_id":4,"user":"alice","counts":{…}}],"local":[{"user_id":4,"user":"alice","counts":{…}}]}` — user entries are keyed by `user_id`
     (deleted users share the `"(deleted user)"` label but stay distinct
     entries); a peer's `served` sums the rows naming it as host, its
     `consumed` is owner-level (every consumed row of the peer's owner —
@@ -306,16 +306,20 @@ all-time windows).
     dropped from it. An empty `users` **and** empty `local_only` means there
     was no usage at all. The UI uses this to say "nothing to attribute
     between accounts" instead of showing a blank that reads as missing data.
-    `local` (ticket #29) is the display-only **Local** column: each account's
-    self-use — plain rows on a backend whose `owner_user_id` **is** the
-    consuming user, exactly the set the ledger deliberately excludes — over
-    the same window, same `{…}` bucket. HARD RULE: it never enters `served`,
-    `consumed` or any net, anywhere; fairness stays cross-party-only and the
-    red limit keeps gating on the ledger net alone.
+    `own` (ticket #29 as `local`, renamed OWN in #56) is the display-only
+    **Own** column: each account's self-use — plain rows on a backend whose
+    `owner_user_id` **is** the consuming user, exactly the set the ledger
+    deliberately excludes — over the same window, same `{…}` bucket.
+    `local` (#56) is the display-only **Local** column: each account's
+    consumption on the relay's own server-owned backends (`owner_user_id`
+    NULL, non-synthetic) — the family-free capacity (#47) the ledger never
+    books, now surfaced instead of invisible. HARD RULE (both columns): they
+    never enter `served`, `consumed` or any net, anywhere; fairness stays
+    cross-party-only and the red limit keeps gating on the ledger net alone.
   - spoke: `{"role":"spoke","since":"…","until":…,"users":[{"user_id":-1,"user":
     "Federation","served":{…},"consumed":{…}},…],"local_only":[…],"served_by_source":
     [{"fed_user":"hub-alice","counts":{…}}],"consumed":[{"user_id":4,"user":"alice",
-    "counts":{…}}],"local":[{"user_id":4,"user":"alice","counts":{…}}]}` — the spoke's own fairness ledger (plan
+    "counts":{…}}],"own":[{"user_id":4,"user":"alice","counts":{…}}],"local":[{"user_id":4,"user":"alice","counts":{…}}]}` — the spoke's own fairness ledger (plan
     2026-11-25-spoke-fairness): per local user, `consumed` is their local
     cross-user spending **plus** their spending on hub-hosted (synthetic
     backend) models — except hub server-owned rows (ticket #47: the frame
@@ -341,13 +345,17 @@ all-time windows).
     The two box-level panels
     stay: what this box served to which hub-stamped identity
     (`served_by_source`), and what local users spent on federated models
-    (`consumed`). `local` is the display-only **Local** column, box-scoped
+    (`consumed`). `own` is the display-only **Own** column, box-scoped
     on a spoke: each account's usage on this box's own (non-synthetic)
     backends — self-use, cross-user local traffic and ownerless backends
     alike; only federated (synthetic-backend) spending stays out. Display-
     only as on the hub — the column never changes served, consumed or Net —
     but unlike the hub its cross-user rows are the same traffic the ledger
     already books there (overlap by design; nothing is double-entered).
+    `local` (#56) is the display-only **Local** column: each account's
+    spending on `hub://` rows flagged `server_owned` — the hub's own
+    capacity, free inside the family, exactly the rows the #47 exemption
+    folds out of `consumed` (the positive form of the shared predicate).
   - standalone: `{"role":"standalone"}`.
   - Every `{…}` counts bucket is `{"requests","prompt_tokens",
     "completion_tokens","cached_tokens","cache_write_tokens","cost_micro"}`.
@@ -406,14 +414,16 @@ all-time windows).
   `"currency"` (the display currency, EUR default) so the personal **My
   fairness** page needs no admin endpoint: hub → `{"role":"hub",
   "since":…,"until":…,"totals":[one FedUserTotal],"local_only":[caller's entry
-  or empty],"local":[caller's entry or empty],"currency":"EUR"}` — the caller's served (their hosted models serving other
+  or empty],"own":[caller's entry or empty],"local":[caller's entry or empty],"currency":"EUR"}` — the caller's served (their hosted models serving other
   accounts, local and federated alike) and consumed (their spending on others'
   hardware); `local_only` carries their unattributable usage when the ledger
   has no entry for them (the personal "nothing to attribute" signal,
-  ticket #13); `local` is the caller's own display-only **Local** entry
-  (ticket #29, same definition as the admin view's); spoke → `{"role":"spoke",
+  ticket #13); `own` is the caller's own display-only **Own** entry
+  (ticket #29 as `local`, renamed #56) and `local` their **Local** entry
+  (#56: consumption on the relay's own server-owned backends) — same
+  definitions as the admin view's; spoke → `{"role":"spoke",
   "since":…,"until":…,"totals":[one FedUserTotal],"local_only":[…],"consumed":[caller's
-  slice],"local":[caller's entry or empty],"currency":"EUR"}` — the caller's own fairness entry (their owned backends serving others vs
+  slice],"own":[caller's entry or empty],"local":[caller's entry or empty],"currency":"EUR"}` — the caller's own fairness entry (their owned backends serving others vs
   their spending, local and hub-model alike; the box-level Federation row never
   appears in a personal view) plus the raw federated-model slice (served rows to
   the hub belong to the box, not to a session user); standalone → `{"role":"standalone"}`.
