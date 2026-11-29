@@ -1,8 +1,10 @@
-import { Fragment } from 'react';
+import { useState } from 'react';
+import type { ReactNode } from 'react';
 import type { FedCounts, FedLocalOnlyEntry, FedLocalUsageEntry, FedOwnUsageEntry, FedUserTotals } from '../api';
 import { fmtInt, fmtMoney, inNewTokens } from '../format';
 import { totalTokens } from '../metrics';
 import { contextSummaryRows, fedLedgerState, localOnlyLabel } from '../pages/fedLedger';
+import { Drawer } from './Drawer';
 import { Empty } from './ui';
 
 /** Sign class for a served−consumed delta: green when the row gave more than
@@ -11,30 +13,115 @@ function netClass(n: number): string {
   return n > 0 ? 'net-pos' : n < 0 ? 'net-neg' : '';
 }
 
-/** The served−consumed delta across the same four columns as the Served and
- *  Consumed groups, so the fairness balance reads at a glance instead of
- *  being subtracted by hand. Positive = this account's hardware served more
- *  than it consumed (a net contributor to the federation). */
-function NetCells({
-  served,
-  consumed,
+/** The four figures one side of the ledger is made of (REQ / IN NEW / OUT /
+ *  COST). The drawer sections take these pre-computed numbers rather than a
+ *  FedCounts so the Net section can carry the served−consumed delta — whose
+ *  "in new" is the difference of the two clamped in-new values, not the
+ *  clamped difference (inNewTokens floors at 0). */
+type LedgerValues = { req: number; inNew: number; out: number; cost: number };
+
+function valuesOf(c: FedCounts): LedgerValues {
+  return { req: c.requests, inNew: inNewTokens(c), out: c.completion_tokens, cost: c.cost_micro };
+}
+
+function diffValues(a: LedgerValues, b: LedgerValues): LedgerValues {
+  return { req: a.req - b.req, inNew: a.inNew - b.inNew, out: a.out - b.out, cost: a.cost - b.cost };
+}
+
+/**
+ * One drawer section: a labeled REQ / IN NEW / OUT / COST breakdown of one
+ * side of the ledger (#60). Every value sits under ITS OWN label — the whole
+ * point of the drawer is that nothing rides a column header that belongs to
+ * another figure. `signed` colors each value by sign (the Net section);
+ * `values: null` (an unattributable Own/Local) keeps honest em-dashes.
+ */
+function BreakdownSection({
+  title,
+  values,
   currency,
+  signed = false,
+  help,
 }: {
-  served: FedCounts;
-  consumed: FedCounts;
+  title: string;
+  values: LedgerValues | null;
   currency: string;
+  signed?: boolean;
+  help?: ReactNode;
 }) {
-  const req = served.requests - consumed.requests;
-  const inNew = inNewTokens(served) - inNewTokens(consumed);
-  const out = served.completion_tokens - consumed.completion_tokens;
-  const cost = served.cost_micro - consumed.cost_micro;
+  const cell = (n: number | null, money = false) => {
+    const cls = `num${money ? ' money' : ''}${signed && n !== null ? ` ${netClass(n)}` : ''}`;
+    return <dd className={cls}>{n === null ? '—' : money ? fmtMoney(n, currency) : fmtInt(n)}</dd>;
+  };
   return (
-    <>
-      <td className={`num ${netClass(req)}`}>{fmtInt(req)}</td>
-      <td className={`num ${netClass(inNew)}`}>{fmtInt(inNew)}</td>
-      <td className={`num ${netClass(out)}`}>{fmtInt(out)}</td>
-      <td className={`num money ${netClass(cost)}`}>{fmtMoney(cost, currency)}</td>
-    </>
+    <section className="fairness-breakdown">
+      <h4>{title}</h4>
+      <dl>
+        <dt>Req</dt>
+        {cell(values?.req ?? null)}
+        <dt>In new</dt>
+        {cell(values?.inNew ?? null)}
+        <dt>Out</dt>
+        {cell(values?.out ?? null)}
+        <dt>Cost</dt>
+        {cell(values?.cost ?? null, true)}
+      </dl>
+      {help && <p className="drawer-help">{help}</p>}
+    </section>
+  );
+}
+
+/**
+ * The explained side drawer for one ledger row (#60): the full labeled
+ * breakdown the compact table only summarizes — Served / Consumed / Own /
+ * Local / Net, each with its own REQ / IN NEW / OUT / COST labels, plus the
+ * honest Own/Local explanations that used to sit as footnotes under the
+ * table. Same Drawer contract as the Models (#53) / Backends (#55) pages:
+ * `target` follows row switches so close returns focus to the last row
+ * clicked; Escape and the stacked-modal yield live inside Drawer itself.
+ */
+function UserBreakdownDrawer({
+  user,
+  own,
+  local,
+  currency,
+  side,
+  winLabel,
+  onClose,
+}: {
+  user: FedUserTotals;
+  own: FedCounts | null;
+  local: FedCounts | null;
+  currency: string;
+  side: FairnessRole;
+  winLabel: string;
+  onClose: () => void;
+}) {
+  const served = valuesOf(user.served);
+  const consumed = valuesOf(user.consumed);
+  return (
+    <Drawer title={user.user} target={user.user_id} onClose={onClose}>
+      <p className="dim drawer-meta">Fairness ledger · {winLabel}</p>
+      <BreakdownSection title="Served" values={served} currency={currency} />
+      <BreakdownSection title="Consumed" values={consumed} currency={currency} />
+      <BreakdownSection
+        title="Own"
+        values={own ? valuesOf(own) : null}
+        currency={currency}
+        help={<OwnColumnFootnote role={side} />}
+      />
+      <BreakdownSection
+        title="Local"
+        values={local ? valuesOf(local) : null}
+        currency={currency}
+        help={<LocalColumnFootnote role={side} />}
+      />
+      <BreakdownSection
+        title="Net (served − consumed)"
+        values={diffValues(served, consumed)}
+        currency={currency}
+        signed
+      />
+    </Drawer>
   );
 }
 
@@ -43,7 +130,7 @@ function NetCells({
  * local-only accounts): a minimal summary so the Own and Local columns'
  * promise holds in every panel state — below the ledger when it has rows,
  * in place of it in the no-fed-activity state (ticket #29 review). Same
- * units as the table's Own/Local groups: total tokens (cache buckets
+ * units as the table's Own/Local columns: total tokens (cache buckets
  * included, hence the explicit label) and cost. (#56: this replaced
  * LocalSummary, which summarized only the old single "Local" list.)
  */
@@ -199,7 +286,8 @@ function LocalOnlyFootnote({
   );
 }
 
-/** The Own-column footnote under the table, honest per role. */
+/** What the Own column means, honest per role. Lives in the drawer's Own
+ *  section (#60) — the explanation belongs beside the figures it explains. */
 function OwnColumnFootnote({ role }: { role: FairnessRole }) {
   if (role === 'spoke') {
     return (
@@ -218,7 +306,8 @@ function OwnColumnFootnote({ role }: { role: FairnessRole }) {
   );
 }
 
-/** The Local-column footnote under the table, honest per role (#56). */
+/** What the Local column means, honest per role (#56). Lives in the drawer's
+ *  Local section (#60), beside the figures it explains. */
 function LocalColumnFootnote({ role }: { role: FairnessRole }) {
   if (role === 'spoke') {
     return (
@@ -258,10 +347,13 @@ function LocalColumnFootnote({ role }: { role: FairnessRole }) {
  * context beside the ledger that never changes Net. On a hub Own is fully
  * disjoint from served/consumed (self-use only); on a spoke it deliberately
  * overlaps the cross-user local traffic already inside served/consumed, and
- * the footnote says so honestly. Each entry is TWO visual rows (#56): the
- * identity cell spans both, line 1 carries Served/Consumed, line 2 the
- * Own/Local context and the Net delta — the ledger reads at one glance
- * instead of scrolling sideways through fifteen columns.
+ * the drawer says so honestly. Each entry is ONE compact row (#60 — the #56
+ * two-row pair put row 2's numbers under row 1's headers): USER | NET (cost,
+ * colored) | SERVED | CONSUMED (cost · req each) | OWN | LOCAL (tokens ·
+ * cost each, em-dashes when not attributable — owner decision: always
+ * shown). Clicking the row — or the name link, the keyboard/AT trigger like
+ * the Models/Backends pages — opens the explained breakdown drawer where
+ * every figure sits under its own label.
  */
 export type FairnessPanelProps = {
   users: FedUserTotals[];
@@ -290,6 +382,12 @@ export function FairnessPanel({ users, localOnly, own, local, winLabel, currency
   // table so own-hardware and server-owned usage is visible in EVERY state
   // (review #29).
   const summary = contextSummaryRows(own, local, users.map((u) => u.user_id));
+  // The drawer is keyed by user_id (the Backends #55 rule): it always renders
+  // the LIVE row from the latest props, a row switch re-points the opener
+  // ref, and a row that vanishes on refresh closes the drawer instead of
+  // pinning a stale copy on screen.
+  const [openId, setOpenId] = useState<number | null>(null);
+  const openUser = openId === null ? null : (users.find((u) => u.user_id === openId) ?? null);
   return (
     <section className="panel">
       <h3>
@@ -314,67 +412,71 @@ export function FairnessPanel({ users, localOnly, own, local, winLabel, currency
             <table className="fairness-table">
               <thead>
                 <tr>
-                  <th rowSpan={2}>User</th>
-                  <th colSpan={4} className="num">Served</th>
-                  <th colSpan={4} className="num">Consumed</th>
-                  <th colSpan={2} className="num">Own</th>
-                  <th colSpan={2} className="num">Local</th>
-                  <th colSpan={4} className="num">Net (served − consumed)</th>
-                </tr>
-                <tr>
-                  <th className="num">Req</th>
-                  <th className="num">In new</th>
-                  <th className="num">Out</th>
-                  <th className="num">Cost</th>
-                  <th className="num">Req</th>
-                  <th className="num">In new</th>
-                  <th className="num">Out</th>
-                  <th className="num">Cost</th>
-                  <th className="num">Tokens (incl. cache)</th>
-                  <th className="num">Cost</th>
-                  <th className="num">Tokens (incl. cache)</th>
-                  <th className="num">Cost</th>
-                  <th className="num">Req</th>
-                  <th className="num">In new</th>
-                  <th className="num">Out</th>
-                  <th className="num">Cost</th>
+                  <th>User</th>
+                  <th className="num" title="Served − consumed, by cost — green gave more than it took, red took more">
+                    Net
+                  </th>
+                  <th className="num" title="Cost and requests this account's hardware served to others">
+                    Served
+                  </th>
+                  <th className="num" title="Cost and requests this account spent on hardware owned by others">
+                    Consumed
+                  </th>
+                  <th className="num" title="Tokens (cache included) and cost on hardware this account owns — context only, never in Net">
+                    Own
+                  </th>
+                  <th className="num" title="Tokens (cache included) and cost on the relay's own server-owned backends — free inside the family, never in Net">
+                    Local
+                  </th>
                 </tr>
               </thead>
               <tbody>
                 {users.map((u) => {
                   const o = ownBy.get(u.user_id);
                   const l = localBy.get(u.user_id);
+                  const net = u.served.cost_micro - u.consumed.cost_micro;
                   return (
-                    <Fragment key={u.user_id}>
-                      <tr className="fairness-main">
-                        <td rowSpan={2}>{u.user}</td>
-                        <td className="num">{fmtInt(u.served.requests)}</td>
-                        <td className="num">{fmtInt(inNewTokens(u.served))}</td>
-                        <td className="num">{fmtInt(u.served.completion_tokens)}</td>
-                        <td className="num money">{fmtMoney(u.served.cost_micro, currency)}</td>
-                        <td className="num">{fmtInt(u.consumed.requests)}</td>
-                        <td className="num">{fmtInt(inNewTokens(u.consumed))}</td>
-                        <td className="num">{fmtInt(u.consumed.completion_tokens)}</td>
-                        <td className="num money">{fmtMoney(u.consumed.cost_micro, currency)}</td>
-                      </tr>
-                      <tr className="fairness-sub">
-                        <td className="num">{o ? fmtInt(totalTokens(o)) : '—'}</td>
-                        <td className="num money">{o ? fmtMoney(o.cost_micro, currency) : '—'}</td>
-                        <td className="num">{l ? fmtInt(totalTokens(l)) : '—'}</td>
-                        <td className="num money">{l ? fmtMoney(l.cost_micro, currency) : '—'}</td>
-                        <NetCells served={u.served} consumed={u.consumed} currency={currency} />
-                      </tr>
-                    </Fragment>
+                    // Whole-row click opens the breakdown drawer; the name
+                    // link is the keyboard/AT trigger (Enter on it fires a
+                    // click that bubbles to this handler too) — the same
+                    // affordance the Models (#53) / Backends (#55) tables use.
+                    <tr key={u.user_id} className="row-click" onClick={() => setOpenId(u.user_id)}>
+                      <td className="model-name">
+                        <button
+                          type="button"
+                          className="model-name-link"
+                          title="Open the full breakdown"
+                          onClick={() => setOpenId(u.user_id)}
+                        >
+                          {u.user}
+                        </button>
+                      </td>
+                      <td className={`num money ${netClass(net)}`}>{fmtMoney(net, currency)}</td>
+                      <td className="num money">
+                        {fmtMoney(u.served.cost_micro, currency)}
+                        <span className="dim"> · {fmtInt(u.served.requests)} req</span>
+                      </td>
+                      <td className="num money">
+                        {fmtMoney(u.consumed.cost_micro, currency)}
+                        <span className="dim"> · {fmtInt(u.consumed.requests)} req</span>
+                      </td>
+                      <td className="num">
+                        {o ? `${fmtInt(totalTokens(o))} tok` : '—'}
+                        <span className="dim"> · {o ? fmtMoney(o.cost_micro, currency) : '—'}</span>
+                      </td>
+                      <td className="num">
+                        {l ? `${fmtInt(totalTokens(l))} tok` : '—'}
+                        <span className="dim"> · {l ? fmtMoney(l.cost_micro, currency) : '—'}</span>
+                      </td>
+                    </tr>
                   );
                 })}
               </tbody>
             </table>
           </div>
           <p className="dim footnote">
-            <OwnColumnFootnote role={side} />
-          </p>
-          <p className="dim footnote">
-            <LocalColumnFootnote role={side} />
+            Click a row — or a name — for the full labeled breakdown: requests, new-input and
+            output tokens, and cost for each of served, consumed, own, local and net.
           </p>
           {variant === 'spoke' && (
             <p className="dim footnote">
@@ -386,6 +488,17 @@ export function FairnessPanel({ users, localOnly, own, local, winLabel, currency
           {localOnly.length > 0 && <LocalOnlyFootnote localOnly={localOnly} hasSummary={summary.length > 0} />}
           <OwnLocalSummary rows={summary} currency={currency} />
         </>
+      )}
+      {openUser && (
+        <UserBreakdownDrawer
+          user={openUser}
+          own={ownBy.get(openUser.user_id) ?? null}
+          local={localBy.get(openUser.user_id) ?? null}
+          currency={currency}
+          side={side}
+          winLabel={winLabel}
+          onClose={() => setOpenId(null)}
+        />
       )}
     </section>
   );

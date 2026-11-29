@@ -610,24 +610,51 @@ tr.sub-row > td {
   border-bottom: 1px solid var(--border);
 }
 
-/* #56: each fairness ledger entry is a two-row pair — identity (spanning
-   both lines) + Served/Consumed on line 1, Own/Local context + Net delta on
-   line 2 — so the fifteen numeric columns read without a sideways scroll.
-   Same pairing as the model table above: no divider between the halves, a
-   full divider closing each entry; the identity cell tops-align so the
-   name sits on line 1. */
-tr.fairness-main > td {
-  border-bottom: none;
-  padding-bottom: 2px;
-}
-
-tr.fairness-sub > td {
-  padding-top: 2px;
+/* #60: each fairness ledger entry is ONE compact row — the #56 two-row pair
+   put row 2's Own/Local/Net numbers under row 1's Served/Consumed headers,
+   so the pair is gone. The row-click + name-link affordances are the shared
+   #53 classes; the full labeled breakdown lives in the row's drawer, whose
+   sections each carry their own REQ / In new / Out / Cost labels. */
+.fairness-breakdown {
+  padding: 12px 0;
   border-bottom: 1px solid var(--border);
 }
 
-.fairness-table td[rowspan] {
-  vertical-align: top;
+.fairness-breakdown h4 {
+  margin: 0 0 6px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.fairness-breakdown dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 2px 14px;
+  margin: 0;
+}
+
+.fairness-breakdown dt {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.fairness-breakdown dd {
+  margin: 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The Net section colors its values by sign, like the table's Net column
+   (whose rule is td-scoped — the drawer values are <dd>, not <td>). */
+.fairness-breakdown .net-pos {
+  color: var(--green);
+}
+
+.fairness-breakdown .net-neg {
+  color: var(--red);
 }
 
 .model-metrics {

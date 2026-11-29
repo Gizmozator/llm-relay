@@ -7,7 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
-_(nothing yet)_
+- Fairness ledger: compact one-row-per-user table (Net · Served · Consumed · Own · Local) + explained side drawer with the full labeled breakdown — the #56 two-row pair is gone (#60)
 
 ## v0.3.5 — 2026-11-30
 
