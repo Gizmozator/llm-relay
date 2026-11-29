@@ -716,6 +716,7 @@ Environment (or `.env`, see `.env.example`):
 | `RATELIMIT_REMOTE_CHANNEL_RATE` / `_BURST` | `100` / `200` | per-remote-backend bucket on edge-proxy traffic forwarded over a backend's channel (tier 5). `0` disables |
 | `RATELIMIT_ADMIN_RATE` / `_BURST` | `100` / `200` | per-user bucket on the authenticated dashboard API. `0` disables |
 | `RATELIMIT_GLOBAL_MAX_INFLIGHT` | `1024` | server-wide in-flight cap; at saturation new requests get 503 + `Retry-After`. `0` disables the shed |
+| `RELAY_PEER_MAX_INFLIGHT` | `16` | concurrent tunneled requests allowed per peering link — one partner org's in-flight load on this box. See [peering workflow](docs/workflows/peering.md) |
 | `USER_BACKENDS_MAX` | `5` | how many backends one user may own through the self-service **My servers** page (the `user_backends` Settings toggle gates the surface itself). Negative = unlimited. See **Self-service backends** |
 | `FASTPASS_IDLE_WINDOW` | `300` | seconds a model's priority window stays armed after its last fast-pass stream ends (the reduced `fastpass_limit` stands between the owner's consecutive requests) |
 | `FASTPASS_HOLD_SECONDS` | `5` | after a fast-pass stream ends, seconds a freed slot is reserved for the next priority request before batch resumes (prevents interleaving from stealing the gap) |

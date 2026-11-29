@@ -46,6 +46,7 @@ Detail lives in `docs/` — read the one file you need, never the whole folder:
 | how to run / deploy it | `README.md` + `make` |
 | server modes, listeners, env matrix | `docs/workflows/server-modes.md` |
 | federation (hub/spoke, materialization) | `docs/workflows/federation.md` |
+| hub↔hub peering (org links, share lists, depth cap) | `docs/workflows/peering.md` |
 | tunnels (fed/remote channels, TLS pinning) | `docs/workflows/tunnels.md` |
 | rate limits, fairness ledger, red limit, selection | `docs/workflows/fairness.md` |
 | model groups & routing | `docs/workflows/model-groups.md` |

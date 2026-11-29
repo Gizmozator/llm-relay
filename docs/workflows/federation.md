@@ -1,6 +1,6 @@
 # Federation — hub/spoke mesh concepts & operations
 
-Relay-to-relay sharing: spokes consume hub-shared models over a WS tunnel; hubs collect fairness accounting. Code: `internal/fed/*`, `api/federation.go`, `store/{federation,hubconns,fedmaterialize,fedstats}.go`. Channel wire mechanics: [tunnels.md](tunnels.md); ledger/red-limit: [fairness.md](fairness.md).
+Relay-to-relay sharing: spokes consume hub-shared models over a WS tunnel; hubs collect fairness accounting. Code: `internal/fed/*`, `api/federation.go`, `store/{federation,hubconns,fedmaterialize,fedstats}.go`. Channel wire mechanics: [tunnels.md](tunnels.md); ledger/red-limit: [fairness.md](fairness.md). Hub↔hub links between organizations (peering) are a separate mechanism with its own rules: [peering.md](peering.md).
 
 ## Roles
 
