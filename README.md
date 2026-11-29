@@ -91,7 +91,10 @@ says. The epoch is bumped — killing every dashboard session the account has
 **role changes**, or an admin presses **Sign out** on the Users page
 (force-logout; the account itself and its `sk-` API keys are untouched, only
 dashboard sessions die). A token whose role claim no longer matches the live
-row is rejected too, so a session can never act on a stale role.
+row is rejected too, so a session can never act on a stale role. The epoch
+arrives with migration 0032, which stamps every existing account at migration
+time: **upgrading logs out every existing dashboard session once** — all users
+sign in again on their next request.
 
 **Residual exposure, honestly:** a stolen remember-me token is a bearer
 credential that survives on the stolen device **until the next epoch bump or
