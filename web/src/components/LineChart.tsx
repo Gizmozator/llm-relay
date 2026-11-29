@@ -3,8 +3,12 @@ import Chart from 'chart.js/auto';
 
 interface LineChartProps {
   labels: string[];
-  values: number[];
-  label: string;
+  /** Single-series data. Optional because multi-series mode (series) never
+   *  reads it — callers of the multi-series mode no longer pass the empty
+   *  placeholder (attack scan). */
+  values?: number[];
+  /** Single-series dataset label; multi-series mode labels each series. */
+  label?: string;
   /** Formats a value for the tooltip and y-axis ticks. */
   format: (v: number) => string;
   /**
@@ -83,7 +87,7 @@ export default function LineChart({ labels, values, label, format, series, legen
         labels: [],
         datasets: multi
           ? (series ?? []).map((s, i) => multiDataset(s.label, i, []))
-          : [singleDataset(label)],
+          : [singleDataset(label ?? '')],
       },
       options: {
         responsive: true,
@@ -154,8 +158,8 @@ export default function LineChart({ labels, values, label, format, series, legen
         });
       }
     } else {
-      chart.data.datasets[0].label = label;
-      chart.data.datasets[0].data = values;
+      chart.data.datasets[0].label = label ?? '';
+      chart.data.datasets[0].data = values ?? [];
     }
     // Legend visibility rides the update effect (#41, see create effect).
     if (chart.options.plugins?.legend) {

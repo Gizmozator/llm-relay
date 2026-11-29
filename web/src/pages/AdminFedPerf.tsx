@@ -1,7 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import type { ReactNode } from 'react';
 import { api } from '../api';
 import type { FedPerfStats } from '../api';
 import { useLoad } from '../useLoad';
+import type { LoadState } from '../useLoad';
 import { fmtBytes, fmtInt, fmtLatencyMs } from '../format';
 import LineChart from '../components/LineChart';
 import {
@@ -14,7 +16,7 @@ import {
   windowToQuery,
 } from '../components/ui';
 import type { StatsWindow } from '../components/ui';
-import { perfHeadline, latencySeries, chartBucketLabel } from '../fedperf';
+import { perfHeadline, latencySeries, chartBucketLabel, concurrencyAxisMax } from '../fedperf';
 import type { LatencyStat } from '../fedperf';
 
 /**
@@ -39,7 +41,17 @@ export default function AdminFedPerfPage() {
   const [win, setWin] = useState<StatsWindow>({ kind: 'days', days: 7 });
   const [stat, setStat] = useState<LatencyStat>('p95');
   const perf = useLoad(() => api.fedAdminPerf(windowToQuery(win)), [win]);
-  const winLabel = windowLabel(win);
+
+  // Label the figures from the window that PRODUCED them (attack scan):
+  // useLoad deliberately keeps the previous payload on screen while a new
+  // window loads — and after a failed refresh — so the live selection would
+  // mislabel old numbers. The label flips only when fresh data arrives;
+  // while stale, headings keep naming the window actually on screen.
+  const [shownWin, setShownWin] = useState<StatsWindow>(win);
+  useEffect(() => {
+    if (perf.data && !perf.stale) setShownWin(win);
+  }, [perf.data, perf.stale, win]);
+  const winLabel = windowLabel(shownWin);
 
   return (
     <div className="page">
@@ -48,35 +60,55 @@ export default function AdminFedPerfPage() {
         <StatsWindowSelect value={win} onChange={setWin} />
       </div>
 
-      {perf.loading && !perf.data ? (
-        <Loading />
-      ) : !perf.data ? (
-        <Banner>{perf.error ?? 'Could not load federation performance.'}</Banner>
-      ) : perf.data.role !== 'hub' ? (
-        <section className="panel">
-          <Empty label={`This instance is ${perf.data.role} — the performance view reads the hub's peer channels.`} />
-        </section>
-      ) : perf.data.peers.length === 0 ? (
-        <section className="panel">
-          <Empty label={`No federation traffic in this window (${winLabel}).`} />
-        </section>
-      ) : (
-        <Body perf={perf.data} winLabel={winLabel} stat={stat} setStat={setStat} />
-      )}
-
-      {/* Two stale cases, kept apart (ocr #45, the Fairness/Backends pattern):
-          in-flight is NOT a failure — a window switch keeps the previous
-          payload on screen while the new one loads, so say "Refreshing…";
-          only an errored refresh may claim the figures are from the last
-          successful load. */}
+      {/* Two stale cases, kept apart (ocr #45, the Fairness/Backends
+        pattern): in-flight is NOT a failure — a window switch keeps the
+        previous payload on screen while the new one loads, so say
+        "Refreshing…"; only an errored refresh may claim the figures are
+        from the last successful load. Rendered ABOVE the figures they
+        describe (attack scan: below the content, "figures below" pointed
+        at nothing). */}
       {perf.stale && perf.data?.role === 'hub' && !perf.error && (
-        <p className="dim">Refreshing… figures below are from the previous load.</p>
+        <p className="dim">Refreshing… the figures below are from the previous load.</p>
       )}
       {perf.stale && perf.data?.role === 'hub' && perf.error && (
         <Banner kind="info">Refresh failed — figures are from the last successful load. {perf.error}</Banner>
       )}
+
+      <PerfPanel perf={perf} winLabel={winLabel} stat={stat} setStat={setStat} />
     </div>
   );
+}
+
+/** Loading / error / non-hub / empty / body — early returns instead of the
+ *  old four-level ternary chain (attack scan, project style rule). */
+function PerfPanel({
+  perf,
+  winLabel,
+  stat,
+  setStat,
+}: {
+  perf: LoadState<FedPerfStats>;
+  winLabel: string;
+  stat: LatencyStat;
+  setStat: (s: LatencyStat) => void;
+}) {
+  if (perf.loading && !perf.data) return <Loading />;
+  if (!perf.data) return <Banner>{perf.error ?? 'Could not load federation performance.'}</Banner>;
+  if (perf.data.role !== 'hub') {
+    return (
+      <section className="panel">
+        <Empty label={`This instance is ${perf.data.role} — the performance view reads the hub's peer channels.`} />
+      </section>
+    );
+  }
+  if (perf.data.peers.length === 0) {
+    return (
+      <section className="panel">
+        <Empty label={`No federation traffic in this window (${winLabel}).`} />
+      </section>
+    );
+  }
+  return <Body perf={perf.data} winLabel={winLabel} stat={stat} setStat={setStat} />;
 }
 
 /** The four charts + the per-peer headline cards, from one hub payload. */
@@ -95,7 +127,12 @@ function Body({
   const labels = perf.buckets.map((b) => chartBucketLabel(perf.bucket, b));
   // The reconstructed count includes queue wait, so an over-cap excursion is
   // possible and IS the signal — the cap floors the axis, never clips it.
-  const concYMax = Math.max(perf.max_inflight, ...perf.peers.map((p) => p.peak_concurrency));
+  // Guarded (attack scan): a zero cap with no peaks would collapse the axis
+  // to 0, a non-numeric peak would make it NaN.
+  const concYMax = concurrencyAxisMax(perf.max_inflight, perf.peers.map((p) => p.peak_concurrency));
+  // max_inflight <= 0 means NO cap is configured — that must not render as
+  // "0% of ceiling / ∞× headroom" (attack scan): the truth is "no cap".
+  const capSet = Number.isFinite(perf.max_inflight) && perf.max_inflight > 0;
   return (
     <>
       <div className="cards">
@@ -105,64 +142,67 @@ function Body({
             <Card
               key={p.peer_id}
               label={p.peer}
-              accent={h.pct >= 100}
-              title={`${fmtInt(p.requests)} requests ${winLabel} · peak ${p.peak_concurrency}/${perf.max_inflight} concurrent`
-                + ' · the cap is instantaneous, so bucketed charts read at or below it'}
+              accent={capSet && h.pct >= 100}
+              title={
+                capSet
+                  ? `${fmtInt(p.requests)} requests ${winLabel} · peak ${p.peak_concurrency}/${perf.max_inflight} concurrent` +
+                    ' · the cap is instantaneous, so bucketed charts read at or below it'
+                  : `${fmtInt(p.requests)} requests ${winLabel} · peak ${p.peak_concurrency} concurrent · no channel cap configured`
+              }
               value={
-                <>
-                  {h.pct}% <span className="card-value-sub">of ceiling</span>
-                  <div className="card-value-sub">
-                    {h.headroom === null ? '∞×' : `${h.headroom}×`} headroom
-                  </div>
-                </>
+                capSet ? (
+                  <>
+                    {h.pct}% <span className="card-value-sub">of ceiling</span>
+                    <div className="card-value-sub">
+                      {h.headroom === null ? '∞×' : `${h.headroom}×`} headroom
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    {p.peak_concurrency} <span className="card-value-sub">peak concurrent</span>
+                    <div className="card-value-sub">no cap configured</div>
+                  </>
+                )
               }
             />
           );
         })}
       </div>
 
-      <section className="panel">
-        <div className="panel-head">
-          <h3>Concurrency vs the channel cap ({winLabel})</h3>
+      <PerfChartPanel
+        title={`Concurrency vs the channel cap (${winLabel})`}
+        note={
           <span className="dim">
-            simultaneous in-flight requests per peer · channel cap {perf.max_inflight}
-            {concYMax > perf.max_inflight &&
+            simultaneous in-flight requests per peer · channel cap{' '}
+            {capSet ? perf.max_inflight : 'not configured'}
+            {capSet &&
+              concYMax > perf.max_inflight &&
               ` · axis raised to ${concYMax}: a reconstructed count may exceed the cap (queue wait included) — the excursion is the signal`}
           </span>
-        </div>
-        <LineChart
-          labels={labels}
-          values={[]}
-          label=""
-          format={(v) => fmtInt(v)}
-          series={perf.peers.map((p) => ({ label: p.peer, values: p.concurrency }))}
-          legend
-          yMax={concYMax}
-        />
-      </section>
+        }
+        labels={labels}
+        format={(v) => fmtInt(v)}
+        series={perf.peers.map((p) => ({ label: p.peer, values: p.concurrency }))}
+        yMax={concYMax}
+      />
 
-      <section className="panel">
-        <div className="panel-head">
-          <h3>Request rate ({winLabel})</h3>
+      <PerfChartPanel
+        title={`Request rate (${winLabel})`}
+        note={
           <span className="dim">
-            requests/min per peer · sustained ceiling {fmtInt(perf.req_per_min_ceiling)}/min
-            ({fmtInt(perf.req_per_min_ceiling / 60)}/s, as configured server-side)
+            requests/min per peer · sustained ceiling {fmtInt(perf.req_per_min_ceiling)}/min (
+            {(perf.req_per_min_ceiling / 60).toFixed(1)}/s, as configured server-side)
             {perf.bucket !== 'minute' && ` · ${perf.bucket} buckets show the ${perf.bucket}’s average`}
           </span>
-        </div>
-        <LineChart
-          labels={labels}
-          values={[]}
-          label=""
-          format={(v) => fmtInt(v)}
-          series={perf.peers.map((p) => ({ label: p.peer, values: p.req_per_min }))}
-          legend
-        />
-      </section>
+        }
+        labels={labels}
+        format={(v) => fmtInt(v)}
+        series={perf.peers.map((p) => ({ label: p.peer, values: p.req_per_min }))}
+      />
 
-      <section className="panel">
-        <div className="panel-head">
-          <h3>Latency — fed-served vs local ({winLabel})</h3>
+      <PerfChartPanel
+        title={`Latency — fed-served vs local (${winLabel})`}
+        note={
           <label className="field">
             <select
               className="input"
@@ -175,34 +215,22 @@ function Body({
               <option value="max">max</option>
             </select>
           </label>
-        </div>
-        <LineChart
-          labels={labels}
-          values={[]}
-          label=""
-          format={fmtLatencyMs}
-          series={[
-            ...perf.peers.map((p) => ({ label: `${p.peer} (fed)`, values: latencySeries(p.latency, stat) })),
-            { label: 'local', values: latencySeries(perf.local_latency, stat) },
-          ]}
-          legend
-        />
-      </section>
+        }
+        labels={labels}
+        format={fmtLatencyMs}
+        series={[
+          ...perf.peers.map((p) => ({ label: `${p.peer} (fed)`, values: latencySeries(p.latency, stat) })),
+          { label: 'local', values: latencySeries(perf.local_latency, stat) },
+        ]}
+      />
 
-      <section className="panel">
-        <div className="panel-head">
-          <h3>Estimated tunnel bandwidth ({winLabel})</h3>
-          <span className="dim">tokens × ~4 B plus base64 overhead — an estimate, not a wire counter</span>
-        </div>
-        <LineChart
-          labels={labels}
-          values={[]}
-          label=""
-          format={fmtBytes}
-          series={perf.peers.map((p) => ({ label: p.peer, values: p.bandwidth_bytes }))}
-          legend
-        />
-      </section>
+      <PerfChartPanel
+        title={`Estimated tunnel bandwidth (${winLabel})`}
+        note={<span className="dim">tokens × ~4 B plus base64 overhead — an estimate, not a wire counter</span>}
+        labels={labels}
+        format={fmtBytes}
+        series={perf.peers.map((p) => ({ label: p.peer, values: p.bandwidth_bytes }))}
+      />
 
       <p className="dim footnote">
         Latency caveat: for <b>streamed</b> requests latency_ms is the full stream wall time{' '}
@@ -213,5 +241,33 @@ function Body({
         sustained per peer) are policy, not physics.
       </p>
     </>
+  );
+}
+
+/** One chart panel: head (title + note) over a multi-series LineChart. The
+ *  four panels used to repeat this skeleton verbatim (attack scan). */
+function PerfChartPanel({
+  title,
+  note,
+  labels,
+  format,
+  series,
+  yMax,
+}: {
+  title: string;
+  note: ReactNode;
+  labels: string[];
+  format: (v: number) => string;
+  series: { label: string; values: number[] }[];
+  yMax?: number;
+}) {
+  return (
+    <section className="panel">
+      <div className="panel-head">
+        <h3>{title}</h3>
+        {note}
+      </div>
+      <LineChart labels={labels} format={format} series={series} legend yMax={yMax} />
+    </section>
   );
 }

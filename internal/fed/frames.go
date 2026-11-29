@@ -12,8 +12,11 @@
 package fed
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"reflect"
 )
 
 // Protocol is the wire protocol version negotiated in hello/hello_ack.
@@ -289,17 +292,22 @@ type Pong struct {
 	T string `json:"t"`
 }
 
-func (Hello) FrameType() string    { return THello }
-func (HelloAck) FrameType() string { return THelloAck }
-func (Catalog) FrameType() string  { return TCatalog }
-func (Status) FrameType() string   { return TStatus }
-func (Req) FrameType() string      { return TReq }
-func (Res) FrameType() string      { return TRes }
-func (ResBody) FrameType() string  { return TResBody }
-func (ResEnd) FrameType() string   { return TResEnd }
-func (Cancel) FrameType() string   { return TCancel }
-func (Ping) FrameType() string     { return TPing }
-func (Pong) FrameType() string     { return TPong }
+// FrameType is declared on POINTER receivers on purpose (attack scan): the
+// codec (frameTField, frameFactories) only ever handles *T frames, so a
+// value-typed frame would satisfy Frame while frameTField read "" — a
+// confusing runtime refusal instead of a compile error. Pointer receivers
+// make the value form not satisfy Frame at all.
+func (*Hello) FrameType() string    { return THello }
+func (*HelloAck) FrameType() string { return THelloAck }
+func (*Catalog) FrameType() string  { return TCatalog }
+func (*Status) FrameType() string   { return TStatus }
+func (*Req) FrameType() string      { return TReq }
+func (*Res) FrameType() string      { return TRes }
+func (*ResBody) FrameType() string  { return TResBody }
+func (*ResEnd) FrameType() string   { return TResEnd }
+func (*Cancel) FrameType() string   { return TCancel }
+func (*Ping) FrameType() string     { return TPing }
+func (*Pong) FrameType() string     { return TPong }
 
 // frameFactories is the decode registry: every wire type maps to a fresh
 // pointer of its Go type. Task 3's handlers dispatch off the same map.
@@ -321,8 +329,17 @@ var frameFactories = map[string]func() Frame{
 // tag is missing or wrong for its Go type (ticket #39): such a frame would
 // make the PEER's Peek fail and tear down the whole channel with a 1008 —
 // a local bug must not be able to poison a healthy channel, so it fails
-// at the call site instead, where the bug actually is.
+// at the call site instead, where the bug actually is. A nil or typed-nil
+// frame is refused the same way (attack scan): frameTField would panic on
+// the nil pointer's T field, and a panic on a send path is a worse local
+// bug than an error at the call site.
 func Encode(f Frame) ([]byte, error) {
+	if f == nil {
+		return nil, errors.New("fed: refusing to encode a nil frame")
+	}
+	if rv := reflect.ValueOf(f); rv.Kind() == reflect.Ptr && rv.IsNil() {
+		return nil, fmt.Errorf("fed: refusing to encode a nil %T frame", f)
+	}
 	if t := frameTField(f); t != f.FrameType() {
 		return nil, fmt.Errorf("fed: refusing to encode %T with t=%q (want %q)", f, t, f.FrameType())
 	}
@@ -390,9 +407,11 @@ type envelope struct {
 // prefix scan reads both without touching the (up to ~4 MiB base64) body
 // — the read pump then does exactly ONE full parse (decodeWith) per
 // streamed chunk instead of two. Any deviation — different field order,
-// escapes, spacing, duplicate keys riding later — falls back to the full
-// envelope unmarshal, which keeps last-duplicate-key semantics identical
-// to decodeWith's parse.
+// escapes, spacing, or a duplicate "t"/"id" key riding later (fastPeek
+// detects those and bails) — falls back to the full envelope unmarshal,
+// which keeps last-duplicate-key semantics identical to decodeWith's
+// parse. So Peek's verdict always agrees with decodeWith's: callers never
+// see the fast path's first-key read disagree with the decoded frame.
 func Peek(data []byte) (typ, id string, err error) {
 	if t, i, ok := fastPeek(data); ok {
 		return t, i, nil
@@ -410,7 +429,13 @@ func Peek(data []byte) (typ, id string, err error) {
 // fastPeek extracts t (and id when it follows in canonical encoder order)
 // from the canonical prefix. ok=false means "use the full parse" — it is
 // NOT an error verdict. A value containing a backslash escape bails to the
-// slow path so escape semantics stay identical to encoding/json's.
+// slow path so escape semantics stay identical to encoding/json's. A
+// duplicate top-level "t" or "id" riding after the prefix also bails
+// (attack scan): the fast path reads the FIRST key while the full parse
+// lets the LAST win, and a frame whose peeked header disagrees with its
+// decoded body is exactly the cross-stream injection this codec refuses —
+// so the fast path must never produce a first-wins verdict the full parse
+// would contradict.
 func fastPeek(data []byte) (typ, id string, ok bool) {
 	const tag = `{"t":"`
 	if len(data) < len(tag)+1 || string(data[:len(tag)]) != tag {
@@ -442,7 +467,39 @@ func fastPeek(data []byte) (typ, id string, ok bool) {
 	if len(end) == 0 || (end[0] != ',' && end[0] != '}') {
 		return "", "", false
 	}
+	if hasDupKey(end) {
+		return "", "", false // a second t/id rides later: full parse decides
+	}
 	return t, id, true
+}
+
+// hasDupKey reports whether a second top-level "t" or "id" key rides in the
+// bytes after the canonical prefix. JSON escapes the quotes inside every
+// string value, so a raw `,"t"` / `,"id"` byte sequence can only be an
+// actual key — and every top-level key after the first is preceded by a
+// comma, so scanning comma positions is exact (a key nested inside an
+// object is preceded by "{", not ","). The scan walks commas with
+// IndexByte — SIMD-fast, and base64 body chunks contain no commas at all,
+// so the hot path pays one pass over the body and nothing more.
+func hasDupKey(b []byte) bool {
+	for i := 0; i < len(b); {
+		j := bytes.IndexByte(b[i:], ',')
+		if j < 0 {
+			return false
+		}
+		i += j + 1
+		for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
+			i++ // tolerate spacing a hostile frame puts after the comma
+		}
+		if hasAt(b, i, `"t"`) || hasAt(b, i, `"id"`) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAt(b []byte, at int, s string) bool {
+	return at+len(s) <= len(b) && string(b[at:at+len(s)]) == s
 }
 
 // scanJSONString reads a plain JSON string body (the opening quote is

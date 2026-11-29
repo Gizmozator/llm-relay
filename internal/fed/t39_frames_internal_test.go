@@ -62,27 +62,86 @@ func TestPeekFastPathMatchesFullParse(t *testing.T) {
 	}
 }
 
-// Duplicate t keys: encoding/json lets the LAST win. When the peek fast
-// path read the FIRST t (canonical prefix), a frame parsed as that type
-// but re-tagging itself later must be refused by decodeWith (per-frame
-// drop) instead of being dispatched with a mismatched payload.
+// Duplicate t keys: encoding/json lets the LAST win. The peek fast path
+// BAILS on such frames (attack scan), so Peek resolves them with the same
+// last-wins verdict as the full parse and decodeWith agrees with it. The
+// decodeWith t-consistency check stays as defense in depth: a caller that
+// routed on the FIRST t anyway (a stale peek, a future fast-path
+// regression) still gets a per-frame refusal instead of a cross-routed
+// payload.
 func TestDecodeWithRejectsDuplicateTypeTag(t *testing.T) {
 	data := []byte(`{"t":"res_body","id":"x","t":"req","method":"POST","path":"/v1/a"}`)
 	typ, id, err := Peek(data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if typ != "res_body" || id != "x" {
-		t.Fatalf("fast path expected, got typ=%q id=%q", typ, id)
+	if typ != "req" || id != "x" {
+		t.Fatalf("full-parse (last-wins) expected, got typ=%q id=%q", typ, id)
 	}
-	if _, err := decodeWith(typ, data); err == nil {
-		t.Fatalf("decodeWith(%q) accepted a frame whose payload re-tags itself", typ)
+	if _, err := decodeWith(typ, data); err != nil {
+		t.Errorf("decodeWith(%q) refused a frame it agrees with: %v", typ, err)
+	}
+	if _, err := decodeWith("res_body", data); err == nil {
+		t.Fatal("decodeWith(res_body) accepted a frame whose payload re-tags itself")
+	}
+}
+
+// Attack scan: a duplicate top-level "t" or "id" must never let the fast
+// path's FIRST-key read disagree with the full parse's LAST-key decode
+// (cross-stream injection). fastPeek bails on every duplicate shape —
+// canonical and spaced — and Peek then agrees with the full envelope parse
+// both ways: the first-wins value is NOT returned, the last-wins value IS.
+func TestPeekDuplicateKeyMatrix(t *testing.T) {
+	cases := []struct {
+		frame string
+		typ   string
+		id    string
+	}{
+		{`{"t":"res_body","id":"a","id":"b","data":"eA=="}`, "res_body", "b"},
+		{`{"t":"res_body","id":"a","data":"eA==","id":"b"}`, "res_body", "b"},
+		{`{"t":"res_body","t":"req","id":"a"}`, "req", "a"},
+		{`{"t":"res_body","id":"a","data":"eA==","t":"req"}`, "req", "a"},
+		// Spaced duplicates (later fields need not be canonical):
+		{`{"t":"res_body","id":"a","x":1,"id" : "b"}`, "res_body", "b"},
+		{`{"t":"res_body","id":"a","x":1,"id":  "b"}`, "res_body", "b"},
+	}
+	for _, c := range cases {
+		if _, _, ok := fastPeek([]byte(c.frame)); ok {
+			t.Errorf("fastPeek(%s) accepted a duplicate-key frame", c.frame)
+		}
+		typ, id, err := Peek([]byte(c.frame))
+		if err != nil || typ != c.typ || id != c.id {
+			t.Errorf("Peek(%s) = %q,%q,%v; want %q,%q (last-wins)", c.frame, typ, id, err, c.typ, c.id)
+		}
+	}
+}
+
+// The duplicate-key guard must not cost the honest hot path: canonical
+// frames — including a base64 body and header values full of commas —
+// still take the fast path.
+func TestFastPeekHonestFramesStillFast(t *testing.T) {
+	body := strings.Repeat("A", 64)
+	cases := []struct{ frame, typ, id string }{
+		{`{"t":"res_body","id":"r1","data":"` + body + `"}`, "res_body", "r1"},
+		{`{"t":"req","id":"r1","method":"POST","path":"/v1/x","headers":[["accept","a,b,c"],["x","y"]],"body":"eA=="}`, "req", "r1"},
+		{`{"t":"ping"}`, "ping", ""},
+	}
+	for _, c := range cases {
+		gotT, gotID, ok := fastPeek([]byte(c.frame))
+		if !ok || gotT != c.typ || gotID != c.id {
+			t.Errorf("fastPeek(%.40q...) = %q,%q,%v; want fast path %q,%q",
+				c.frame, gotT, gotID, ok, c.typ, c.id)
+		}
 	}
 }
 
 // Duplicate id keys: the frame must never be delivered to the request the
-// fast-path id names when the full parse disagrees (cross-stream injection
-// defense). The pump drops it and the channel stays healthy.
+// FIRST (fast-path) id names when the full parse disagrees (cross-stream
+// injection defense). After the attack-scan fix Peek itself resolves the
+// frame last-wins (id="mine"), so it routes to an unknown request and is
+// ignored; routeInflight's re-check stays as defense in depth for any
+// stale-peek caller. Either way the pump drops it and the channel stays
+// healthy.
 func TestRouteInflightRejectsDuplicateID(t *testing.T) {
 	ws, client := wsPair(t)
 	conn := NewConn(ws, Options{Log: log.New(io.Discard, "", 0),
@@ -128,6 +187,23 @@ func TestEncodeRejectsBadTypeTag(t *testing.T) {
 	}
 	if _, err := Encode(&Ping{T: TPing}); err != nil {
 		t.Errorf("Encode rejected an honest ping: %v", err)
+	}
+	// Value-typed frames (Encode(Ping{T: TPing})) no longer reach Encode
+	// at all: FrameType is declared on pointer receivers (attack scan),
+	// so a value frame does not satisfy Frame — that call is a compile
+	// error, not the old runtime t="" confusion.
+}
+
+// Attack scan: a nil or typed-nil frame must be an Encode error, not a
+// panic — a nil interface panics on f.FrameType() and a typed-nil pointer
+// on the nil receiver's T field inside frameTField, and Conn.Send does not
+// recover.
+func TestEncodeRejectsNilFrames(t *testing.T) {
+	if _, err := Encode(nil); err == nil {
+		t.Error("Encode accepted a nil frame")
+	}
+	if _, err := Encode((*Hello)(nil)); err == nil {
+		t.Error("Encode accepted a typed-nil frame")
 	}
 }
 
