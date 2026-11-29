@@ -766,6 +766,22 @@ type Model struct {
 	FastpassSchedule string  `json:"fastpass_schedule"`
 	FastpassLimit    int64   `json:"fastpass_limit"`
 	FastpassSlots    int64   `json:"fastpass_slots"`
+	// PricePending (ticket #59): a materialized row whose provider re-pushed
+	// different prices. The new prices are NOT applied — they wait in the
+	// Pending* fields — and the row does not serve until the admin accepts
+	// (applies them) or the provider re-pushes the stored prices (auto-
+	// clear). Separate from Enabled on purpose: the frame re-enables rows on
+	// every push, so gating on Enabled would let a re-push lift its own gate.
+	// Always false on local rows.
+	PricePending bool `json:"price_pending"`
+	// PendingPrice* are the provider's proposed prices while PricePending
+	// (micro-units, same shape as Price*). nil = no proposal: the state
+	// after a REJECT, where the row stays gated (the mismatch persists until
+	// the provider complies) but there is nothing left to apply.
+	PendingPriceIn         *int64 `json:"pending_price_in,omitempty"`
+	PendingPriceOut        *int64 `json:"pending_price_out,omitempty"`
+	PendingPriceCacheRead  *int64 `json:"pending_price_cache_read,omitempty"`
+	PendingPriceCacheWrite *int64 `json:"pending_price_cache_write,omitempty"`
 }
 
 const modelCols = `m.id, m.backend_id, b.name, m.name, m.upstream_model, m.visibility, m.enabled,
@@ -775,7 +791,9 @@ const modelCols = `m.id, m.backend_id, b.name, m.name, m.upstream_model, m.visib
 	m.bench_pp_tok_per_s, COALESCE(m.bench_at,''), m.fed_visibility,
 	COALESCE((SELECT GROUP_CONCAT(fa.user_id) FROM fed_allowlist fa WHERE fa.model_id=m.id), ''),
 	COALESCE(m.alias,''), COALESCE(m.fed_wire_name,''), m.fastpass_mode, m.fastpass_user_ids,
-	m.fastpass_schedule, m.fastpass_limit, m.fastpass_slots`
+	m.fastpass_schedule, m.fastpass_limit, m.fastpass_slots,
+	m.price_pending, m.pending_price_in, m.pending_price_out,
+	m.pending_price_cache_read, m.pending_price_cache_write`
 
 // backendJoinCols is backendCols qualified for joins where backends is b.
 const backendJoinCols = `b.id, b.name, b.base_url, COALESCE(b.api_key,''), b.enabled, b.draining,
@@ -798,6 +816,8 @@ func scanModel(row interface{ Scan(...any) error }) (*Model, error) {
 func modelScanTargets(m *Model) (targets []any, finalize func()) {
 	var en int
 	var fedUsers, fpUsers string
+	var pricePending int
+	var pIn, pOut, pCR, pCW sql.NullInt64
 	targets = []any{
 		&m.ID, &m.BackendID, &m.BackendName, &m.Name, &m.UpstreamModel, &m.Visibility, &en,
 		&m.PriceIn, &m.PriceOut, &m.PriceCacheRead, &m.PriceCacheWrite,
@@ -806,13 +826,30 @@ func modelScanTargets(m *Model) (targets []any, finalize func()) {
 		&m.BenchPPTokPerS, &m.BenchAt, &m.FedVisibility, &fedUsers, &m.Alias,
 		&m.FedWireName,
 		&m.FastpassMode, &fpUsers, &m.FastpassSchedule, &m.FastpassLimit, &m.FastpassSlots,
+		&pricePending, &pIn, &pOut, &pCR, &pCW,
 	}
 	finalize = func() {
 		m.Enabled = en != 0
 		m.FedUserIDs = parseIDList(fedUsers)
 		m.FastpassUserIDs = parseIDList(fpUsers)
+		m.PricePending = pricePending != 0
+		m.PendingPriceIn = nullInt64Ptr(pIn)
+		m.PendingPriceOut = nullInt64Ptr(pOut)
+		m.PendingPriceCacheRead = nullInt64Ptr(pCR)
+		m.PendingPriceCacheWrite = nullInt64Ptr(pCW)
 	}
 	return targets, finalize
+}
+
+// nullInt64Ptr copies a scanned nullable integer into an *int64 (nil for
+// NULL) so the Model struct never hands out a pointer into a reused scan
+// target.
+func nullInt64Ptr(v sql.NullInt64) *int64 {
+	if !v.Valid {
+		return nil
+	}
+	n := v.Int64
+	return &n
 }
 
 // parseIDList reads the GROUP_CONCAT projection of an id list ("1,7"; the
@@ -933,10 +970,14 @@ func ModelNameTakenOnOtherBackend(db *sql.DB, backendID int64, name string) (boo
 // name). Public rows win over internal ones at the same precedence level,
 // then the lowest id, so a name that several rows could answer to resolves
 // deterministically (the same tie-break the pre-alias query used).
+// A price-gated row (#59) is NOT resolvable: serving a borrowed row whose
+// provider repriced it without local approval is exactly what the gate
+// prevents, and the row answers the same 404 as a disabled one — no new
+// error shape for the client to learn.
 func ModelByName(db *sql.DB, name string) (*Model, *Backend, error) {
 	m, b, err := scanModelAndBackend(db.QueryRow(`SELECT `+modelCols+`, `+backendJoinCols+`
 		FROM models m JOIN backends b ON b.id=m.backend_id
-		WHERE (m.name=? OR m.alias=?) AND m.enabled=1 AND b.enabled=1
+		WHERE (m.name=? OR m.alias=?) AND m.enabled=1 AND b.enabled=1 AND m.price_pending=0
 		ORDER BY CASE WHEN m.name=? THEN 0 ELSE 1 END,
 			CASE WHEN m.visibility='public' THEN 0 ELSE 1 END, m.id
 		LIMIT 1`, name, name, name))
@@ -967,13 +1008,16 @@ func ListModels(db *sql.DB) ([]Model, error) {
 // ListPublicModels returns only models visible and usable right now: enabled,
 // visibility=public, on an enabled backend — the set the relay lists and
 // serves directly. Internal members are hidden but stay requestable by name.
+// Price-gated rows (#59) are excluded: the catalog never advertises what
+// ResolveTarget refuses to serve (advertised ⇔ resolvable).
 // Ordered by name then id so a shared name appears in ModelByName's
 // tie-break order (ListPublicCatalog keeps the first, i.e. lowest id).
 // For the /v1/models listing that also shows groups use ListPublicCatalog.
 func ListPublicModels(db *sql.DB) ([]Model, error) {
 	rows, err := db.Query(`SELECT ` + modelCols + `
 		FROM models m JOIN backends b ON b.id=m.backend_id
-		WHERE m.enabled=1 AND b.enabled=1 AND m.visibility='public' ORDER BY m.name, m.id`)
+		WHERE m.enabled=1 AND b.enabled=1 AND m.visibility='public' AND m.price_pending=0
+		ORDER BY m.name, m.id`)
 	if err != nil {
 		return nil, err
 	}

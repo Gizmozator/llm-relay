@@ -522,6 +522,51 @@ type FedModelInput struct {
 	ServerOwned bool
 }
 
+// PriceGateOutcome is what one UpsertFedModel call did about #59's price
+// gate, so the fed layer can log the event the audit line records.
+type PriceGateOutcome int
+
+const (
+	// PriceGateNone: no gate involved (first insert, or prices unchanged).
+	PriceGateNone PriceGateOutcome = iota
+	// PriceGatePending: the frame repriced an existing row; the new prices
+	// are stored pending and serving is disabled until the admin acts.
+	PriceGatePending
+	// PriceGateCleared: the provider re-pushed the stored prices, so a
+	// previous gate (or rejection) is lifted and serving resumed.
+	PriceGateCleared
+)
+
+func (o PriceGateOutcome) String() string {
+	switch o {
+	case PriceGatePending:
+		return "pending"
+	case PriceGateCleared:
+		return "cleared"
+	default:
+		return "none"
+	}
+}
+
+// PriceChange is one gated price proposal on a materialized row, as read by
+// Accept/RejectFedModelPrice: Old is what the row carries (the price users
+// are committed to), New is the provider's proposal. Field order matches
+// the price columns: in, out, cache_read, cache_write (micro-units).
+type PriceChange struct {
+	ModelID int64    `json:"model_id"`
+	Name    string   `json:"name"`
+	Old     [4]int64 `json:"old"`
+	New     [4]int64 `json:"new"`
+}
+
+// priceChangeDetail renders one audit detail line for a price event:
+// "in:100->500 out:… cache_read:… cache_write:…" (micro-units, the raw
+// stored shape — the audit trail is machine-facing).
+func priceChangeDetail(old, nw [4]int64) string {
+	return fmt.Sprintf("in:%d->%d out:%d->%d cache_read:%d->%d cache_write:%d->%d",
+		old[0], nw[0], old[1], nw[1], old[2], nw[2], old[3], nw[3])
+}
+
 // UpsertFedModel inserts or updates one materialized model row. With no
 // alias or legacy name it is keyed by (backend_id, name): an update keeps
 // the row id, so usage_log.model_id references and group memberships
@@ -536,10 +581,32 @@ type FedModelInput struct {
 // admin-set alias survives the frame. The wire name itself is always
 // recorded in fed_wire_name: it is the row's wire name at its upstream, not
 // a claim on the plain name globally (see the migration 0022 note).
+//
+// A re-push that CHANGES the prices of an existing row is gated (#59) —
+// see UpsertFedModelGated.
 func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
+	_, err := UpsertFedModelGated(db, backendID, in)
+	return err
+}
+
+// UpsertFedModelGated is UpsertFedModel reporting what the #59 price gate
+// did. The gate: when the frame refers to an EXISTING materialized row and
+// any of the four prices differs from the stored one, the new prices are
+// NOT applied. They move to the pending columns, price_pending=1 disables
+// serving (ModelByName/ListPublicModels/group eligibility all refuse the
+// row — the same 404 shape as a disabled model), and an audit line names
+// the proposal, all in the same transaction. Non-price fields keep applying
+// (the provider owns them), and the frame still re-enables the row: the
+// gate lives on price_pending precisely because `enabled` churns with every
+// frame. A first-time materialization is never gated (nothing is committed
+// to yet). When the provider re-pushes prices equal to the stored ones, the
+// gate clears in the same statement (pending NULL, price_pending=0) and
+// serving resumes — that is also the recovery path after a REJECT, which
+// keeps the row gated with no proposal until the provider complies.
+func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGateOutcome, error) {
 	tx, err := db.Begin()
 	if err != nil {
-		return err
+		return PriceGateNone, err
 	}
 	defer tx.Rollback()
 	// Resolve the row this frame refers to: canonical name first (the stable
@@ -551,7 +618,10 @@ func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
 	var curAlias sql.NullString
 	var curWire string
 	var rowName string
-	q := `SELECT id, alias, name, fed_wire_name FROM models WHERE backend_id=? AND (name=?`
+	var curPrice [4]int64
+	var curPending int
+	q := `SELECT id, alias, name, fed_wire_name, price_in, price_out, price_cache_read,
+		price_cache_write, price_pending FROM models WHERE backend_id=? AND (name=?`
 	args := []any{backendID, in.Name}
 	if in.Alias != "" {
 		q += ` OR alias=?`
@@ -563,9 +633,10 @@ func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
 	}
 	q += `) ORDER BY CASE WHEN name=? THEN 0 WHEN alias=? THEN 1 ELSE 2 END LIMIT 1`
 	args = append(args, in.Name, in.Alias)
-	err = tx.QueryRow(q, args...).Scan(&rowID, &curAlias, &rowName, &curWire)
+	err = tx.QueryRow(q, args...).Scan(&rowID, &curAlias, &rowName, &curWire,
+		&curPrice[0], &curPrice[1], &curPrice[2], &curPrice[3], &curPending)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
+		return PriceGateNone, err
 	}
 	if err == nil && rowName != in.Name && rowName != in.LegacyName &&
 		!aliasArmMayRename(rowName, in.Owner, in.Alias) {
@@ -616,20 +687,67 @@ func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
 	// handlers). Same helper style as sanitizeFedFastpass.
 	capV, defV := sanitizeFedOutLimits(in.MaxTokensCap, in.MaxTokensDefault)
 	if err == nil { // existing row: update in place, keep its id
+		newPrice := [4]int64{in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite}
+		if newPrice != curPrice {
+			// #59 gate: the provider is repricing a row this box's users are
+			// already committed to. The new prices are NOT applied — they
+			// wait in the pending columns and price_pending disables serving
+			// until the admin accepts (or the provider restores the stored
+			// prices, which auto-clears). Every non-price field still applies
+			// (the provider owns those), and enabled=1 as always: the gate is
+			// price_pending, never the admin's enable flag. The audit line is
+			// part of this transaction: a gated row with no trail is the
+			// silent change the gate exists to prevent.
+			if _, err := tx.Exec(`UPDATE models SET name=?, upstream_model=?,
+				context_length=?, bench_tok_per_s=?,
+				concurrency_limit=?, busy_threshold_pct=?, max_tokens_cap=?, max_tokens_default=?,
+				enabled=1, alias=?, fed_wire_name=?,
+				fastpass_mode=?, fastpass_schedule=?, fastpass_limit=?, fastpass_slots=?,
+				server_owned=?, price_pending=1,
+				pending_price_in=?, pending_price_out=?, pending_price_cache_read=?,
+				pending_price_cache_write=? WHERE id=?`,
+				in.Name, in.UpstreamModel,
+				in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit, in.BusyThresholdPct,
+				capV, defV,
+				nullable(wantAlias), wire, fpMode, fpSchedule, fpLimit, fpSlots,
+				b2i(in.ServerOwned),
+				in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite, rowID); err != nil {
+				return PriceGatePending, err
+			}
+			if err := insertAuditTx(tx, AuditSystem, "model.price_pending", in.Name,
+				priceChangeDetail(curPrice, newPrice)); err != nil {
+				return PriceGatePending, err
+			}
+			return PriceGatePending, tx.Commit()
+		}
+		// Prices match the stored row: apply everything as before, and clear
+		// any gate this row carries — the provider restoring the agreed
+		// prices resumes serving with no admin round-trip (this is also the
+		// recovery path after a reject, which keeps the row gated with no
+		// proposal). The clear columns ride the same UPDATE so "prices back"
+		// and "gate lifted" are one atomic fact.
 		if _, err := tx.Exec(`UPDATE models SET name=?, upstream_model=?, price_in=?, price_out=?,
 			price_cache_read=?, price_cache_write=?, context_length=?, bench_tok_per_s=?,
 			concurrency_limit=?, busy_threshold_pct=?, max_tokens_cap=?, max_tokens_default=?,
 			enabled=1, alias=?, fed_wire_name=?,
 			fastpass_mode=?, fastpass_schedule=?, fastpass_limit=?, fastpass_slots=?,
-			server_owned=? WHERE id=?`,
+			server_owned=?, price_pending=0, pending_price_in=NULL, pending_price_out=NULL,
+			pending_price_cache_read=NULL, pending_price_cache_write=NULL WHERE id=?`,
 			in.Name, in.UpstreamModel, in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite,
 			in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit, in.BusyThresholdPct,
 			capV, defV,
 			nullable(wantAlias), wire, fpMode, fpSchedule, fpLimit, fpSlots,
 			b2i(in.ServerOwned), rowID); err != nil {
-			return err
+			return PriceGateNone, err
 		}
-		return tx.Commit()
+		if curPending == 0 {
+			return PriceGateNone, tx.Commit()
+		}
+		if err := insertAuditTx(tx, AuditSystem, "model.price_cleared", in.Name,
+			"provider re-pushed the stored prices; serving resumed ("+priceChangeDetail(curPrice, newPrice)+")"); err != nil {
+			return PriceGateCleared, err
+		}
+		return PriceGateCleared, tx.Commit()
 	}
 	// busy_threshold_pct explicit (column default is 0, cf. AddModels).
 	_, err = tx.Exec(`INSERT INTO models(backend_id, upstream_model, name, visibility,
@@ -643,9 +761,104 @@ func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
 		nullable(wantAlias), wire,
 		fpMode, fpSchedule, fpLimit, fpSlots, b2i(in.ServerOwned))
 	if err != nil {
-		return err
+		return PriceGateNone, err
 	}
-	return tx.Commit()
+	return PriceGateNone, tx.Commit()
+}
+
+// readPriceProposal loads one row's gate state for Accept/Reject: the
+// stored prices, whether the gate is on, and the pending proposal (any
+// pending column NULL = no proposal, e.g. after a reject). rowQuerier is
+// the shared DB/Tx QueryRow shape (hubconns.go).
+func readPriceProposal(q rowQuerier, id int64) (*PriceChange, bool, error) {
+	var pc PriceChange
+	var pending int
+	var p [4]sql.NullInt64
+	err := q.QueryRow(`SELECT name, price_in, price_out, price_cache_read, price_cache_write,
+		price_pending, pending_price_in, pending_price_out, pending_price_cache_read,
+		pending_price_cache_write FROM models WHERE id=?`, id).
+		Scan(&pc.Name, &pc.Old[0], &pc.Old[1], &pc.Old[2], &pc.Old[3],
+			&pending, &p[0], &p[1], &p[2], &p[3])
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, ErrNotFound
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	pc.ModelID = id
+	if pending == 0 {
+		return &pc, false, nil
+	}
+	for i, v := range p {
+		if !v.Valid {
+			return &pc, false, nil
+		}
+		pc.New[i] = v.Int64
+	}
+	return &pc, true, nil
+}
+
+// AcceptFedModelPrice applies a gated row's pending prices and restores
+// serving: the proposal moves into the price columns, the gate and the
+// pending columns clear, all in one transaction. The returned PriceChange
+// carries old→new so the caller can audit (and announce) exactly what was
+// accepted. ErrNotFound for a missing row; ErrInvalid when the row carries
+// no proposal (never gated, already accepted, or rejected — a reject leaves
+// the row gated with NO proposal, and there is nothing to apply then).
+func AcceptFedModelPrice(db *sql.DB, id int64) (*PriceChange, error) {
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	pc, hasProposal, err := readPriceProposal(tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if !hasProposal {
+		return nil, fmt.Errorf("%w: no pending price change on model %q", ErrInvalid, pc.Name)
+	}
+	if _, err := tx.Exec(`UPDATE models SET price_in=?, price_out=?, price_cache_read=?,
+		price_cache_write=?, price_pending=0, pending_price_in=NULL, pending_price_out=NULL,
+		pending_price_cache_read=NULL, pending_price_cache_write=NULL WHERE id=?`,
+		pc.New[0], pc.New[1], pc.New[2], pc.New[3], id); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return pc, nil
+}
+
+// RejectFedModelPrice keeps the stored price and the gate: the provider's
+// proposal is discarded (pending columns NULL again) but price_pending stays
+// 1 — the row remains disabled while the mismatch persists, because the
+// lean reject semantics refuse to silently serve the row at either price.
+// The provider restores serving by re-pushing the stored prices (the
+// auto-clear path); the admin's escape hatch is removing the row via the
+// normal peer/backend teardown. Returns the discarded proposal for the
+// audit line. Same error contract as AcceptFedModelPrice.
+func RejectFedModelPrice(db *sql.DB, id int64) (*PriceChange, error) {
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	pc, hasProposal, err := readPriceProposal(tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if !hasProposal {
+		return nil, fmt.Errorf("%w: no pending price change on model %q", ErrInvalid, pc.Name)
+	}
+	if _, err := tx.Exec(`UPDATE models SET pending_price_in=NULL, pending_price_out=NULL,
+		pending_price_cache_read=NULL, pending_price_cache_write=NULL WHERE id=?`, id); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return pc, nil
 }
 
 // sanitizeFedOutLimits clamps a peer frame's output-token limits before

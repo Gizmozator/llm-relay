@@ -32,7 +32,17 @@ type AuditEntry struct {
 // InsertAudit appends one entry, stamped now (UTC). Callers must treat a
 // failure as non-fatal to the mutation it records — but should log it.
 func InsertAudit(db *sql.DB, actor, action, target, detail string) error {
-	_, err := db.Exec(`INSERT INTO audit_log(ts, actor, action, target, detail)
+	return writeAudit(db, actor, action, target, detail)
+}
+
+// auditExecer is the one Exec shape both audit writers need (*sql.DB and
+// *sql.Tx both satisfy it), so the insert + generation-bump lives once.
+type auditExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+func writeAudit(e auditExecer, actor, action, target, detail string) error {
+	_, err := e.Exec(`INSERT INTO audit_log(ts, actor, action, target, detail)
 		VALUES(?,?,?,?,?)`, time.Now().UTC().Format(time.RFC3339), actor, action, target, detail)
 	// Bump the generation UNCONDITIONALLY (#42 review, finding 4): "Exec
 	// returned an error" and "the row did not land" are not the same
@@ -42,11 +52,23 @@ func InsertAudit(db *sql.DB, actor, action, target, detail string) error {
 	// ignored, so nothing else would heal a memoized total left a row low.
 	// A spurious bump on a genuinely-failed insert costs at most one extra
 	// COUNT; a missed bump on a committed-but-errored insert is a
-	// permanently low total.
+	// permanently low total. For the tx variant the bump is early (at
+	// statement time, not commit): a bump that outruns a rolled-back tx
+	// costs one extra COUNT, the safe direction of the same trade.
 	auditCountMu.Lock()
 	auditGen++
 	auditCountMu.Unlock()
 	return err
+}
+
+// insertAuditTx appends one entry INSIDE a caller's transaction — for the
+// machine-channel events whose mutation and record must land atomically
+// (#59: the price gate and its audit line are one unit; a gated row with no
+// audit trail is exactly the silent change the gate exists to prevent).
+// Same insert, same generation bump as InsertAudit; the table still has no
+// update or delete path anywhere.
+func insertAuditTx(tx *sql.Tx, actor, action, target, detail string) error {
+	return writeAudit(tx, actor, action, target, detail)
 }
 
 // #42: the filtered COUNT(*) that sizes every page is the expensive half of

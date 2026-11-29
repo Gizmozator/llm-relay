@@ -815,12 +815,13 @@ func ResolveTarget(db *sql.DB, name string) (*Target, error) {
 }
 
 // hasEligibleMember reports whether any member could serve a request right
-// now: member model enabled AND its backend enabled. Go-side form of
-// eligibleMemberSQL — both must express the same rule (ResolveTarget serves
-// exactly what ListPublicCatalog advertises).
+// now: member model enabled AND its backend enabled AND not price-gated
+// (#59). Go-side form of eligibleMemberSQL — both must express the same
+// rule (ResolveTarget serves exactly what ListPublicCatalog advertises).
 func hasEligibleMember(members []GroupMember) bool {
 	for _, mem := range members {
-		if mem.Model != nil && mem.Backend != nil && mem.Model.Enabled && mem.Backend.Enabled {
+		if mem.Model != nil && mem.Backend != nil && mem.Model.Enabled &&
+			!mem.Model.PricePending && mem.Backend.Enabled {
 			return true
 		}
 	}
@@ -828,15 +829,15 @@ func hasEligibleMember(members []GroupMember) bool {
 }
 
 // eligibleMemberSQL is the single SQL definition of member eligibility —
-// member model enabled AND its backend enabled — as a correlated EXISTS
-// over a model_groups row aliased g. Shared by UpdateGroup's prevEligible
-// and ListPublicCatalog's advertising filter so "advertised" ⇔ "resolvable"
-// cannot drift apart.
+// member model enabled AND its backend enabled AND not price-gated (#59) —
+// as a correlated EXISTS over a model_groups row aliased g. Shared by
+// UpdateGroup's prevEligible and ListPublicCatalog's advertising filter so
+// "advertised" ⇔ "resolvable" cannot drift apart.
 const eligibleMemberSQL = `EXISTS (
 	SELECT 1 FROM model_group_members gm
 	JOIN models m ON m.id=gm.model_id
 	JOIN backends b ON b.id=m.backend_id
-	WHERE gm.group_id=g.id AND m.enabled=1 AND b.enabled=1)`
+	WHERE gm.group_id=g.id AND m.enabled=1 AND b.enabled=1 AND m.price_pending=0)`
 
 // ---------------------------------------------------------------- public listing
 

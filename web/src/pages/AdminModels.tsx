@@ -5,7 +5,7 @@
 // one-line helper. The groups section got the same treatment: compact rows +
 // a details drawer. All edits still ride the existing PATCH endpoints with
 // the existing validation and 409 semantics — this is a UI restructure only.
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, errMsg, isSyntheticBackendUrl, FASTPASS_MODES, FED_VISIBILITIES, VISIBILITIES } from '../api';
 import type {
@@ -93,6 +93,12 @@ export default function AdminModelsPage() {
   const syntheticBackendNames = useMemo(
     () => new Set(syntheticBackends.map((b) => b.name)),
     [syntheticBackends],
+  );
+  // #59: rows whose provider re-pushed changed prices — the table badges
+  // them and this count banner points at the drawers that hold the decision.
+  const pendingPriceCount = useMemo(
+    () => (rows ?? []).filter((m) => m.price_pending).length,
+    [rows],
   );
   const knownBackendIds = useMemo(
     () => new Set((backends.data ?? []).map((b) => b.id)),
@@ -314,6 +320,13 @@ export default function AdminModelsPage() {
         </section>
       ) : (
         <section className="panel">
+          {pendingPriceCount > 0 && (
+            <Banner kind="info">
+              {pendingPriceCount} materialized model{pendingPriceCount === 1 ? ' has' : 's have'} a
+              pending price change from the provider — serving is disabled until you accept or
+              reject it in the model’s drawer.
+            </Banner>
+          )}
           {/* Scan layer (#53): one row per model, constant height — nothing
               expands here. Owner rounds: the whole row opens the drawer
               (interactive cells stopPropagation) and the name itself is
@@ -368,6 +381,16 @@ export default function AdminModelsPage() {
                           title="Materialized from a federation peer — this row mirrors the peer’s catalog"
                         >
                           federation
+                        </span>
+                      )}
+                      {/* Price gate (#59): the provider re-priced this row and
+                          the change waits for review — serving is disabled. */}
+                      {m.price_pending && (
+                        <span
+                          className="badge warn"
+                          title="The provider changed this model’s prices — serving is disabled until you accept or reject the change in the drawer"
+                        >
+                          price review
                         </span>
                       )}
                       {/* Alias tag (#52): the second name this row answers
@@ -564,6 +587,7 @@ export default function AdminModelsPage() {
           onBenchmark={benchmark}
           onCalc={setCalcFor}
           onDelete={remove}
+          onPriceDecided={() => models.reload()}
           onClose={() => setDrawerModelId(null)}
         />
       )}
@@ -623,6 +647,156 @@ export default function AdminModelsPage() {
   );
 }
 
+// ---------- price-change approval gate (#59) ----------
+
+const PRICE_LABELS = ['Input', 'Output', 'Cache read', 'Cache write'] as const;
+
+function pricePairs(m: CatalogModel): [string, number, number | null | undefined][] {
+  return [
+    [PRICE_LABELS[0], m.price_in, m.pending_price_in],
+    [PRICE_LABELS[1], m.price_out, m.pending_price_out],
+    [PRICE_LABELS[2], m.price_cache_read, m.pending_price_cache_read],
+    [PRICE_LABELS[3], m.price_cache_write, m.pending_price_cache_write],
+  ];
+}
+
+/** The default announcement text the accept checkbox prefills (editable
+ *  pre-save). Mirrors the server's generated default, so a scripted
+ *  {"notify":true} accept and a UI accept announce the same way. */
+function priceNoticeDefaults(m: CatalogModel, currency: string) {
+  const unit = currency ? `${currency} per 1M tokens` : 'per 1M tokens';
+  const body =
+    `The provider of ${m.name} changed its prices and the new prices are now in effect (${unit}):\n` +
+    pricePairs(m)
+      .map(([label, old, nw]) => `  ${label.toLowerCase()}: ${microToPerM(old)} -> ${microToPerM(nw ?? 0)}`)
+      .join('\n');
+  return { title: `Price change: ${m.name}`, body };
+}
+
+/**
+ * The drawer's decision panel for a gated row (#59): the old→new price
+ * table, Accept (optionally announcing via a #51 notice whose default text
+ * is prefilled editable) and Reject (keep the old price — the row stays
+ * disabled until the provider restores the agreed prices). Renders only
+ * while price_pending; unlike the field rows it is actionable even on a
+ * locked (synthetic) row, because the decision is exactly the admin's.
+ */
+function PriceGateSection({
+  m,
+  currency,
+  onDecided,
+}: {
+  m: CatalogModel;
+  currency: string;
+  onDecided: () => void;
+}) {
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  const [notify, setNotify] = useState(false);
+  const defaults = priceNoticeDefaults(m, currency);
+  const [title, setTitle] = useState(defaults.title);
+  const [body, setBody] = useState(defaults.body);
+  // A newer proposal landing while the drawer is open re-prefills the text.
+  const proposalKey = `${m.pending_price_in}|${m.pending_price_out}|${m.pending_price_cache_read}|${m.pending_price_cache_write}`;
+  useEffect(() => {
+    setTitle(defaults.title);
+    setBody(defaults.body);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [proposalKey]);
+  const hasProposal = m.pending_price_in != null;
+  const accept = async () => {
+    setBusy(true);
+    try {
+      const r = await api.acceptModelPrice(m.id, notify ? { notify: true, title, body } : {});
+      if (r.notice_error) toast.push('error', r.notice_error);
+      else toast.push('success', `Price change accepted for “${m.name}” — serving restored.`);
+      onDecided();
+    } catch (e: unknown) {
+      toast.push('error', errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const reject = async () => {
+    setBusy(true);
+    try {
+      await api.rejectModelPrice(m.id);
+      toast.push(
+        'success',
+        `Price change rejected for “${m.name}” — the row stays disabled until the provider restores the agreed prices.`,
+      );
+      onDecided();
+    } catch (e: unknown) {
+      toast.push('error', errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="price-gate">
+      <p className="price-gate-head">
+        <b>The provider changed this model’s prices.</b> Serving is disabled until you decide.
+      </p>
+      {hasProposal ? (
+        <>
+          <div className="drawer-grid">
+            <span />
+            <span className="dim">current → proposed</span>
+            {pricePairs(m).map(([label, old, nw]) => (
+              <Fragment key={label}>
+                <span>{label}</span>
+                <span className="mono">
+                  {microToPerM(old)} → {microToPerM(nw ?? 0)}
+                </span>
+              </Fragment>
+            ))}
+          </div>
+          <label className="price-gate-notify">
+            <input
+              type="checkbox"
+              checked={notify}
+              onChange={(e) => setNotify(e.target.checked)}
+            />
+            Notify users (posts an announcement banner)
+          </label>
+          {notify && (
+            <div className="price-gate-notice">
+              <input
+                className="input"
+                value={title}
+                maxLength={200}
+                aria-label="Price-change notice title"
+                onChange={(e) => setTitle(e.target.value)}
+              />
+              <textarea
+                className="input"
+                rows={5}
+                value={body}
+                maxLength={4000}
+                aria-label="Price-change notice body"
+                onChange={(e) => setBody(e.target.value)}
+              />
+            </div>
+          )}
+          <div className="price-gate-actions">
+            <button className="btn small primary" disabled={busy} onClick={accept}>
+              Accept new prices
+            </button>
+            <button className="btn small" disabled={busy} onClick={reject}>
+              Reject (keep current price)
+            </button>
+          </div>
+        </>
+      ) : (
+        <p className="dim">
+          You rejected the provider’s proposal. This row stays disabled until the provider
+          re-pushes the agreed prices.
+        </p>
+      )}
+    </div>
+  );
+}
+
 // ---------- model details drawer ----------
 
 /**
@@ -648,6 +822,7 @@ function ModelDrawer({
   onBenchmark,
   onCalc,
   onDelete,
+  onPriceDecided,
   onClose,
 }: {
   m: CatalogModel;
@@ -667,10 +842,16 @@ function ModelDrawer({
   onBenchmark: (m: CatalogModel) => void;
   onCalc: (m: CatalogModel) => void;
   onDelete: (m: CatalogModel) => void;
+  /** #59: a price decision landed — the page reloads so the badge, the
+   *  count banner and the applied prices all follow at once. */
+  onPriceDecided: () => void;
   onClose: () => void;
 }) {
   return (
     <Drawer title={m.name} target={m.id} onClose={onClose}>
+      {m.price_pending && (
+        <PriceGateSection key={m.id} m={m} currency={currency} onDecided={onPriceDecided} />
+      )}
       {locked && <Banner kind="info">{lockReason}</Banner>}
       <p className="dim drawer-meta">
         backend <b>{m.backend_name}</b> · upstream <span className="mono">{m.upstream_model}</span>

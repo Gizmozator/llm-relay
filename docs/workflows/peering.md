@@ -32,6 +32,11 @@ ledger: [fairness.md](fairness.md); tunnel frames: [tunnels.md](tunnels.md).
   (`PeerLinkShareModels/Groups` filter `NOT synthetic`), so partner-learned rows can never hop
   onto another link. A hub DOES relay a link's catalog down to its own SPOKES (negative-Origin
   catalog frames, `peer://c<conn>.p<link>`), which is family access, not a further hop.
+- **Price changes are gated the same way (#59).** Link-learned catalogs materialize through the
+  same `UpsertFedModelGated` choke point as spoke/hub catalogs: a partner re-pushing changed
+  prices for an already-learned row parks the proposal pending and disables serving (on the hub's
+  `peer://p<link>` rows and on spokes' `peer://c<conn>.p<link>` rows) until that box's admin
+  accepts — see federation.md → *Price-change approval gate*.
 - **Usernames never cross the link.** Frames carry the hub's own `fed_name` slug; the serve side
   derives the metered identity from the local link row. Partner consumption charges the per-link
   virtual account `Peer: <partner>` (id `-1_000_000_000 - linkID`, the #23 pattern).
