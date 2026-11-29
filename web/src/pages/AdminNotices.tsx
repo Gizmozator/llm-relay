@@ -5,8 +5,8 @@ import type { Notice } from '../api';
 import { fmtDateTime } from '../format';
 import { useLoad } from '../useLoad';
 import type { LoadState } from '../useLoad';
-import { expiryClearUnintended } from '../notices';
-import { useToast } from '../components/Toast';
+import { expirySubmitValue, expiryUnreadable } from '../notices';
+import { useToast, staleRefresh } from '../components/Toast';
 import { Banner, ConfirmButton, Empty, Field, Loading, Modal } from '../components/ui';
 
 const SEVERITY_CLASS: Record<Notice['severity'], string> = {
@@ -17,8 +17,9 @@ const SEVERITY_CLASS: Record<Notice['severity'], string> = {
 
 /** datetime-local wants local wall-clock "YYYY-MM-DDTHH:mm"; RFC3339 UTC
  *  → that, or "" for unset. An UNPARSEABLE non-null stamp also collapses to
- *  "" here — the modal refuses to submit over that (expiryClearUnintended),
- *  so the collapse can never silently clear a stored expiry. */
+ *  "" here — the modal surfaces that (expiryUnreadable) and only clears the
+ *  stored value through the explicit remove action (expirySubmitValue),
+ *  so the collapse can never silently delete an expiry. */
 function toLocalInput(iso: string | null): string {
   if (!iso) return '';
   const d = new Date(iso);
@@ -44,8 +45,7 @@ export default function AdminNoticesPage() {
         await notices.reloadAsync();
         toast.push('success', 'Notice deleted.');
       } catch (e: unknown) {
-        console.error('notice delete refresh failed:', e);
-        toast.push('error', 'Notice deleted, but the list could not refresh — the rows shown may be stale.');
+        staleRefresh(toast, 'Notice deleted', e);
       }
     } catch (e: unknown) {
       toast.push('error', errMsg(e));
@@ -176,15 +176,17 @@ function NoticeModal({
   const [body, setBody] = useState(initial?.body ?? '');
   const [severity, setSeverity] = useState<Notice['severity']>(initial?.severity ?? 'info');
   const [expiry, setExpiry] = useState(toLocalInput(initial?.expires_at ?? null));
-  // True once the admin has actually edited the expiry field. The seed alone
-  // cannot tell "no expiry stored" from "expiry stored but unparseable" —
-  // both render as an empty datetime-local — so an untouched empty field may
-  // not PATCH a null expiry over a stored one (expiryClearUnintended).
-  const [expiryTouched, setExpiryTouched] = useState(false);
+  // The ONLY way a stored expiry gets cleared: the explicit button below.
+  // Field emptiness is never an intent to clear — an already-empty
+  // datetime-local cannot fire change (an emptiness heuristic would
+  // deadlock an unrelated title fix), and a partially-filled one reports
+  // '' while still firing change (a stray keystroke would otherwise
+  // silently delete the expiry). Both accidents are impossible this way.
+  const [expiryRemoved, setExpiryRemoved] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const storedExpiry = initial?.expires_at ?? null;
-  const expiryUnreadable = storedExpiry !== null && Number.isNaN(Date.parse(storedExpiry));
+  const unreadable = expiryUnreadable(storedExpiry);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -199,12 +201,6 @@ function NoticeModal({
       }
       iso = d.toISOString();
     }
-    if (expiryClearUnintended(storedExpiry, expiry, expiryTouched)) {
-      setError(
-        'The stored expiry is not a readable date, so the field shows empty. Pick a new expiry, or clear the field to save without one.',
-      );
-      return;
-    }
     setBusy(true);
     try {
       if (initial) {
@@ -212,7 +208,9 @@ function NoticeModal({
           title: title.trim(),
           body,
           severity,
-          expires_at: iso ?? null,
+          // undefined (no date picked, no explicit remove) omits the field:
+          // the stored expiry — readable or not — is left exactly as stored.
+          expires_at: expirySubmitValue(iso, expiryRemoved),
         });
         onSaved('Notice updated.');
         return;
@@ -272,20 +270,40 @@ function NoticeModal({
             <option value="error">error</option>
           </select>
         </Field>
-        <Field label="Expires (optional — empty = stays until deleted)">
-          {expiryUnreadable && (
-            <Banner>
-              The stored expiry "{storedExpiry}" is not a readable date, so the field cannot show
-              it. Pick a new expiry, or clear the field to confirm saving without one.
-            </Banner>
-          )}
+        {/* Banner is a block div and Field renders a <label> — nesting one in
+            the other is invalid HTML with double activation (the
+            CheckboxField rule, #41), so these all sit as siblings ABOVE the
+            Field, never inside its label. */}
+        {unreadable && !expiryRemoved && (
+          <Banner>
+            The stored expiry "{storedExpiry}" is not a readable date, so the field cannot show
+            it. It stays as stored unless you pick a new date or remove it.
+          </Banner>
+        )}
+        {initial && storedExpiry !== null && !expiryRemoved && (
+          <div>
+            <button type="button" className="btn small" onClick={() => setExpiryRemoved(true)}>
+              Remove stored expiry
+            </button>
+          </div>
+        )}
+        {expiryRemoved && (
+          <Banner>
+            The stored expiry will be removed when you save.{' '}
+            <button type="button" className="btn small" onClick={() => setExpiryRemoved(false)}>
+              Undo
+            </button>
+          </Banner>
+        )}
+        <Field label="Expires (pick a date to set or change — empty keeps the stored expiry)">
           <input
             className="input"
             type="datetime-local"
             value={expiry}
             onChange={(e) => {
               setExpiry(e.target.value);
-              setExpiryTouched(true);
+              // Picking a date supersedes a pending remove.
+              if (e.target.value) setExpiryRemoved(false);
             }}
           />
         </Field>

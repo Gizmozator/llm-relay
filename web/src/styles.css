@@ -877,6 +877,12 @@ tr.sub-row > td {
   gap: 6px;
   margin: 12px 16px 0;
 }
+/* The live region is always mounted (screen readers only announce
+   mutations of an existing region) — while it holds no banners it must
+   not push the page down. */
+.notice-stack:empty {
+  margin: 0;
+}
 .notice-banner {
   margin-bottom: 0;
 }

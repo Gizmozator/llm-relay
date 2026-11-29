@@ -158,3 +158,55 @@ func TestNoticesCtlStopCancelsArms(t *testing.T) {
 		t.Fatalf("changed()/pushAll after stop: timer=%v stopped=%v", after, stopped)
 	}
 }
+
+// [atk2 ocr L3] stop() must wait out a pushAll that already passed the
+// stopped check: main closes the sql.DB the moment Close returns, so a push
+// still inside ListLocalActiveNotices or SendTimeout at that point is
+// post-shutdown DB work. pushAll holds pushMu for its whole run, so stop
+// acquires pushMu after setting the flag — when stop() returns, the in-
+// flight push's own failure handling has already run.
+func TestNoticesCtlStopWaitsInFlightPush(t *testing.T) {
+	d := scanDB(t)
+	mgr := NewManager(d, &Options{Log: log.New(io.Discard, "", 0),
+		PingInterval: time.Hour, PongTimeout: time.Hour, CatalogDebounce: time.Hour})
+	defer mgr.Close()
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	// Slow peer: the send parks in SendTimeout for the whole budget, so the
+	// push is verifiably still in flight when stop() is called.
+	conn := &Conn{
+		out:    make(chan rawFrame, 1),
+		ctrl:   make(chan rawFrame, 4),
+		closed: make(chan struct{}),
+		opts:   Options{Log: log.New(io.Discard, "", 0)},
+	}
+	conn.out <- rawFrame{}
+	mgr.hub.register(&entry{conn: conn, info: PeerInfo{PeerID: 7}})
+	defer mgr.hub.unregister(7, conn)
+	if _, _, err := store.CreateNotice(d, "push me", "b", store.NoticeInfo, ""); err != nil {
+		t.Fatal(err)
+	}
+	mgr.notifs.sendBudget = 500 * time.Millisecond
+
+	pushDone := make(chan struct{})
+	go func() { mgr.notifs.pushAll(); close(pushDone) }()
+	select {
+	case <-pushDone:
+		t.Fatal("push finished before it could be observed in flight")
+	case <-time.After(50 * time.Millisecond):
+	}
+	mgr.notifs.stop()
+	// stop() returned ⇒ the in-flight push is over: rearmAfterFailure (the
+	// last thing pushAll does inside pushMu) already recorded the streak.
+	// Without the pushMu wait, stop returns at ~50ms and retry is still 0.
+	mgr.notifs.mu.Lock()
+	retry := mgr.notifs.retry
+	mgr.notifs.mu.Unlock()
+	if retry == 0 {
+		t.Fatal("stop() returned while the in-flight push was still running")
+	}
+}

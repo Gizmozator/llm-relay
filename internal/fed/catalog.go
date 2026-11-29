@@ -38,6 +38,12 @@ type catalogCtl struct {
 	// failed pushes double it up to pushRetryMax, a fully delivered push
 	// clears it (see rearmAfterFailure). Guarded by mu.
 	retry time.Duration
+	// stopped is set by stop() (Manager.Close): the debounce/retry loop must
+	// not fire after shutdown — a late pushAll reads the DB (hubPushData /
+	// SpokePublishSet) against a store main closes right after Close
+	// returns, and rearmAfterFailure would re-arm the loop past shutdown
+	// (#51 review: the same guard noticesCtl got). Guarded by mu.
+	stopped bool
 
 	// pushMu serializes push runs: two interleaved pushAll bodies (the
 	// debounce timer, the dialer's post-connect push) could otherwise
@@ -50,6 +56,23 @@ type catalogCtl struct {
 func newCatalogCtl(mgr *Manager) *catalogCtl {
 	return &catalogCtl{db: mgr.db, mgr: mgr,
 		debounce: mgr.opts.CatalogDebounce, spoke: map[int64][]CatalogModel{}}
+}
+
+// stop cancels any pending debounce/retry arm and refuses every later one
+// (changedAfter, fire and pushAll all respect it). Manager.Close calls it:
+// a timer armed just before Close must not fire afterwards — its pushAll
+// would read the DB (hubPushData / SpokePublishSet) against the store main
+// closes right after Close returns, and a failed push would re-arm the loop
+// for the remaining life of the process. Same contract as noticesCtl.stop.
+func (cc *catalogCtl) stop() {
+	cc.mu.Lock()
+	cc.stopped = true
+	if cc.timer != nil {
+		cc.timer.Stop()
+		cc.timer = nil
+	}
+	cc.timerGen++ // any in-flight fire() no longer owns the arm
+	cc.mu.Unlock()
 }
 
 // spokeCatalog records (or clears, on nil) what a peer advertises.
@@ -86,6 +109,9 @@ func (cc *catalogCtl) changed() { cc.changedAfter(cc.debounce) }
 func (cc *catalogCtl) changedAfter(d time.Duration) {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
+	if cc.stopped {
+		return // Manager.Close stopped the loop: nothing left to push to
+	}
 	if cc.timer != nil {
 		cc.timer.Stop()
 	}
@@ -108,7 +134,11 @@ func (cc *catalogCtl) fire(gen uint64) {
 	if cc.timerGen == gen {
 		cc.timer = nil
 	}
+	stopped := cc.stopped
 	cc.mu.Unlock()
+	if stopped {
+		return
+	}
 	cc.pushAll()
 }
 
@@ -121,6 +151,12 @@ func (cc *catalogCtl) fire(gen uint64) {
 func (cc *catalogCtl) pushAll() {
 	cc.pushMu.Lock()
 	defer cc.pushMu.Unlock()
+	cc.mu.Lock()
+	stopped := cc.stopped
+	cc.mu.Unlock()
+	if stopped {
+		return // Manager.Close ran: any later push is post-shutdown work
+	}
 	switch cc.mgr.currentRole() {
 	case store.FedRoleHub:
 		peers := cc.mgr.hub.Peers()

@@ -383,6 +383,9 @@ func (m *Manager) Close() {
 	// (a late fire would read the DB and re-arm an unbounded retry loop
 	// against a closed store).
 	m.notifs.stop()
+	// The catalog loop has the identical debounce+retry design and the same
+	// post-Close hazard (#51 review): stop it too.
+	m.cats.stop()
 
 	m.mu.Lock()
 	ds := m.dialers

@@ -26,11 +26,31 @@ test('submit resets busy in a finally (success path cannot strand the form)', ()
   assert.ok(!catchBlock[0].includes('setBusy'), 'the busy reset belongs to finally, not the catch');
 });
 
-test('the modal refuses to clear an unreadable stored expiry it never touched', () => {
-  assert.match(src, /expiryClearUnintended\(storedExpiry, expiry, expiryTouched\)/);
-  // The expiry input marks the field as touched on change (an explicit
-  // clear stays the admin's call, never a silent side effect).
-  assert.match(src, /setExpiryTouched\(true\)/);
+test('the modal clears a stored expiry only through the explicit remove action', () => {
+  // The touched heuristic is gone: an already-empty datetime-local cannot
+  // fire change (deadlock), and a partially-filled one reports '' while
+  // firing change (stray keystroke would arm a silent clear). Emptiness
+  // never clears — the PATCH carries expires_at only for a picked date or
+  // an explicit Remove.
+  assert.doesNotMatch(src, /expiryTouched/);
+  assert.match(src, /expires_at: expirySubmitValue\(iso, expiryRemoved\)/);
+  assert.match(src, /Remove stored expiry/);
+  // Picking a date supersedes a pending remove.
+  assert.match(src, /if \(e\.target\.value\) setExpiryRemoved\(false\)/);
+});
+
+test('no Banner is nested inside a Field label (invalid HTML, CheckboxField rule)', () => {
+  const fields = src.match(/<Field[\s\S]*?<\/Field>/g) ?? [];
+  assert.ok(fields.length >= 4, 'form fields present');
+  for (const f of fields) {
+    assert.ok(!f.includes('<Banner'), 'a Banner inside a Field renders a div inside a label');
+  }
+});
+
+test('the delete refresh downgrade reuses the shared staleRefresh helper', () => {
+  assert.match(src, /staleRefresh\(toast, 'Notice deleted', e\)/);
+  // No hand-rolled copy of the shared sentence (it would drift).
+  assert.doesNotMatch(src, /could not refresh — the rows shown may be stale/);
 });
 
 test('text inputs bound the shared server limits, not magic numbers', () => {

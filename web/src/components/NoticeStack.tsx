@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import type { ReactNode } from 'react';
 import { api } from '../api';
 import { fmtDateTime } from '../format';
 import { useLoad } from '../useLoad';
@@ -28,6 +29,19 @@ function writeDismissed(keys: string[]): void {
   } catch {
     /* dismissal still applies for this session */
   }
+}
+
+/** The stack's live region. It must exist in the DOM BEFORE any notice
+ *  arrives (most screen readers only announce mutations of a region that
+ *  already existed, so a region inserted together with its content is
+ *  typically silent) — every return path renders it, empty ones render it
+ *  empty. */
+function StackRegion({ children }: { children?: ReactNode }) {
+  return (
+    <div className="notice-stack" role="region" aria-label="Announcements" aria-live="polite">
+      {children}
+    </div>
+  );
 }
 
 /**
@@ -67,14 +81,15 @@ export default function NoticeStack() {
     return () => clearTimeout(t);
   }, [data, now]);
 
-  if (!data || data.length === 0) return null;
+  // Empty states still render the (empty) live region — see StackRegion.
+  if (!data || data.length === 0) return <StackRegion />;
   const { shown, hiddenCount } = visibleNotices(
     data,
     dismissed,
     now,
     expanded ? data.length : undefined,
   );
-  if (shown.length === 0) return null;
+  if (shown.length === 0) return <StackRegion />;
 
   const dismiss = (key: string) => {
     const next = addDismissed(dismissed, key);
@@ -84,7 +99,7 @@ export default function NoticeStack() {
 
   const collapseable = hiddenCount > 0 || expanded;
   return (
-    <div className="notice-stack" role="region" aria-label="Announcements" aria-live="polite">
+    <StackRegion>
       {shown.map((n) => (
         <div key={n.key} className={`banner notice-banner notice-sev-${n.severity}`}>
           <div className="notice-row">
@@ -119,6 +134,6 @@ export default function NoticeStack() {
           {expanded ? 'Show fewer' : `+${hiddenCount} more`}
         </button>
       )}
-    </div>
+    </StackRegion>
   );
 }

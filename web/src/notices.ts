@@ -147,13 +147,28 @@ export function addDismissed(keys: string[], key: string, cap = DISMISS_STORE_CA
   return next.slice(Math.max(0, next.length - limit));
 }
 
-/** True when an edit form would CLEAR a stored expiry the admin never
- *  touched: the row carries a non-null expires_at that datetime-local
- *  cannot display (unparseable → seeded as an empty field), the field is
- *  still empty and untouched, so submitting would PATCH expires_at:null and
- *  silently delete an expiry nobody edited (one unrelated title fix turning
- *  an expiring notice into a permanent one). The modal refuses to submit
- *  over this until the admin explicitly picks a date or clears the field. */
-export function expiryClearUnintended(stored: string | null, input: string, touched: boolean): boolean {
-  return stored !== null && input === '' && !touched && Number.isNaN(Date.parse(stored));
+/** True when a stored expires_at exists but cannot be parsed — the shape a
+ *  datetime-local cannot display (it renders the field empty). Shared by
+ *  the modal's banner and the submit rule so the two can never disagree
+ *  (one parse rule, same discipline as filterActive/nextExpiryDelay). */
+export function expiryUnreadable(stored: string | null): boolean {
+  return !!stored && Number.isNaN(Date.parse(stored));
+}
+
+/** The expires_at a PATCH should carry. Clearing a stored expiry is an
+ *  EXPLICIT action, never an inference from an empty field:
+ *  - pickedIso (a complete date in the field) → that instant (set/change);
+ *  - removed (the explicit "Remove stored expiry" action) → null (clears);
+ *  - otherwise → undefined = leave the stored expiry alone. The field being
+ *    empty is NOT an intent to clear: an already-empty datetime-local
+ *    cannot fire change at all (so an emptiness heuristic would deadlock an
+ *    unrelated title fix), and a PARTIALLY filled one reports '' while
+ *    firing change (so a stray keystroke would otherwise silently delete
+ *    the expiry — the exact accident this guards). */
+export function expirySubmitValue(
+  pickedIso: string | undefined,
+  removed: boolean,
+): string | null | undefined {
+  if (pickedIso) return pickedIso;
+  return removed ? null : undefined;
 }

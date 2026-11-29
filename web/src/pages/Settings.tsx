@@ -7,19 +7,8 @@ import { retentionOptions } from '../retention';
 import { apiBaseUrl } from '../relayurl';
 import { buildSettingsPut } from '../settingsPut';
 import { useUserBackends } from '../userbackends';
-import { useToast } from '../components/Toast';
+import { useToast, staleRefresh } from '../components/Toast';
 import { Banner, CheckboxField, ConfirmButton, CopyField, Field, Loading } from '../components/ui';
-
-/**
- * One helper for every "the write landed but the re-read failed" path
- * (#41 ocr round): the console keeps the real error (401 vs timeout vs
- * 500) for diagnosis, the toast stays one shared sentence that cannot
- * drift across its three call sites.
- */
-function staleRefresh(toast: ReturnType<typeof useToast>, what: string, err: unknown): void {
-  console.error(`${what} refresh failed:`, err);
-  toast.push('error', `${what}, but the view could not refresh — the values shown may be stale.`);
-}
 
 export default function SettingsPage() {
   const toast = useToast();

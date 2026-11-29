@@ -5,7 +5,8 @@ import {
   addDismissed,
   capVisible,
   DISMISS_STORE_CAP,
-  expiryClearUnintended,
+  expirySubmitValue,
+  expiryUnreadable,
   filterActive,
   filterDismissed,
   nextExpiryDelay,
@@ -191,17 +192,26 @@ test('addDismissed keeps the new key even at a non-positive cap', () => {
   assert.deepEqual(addDismissed(['a'], 'b', -5), ['b']);
 });
 
-test('expiryClearUnintended guards the collapse of an unparseable stored expiry', () => {
-  // stored null: an empty field really means "no expiry" → clearing is fine.
-  assert.equal(expiryClearUnintended(null, '', false), false);
-  // stored and parseable: the seed is non-empty, so an empty untouched
-  // field cannot happen — and either way this is not the bug shape.
-  assert.equal(expiryClearUnintended('2026-06-01T12:00:00Z', '', false), false);
-  // stored but UNPARSEABLE, field shows empty, admin never touched it:
-  // submitting would PATCH expires_at:null and silently delete the expiry
-  // (one unrelated title edit turning an expiring notice into a permanent one).
-  assert.equal(expiryClearUnintended('soon', '', false), true);
-  // touched (admin cleared the field or picked a date) → their call, not ours.
-  assert.equal(expiryClearUnintended('soon', '', true), false);
-  assert.equal(expiryClearUnintended('soon', '2026-07-01T10:00', false), false);
+test('expiryUnreadable flags only a stored-but-unparseable stamp', () => {
+  assert.equal(expiryUnreadable(null), false); // unset is not unreadable
+  assert.equal(expiryUnreadable(''), false); // '' is "unset", not unreadable
+  assert.equal(expiryUnreadable('2026-06-01T12:00:00Z'), false);
+  assert.equal(expiryUnreadable('soon'), true);
+});
+
+test('expirySubmitValue: clearing is explicit, emptiness never clears', () => {
+  // The deadlock case (unreadable stored expiry, empty field, admin only
+  // fixes the title): no date picked, no explicit remove → undefined → the
+  // PATCH omits expires_at and the save goes through with the expiry
+  // intact. The escape from the old touched-heuristic deadlock.
+  assert.equal(expirySubmitValue(undefined, false), undefined);
+  // Partial-segment keystroke: datetime-local reports '' while incomplete
+  // (yet still fires change) — indistinguishable from empty at this level,
+  // and answered the same way: leave the stored expiry alone. A stray
+  // keystroke can never arm a clear.
+  assert.equal(expirySubmitValue(undefined, false), undefined);
+  // Explicit remove → null (clears).
+  assert.equal(expirySubmitValue(undefined, true), null);
+  // A picked date wins over a pending remove.
+  assert.equal(expirySubmitValue('2026-07-01T10:00:00.000Z', true), '2026-07-01T10:00:00.000Z');
 });

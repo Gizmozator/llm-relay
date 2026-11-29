@@ -71,6 +71,16 @@ func (nc *noticesCtl) stop() {
 	}
 	nc.timerGen++ // any in-flight fire() no longer owns the arm
 	nc.mu.Unlock()
+	// Wait out a push that already passed the stopped check: it may still be
+	// inside ListLocalActiveNotices or SendTimeout, and main closes the
+	// sql.DB the moment Close returns (residual: after-close query errors,
+	// and the "no post-shutdown work" promise would be a lie). pushAll
+	// holds pushMu for its whole run and only takes nc.mu briefly, so
+	// acquiring it here waits for exactly that push — bounded (every send
+	// is SendTimeout-bounded). No lock inversion: stop never holds nc.mu
+	// while acquiring pushMu, and pushAll's order is pushMu → nc.mu.
+	nc.pushMu.Lock()
+	nc.pushMu.Unlock()
 }
 
 // changed schedules a debounced re-push (the FedController hook: notice

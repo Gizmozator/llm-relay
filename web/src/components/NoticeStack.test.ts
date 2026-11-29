@@ -20,3 +20,12 @@ test('every button carries an explicit type (no implicit form submit)', () => {
 test('the stack is a polite live region', () => {
   assert.match(src, /aria-live="polite"/);
 });
+
+test('the live region exists before content arrives (empty states render it)', () => {
+  // Screen readers only announce mutations of a region that already
+  // existed, so a region inserted in the same commit as its content is
+  // typically silent — every return path renders StackRegion, none null.
+  assert.doesNotMatch(src, /return null/);
+  assert.match(src, /if \(!data \|\| data\.length === 0\) return <StackRegion \/>/);
+  assert.match(src, /if \(shown\.length === 0\) return <StackRegion \/>/);
+});
