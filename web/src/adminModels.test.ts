@@ -87,6 +87,7 @@ test('#53 every editable setting is a drawer row with visible helper text', () =
     'Max parallel streams',
     'Busy threshold (%)',
     'Fast-pass',
+    'Fast-pass settings',
     'Fast-pass users',
     'Federation',
     'Danger zone',
@@ -109,6 +110,35 @@ test('#53 every editable setting is a drawer row with visible helper text', () =
   // Locked/synthetic rows explain the lock instead of silently disabling.
   assert.match(drawer, /\{locked && <Banner kind="info">\{lockReason\}<\/Banner>\}/);
   assert.match(drawer, /Materialized mirror of peer/);
+});
+
+test('#53 owner round 4: output-limit and fast-pass rows use named sub-fields with hints', () => {
+  const am = src('./pages/AdminModels.tsx');
+  const drawer = am.slice(am.indexOf('function ModelDrawer'), am.indexOf('function GroupDrawer'));
+  // Engine output limits: the two inputs carry full-word sub-labels and the
+  // helper says in plain language that the relay does NOT enforce them.
+  assert.ok(drawer.includes('drawer-field-label">Max output cap<'), 'cap sub-label missing');
+  assert.ok(drawer.includes('drawer-field-label">Default output<'), 'default sub-label missing');
+  assert.match(drawer, /does NOT enforce them/);
+  // Fast-pass settings (owner amendment: not "schedule"): three named
+  // sub-fields, each with its own visible hint, no "FP …" abbreviations.
+  assert.match(drawer, /label="Fast-pass settings"/);
+  assert.doesNotMatch(drawer, /FP window|FP limit|FP slots/);
+  for (const sub of ['Active hours', 'Daytime max streams', 'Priority slots']) {
+    assert.ok(drawer.includes(`drawer-field-label">${sub}<`), `sub-field label missing: ${sub}`);
+  }
+  for (const hint of [
+    'End before start = wraps past',
+    '0 = use Max parallel',
+    '0 = unlimited',
+  ]) {
+    assert.ok(drawer.includes(hint), `sub-field hint missing: ${hint}`);
+  }
+  assert.match(drawer, /skip the queue during the active window/);
+  // The sub-field pattern exists in CSS (label + muted hint under the input).
+  const css = src('./styles.css');
+  assert.match(css, /\.drawer-fields \{/);
+  assert.match(css, /\.drawer-field-hint \{[^}]*font-size: 11px/);
 });
 
 test('#53 user pickers are checkbox lists — ctrl+click multi-select is gone', () => {

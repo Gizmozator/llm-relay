@@ -777,26 +777,30 @@ function ModelDrawer({
 
       <DrawerRow
         label="Engine output limits"
-        help="Per-request output ceiling and default the engine advertises (0 = unset). Informational: the relay surfaces them but never clamps; the default may not exceed the cap."
+        help="The engine’s own per-request output-token limits — the relay shows these to clients but does NOT enforce them. 0 = not set. The default must not exceed the cap."
       >
         {locked ? (
           <span className="mono">
-            cap {m.max_tokens_cap} · default {m.max_tokens_default}
+            max output {m.max_tokens_cap} · default {m.max_tokens_default}
           </span>
         ) : (
-          <div className="drawer-grid">
-            <span>Out cap</span>
-            <EditableNumber
-              display={String(m.max_tokens_cap)}
-              ariaLabel={`Max tokens cap of ${m.name}`}
-              onCommit={(n) => patch(m.id, { max_tokens_cap: Math.round(n) })}
-            />
-            <span>Out default</span>
-            <EditableNumber
-              display={String(m.max_tokens_default)}
-              ariaLabel={`Max tokens default of ${m.name}`}
-              onCommit={(n) => patch(m.id, { max_tokens_default: Math.round(n) })}
-            />
+          <div className="drawer-fields">
+            <div className="drawer-field">
+              <span className="drawer-field-label">Max output cap</span>
+              <EditableNumber
+                display={String(m.max_tokens_cap)}
+                ariaLabel={`Max tokens cap of ${m.name}`}
+                onCommit={(n) => patch(m.id, { max_tokens_cap: Math.round(n) })}
+              />
+            </div>
+            <div className="drawer-field">
+              <span className="drawer-field-label">Default output</span>
+              <EditableNumber
+                display={String(m.max_tokens_default)}
+                ariaLabel={`Max tokens default of ${m.name}`}
+                onCommit={(n) => patch(m.id, { max_tokens_default: Math.round(n) })}
+              />
+            </div>
           </div>
         )}
       </DrawerRow>
@@ -874,7 +878,7 @@ function ModelDrawer({
 
       <DrawerRow
         label="Fast-pass"
-        help="Who jumps this model’s request queue when Max parallel streams is full: off = nobody (plain FIFO); owner = the backend owner’s requests go first; allowlist = the owner plus the checked users below. Needs Max parallel streams or FP limit above 0."
+        help="Who jumps this model’s request queue when Max parallel streams is full: off = nobody (plain FIFO); owner = the backend owner’s requests go first; allowlist = the owner plus the checked users below. Needs Max parallel streams or Fast-pass limit above 0."
       >
         {locked ? (
           <span>{m.fastpass_mode}</span>
@@ -895,32 +899,52 @@ function ModelDrawer({
       </DrawerRow>
 
       {m.fastpass_mode !== 'off' && !locked && (
+        // Owner round 4: the compound "window · limit · slots" row read as
+        // a wall of bare inputs — now three named sub-fields, each with its
+        // own visible label and a small hint under it.
         <DrawerRow
-          label="Fast-pass window · limit · slots"
-          help="Daily window HH:MM-HH:MM in server time (end before start wraps past midnight; empty = all day); dynamic limit while the backend owner is active (0 = keep Max parallel streams); max concurrent priority streams (0 = unlimited)."
+          label="Fast-pass settings"
+          help="Fast-pass lets selected users skip the queue during the active window."
         >
-          <div className="drawer-grid">
-            <span>FP window</span>
-            <EditableText
-              value={m.fastpass_schedule}
-              allowEmpty
-              mono
-              placeholder="all day"
-              ariaLabel={`Fast-pass schedule of ${m.name}`}
-              onCommit={(v) => patch(m.id, { fastpass_schedule: v })}
-            />
-            <span>FP limit</span>
-            <EditableNumber
-              display={String(m.fastpass_limit)}
-              ariaLabel={`Fast-pass limit of ${m.name}`}
-              onCommit={(n) => patch(m.id, { fastpass_limit: Math.round(n) })}
-            />
-            <span>FP slots</span>
-            <EditableNumber
-              display={String(m.fastpass_slots)}
-              ariaLabel={`Fast-pass slots of ${m.name}`}
-              onCommit={(n) => patch(m.id, { fastpass_slots: Math.round(n) })}
-            />
+          <div className="drawer-fields">
+            <div className="drawer-field">
+              <span className="drawer-field-label">Active hours</span>
+              <EditableText
+                value={m.fastpass_schedule}
+                allowEmpty
+                mono
+                placeholder="all day"
+                ariaLabel={`Fast-pass schedule of ${m.name}`}
+                onCommit={(v) => patch(m.id, { fastpass_schedule: v })}
+              />
+              <span className="drawer-field-hint">
+                When fast-pass is on (server time). Empty = all day. End before start = wraps past
+                midnight.
+              </span>
+            </div>
+            <div className="drawer-field">
+              <span className="drawer-field-label">Daytime max streams</span>
+              <EditableNumber
+                display={String(m.fastpass_limit)}
+                ariaLabel={`Fast-pass limit of ${m.name}`}
+                onCommit={(n) => patch(m.id, { fastpass_limit: Math.round(n) })}
+              />
+              <span className="drawer-field-hint">
+                Parallel streams allowed while the backend owner is active (0 = use Max parallel
+                streams).
+              </span>
+            </div>
+            <div className="drawer-field">
+              <span className="drawer-field-label">Priority slots</span>
+              <EditableNumber
+                display={String(m.fastpass_slots)}
+                ariaLabel={`Fast-pass slots of ${m.name}`}
+                onCommit={(n) => patch(m.id, { fastpass_slots: Math.round(n) })}
+              />
+              <span className="drawer-field-hint">
+                How many fast-pass requests can run at once (0 = unlimited).
+              </span>
+            </div>
           </div>
         </DrawerRow>
       )}
