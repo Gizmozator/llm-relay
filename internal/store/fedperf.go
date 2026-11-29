@@ -107,6 +107,12 @@ type FedPerfPeer struct {
 	// shape stays one aligned series per peer. Empty buckets are nil —
 	// a gap, never a zero.
 	LinkLatency []*FedPerfLatency `json:"link_latency"`
+	// LinkLive reports whether the peer's tunnel channel is online RIGHT NOW
+	// (#61) — a live reading of the hub's channel registry, no new recording.
+	// The page captions "history begins after the last restart" when the
+	// tunnel is live but the ring holds no samples yet, so a fresh restart is
+	// distinguishable from a broken measurement. Set API-side, like LinkLatency.
+	LinkLive bool `json:"link_live"`
 }
 
 // FedPerfData is the reconstructed window: the bucket axis (UTC labels

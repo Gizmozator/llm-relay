@@ -16,7 +16,7 @@ import {
   windowToQuery,
 } from '../components/ui';
 import type { StatsWindow } from '../components/ui';
-import { perfHeadline, latencySeries, numericSeries, chartBucketLabel, concurrencyAxisMax, nextShownWindow } from '../fedperf';
+import { perfHeadline, latencySeries, numericSeries, chartBucketLabel, concurrencyAxisMax, nextShownWindow, linkLatencyCaption } from '../fedperf';
 import type { LatencyStat } from '../fedperf';
 import type { FedPerfHost } from '../api';
 
@@ -178,6 +178,10 @@ function Body({
   // max_inflight <= 0 means NO cap is configured — that must not render as
   // "0% of ceiling / ∞× headroom" (attack scan): the truth is "no cap".
   const capSet = Number.isFinite(perf.max_inflight) && perf.max_inflight > 0;
+  // #61: tunnel live but the ring still empty (fresh restart) — caption the
+  // link-latency chart instead of drawing an invisible empty plot, mirroring
+  // the host chart's `reason` degrade-to-caption.
+  const linkCaption = linkLatencyCaption(perf.peers);
   return (
     <>
       <div className="cards">
@@ -272,26 +276,35 @@ function Body({
         ]}
       />
 
-      <PerfChartPanel
-        title={`Link latency (ms) (${winLabel})`}
-        note={
-          <label className="field">
-            <select
-              className="input"
-              value={linkStat}
-              onChange={(e) => setLinkStat(e.target.value as LatencyStat)}
-            >
-              <option value="min">min</option>
-              <option value="avg">avg</option>
-              <option value="p95">p95</option>
-              <option value="max">max</option>
-            </select>
-          </label>
-        }
-        labels={labels}
-        format={fmtLatencyMs}
-        series={perf.peers.map((p) => ({ label: p.peer, values: latencySeries(p.link_latency, linkStat) }))}
-      />
+      {linkCaption ? (
+        <section className="panel">
+          <div className="panel-head">
+            <h3>{`Link latency (ms) (${winLabel})`}</h3>
+          </div>
+          <p className="dim">{linkCaption}</p>
+        </section>
+      ) : (
+        <PerfChartPanel
+          title={`Link latency (ms) (${winLabel})`}
+          note={
+            <label className="field">
+              <select
+                className="input"
+                value={linkStat}
+                onChange={(e) => setLinkStat(e.target.value as LatencyStat)}
+              >
+                <option value="min">min</option>
+                <option value="avg">avg</option>
+                <option value="p95">p95</option>
+                <option value="max">max</option>
+              </select>
+            </label>
+          }
+          labels={labels}
+          format={fmtLatencyMs}
+          series={perf.peers.map((p) => ({ label: p.peer, values: latencySeries(p.link_latency, linkStat) }))}
+        />
+      )}
       <p className="dim footnote">
         Link latency is the WS keepalive <b>pong round-trip</b> on each peer's live tunnel
         channel — the wire cost alone, no request work in it (the request-time view above

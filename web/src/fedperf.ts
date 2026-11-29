@@ -61,6 +61,26 @@ export function numericSeries(values: (number | null)[] | null | undefined): num
 }
 
 /**
+ * linkLatencyCaption is the link-latency chart's empty-state rule (#61),
+ * mirroring the host chart's `reason` caption: when at least one peer's
+ * tunnel is live (`link_live`) but NO peer has a single pong sample in the
+ * window, the ring was wiped by a restart and samples are on their way —
+ * caption the chart instead of drawing an invisible empty plot. Any sample
+ * anywhere, no live tunnel (or an older server that omits `link_live`), and
+ * there is nothing to promise: null (render the chart as before).
+ */
+export function linkLatencyCaption(
+  peers: { link_live?: boolean; link_latency: (FedPerfLatency | null)[] | null | undefined }[],
+): string | null {
+  if (!peers.some((p) => p.link_live === true)) return null;
+  const hasSample = peers.some((p) =>
+    (p.link_latency ?? []).some((b) => b !== null && b !== undefined),
+  );
+  if (hasSample) return null;
+  return 'Link latency history begins after the last restart — the hub times every pong on the live tunnel, so samples arrive every 20 s.';
+}
+
+/**
  * nextShownWindow is the pure rule behind the perf page's window label:
  * which window the figures ON SCREEN belong to. useLoad keeps the previous
  * payload while a new window loads, and its loading flag flips one commit
