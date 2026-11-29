@@ -110,7 +110,7 @@ func newPeerPair(t *testing.T) (a, b *relay, linkA, linkB *store.PeerLink) {
 	a.servePeerConnect()
 	b = newRelayOpts(t, "relay-b", func(o *fed.Options) { o.PeerDialClient = a.client })
 	b.becomeNamedHub("relay-b")
-	linkA, tokA := a.linkPeer("to-b", b.srv.URL, "swap-pending", store.PeerDirListener)
+	linkA, tokA := a.linkPeer("to-b", b.srv.URL, "", store.PeerDirListener)
 	linkB, tokB := b.linkPeer("to-a", a.srv.URL, tokA, store.PeerDirDialer)
 	a.setPeerToken(linkA.ID, tokB)
 	waitUntil(t, "both sides connected", func() bool {
@@ -276,11 +276,11 @@ func TestPeerDepthCapChain(t *testing.T) {
 	beta := b.shareLocal("beta", "engine-beta")
 
 	// Link A—B (B dials A).
-	abA, tokA := a.linkPeer("to-b", b.srv.URL, "swap-pending", store.PeerDirListener)
+	abA, tokA := a.linkPeer("to-b", b.srv.URL, "", store.PeerDirListener)
 	abB, tokB := b.linkPeer("to-a", a.srv.URL, tokA, store.PeerDirDialer)
 	a.setPeerToken(abA.ID, tokB)
 	// Link B—C (C dials B).
-	bcB, tokBc := b.linkPeer("to-c", c.srv.URL, "swap-pending", store.PeerDirListener)
+	bcB, tokBc := b.linkPeer("to-c", c.srv.URL, "", store.PeerDirListener)
 	bcC, tokC := c.linkPeer("to-b", b.srv.URL, tokBc, store.PeerDirDialer)
 	b.setPeerToken(bcB.ID, tokC)
 

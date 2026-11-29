@@ -91,6 +91,12 @@ type Config struct {
 	RateLockSeconds     int     `env:"RATELIMIT_LOGIN_LOCK_SECONDS" envDefault:"30"`
 	RateGlobalMax       int64   `env:"RATELIMIT_GLOBAL_MAX_INFLIGHT" envDefault:"1024"`
 
+	// Peering (ticket #46): the per-link cap on concurrent tunneled
+	// requests over one hub↔hub peering channel. Each partner org gets
+	// its own semaphore, so this bounds one partner's in-flight load on
+	// this box; 0 falls back to the federation default (16).
+	PeerMaxInflight int `env:"RELAY_PEER_MAX_INFLIGHT" envDefault:"16"`
+
 	// Self-service backends (ticket #35): how many backends one user may
 	// own through /api/backends (the user_backends admin toggle gates the
 	// surface itself; this caps a user who has it on). Negative = unlimited.

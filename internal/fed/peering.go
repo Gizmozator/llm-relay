@@ -48,7 +48,24 @@ type peerLinkState struct {
 // peerProbeDial is the save-time CA verification seam (tests inject a
 // trusting dialer; production always runs the real tls.Dial).
 var peerProbeDial = func(network, addr string, cfg *tls.Config) (net.Conn, error) {
-	return tls.Dial(network, addr, cfg)
+	// Bounded on both legs: the TCP connect AND the TLS handshake get a
+	// deadline (tls.Dial alone leaves the handshake unbounded — a silent
+	// listener would hang the admin request forever).
+	conn, err := net.DialTimeout(network, addr, 10*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	tc := tls.Client(conn, cfg)
+	if err := tc.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if err := tc.Handshake(); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	_ = tc.SetDeadline(time.Time{})
+	return tc, nil
 }
 
 // ProbePeerEndpoint validates a partner URL's certificate chain UP FRONT
@@ -86,13 +103,31 @@ func classifyPeerCertError(err error) error {
 	var invalid x509.CertificateInvalidError
 	switch {
 	case errors.As(err, &unknown):
-		return fmt.Errorf("certificate is not CA-valid (self-signed or unknown issuer): peering requires a public CA certificate — pins are not supported on peering links (%v)", err)
+		return fmt.Errorf("certificate is not CA-valid (self-signed or unknown issuer): peering requires a public CA certificate — pins are not supported on peering links (%w)", err)
 	case errors.As(err, &hostname):
-		return fmt.Errorf("certificate hostname mismatch: %v", err)
+		return fmt.Errorf("certificate hostname mismatch: %w", err)
 	case errors.As(err, &invalid) && invalid.Reason == x509.Expired:
-		return fmt.Errorf("certificate is expired: %v", err)
+		return fmt.Errorf("certificate is expired: %w", err)
 	}
 	return err
+}
+
+// IsPeerCertError reports whether a ProbePeerEndpoint failure is a
+// certificate-rule violation (self-signed / hostname mismatch / expired) —
+// the class the admin API refuses the save over. Any other probe failure
+// (DNS, refused, timeout) is transient: the save stands and the dialer
+// retries with backoff.
+func IsPeerCertError(err error) bool {
+	var unknown x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	var invalid x509.CertificateInvalidError
+	switch {
+	case errors.As(err, &unknown), errors.As(err, &hostname):
+		return true
+	case errors.As(err, &invalid) && invalid.Reason == x509.Expired:
+		return true
+	}
+	return false
 }
 
 // ---------------------------------------------------------------- registry
@@ -480,17 +515,17 @@ func (m *Manager) attachPeerHandlers(c *Conn, linkID int64) {
 // direction is stored and never flips — if the listener side is down, the
 // dialer's retry IS the availability mechanism.
 type peerDialer struct {
-	db      *sql.DB
-	mgr     *Manager
-	linkID  int64
-	url     string
-	token   string // the verbatim partner token we present
-	opts    Options
-	ctx     context.Context
-	cancel  context.CancelFunc
-	done    chan struct{}
-	partner partnerInfo
-	mu      sync.Mutex
+	db               *sql.DB
+	mgr              *Manager
+	linkID           int64
+	url              string
+	token            string // the verbatim partner token we present
+	opts             Options
+	ctx              context.Context
+	cancel           context.CancelFunc
+	done             chan struct{}
+	partner          partnerInfo
+	mu               sync.Mutex
 	started, stopped bool
 }
 

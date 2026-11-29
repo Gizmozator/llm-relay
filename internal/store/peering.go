@@ -71,8 +71,8 @@ type PeerLink struct {
 	// rows created through this API; kept honest for hand-edited DBs).
 	PeerTokenSet bool `json:"peer_token_set"`
 	// SharedModels/SharedGroups count the link's share list (list time).
-	SharedModels int  `json:"shared_models"`
-	SharedGroups int  `json:"shared_groups"`
+	SharedModels int `json:"shared_models"`
+	SharedGroups int `json:"shared_groups"`
 }
 
 const peerLinkCols = `p.id, p.name, p.partner_url, p.direction, p.state,
@@ -129,9 +129,13 @@ func CreatePeerLink(db *sql.DB, name, partnerURL, peerToken, direction string) (
 		return nil, "", fmt.Errorf("%w: direction must be dialer or listener", ErrPeerLinkConfig)
 	}
 	peerToken = strings.TrimSpace(peerToken)
-	if peerToken == "" {
-		return nil, "", fmt.Errorf("%w: the partner's link token is required", ErrPeerLinkConfig)
-	}
+	// An empty partner token is legal and means "not swapped in yet": the
+	// FIRST side to configure the link cannot have the partner's token
+	// (it is minted at the partner's own create), so the bootstrap is
+	// create-without → hand over this side's token → PATCH the partner's
+	// in. A listener accepts without it (it verifies proofs against its
+	// own digest); a dialer without it is not dialable (see
+	// ListDialablePeerLinks) and simply waits for the swap.
 	u, err := validatePeerLinkURL(partnerURL)
 	if err != nil {
 		return nil, "", err
@@ -227,7 +231,7 @@ func PeerLinkPeerToken(db *sql.DB, id int64) (string, error) {
 }
 
 func ListPeerLinks(db *sql.DB) ([]PeerLink, error) {
-	rows, err := db.Query(`SELECT `+peerLinkCols+`, `+peerLinkShareCounts+`
+	rows, err := db.Query(`SELECT ` + peerLinkCols + `, ` + peerLinkShareCounts + `
 		FROM peering_links p ORDER BY p.name, p.id`)
 	if err != nil {
 		return nil, err
@@ -250,9 +254,13 @@ func ListPeerLinks(db *sql.DB) ([]PeerLink, error) {
 
 // ListDialablePeerLinks returns the enabled links this side must keep a
 // dialer running for (direction=dialer).
+// ListDialablePeerLinks lists the links this side must run a dialer for:
+// enabled, direction=dialer, AND holding a partner token (a link created
+// before the token swap cannot present a proof — it starts dialing when
+// the PATCH lands the token).
 func ListDialablePeerLinks(db *sql.DB) ([]PeerLink, error) {
 	rows, err := db.Query(`SELECT `+peerLinkCols+` FROM peering_links p
-		WHERE p.enabled=1 AND p.direction=? ORDER BY p.id`, PeerDirDialer)
+		WHERE p.enabled=1 AND p.direction=? AND p.peer_token != '' ORDER BY p.id`, PeerDirDialer)
 	if err != nil {
 		return nil, err
 	}
@@ -534,6 +542,57 @@ func PeerLinkShare(db *sql.DB, linkID int64) (modelIDs, groupIDs []int64, err er
 	return modelIDs, groupIDs, grows.Err()
 }
 
+// ShareCandidate is one row a share editor can offer: id to store, name to
+// show, and whether it is currently enabled (disabled rows are listed —
+// the editor is an inventory, and the push filters them out).
+type ShareCandidate struct {
+	ID      int64  `json:"id"`
+	Name    string `json:"name"`
+	Enabled bool   `json:"enabled"`
+}
+
+// PeerLinkShareCandidates lists what MAY go on a link's share list: local
+// (non-synthetic) models and local (non-federated) groups — the same
+// local-only rule SetPeerLinkShare enforces at the write door, so the
+// editor can never offer a row the save would refuse.
+func PeerLinkShareCandidates(db *sql.DB) (models, groups []ShareCandidate, err error) {
+	mrows, err := db.Query(`SELECT m.id, m.name, m.enabled FROM models m
+		JOIN backends b ON b.id=m.backend_id
+		WHERE NOT (` + syntheticWhereB + `) ORDER BY m.name`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer mrows.Close()
+	for mrows.Next() {
+		var c ShareCandidate
+		var en int
+		if err := mrows.Scan(&c.ID, &c.Name, &en); err != nil {
+			return nil, nil, err
+		}
+		c.Enabled = en != 0
+		models = append(models, c)
+	}
+	if err := mrows.Err(); err != nil {
+		return nil, nil, err
+	}
+	grows, err := db.Query(`SELECT id, name, enabled FROM model_groups
+		WHERE federated=0 ORDER BY name`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer grows.Close()
+	for grows.Next() {
+		var c ShareCandidate
+		var en int
+		if err := grows.Scan(&c.ID, &c.Name, &en); err != nil {
+			return nil, nil, err
+		}
+		c.Enabled = en != 0
+		groups = append(groups, c)
+	}
+	return models, groups, grows.Err()
+}
+
 // PeerLinkSharesModel is the serve-side gate: may this link use this local
 // model? (The share list replaces fed_visibility for the peering
 // principal — user allowlists are never bent to a new principal.)
@@ -789,4 +848,3 @@ func PeerLinkPartnerName(db *sql.DB, linkID int64) (string, error) {
 	}
 	return name, nil
 }
-

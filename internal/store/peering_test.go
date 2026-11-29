@@ -87,8 +87,13 @@ func TestPeerLinkValidation(t *testing.T) {
 			t.Errorf("create url=%q dir=%q err = %v, want ErrPeerLinkConfig", bad.url, bad.dir, err)
 		}
 	}
-	if _, _, err := store.CreatePeerLink(d, "x", "https://relay-b.example", "", store.PeerDirListener); !errors.Is(err, store.ErrPeerLinkConfig) {
-		t.Errorf("empty peer token err = %v, want ErrPeerLinkConfig", err)
+	// An empty partner token is the bootstrap state (the first side to
+	// configure cannot have the partner's token yet): stored, reported
+	// token_set=false, and not dialable until a PATCH swaps it in.
+	if l, _, err := store.CreatePeerLink(d, "x", "https://relay-b.example", "", store.PeerDirListener); err != nil {
+		t.Errorf("empty peer token create err = %v, want success (pre-swap bootstrap state)", err)
+	} else if l.PeerTokenSet {
+		t.Error("empty partner token reported peer_token_set=true")
 	}
 }
 

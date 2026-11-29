@@ -57,9 +57,11 @@ func buildVersion() string {
 }
 
 // fedOptions builds the federation manager options. The version is the
-// only field main sets; everything else takes the production defaults.
-func fedOptions() *fed.Options {
-	return &fed.Options{Version: buildVersion()}
+// only field derived from the build; PeerInflight comes from the env
+// (RELAY_PEER_MAX_INFLIGHT, ticket #46); everything else takes the
+// production defaults.
+func fedOptions(cfg *config.Config) *fed.Options {
+	return &fed.Options{Version: buildVersion(), PeerInflight: cfg.PeerMaxInflight}
 }
 
 // assertProductionBcryptCost returns an error unless auth.BcryptCost is the
@@ -153,7 +155,7 @@ func run() error {
 	// receive catalog frames whose tunnel would hit a mux with no frame
 	// server mounted yet. fedOptions() stamps the build version into the
 	// hello/hello_ack exchange so peers report real versions (#16).
-	fedMgr := fed.NewManager(d, fedOptions())
+	fedMgr := fed.NewManager(d, fedOptions(cfg))
 	defer fedMgr.Close()
 
 	// Remote-backend registry (plan 2026-11-24-remote-backend-v1): live
@@ -244,6 +246,11 @@ func run() error {
 	// token must never cross a network in the clear.
 	relayMux.Handle("GET /federation/v1/ping", apiSrv.RequireTLS(apiSrv.PeerAuth(apiSrv.FederationPing)))
 	relayMux.Handle("GET /federation/v1/connect", apiSrv.RequireTLS(apiSrv.PeerAuth(apiSrv.FederationConnect)))
+	// Peering (ticket #46): the listener endpoint a PARTNER hub dials. No
+	// token on the upgrade request — the mutual HMAC proof-of-possession
+	// inside the first frame is the authentication, so there is no
+	// PeerAuth-style gate to wrap; the handler role-gates and verifies.
+	relayMux.Handle("GET /federation/v1/peer-connect", apiSrv.RequireTLS(http.HandlerFunc(fedMgr.ServePeerLink)))
 	// Remote backends (plan 2026-11-24-remote-backend-v1): the connect
 	// channel a headless box dials in on (rb- token). Not role-gated — a
 	// remote backend is a backend, any relay can host one. TLS-gated for
@@ -371,6 +378,17 @@ func run() error {
 	// window block the proxy gates /v1 consumption on.
 	adminMux.Handle("GET /api/admin/federation/redlimit", apiSrv.Admin(apiSrv.AdminGetFedRedLimit))
 	adminMux.Handle("PUT /api/admin/federation/redlimit", apiSrv.Admin(apiSrv.AdminPutFedRedLimit))
+	// Hub↔hub peering (ticket #46): org-to-org links — CRUD, live status,
+	// mint-once tokens, and the share-list editor.
+	adminMux.Handle("GET /api/admin/peering/links", apiSrv.Admin(apiSrv.AdminListPeerLinks))
+	adminMux.Handle("POST /api/admin/peering/links", apiSrv.Admin(apiSrv.AdminCreatePeerLink))
+	adminMux.Handle("PATCH /api/admin/peering/links/{id}", apiSrv.Admin(apiSrv.AdminUpdatePeerLink))
+	adminMux.Handle("DELETE /api/admin/peering/links/{id}", apiSrv.Admin(apiSrv.AdminDeletePeerLink))
+	adminMux.Handle("POST /api/admin/peering/links/{id}/rotate", apiSrv.Admin(apiSrv.AdminRotatePeerLinkToken))
+	adminMux.Handle("POST /api/admin/peering/links/{id}/kick", apiSrv.Admin(apiSrv.AdminKickPeerLink))
+	adminMux.Handle("GET /api/admin/peering/links/{id}/status", apiSrv.Admin(apiSrv.AdminPeerLinkStatus))
+	adminMux.Handle("GET /api/admin/peering/links/{id}/share", apiSrv.Admin(apiSrv.AdminGetPeerLinkShare))
+	adminMux.Handle("PUT /api/admin/peering/links/{id}/share", apiSrv.Admin(apiSrv.AdminSetPeerLinkShare))
 	// Instance TLS certificate (plan 2026-11-24-remote-tls-v1): generate /
 	// view / delete the self-signed cert the TLS listener serves and peers
 	// pin.
