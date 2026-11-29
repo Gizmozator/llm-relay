@@ -1287,6 +1287,41 @@ tr.row-click {
   align-items: center;
 }
 
+/* Price-change approval gate (#59): the drawer's decision panel for a
+   materialized row whose provider re-pushed changed prices. Amber to match
+   the table's "price review" badge — it marks a decision owed, not an
+   error. */
+.price-gate {
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.06);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  display: grid;
+  gap: 10px;
+}
+
+.price-gate-head {
+  margin: 0;
+}
+
+.price-gate-notify {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.price-gate-notice {
+  display: grid;
+  gap: 6px;
+}
+
+.price-gate-actions {
+  display: flex;
+  gap: 8px;
+}
+
 /* #53 owner round 4: stacked sub-fields inside one drawer row — each
    control gets its own visible label and an optional small muted hint
    underneath, so a compound setting (the fast-pass schedule) reads as

@@ -349,6 +349,8 @@ func run() error {
 	adminMux.Handle("POST /api/admin/backends/{id}/models", apiSrv.Admin(apiSrv.AdminAddBackendModels))
 	adminMux.Handle("GET /api/admin/models", apiSrv.Admin(apiSrv.AdminListModels))
 	adminMux.Handle("PATCH /api/admin/models/{id}", apiSrv.Admin(apiSrv.AdminUpdateModel))
+	adminMux.Handle("POST /api/admin/models/{id}/price/accept", apiSrv.Admin(apiSrv.AdminAcceptModelPrice))
+	adminMux.Handle("POST /api/admin/models/{id}/price/reject", apiSrv.Admin(apiSrv.AdminRejectModelPrice))
 	adminMux.Handle("POST /api/admin/models/{id}/benchmark", apiSrv.Admin(apiSrv.AdminBenchmarkModel))
 	adminMux.Handle("DELETE /api/admin/models/{id}", apiSrv.Admin(apiSrv.AdminDeleteModel))
 	adminMux.Handle("GET /api/admin/groups", apiSrv.Admin(apiSrv.AdminListGroups))

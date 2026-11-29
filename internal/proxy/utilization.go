@@ -260,7 +260,8 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 				if mem.Model == nil || mem.Backend == nil {
 					continue
 				}
-				memServable := mem.Model.Enabled && backendOn[mem.Backend.ID]
+				memServable := mem.Model.Enabled && !mem.Model.PricePending &&
+					backendOn[mem.Backend.ID]
 				if !memServable {
 					continue // cannot take work: not part of the verdict
 				}
@@ -356,13 +357,14 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 			out = append(out, ms)
 		}
 		// Public standalone rows, same rules as ListPublicModels: enabled
-		// model on an enabled backend, public visibility, same-name dedupe
+		// model on an enabled backend, public visibility, not price-gated
+		// (#59), same-name dedupe
 		// keeping the ResolveTarget winner (all rows here are public, so
 		// lowest id wins) — minus rows whose name an emitted pool row
 		// carries (the group shadows them; the standalone cannot serve it).
 		best := map[string]int64{}
 		for _, m := range models {
-			if !m.Enabled || m.Visibility != "public" || !backendOn[m.BackendID] {
+			if !m.Enabled || m.PricePending || m.Visibility != "public" || !backendOn[m.BackendID] {
 				continue
 			}
 			if id, ok := best[m.Name]; !ok || m.ID < id {
@@ -370,7 +372,7 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 			}
 		}
 		for _, m := range models {
-			if !m.Enabled || m.Visibility != "public" || !backendOn[m.BackendID] {
+			if !m.Enabled || m.PricePending || m.Visibility != "public" || !backendOn[m.BackendID] {
 				continue
 			}
 			if poolNames[m.Name] || best[m.Name] != m.ID {

@@ -286,6 +286,16 @@ export interface CatalogModel {
   fastpass_schedule: string;
   fastpass_limit: number;
   fastpass_slots: number;
+  /** Price-change approval gate (#59): true on a materialized row whose
+   *  provider re-pushed different prices — the row does not serve until the
+   *  admin accepts (applies the proposal) or the provider restores the old
+   *  prices (auto-clear). The pending_* fields carry the proposal (null =
+   *  none, e.g. after a reject, where the row stays gated). */
+  price_pending: boolean;
+  pending_price_in?: number | null;
+  pending_price_out?: number | null;
+  pending_price_cache_read?: number | null;
+  pending_price_cache_write?: number | null;
 }
 
 /** Minimal identity row from GET /api/users (ticket #36): id + names only —
@@ -1340,6 +1350,20 @@ export const api = {
     request<BenchmarkResult>('POST', `/api/admin/models/${id}/benchmark`, {
       timeoutMs: BENCHMARK_TIMEOUT_MS,
     }),
+  /** Price gate (#59): ACCEPT applies the provider's pending prices and
+   *  restores serving; with notify the server also posts a #51 notice (the
+   *  UI prefills the default title/body editable). A row with no pending
+   *  proposal answers 409. */
+  acceptModelPrice: (id: number, input?: { notify?: boolean; title?: string; body?: string }) =>
+    request<{ model: CatalogModel; notice?: Notice; notice_error?: string }>(
+      'POST',
+      `/api/admin/models/${id}/price/accept`,
+      { body: input ?? {} },
+    ),
+  /** REJECT keeps the old price and the gate: the row stays disabled until
+   *  the provider re-pushes the stored prices. */
+  rejectModelPrice: (id: number) =>
+    request<{ model: CatalogModel }>('POST', `/api/admin/models/${id}/price/reject`),
 
   // admin — model groups
   groups: () => request<{ groups: ModelGroup[] }>('GET', '/api/admin/groups'),

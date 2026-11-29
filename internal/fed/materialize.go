@@ -341,7 +341,8 @@ func (m *materializer) applyModels(backendID int64, models []CatalogModel, slug 
 			// peer:// rows for the relay path and display.
 			ServerOwned: cm.ServerOwned,
 		}
-		if err := store.UpsertFedModel(m.db, backendID, in); err != nil {
+		gate, err := store.UpsertFedModelGated(m.db, backendID, in)
+		if err != nil {
 			// Transient failure: keep the existing row (add to keep) —
 			// leaving it out would let one SQLITE_BUSY delete a live
 			// materialized model and its group memberships, churning the
@@ -349,6 +350,15 @@ func (m *materializer) applyModels(backendID int64, models []CatalogModel, slug 
 			m.logf("fed: upsert shared model %q: %v (keeping previous row)", canonical, err)
 			keep = append(keep, canonical)
 			continue
+		}
+		switch gate {
+		case store.PriceGatePending:
+			// #59: the provider repriced this row; the new prices wait for
+			// the admin (Models page) and the row does not serve meanwhile.
+			m.logf("fed: price change on shared model %q held for admin approval — serving disabled until accepted", canonical)
+		case store.PriceGateCleared:
+			m.logf("fed: price gate on shared model %q cleared — provider re-pushed the stored prices, serving resumed", canonical)
+		case store.PriceGateNone:
 		}
 		keep = append(keep, canonical)
 	}

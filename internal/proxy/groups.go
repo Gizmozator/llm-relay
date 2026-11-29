@@ -105,8 +105,9 @@ func rankMembers(members []store.GroupMember, session string, flight *InFlight, 
 }
 
 // eligibleMembers applies the hard exclusions — member model disabled,
-// backend disabled, backend draining, backend failing the health cache —
-// keeping the store's position order. Saturation deliberately does NOT
+// member price-gated pending admin approval (#59), backend disabled,
+// backend draining, backend failing the health cache — keeping the store's
+// position order. Saturation deliberately does NOT
 // reroute (plan Decision 3): a hashed member stays chosen even when its
 // engine queue is long; InFlight only orders session-less requests.
 // Ranking is rankMembers' job; the split lets the caller register the
@@ -124,7 +125,8 @@ func (h *Handler) eligibleMembers(ctx context.Context, members []store.GroupMemb
 	var backends []store.Backend
 	seen := make(map[int64]bool, len(members))
 	for _, mem := range members {
-		if mem.Model == nil || mem.Backend == nil || !mem.Model.Enabled || !mem.Backend.Enabled {
+		if mem.Model == nil || mem.Backend == nil || !mem.Model.Enabled ||
+			mem.Model.PricePending || !mem.Backend.Enabled {
 			continue
 		}
 		if mem.Backend.Draining {

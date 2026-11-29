@@ -44,7 +44,10 @@ func TestAdminAliasSurvivesRepushAndStillServes(t *testing.T) {
 	// Provider-side re-push: the spoke bumps its price and re-pushes its
 	// catalog. The frame still carries plain name "alpha". The admin alias
 	// must survive; the wire name must stay "alpha" (forwarding). The price
-	// bump is the proof the frame landed on this row.
+	// bump is the proof the frame landed on this row — and since #59 a
+	// price change parks pending instead of applying, so the proof is the
+	// pending state, and the row is accepted to restore serving before the
+	// chat checks below.
 	var spokeModel int64
 	if err := spoke.db.QueryRow(`SELECT id FROM models WHERE name='alpha'`).Scan(&spokeModel); err != nil {
 		t.Fatal(err)
@@ -54,9 +57,17 @@ func TestAdminAliasSurvivesRepushAndStillServes(t *testing.T) {
 		t.Fatalf("spoke price bump: %v", err)
 	}
 	spoke.mgr.CatalogChanged()
-	poll(t, "re-push landed (price followed, alias held)", func() bool {
+	poll(t, "re-push landed (price parked pending, alias held)", func() bool {
 		return countRows(hub.db, `SELECT COUNT(*) FROM models WHERE id=?
-			AND price_in=1234 AND alias='fast' AND fed_wire_name='alpha'`, rowID) == 1
+			AND price_pending=1 AND pending_price_in=1234 AND alias='fast' AND fed_wire_name='alpha'`,
+			rowID) == 1
+	})
+	if _, err := store.AcceptFedModelPrice(hub.db, rowID); err != nil {
+		t.Fatalf("accept price change: %v", err)
+	}
+	poll(t, "accepted price applied", func() bool {
+		return countRows(hub.db, `SELECT COUNT(*) FROM models WHERE id=?
+			AND price_in=1234 AND price_pending=0`, rowID) == 1
 	})
 
 	// Serving: the canonical global name still rides the wire name…
