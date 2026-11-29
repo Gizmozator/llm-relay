@@ -11,16 +11,45 @@
 package api
 
 import (
-	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"llm-relay/internal/auth"
 	"llm-relay/internal/fed"
+	"llm-relay/internal/ratelimit"
 	"llm-relay/internal/store"
 )
+
+// PeerConnectLimit is the pre-upgrade per-source-IP gate on the peering
+// listener (#46 M5). The peering handshake is unauthenticated until the
+// first frame proves the link secret, so the WS upgrade itself must not be
+// free: every silent upgrade (Accept completes, then readPeerHello blocks for
+// the full HelloTimeout holding a shed slot) would otherwise be an
+// unauthenticated, shed-saturating cost. This reuses the machine-channel
+// connect tier (tier 1b) — the same bucket class as /federation/v1/connect
+// and /remote/v1/connect, sized for connectors that reconnect rarely. A
+// healthy partner holds ONE long-lived channel, so it never drains its bucket;
+// only a flood of failing/silent upgrades does.
+//
+// Residual (documented, per review): an attacker spraying many source IPs
+// (botnet/spoofed) is bounded only by the shared shed, and the pre-proof
+// budget is still HelloTimeout — the proof cannot be checked before the
+// upgrade because the link identity arrives in the first frame, after Accept.
+func (s *Server) PeerConnectLimit(next http.Handler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		key := ratelimit.SourceIP(r, s.TrustProxy)
+		if ok, wait := s.connectLimiter().Allow(key, time.Now()); !ok {
+			w.Header().Set("Retry-After", retryAfter(wait))
+			writeErr(w, http.StatusTooManyRequests, "too many peering connect attempts, try again later")
+			return
+		}
+		next.ServeHTTP(w, r)
+	}
+}
 
 // peerLinkView is one link as the UI sees it: the stored row plus the live
 // channel state (the row's state field is the persisted truth; connected
@@ -104,7 +133,11 @@ func (s *Server) AdminCreatePeerLink(w http.ResponseWriter, r *http.Request, c *
 	}
 	// Save-time CA probe: refuse to store an endpoint that can never pass
 	// the dialer's verification (see probePeerURL for the hard/soft split).
-	if hard, _ := probePeerURL(in.PartnerURL); hard != nil {
+	// A soft failure (DNS/refused/timeout) is NOT a refusal — the endpoint
+	// may be briefly down — but it is reported as a warning so a typo'd host
+	// does not look identical to a temporarily unreachable one.
+	hard, soft := probePeerURL(in.PartnerURL)
+	if hard != nil {
 		writeErr(w, http.StatusBadRequest, hard.Error())
 		return
 	}
@@ -125,8 +158,15 @@ func (s *Server) AdminCreatePeerLink(w http.ResponseWriter, r *http.Request, c *
 		// Shown once: the minted token the operator hands to the partner.
 		"peer_token": plain,
 	}
+	var warns []string
+	if soft != nil {
+		warns = append(warns, "saved, but the endpoint was not reachable for the TLS probe ("+soft.Error()+") — the dialer will retry")
+	}
 	if reloadErr != nil {
-		body["warning"] = "saved, but the live reload failed — the link dials after the next reconcile or restart"
+		warns = append(warns, "saved, but the live reload failed — the link dials after the next reconcile or restart")
+	}
+	if len(warns) > 0 {
+		body["warning"] = strings.Join(warns, "; ")
 	}
 	writeJSON(w, http.StatusCreated, body)
 }
@@ -160,11 +200,14 @@ func (s *Server) AdminUpdatePeerLink(w http.ResponseWriter, r *http.Request, c *
 		writeErr(w, http.StatusBadRequest, "peering links do not support certificate pinning: the partner endpoint must present a publicly CA-valid certificate")
 		return
 	}
+	var softErr error
 	if in.PartnerURL != nil {
-		if hard, _ := probePeerURL(*in.PartnerURL); hard != nil {
+		hard, soft := probePeerURL(*in.PartnerURL)
+		if hard != nil {
 			writeErr(w, http.StatusBadRequest, hard.Error())
 			return
 		}
+		softErr = soft
 	}
 	link, err := store.UpdatePeerLink(s.DB, id, store.PeerLinkPatch{
 		Name: in.Name, PartnerURL: in.PartnerURL, Direction: in.Direction,
@@ -177,14 +220,25 @@ func (s *Server) AdminUpdatePeerLink(w http.ResponseWriter, r *http.Request, c *
 	s.audit(c, "peering.update", link.Name,
 		fmt.Sprintf("partner_url=%s direction=%s enabled=%v", link.PartnerURL, link.Direction, link.Enabled))
 	// The channel carries the OLD identity (URL/direction/token) or a
-	// revoked grant (disabled): drop it now. The dial-set reconcile below
-	// starts/stops the dialer to match the row.
+	// revoked grant (disabled): drop it now. Stop the dialer FIRST (before
+	// the reconcile): if the reconcile fails, an orphan dialer would keep
+	// redialing the OLD url/token and re-materialize rows the change is
+	// meant to retire — the same window ConnStop closes on the spoke side.
 	if s.Fed != nil {
+		s.Fed.PeerLinkStop(id)
 		s.Fed.KickPeerLink(id, "link config changed")
 	}
 	if err := s.reloadFedErr(); err != nil {
 		writeErr(w, http.StatusInternalServerError, "saved but live reload failed")
 		return
+	}
+	// Soft probe failure on an edited URL: not a refusal (the endpoint may be
+	// briefly down), but the operator gets a signal — a standard Warning
+	// header (the PATCH body stays the plain view the client expects) plus a
+	// loud server log, so a typo'd host is distinguishable from a down one.
+	if softErr != nil {
+		w.Header().Set("Warning", `299 - "peering endpoint not reachable for the TLS probe: `+softErr.Error()+`; the dialer will retry"`)
+		log.Printf("api: peering link %d edited but TLS probe soft-failed: %v", id, softErr)
 	}
 	writeJSON(w, http.StatusOK, s.peerLinkView(*link))
 }
@@ -243,7 +297,11 @@ func (s *Server) AdminDeletePeerLink(w http.ResponseWriter, r *http.Request, c *
 		return
 	}
 	s.audit(c, "peering.delete", link.Name, fmt.Sprintf("partner_url=%s", link.PartnerURL))
+	// Stop the dialer NOW (before the reconcile and the purge): a failed
+	// reconcile must not leave an orphan dialer redialing the deleted link
+	// and re-materializing rows the purge below deletes.
 	if s.Fed != nil {
+		s.Fed.PeerLinkStop(id)
 		s.Fed.KickPeerLink(id, "link deleted")
 	}
 	reloadErr := s.reloadFedErr()
@@ -341,7 +399,7 @@ func (s *Server) AdminGetPeerLinkShare(w http.ResponseWriter, r *http.Request, c
 	}
 	// The shared rows with their names (the editor shows what is ON, not
 	// just which ids).
-	sharedModels, sharedGroups, err := peerLinkShareNames(s.DB, id)
+	sharedModels, sharedGroups, err := store.PeerLinkSharedRows(s.DB, id)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "share list read failed")
 		return
@@ -349,8 +407,8 @@ func (s *Server) AdminGetPeerLinkShare(w http.ResponseWriter, r *http.Request, c
 	writeJSON(w, http.StatusOK, map[string]any{
 		"model_ids":        nzInts(modelIDs),
 		"group_ids":        nzInts(groupIDs),
-		"shared_models":    sharedModels,
-		"shared_groups":    sharedGroups,
+		"shared_models":    nzSlice(sharedModels),
+		"shared_groups":    nzSlice(sharedGroups),
 		"candidate_models": nzSlice(candModels),
 		"candidate_groups": nzSlice(candGroups),
 	})
@@ -406,47 +464,6 @@ func (s *Server) AdminSetPeerLinkShare(w http.ResponseWriter, r *http.Request, c
 		s.Fed.PeerLinkShareChanged(id)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"model_ids": nzInts(modelIDs), "group_ids": nzInts(groupIDs)})
-}
-
-// peerLinkShareNames resolves the link's share list to {id,name} rows for
-// display (rows that were deleted out from under the list simply vanish —
-// the FK cascade makes that impossible through this API, but a hand-edited
-// DB must not 500 the editor).
-func peerLinkShareNames(db *sql.DB, linkID int64) (models, groups []store.ShareCandidate, err error) {
-	mrows, err := db.Query(`SELECT m.id, m.name, m.enabled FROM models m
-		JOIN peering_share_models s ON s.model_id=m.id WHERE s.link_id=? ORDER BY m.name`, linkID)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer mrows.Close()
-	for mrows.Next() {
-		var c store.ShareCandidate
-		var en int
-		if err := mrows.Scan(&c.ID, &c.Name, &en); err != nil {
-			return nil, nil, err
-		}
-		c.Enabled = en != 0
-		models = append(models, c)
-	}
-	if err := mrows.Err(); err != nil {
-		return nil, nil, err
-	}
-	grows, err := db.Query(`SELECT g.id, g.name, g.enabled FROM model_groups g
-		JOIN peering_share_groups s ON s.group_id=g.id WHERE s.link_id=? ORDER BY g.name`, linkID)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer grows.Close()
-	for grows.Next() {
-		var c store.ShareCandidate
-		var en int
-		if err := grows.Scan(&c.ID, &c.Name, &en); err != nil {
-			return nil, nil, err
-		}
-		c.Enabled = en != 0
-		groups = append(groups, c)
-	}
-	return models, groups, grows.Err()
 }
 
 func nzInts(v []int64) []int64 {

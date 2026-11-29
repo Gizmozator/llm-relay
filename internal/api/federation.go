@@ -122,6 +122,10 @@ type FedController interface {
 	// KickPeerLink drops a peering link's live channel now (config edit,
 	// revoke — the revocation sweep is the backstop, not the mechanism).
 	KickPeerLink(linkID int64, reason string)
+	// PeerLinkStop stops a peering link's dialer goroutine now (delete/
+	// update call it BEFORE the reconcile so a failed reconcile cannot
+	// leave an orphan dialer redialing a deleted link's URL+token).
+	PeerLinkStop(linkID int64)
 	// PeerLinkShareChanged re-pushes a link's share list to its partner
 	// immediately (the debounced catalog push only covers spokes).
 	PeerLinkShareChanged(linkID int64)

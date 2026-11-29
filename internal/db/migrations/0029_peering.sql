@@ -68,3 +68,4 @@ CREATE TABLE peering_share_groups (
 ALTER TABLE usage_log ADD COLUMN fed_link_id INTEGER;
 
 CREATE INDEX idx_peering_share_models ON peering_share_models(model_id);
+CREATE INDEX idx_peering_share_groups ON peering_share_groups(group_id);

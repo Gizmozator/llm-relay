@@ -228,3 +228,36 @@ func TestPeerLinkAdminGate(t *testing.T) {
 		resp.Body.Close()
 	}
 }
+
+// ocr M5: the peering listener's WS upgrade is unauthenticated until the
+// first frame proves the link secret, so the upgrade itself must not be free.
+// PeerConnectLimit is a per-source-IP gate on the connect tier: a flood from
+// one IP drains its bucket and gets 429 (pre-upgrade, before the shed-burning
+// silent-upgrade could pile up). Remove the gate and no request is ever refused.
+func TestPeerConnectLimitThrottles(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	upgraded := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusSwitchingProtocols) // stand-in for a successful upgrade
+	})
+	h := e.api.PeerConnectLimit(upgraded)
+	// The connect tier is burst 10; a same-IP flood past it must hit 429.
+	var saw429, sawUpgrade int
+	for i := 0; i < 40; i++ {
+		req := httptest.NewRequest("GET", "/federation/v1/peer-connect", nil)
+		req.RemoteAddr = "203.0.113.9:5555" // one source IP
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		switch rec.Code {
+		case http.StatusTooManyRequests:
+			saw429++
+		case http.StatusSwitchingProtocols:
+			sawUpgrade++
+		}
+	}
+	if saw429 == 0 {
+		t.Fatalf("peer-connect flood from one IP was never throttled (upgrades=%d, want some 429)", sawUpgrade)
+	}
+	if sawUpgrade == 0 {
+		t.Fatal("no request was allowed through — the gate is not a limiter")
+	}
+}

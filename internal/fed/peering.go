@@ -85,6 +85,14 @@ func ProbePeerEndpoint(rawURL string) error {
 	} else if h := strings.TrimSuffix(hostPort, "/"); h != "" {
 		host = h
 	}
+	// An empty host would make JoinHostPort yield ":443" (or ":<port>"), and
+	// Go resolves an empty host to LOOPBACK — the probe would then dial THIS
+	// box's own port instead of failing. Refuse before dialing (the store's
+	// validatePeerLinkURL is the write-door pair; this guards the probe
+	// directly so a caller that skips validation still cannot hit loopback).
+	if host == "" {
+		return errors.New("peering probe: partner_url carries no hostname")
+	}
 	conn, err := peerProbeDial("tcp", net.JoinHostPort(host, port), &tls.Config{ServerName: host})
 	if err != nil {
 		return fmt.Errorf("peering TLS probe for %s: %w", hostPort, classifyPeerCertError(err))
@@ -207,6 +215,25 @@ func (m *Manager) KickPeerLink(linkID int64, reason string) {
 	}
 }
 
+// PeerLinkStop stops one link's dialer goroutine NOW (the peering mirror
+// of ConnStop): pop it from the registry under m.mu and stop it outside the
+// lock. The delete/update endpoints call this BEFORE the reconcile so a
+// FAILED reconcile cannot leave an orphan dialer redialing a deleted link's
+// URL+token (≈1 s backoff) and re-materializing rows PeerLinkRemoved just
+// purged. KickPeerLink drops the live channel; this drops the redial loop
+// that would bring it back.
+func (m *Manager) PeerLinkStop(linkID int64) {
+	m.mu.Lock()
+	d, ok := m.peerDial[linkID]
+	if ok {
+		delete(m.peerDial, linkID)
+	}
+	m.mu.Unlock()
+	if ok {
+		d.stop() // outside m.mu — see Reload's locking rule
+	}
+}
+
 // ownFedName is this box's federation slug for peering frames (#46): the
 // hub's configured federation name (ticket #22 — required for link
 // creation, so production frames always carry it). The instance name is
@@ -319,6 +346,16 @@ func (m *Manager) peerAccept(ws *websocket.Conn, cs *tls.ConnectionState) error 
 		_ = ws.Close(websocket.StatusPolicyViolation, err.Error())
 		return err
 	}
+	// A link created before the token swap legally has peer_token = "" (the
+	// bootstrap state). Presenting under sha256hex("") is a proof under a
+	// PUBLIC key anyone can compute — not an auth bypass (the dialer verifies
+	// our ack against ITS own_hash and rejects), but it makes a link that
+	// can never complete look like a mysterious proof failure. Refuse with a
+	// distinct, diagnosable reason instead.
+	if tok, err := store.PeerLinkPeerToken(m.db, link.ID); err == nil && strings.TrimSpace(tok) == "" {
+		_ = ws.Close(websocket.StatusPolicyViolation, "partner token not swapped in on this side")
+		return fmt.Errorf("link %d has no partner token yet (present key unavailable)", link.ID)
+	}
 	// Our proof: possession of the token WE present (the partner's mint,
 	// stored verbatim), keyed by its digest — the partner verifies against
 	// the digest it holds as its own own_hash.
@@ -344,6 +381,9 @@ func (m *Manager) peerAccept(ws *websocket.Conn, cs *tls.ConnectionState) error 
 		return err
 	}
 	if err := ws.Write(wctx, websocket.MessageText, data); err != nil {
+		// Every other post-Accept exit closes the socket; an ack-write
+		// failure must not leave a hijacked connection with no reader.
+		_ = ws.Close(websocket.StatusInternalError, "ack write failed")
 		return fmt.Errorf("ack write: %w", err)
 	}
 	m.opts.Log.Printf("fed peering: link %q up (partner %q, version %s)", link.Name, hello.FedName, hello.Version)
@@ -358,7 +398,11 @@ func (m *Manager) peerAccept(ws *websocket.Conn, cs *tls.ConnectionState) error 
 func (m *Manager) matchPeerLink(hello *PeerHello, bind []byte) (*store.PeerLink, error) {
 	links, err := store.ListPeerLinks(m.db)
 	if err != nil {
-		return nil, fmt.Errorf("link read: %w", err)
+		// This reason goes on the wire to an UNAUTHENTICATED peer (the proof
+		// has not verified yet), so raw driver/SQL text must never ride it —
+		// keep the detail in the log, send a generic reason.
+		m.opts.Log.Printf("fed peering: link list read: %v", err)
+		return nil, errors.New("link read failed on this side")
 	}
 	var enabled []*store.PeerLink
 	for i := range links {
@@ -517,6 +561,11 @@ func (m *Manager) attachPeerHandlers(c *Conn, linkID int64) {
 
 // ---------------------------------------------------------------- dialer
 
+// errDialerLinkGone ends the dialer loop for a link whose row is gone or
+// disabled (the pre-dial existence check). run() returns without a redial
+// log because dialOnce cancels the context first.
+var errDialerLinkGone = errors.New("link gone or disabled")
+
 // peerDialer keeps one direction=dialer link up: dial, prove, serve, and
 // on death backoff forever (same ladder as the spoke dialer). The
 // direction is stored and never flips — if the listener side is down, the
@@ -593,6 +642,24 @@ func (d *peerDialer) run() {
 }
 
 func (d *peerDialer) dialOnce() error {
+	// Consult the link row before EVERY dial (the reviewer's #46 M1): a
+	// delete/disable that stopped the dialer through PeerLinkStop never
+	// reaches a dialer whose stop() raced this loop, and a FAILED reconcile
+	// leaves the reconcile unable to pop us. Re-reading the row here is the
+	// backstop that ends the loop for a link that no longer wants a dialer.
+	// (The Touch sweep is the ≤30 s net for a live channel; this is the net
+	// for the backoff loop.)
+	exists, enabled, err := store.PeerLinkAuthState(d.db, d.linkID)
+	if err != nil {
+		return fmt.Errorf("link state read: %w", err)
+	}
+	if !exists || !enabled {
+		// Terminal: log the reason (an operator wants to know why a dialer
+		// went quiet) then cancel so run() returns without a redial line.
+		d.opts.Log.Printf("fed peering: link %d gone or disabled; dialer stopping", d.linkID)
+		d.cancel() // terminal: run() sees ctx cancelled and returns
+		return errDialerLinkGone
+	}
 	// Hard TLS rule (same spirit as https://-only federation): a stored
 	// non-https URL must never be dialed in the clear.
 	if !strings.HasPrefix(d.url, "https://") {

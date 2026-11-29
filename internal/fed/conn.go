@@ -157,6 +157,11 @@ type Conn struct {
 	handlers map[string]Handler
 	inflight map[string]*inflightRoute
 	sem      chan struct{}
+	// inSem is the INBOUND mirror of sem (#46 M6): the cap on requests this
+	// box is SERVING for the far end right now. sem bounds what we OPEN
+	// (OpenRequest); without inSem a loud partner could spawn unbounded
+	// serve goroutines + upstream calls here. Sized like sem (InflightCap).
+	inSem chan struct{}
 
 	lastInbound atomic.Int64 // unix nanos of the last inbound frame
 	lastTouch   atomic.Int64
@@ -191,6 +196,7 @@ func NewConn(ws *websocket.Conn, opts Options) *Conn {
 		handlers: map[string]Handler{},
 		inflight: map[string]*inflightRoute{},
 		sem:      make(chan struct{}, capN),
+		inSem:    make(chan struct{}, capN),
 		closed:   make(chan struct{}),
 		dead:     make(chan struct{}),
 	}
@@ -551,6 +557,27 @@ func (c *Conn) OpenRequest(id string) (<-chan Frame, func(), error) {
 		})
 	}
 	return ch, done, nil
+}
+
+// TryAcquireInbound claims one INBOUND serving slot (#46 M6): the cap on
+// requests this box serves for the far end at once. Non-blocking — a full
+// cap is a backpressure signal, never a queue (the caller answers the Req
+// with a busy error). Returns a release func to call when the served request
+// finishes, and false when the link is at its cap. A closed Conn reports
+// false (nothing to serve into).
+func (c *Conn) TryAcquireInbound() (func(), bool) {
+	select {
+	case <-c.closed:
+		return nil, false
+	default:
+	}
+	select {
+	case c.inSem <- struct{}{}:
+	default:
+		return nil, false
+	}
+	var once sync.Once
+	return func() { once.Do(func() { <-c.inSem }) }, true
 }
 
 // routeInflight decodes and delivers a frame to the registry entry for id.

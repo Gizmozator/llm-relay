@@ -377,7 +377,14 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 		if !ok {
 			return FedVirtualUserID, FedVirtualUser
 		}
-		if ref.LinkID != 0 {
+		// Hub-side link form ONLY (peer://p<link>, ConnID==0): the number is
+		// a LOCAL peering_links.id. The relayed spoke form (peer://c<conn>.
+		// p<link>) carries the HUB's link id in a DIFFERENT id space — two
+		// hubs relaying different partners under the same link number would
+		// collide into one PeerLinkVirtualID bucket (the exact hazard #24
+		// removed for plain peer ids). So the c<conn>.p<link> shape keeps the
+		// per-connection identity below, keyed by the hub connection it rode.
+		if ref.LinkID != 0 && ref.ConnID == 0 {
 			name := linkNames[ref.LinkID]
 			if name == "" {
 				name = "link " + strconv.FormatInt(ref.LinkID, 10)

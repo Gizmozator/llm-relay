@@ -101,7 +101,11 @@ func scanPeerLink(row interface{ Scan(...any) error }) (*PeerLink, error) {
 func validatePeerLinkURL(raw string) (string, error) {
 	s := strings.TrimRight(strings.TrimSpace(raw), "/")
 	u, err := url.Parse(s)
-	if err != nil || u.Scheme != "https" || u.Host == "" {
+	// u.Host is NOT a hostname check: "https://:8443" parses with Host=":8443"
+	// (non-empty) but Hostname()=="" — a host-less URL that would store fine
+	// yet be permanently undialable (and, pre-fix, made the save-probe dial
+	// this box's own loopback). Hostname() is the real gate.
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.Hostname() == "" {
 		return "", fmt.Errorf("%w: partner_url must be an https:// URL — peering requires a publicly CA-valid TLS endpoint", ErrPeerLinkConfig)
 	}
 	if u.User != nil {
@@ -468,6 +472,13 @@ func PeerLinkAuthState(db *sql.DB, linkID int64) (exists, enabled bool, err erro
 // on top of the read-side filters (a hub advertises only its local share
 // list, never link-learned rows).
 func SetPeerLinkShare(db *sql.DB, linkID int64, modelIDs, groupIDs []int64) error {
+	// Dedupe first: a body like {"model_ids":[7,7]} would otherwise hit the
+	// PRIMARY KEY (link_id, model_id) and surface a raw SQLite constraint
+	// error (which the API maps to a 500) for what is ordinary malformed
+	// admin input. A repeated id names one share, so collapsing is the honest
+	// interpretation.
+	modelIDs = dedupeIDs(modelIDs)
+	groupIDs = dedupeIDs(groupIDs)
 	tx, err := db.Begin()
 	if err != nil {
 		return err
@@ -508,6 +519,25 @@ func SetPeerLinkShare(db *sql.DB, linkID int64, modelIDs, groupIDs []int64) erro
 		}
 	}
 	return tx.Commit()
+}
+
+// dedupeIDs collapses repeated ids preserving first-seen order (nil stays
+// nil). Used by SetPeerLinkShare so a duplicated id in the request body is
+// one share, not a PRIMARY KEY collision.
+func dedupeIDs(ids []int64) []int64 {
+	if len(ids) < 2 {
+		return ids
+	}
+	seen := make(map[int64]struct{}, len(ids))
+	out := ids[:0:0]
+	for _, id := range ids {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
 }
 
 // PeerLinkShare reads the link's share list (model ids, group ids).
@@ -577,6 +607,48 @@ func PeerLinkShareCandidates(db *sql.DB) (models, groups []ShareCandidate, err e
 	}
 	grows, err := db.Query(`SELECT id, name, enabled FROM model_groups
 		WHERE federated=0 ORDER BY name`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer grows.Close()
+	for grows.Next() {
+		var c ShareCandidate
+		var en int
+		if err := grows.Scan(&c.ID, &c.Name, &en); err != nil {
+			return nil, nil, err
+		}
+		c.Enabled = en != 0
+		groups = append(groups, c)
+	}
+	return models, groups, grows.Err()
+}
+
+// PeerLinkSharedRows resolves a link's share list to {id,name,enabled} rows
+// for the editor's "what is ON" view (the ids come from PeerLinkShare; this
+// names them). Rows deleted out from under the list simply vanish — the FK
+// cascade makes that impossible through this API, but a hand-edited DB must
+// not 500 the editor.
+func PeerLinkSharedRows(db *sql.DB, linkID int64) (models, groups []ShareCandidate, err error) {
+	mrows, err := db.Query(`SELECT m.id, m.name, m.enabled FROM models m
+		JOIN peering_share_models s ON s.model_id=m.id WHERE s.link_id=? ORDER BY m.name`, linkID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer mrows.Close()
+	for mrows.Next() {
+		var c ShareCandidate
+		var en int
+		if err := mrows.Scan(&c.ID, &c.Name, &en); err != nil {
+			return nil, nil, err
+		}
+		c.Enabled = en != 0
+		models = append(models, c)
+	}
+	if err := mrows.Err(); err != nil {
+		return nil, nil, err
+	}
+	grows, err := db.Query(`SELECT g.id, g.name, g.enabled FROM model_groups g
+		JOIN peering_share_groups s ON s.group_id=g.id WHERE s.link_id=? ORDER BY g.name`, linkID)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -80,7 +80,9 @@ Audited as `peering.create/update/rotate/delete/kick/share`.
 A partner request arrives on the link channel and serves HERE like a tunneled request: identity =
 virtual `Peer: <partner>` account, `LocalOnly` (only this box's local models answer), key bucket
 `l:<linkID>` (per-link rate bucket), in-flight cap `RELAY_PEER_MAX_INFLIGHT` (default 16) per
-link. Consumption stamps a `consumed` usage row on the virtual account with `fed_link_id=<link>`
+link — enforced in BOTH directions (requests this box opens toward the partner and requests the
+partner sends here, so a loud partner cannot pile unbounded serve work on this box; `0`/negative
+falls back to the federation default 16, it is not an off switch). Consumption stamps a `consumed` usage row on the virtual account with `fed_link_id=<link>`
 and `fed_user=<partner slug>`; the serving box's own users consuming the PARTNER's capacity stay
 plain local rows (the credit side of the cap). Spoke→hub→link transit meters a pair on the hub:
 `consumed` on the spoke's hub-side owner (no link stamp) + `served` on the virtual account
@@ -91,7 +93,7 @@ capacity a partner took through this box; global limit only, `limit=-1` off.
 
 | env | default | meaning |
 |---|---|---|
-| `RELAY_PEER_MAX_INFLIGHT` | `16` | concurrent tunneled requests allowed per peering link (one partner's in-flight load on this box) |
+| `RELAY_PEER_MAX_INFLIGHT` | `16` | concurrent tunneled requests per peering link, both directions (one partner's in-flight load on this box, and this box's outbound); `0`/negative → default 16, not off |
 
 ## Troubleshooting
 

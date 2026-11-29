@@ -150,7 +150,20 @@ func (m *Manager) onPeerReq(c *Conn, linkID int64, f Frame) {
 		_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: "peering links do not transit requests"})
 		return
 	}
-	go m.servePeerFrame(c, linkID, req)
+	// Inbound cap (#46 M6): RELAY_PEER_MAX_INFLIGHT bounds BOTH directions —
+	// a loud partner cannot spawn unbounded serve goroutines + upstream
+	// calls here. Full cap is a busy answer, never a queue (the far end's
+	// own retry is the queue).
+	release, ok := c.TryAcquireInbound()
+	if !ok {
+		_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID,
+			Error: "peering link at its in-flight cap; retry"})
+		return
+	}
+	go func() {
+		defer release()
+		m.servePeerFrame(c, linkID, req)
+	}()
 }
 
 // peerLinkPartner / peerLinkLabel read the live-registry identity for

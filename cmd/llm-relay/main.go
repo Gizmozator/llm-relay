@@ -250,7 +250,8 @@ func run() error {
 	// token on the upgrade request — the mutual HMAC proof-of-possession
 	// inside the first frame is the authentication, so there is no
 	// PeerAuth-style gate to wrap; the handler role-gates and verifies.
-	relayMux.Handle("GET /federation/v1/peer-connect", apiSrv.RequireTLS(http.HandlerFunc(fedMgr.ServePeerLink)))
+	relayMux.Handle("GET /federation/v1/peer-connect",
+		apiSrv.RequireTLS(apiSrv.PeerConnectLimit(http.HandlerFunc(fedMgr.ServePeerLink))))
 	// Remote backends (plan 2026-11-24-remote-backend-v1): the connect
 	// channel a headless box dials in on (rb- token). Not role-gated — a
 	// remote backend is a backend, any relay can host one. TLS-gated for

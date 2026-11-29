@@ -394,3 +394,110 @@ func TestFedPeerRedCheckOrgCap(t *testing.T) {
 		t.Fatalf("peer totals = %+v, want consumed 2.0 / served 1.5", peer)
 	}
 }
+
+// ocr M3: a partner_url must carry a real hostname. u.Host is non-empty for
+// "https://:8443" (Host=":8443") yet Hostname()=="" — a host-less URL that
+// stores fine but is permanently undialable (and pre-fix made the save-probe
+// dial this box's own loopback). validatePeerLinkURL gates on Hostname().
+func TestPeerLinkURLHostRequired(t *testing.T) {
+	d := migratedDB(t)
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub, FedName: "relay-a"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"https://:8443", "https://", "https:///path"} {
+		if _, _, err := store.CreatePeerLink(d, "x", bad, "tok", store.PeerDirDialer); !errors.Is(err, store.ErrPeerLinkConfig) {
+			t.Errorf("create url=%q err = %v, want ErrPeerLinkConfig (host-less URL)", bad, err)
+		}
+	}
+	// A real host with a port still stores (the good case the fix must not break).
+	if _, _, err := store.CreatePeerLink(d, "x", "https://relay-b.example:8443", "tok", store.PeerDirDialer); err != nil {
+		t.Errorf("host+port create err = %v, want success", err)
+	}
+}
+
+// ocr M4: the served-fold identity for a relayed spoke form (peer://c<conn>.
+// p<link>) must stay per-connection, NOT fold to PeerLinkVirtualID(link). The
+// link number in c<conn>.p<link> is the HUB's id space — two hubs relaying
+// different partners under the same link number would collide into one bucket
+// (the exact hazard #24 removed for plain peer ids). Dropping the ConnID==0
+// guard in fedIdent makes both c1.p5 and c2.p5 fold to PeerLinkVirtualID(5).
+func TestFedIdentRelayedLinkNoCollision(t *testing.T) {
+	d := migratedDB(t)
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub, FedName: "relay-a"}); err != nil {
+		t.Fatal(err)
+	}
+	own, err := store.CreateUser(d, "local", "", "x", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	// Two hub connections (1 and 2) each relay a partner catalog under the
+	// SAME link number 5. Local consumption on each is the served half.
+	ins := func(conn int64) {
+		t.Helper()
+		b, err := store.EnsureSyntheticBackend(d, "peer", store.PeerBackendURLViaLink(conn, 5))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := store.CreateModel(d, b.ID, "up", fmt.Sprintf("m%d", conn))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev := store.UsageEvent{TS: now.Format(time.RFC3339), UserID: own.ID, KeyID: 0,
+			Endpoint: "chat", ModelID: m.ID, CostTotal: 1_000_000}
+		if err := store.InsertUsage(d, &ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ins(1)
+	ins(2)
+	totals, err := store.FedUserTotals(d, "2000-01-01T00:00:00Z", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[int64]int64{}
+	for i := range totals {
+		seen[totals[i].UserID] = totals[i].Served.CostMicro
+	}
+	c1, c2 := store.FedConnVirtualID(1), store.FedConnVirtualID(2)
+	if seen[c1] != 1_000_000 || seen[c2] != 1_000_000 {
+		t.Fatalf("relayed link rows did not land on distinct per-connection accounts: c1=%d c2=%d totals=%+v",
+			seen[c1], seen[c2], totals)
+	}
+	// And neither folded into the hub-side link bucket (that would be the collision).
+	if seen[store.PeerLinkVirtualID(5)] != 0 {
+		t.Fatalf("relayed c<conn>.p<link> rows wrongly folded into PeerLinkVirtualID(5): %d", seen[store.PeerLinkVirtualID(5)])
+	}
+}
+
+// ocr L7: a duplicated id in the share body is one share, not a PRIMARY KEY
+// collision. Pre-fix the second INSERT hit (link_id, model_id) and surfaced a
+// raw SQLite constraint error (which the API maps to a 500).
+func TestSetPeerLinkShareDedupes(t *testing.T) {
+	d := migratedDB(t)
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub, FedName: "relay-a"}); err != nil {
+		t.Fatal(err)
+	}
+	link, _, err := store.CreatePeerLink(d, "to-b", "https://relay-b.example", "tok", store.PeerDirListener)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := store.CreateBackend(d, "local", "http://127.0.0.1:9", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.CreateModel(d, b.ID, "up", "alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetPeerLinkShare(d, link.ID, []int64{m.ID, m.ID, m.ID}, nil); err != nil {
+		t.Fatalf("duplicate model ids err = %v, want deduped success", err)
+	}
+	mIDs, _, err := store.PeerLinkShare(d, link.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mIDs) != 1 || mIDs[0] != m.ID {
+		t.Fatalf("share list = %v, want exactly [%d]", mIDs, m.ID)
+	}
+}
