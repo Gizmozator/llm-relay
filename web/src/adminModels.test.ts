@@ -38,13 +38,14 @@ test('#53 owner round: every drawer trigger sits in the left region; the row ope
   // Whole-row click opens the drawer (owner round 2).
   assert.match(table, /<tr key=\{m\.id\} className="row-click" onClick=\{\(\) => setDrawerModelId\(m\.id\)\}/);
   // The name cell (first column — the region the drawer never covers) holds
-  // the name as a link-button AND the explicit Details affordance.
+  // the name as a link-button: the focusable keyboard/AT trigger.
   const nameCell = table.match(/<td className="model-name">([\s\S]*?)<\/td>/);
   assert.ok(nameCell, 'name column not found');
   assert.match(nameCell[1], /className="model-name-link mono"/);
   assert.match(nameCell[1], /onClick=\{\(\) => setDrawerModelId\(m\.id\)\}/);
-  assert.match(nameCell[1], /aria-label=\{`Details for \$\{m\.name\}`\}/);
-  // The right-edge Details column is gone entirely (th and td).
+  // Owner round 3: the explicit Details button is gone — the row click and
+  // the name link are the triggers; nothing may sit at the right edge.
+  assert.doesNotMatch(table, /Details for \$\{m\.name\}/);
   assert.doesNotMatch(table, /<th className="actions">Details/);
   assert.doesNotMatch(table, /className="actions">\s*\n\s*<button/);
 });
@@ -142,12 +143,12 @@ test('#53 groups get the drawer treatment', () => {
   const gt = am.slice(am.indexOf('<h3>Model groups</h3>'), am.indexOf('function ModelDrawer'));
   assert.match(gt, /ariaLabel=\{`Enable group \$\{g\.name\}`\}/);
   assert.match(gt, /ariaLabel=\{`Expose members of group \$\{g\.name\}`\}/);
-  // Owner rounds: group rows are whole-row clickable with the triggers in
-  // the first column, the right-edge Details column is gone, and both
-  // toggle cells stop propagation so toggling never opens the drawer.
+  // Owner rounds: group rows are whole-row clickable with the name link in
+  // the first column, no Details button or right-edge column anywhere, and
+  // both toggle cells stop propagation so toggling never opens the drawer.
   assert.match(gt, /<tr key=\{g\.id\} className="row-click" onClick=\{\(\) => setDrawerGroupId\(g\.id\)\}/);
   assert.match(gt, /className="model-name-link mono"/);
-  assert.match(gt, /aria-label=\{`Details for group \$\{g\.name\}`\}/);
+  assert.doesNotMatch(gt, /Details for group \$\{g\.name\}/);
   assert.doesNotMatch(gt, /<th className="actions">Details/);
   assert.ok(
     (gt.match(/onClick=\{\(e\) => e\.stopPropagation\(\)\}/g) ?? []).length >= 2,

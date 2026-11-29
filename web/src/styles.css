@@ -622,10 +622,10 @@ button.model-summary:focus-visible {
 }
 
 /* #53 owner round: the whole row opens the drawer (cursor says so), and
-   every open trigger sits in the first column — the name as a text-
-   styled link (the keyboard/AT trigger; Enter activation bubbles to the
-   row handler) plus a small Details button beside the badges. The drawer
-   covers the right edge; these never are. */
+   the open trigger sits in the first column — the name as a text-styled
+   link, the keyboard/AT trigger (Enter activation bubbles to the row
+   handler too). The drawer covers the right edge; this never is. No
+   separate Details button (owner round 3: redundant with the row click). */
 tr.row-click {
   cursor: pointer;
 }
@@ -647,10 +647,6 @@ tr.row-click {
 .model-name-link:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
-}
-
-.details-open {
-  margin-left: 6px;
 }
 
 .metrics-toggle {

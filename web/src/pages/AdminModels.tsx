@@ -316,11 +316,12 @@ export default function AdminModelsPage() {
         <section className="panel">
           {/* Scan layer (#53): one row per model, constant height — nothing
               expands here. Owner rounds: the whole row opens the drawer
-              (interactive cells stopPropagation); the name itself is the
-              keyboard/AT trigger and a small Details button sits beside
-              it, so every trigger lives in the left region the drawer
-              never covers. Share moved out of the table into its drawer
-              row; the summary line carries the rest. */}
+              (interactive cells stopPropagation) and the name itself is
+              the focusable keyboard/AT trigger, so every trigger lives
+              in the left region the drawer never covers — no separate
+              Details button (owner round 3: redundant with row click).
+              Share moved out of the table into its drawer row; the
+              summary line carries the rest. */}
           <div className="table-scroll table-wrap">
             <table>
               <thead>
@@ -363,14 +364,6 @@ export default function AdminModelsPage() {
                           federation
                         </span>
                       )}
-                      <button
-                        type="button"
-                        className="btn small details-open"
-                        aria-label={`Details for ${m.name}`}
-                        onClick={() => setDrawerModelId(m.id)}
-                      >
-                        Details
-                      </button>
                     </td>
                     <td className="col-owner">
                       {isSynthetic(m) ? `peer: ${m.backend_name}` : m.backend_name}
@@ -461,14 +454,6 @@ export default function AdminModelsPage() {
                             {g.name}
                           </button>
                           {!g.enabled && <span className="tag">disabled</span>}
-                          <button
-                            type="button"
-                            className="btn small details-open"
-                            aria-label={`Details for group ${g.name}`}
-                            onClick={() => setDrawerGroupId(g.id)}
-                          >
-                            Details
-                          </button>
                         </td>
                         <td>
                           {g.members.length === 0 ? (
