@@ -54,7 +54,9 @@ type User struct {
 	// FedRedLimit is the per-user fairness red-limit override (ticket #26):
 	// the maximum red (negative net) this account may run before its /v1
 	// consumption is cut off, in the global unit. nil = inherit the global
-	// limit (the column is NULL). Admins are exempt and never consult it.
+	// limit (the column is NULL); the negative sentinel (-1) = exempt, the
+	// account is never cut off (#58). Admins are exempt and never consult
+	// it.
 	FedRedLimit *float64 `json:"fed_red_limit"`
 }
 
@@ -243,8 +245,10 @@ func UpdateUser(db *sql.DB, id int64, passwordHash *string, disabled *bool, role
 
 // SetUserFedRedLimit writes the per-user fairness red-limit override
 // (ticket #26). nil clears it (the column goes back to NULL = inherit the
-// global limit). The value is stored as given — validation (≥ 0, finite) is
-// the caller's job, same split as UpdateUser's price multiplier.
+// global limit). Since #58 the negative off sentinel (store.FedRedOff) is
+// a legal value meaning "exempt — never cut off". The value is stored as
+// given — validation (≥ 0, the sentinel, finite) is the caller's job, same
+// split as UpdateUser's price multiplier.
 func SetUserFedRedLimit(db *sql.DB, id int64, limit *float64) error {
 	var v any
 	if limit != nil {

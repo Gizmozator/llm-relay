@@ -287,6 +287,16 @@ a {
   width: 90px;
 }
 
+/* Red-limit override cell (#58): the three-state select and the limit
+   editor share one table cell — stacked, the number only present while
+   the mode is "limit". */
+.red-limit-cell {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 110px;
+}
+
 .filter-bar {
   display: flex;
   gap: 12px;

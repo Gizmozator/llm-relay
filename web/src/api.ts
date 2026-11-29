@@ -118,7 +118,8 @@ export interface AdminUser {
   price_multiplier: number;
   /** Per-user fairness red-limit override (ticket #26): the maximum red
    *  allowed for this account in the global unit; null = inherit the
-   *  global limit. Admin-only, like price_multiplier. */
+   *  global limit; the negative sentinel (-1) = exempt, never cut off
+   *  (#58). Admin-only, like price_multiplier. */
   fed_red_limit: number | null;
 }
 
@@ -1264,6 +1265,10 @@ export const api = {
       /** Fairness red-limit override (ticket #26): ≥ 0 sets it, a negative
        *  value clears it back to inherit; absent leaves it unchanged. */
       fed_red_limit?: number;
+      /** Exempt switch for the same override (#58): true stores the exempt
+       *  sentinel (never cut off), false clears back to inherit. Mutually
+       *  exclusive with fed_red_limit in one PATCH. */
+      fed_red_exempt?: boolean;
     },
   ) => request<AdminUser>('PATCH', `/api/admin/users/${id}`, { body: patch }),
   deleteUser: (id: number) => request<void>('DELETE', `/api/admin/users/${id}`),

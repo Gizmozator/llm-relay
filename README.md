@@ -421,8 +421,10 @@ falls below the configured maximum red, their `/v1` consumption is cut off
 with `429` + `Retry-After` (seconds to the next reset) until the window
 rolls over. The limit is measured in the display currency or in total
 tokens, `-1` (the default) keeps enforcement off, and admins are exempt;
-individual accounts can carry their own override on the **Users** page
-(`inherit` by default). Only consumption is blocked — serving and metering
+individual accounts carry their own three-state override on the **Users**
+page — `inherit` the global limit (default), an explicit limit, or
+**exempt (∞)**: never cut off whatever the global limit (#58). Only
+consumption is blocked — serving and metering
 keep running, so hosting models earns the quota back immediately. The check
 runs on the hub and on a spoke alike, each against its own ledger, and reuses
 exactly the fairness table's numbers, so the cutoff and the table can never

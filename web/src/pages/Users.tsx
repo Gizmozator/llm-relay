@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, errMsg, MIN_PASSWORD_LEN, passwordTooShort } from '../api';
-import type { Role, User } from '../api';
+import type { AdminUser, Role, User } from '../api';
 import { fmtDateTime } from '../format';
 import { useLoad } from '../useLoad';
 import { useToast } from '../components/Toast';
-import { Banner, ConfirmButton, EditableNumber, EditableText, Empty, Field, Loading, Modal, parseNumInput } from '../components/ui';
+import { Banner, ConfirmButton, EditableNumber, EditableText, Empty, Field, Loading, Modal } from '../components/ui';
 import { useAuth } from '../auth';
 
 export default function UsersPage() {
@@ -50,6 +50,7 @@ export default function UsersPage() {
       display_name?: string;
       price_multiplier?: number;
       fed_red_limit?: number;
+      fed_red_exempt?: boolean;
     },
   ): Promise<boolean> => {
     try {
@@ -182,7 +183,7 @@ export default function UsersPage() {
                     </th>
                     <th className="num">
                       Red limit
-                      <div className="th-sub">max red / inherit</div>
+                      <div className="th-sub">inherit / limit / exempt</div>
                     </th>
                     <th>Status</th>
                     <th>Created</th>
@@ -224,28 +225,15 @@ export default function UsersPage() {
                           />
                         </td>
                         <td className="num">
-                          {/* Fairness red-limit override (ticket #26). Admins
-                              are exempt server-side, so the cell says so
-                              instead of offering a dead editor. */}
+                          {/* Fairness red-limit override (tickets #26, #58):
+                              three states — inherit the global limit, an
+                              explicit limit, or exempt (∞, never cut off).
+                              Admins are exempt server-side, so the cell
+                              says so instead of offering a dead editor. */}
                           {u.role === 'admin' ? (
                             <span className="dim">exempt</span>
                           ) : (
-                            <EditableText
-                              value={u.fed_red_limit === null ? 'inherit' : String(u.fed_red_limit)}
-                              ariaLabel={`Red limit of ${u.username}`}
-                              onCommit={(v) => {
-                                const raw = v.trim().toLowerCase();
-                                if (raw === 'inherit' || raw === '-1') {
-                                  return patch(u.id, { fed_red_limit: -1 });
-                                }
-                                const n = parseNumInput(v);
-                                if (n === null || n > 1e12) {
-                                  toast.push('error', 'Red limit: a number ≥ 0, or “inherit”.');
-                                  return Promise.resolve(false);
-                                }
-                                return patch(u.id, { fed_red_limit: n });
-                              }}
-                            />
+                            <RedLimitCell user={u} onPatch={(p) => patch(u.id, p)} />
                           )}
                         </td>
                         <td>
@@ -359,6 +347,80 @@ function RoleSelect({
       <option value="user">user</option>
       <option value="admin">admin</option>
     </select>
+  );
+}
+
+type RedLimitMode = 'inherit' | 'limit' | 'exempt';
+
+/**
+ * Fairness red-limit override cell (tickets #26, #58): a three-state
+ * control — inherit the global limit, an explicit limit (the number editor
+ * appears beside it), or exempt (∞: the account is never cut off, whatever
+ * the global limit). The server stores exempt as the negative sentinel in
+ * fed_red_limit, so the mode derives from the same column: null = inherit,
+ * < 0 = exempt, ≥ 0 = limit. Selecting "limit" starts at 0 — the strictest
+ * explicit limit, fail-safe while the admin types the real number.
+ */
+function RedLimitCell({
+  user,
+  onPatch,
+}: {
+  user: AdminUser;
+  onPatch: (p: { fed_red_limit?: number; fed_red_exempt?: boolean }) => Promise<boolean>;
+}) {
+  const mode: RedLimitMode =
+    user.fed_red_limit === null ? 'inherit' : user.fed_red_limit < 0 ? 'exempt' : 'limit';
+  // Same revert discipline as RoleSelect (#41/#50): the revert reads the
+  // LATEST known mode (a mid-flight reload must not snap the select to a
+  // stale prop), and only the newest PATCH owns the select.
+  const [val, setVal] = useState<RedLimitMode>(mode);
+  const latest = useRef<RedLimitMode>(mode);
+  const inFlight = useRef(false);
+  const seq = useRef(0);
+  useEffect(() => {
+    latest.current = mode;
+    if (!inFlight.current) setVal(mode);
+  }, [mode]);
+  return (
+    <span className="red-limit-cell">
+      <select
+        className="input input-inline"
+        value={val}
+        aria-label={`Red limit mode of ${user.username}`}
+        onChange={(e) => {
+          const next = e.target.value as RedLimitMode;
+          if (next === val) return;
+          setVal(next);
+          const mine = (seq.current += 1);
+          inFlight.current = true;
+          const p =
+            next === 'exempt'
+              ? { fed_red_exempt: true }
+              : next === 'limit'
+                ? { fed_red_limit: 0 }
+                : { fed_red_exempt: false };
+          void onPatch(p).then((ok) => {
+            if (mine !== seq.current) return; // a newer pick owns the select
+            inFlight.current = false;
+            if (!ok) setVal(latest.current);
+          });
+        }}
+      >
+        <option value="inherit">inherit</option>
+        <option value="limit">limit</option>
+        <option value="exempt">exempt (∞)</option>
+      </select>
+      {val === 'limit' && (
+        <EditableNumber
+          // Mid-flight from inherit/exempt the column does not hold a limit
+          // yet — show the 0 the switch just committed, not "null".
+          display={user.fed_red_limit !== null && user.fed_red_limit >= 0 ? String(user.fed_red_limit) : '0'}
+          max={1e12}
+          ariaLabel={`Red limit of ${user.username}`}
+          onCommit={(n) => onPatch({ fed_red_limit: n })}
+        />
+      )}
+    </span>
   );
 }
 
