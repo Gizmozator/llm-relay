@@ -63,17 +63,21 @@ func ModelOwnedBy(db *sql.DB, id, owner int64) (*Model, error) {
 
 // UpdateModelPatchOwned applies the user-writable field set to a model on the
 // caller's own backend. The field set is the admin ModelPatch MINUS the
-// platform fields (name, alias, bench speeds): those are catalog/routing
-// identity and stay admin-only — a patch that carries one is a caller bug and
-// is refused here too (defense in depth), so no future caller can smuggle a
-// rename through the user path. The guard SELECT runs first, in the write tx,
-// before any validation or write; every field rule of the admin PATCH (fast-pass
-// invariants, fed allowlist pairing, visibility enum) then applies unchanged
-// through updateModelPatchTx. The final re-read carries the same guard, so
-// even a field-less PATCH answers ErrNotFound for a foreign row.
+// platform fields (name, bench speeds): those are catalog/routing identity
+// and stay admin-only — a patch that carries one is a caller bug and is
+// refused here too (defense in depth), so no future caller can smuggle a
+// rename through the user path. The alias (#52) moved INTO the owner set: a
+// local second name for a model on the owner's own backend is the owner's
+// business — the guard SELECT below already excludes foreign and materialized
+// rows, so an owner alias can never reach a peer's row. The guard SELECT runs
+// first, in the write tx, before any validation or write; every field rule of
+// the admin PATCH (fast-pass invariants, fed allowlist pairing, visibility
+// enum) then applies unchanged through updateModelPatchTx. The final re-read
+// carries the same guard, so even a field-less PATCH answers ErrNotFound for
+// a foreign row.
 func UpdateModelPatchOwned(db *sql.DB, id, owner int64, p ModelPatch) (*Model, error) {
-	if p.Name != nil || p.Alias != nil || p.BenchTokPerS != nil || p.BenchPPTokPerS != nil {
-		return nil, fmt.Errorf("%w: name, alias and bench speeds are admin-only model fields", ErrInvalid)
+	if p.Name != nil || p.BenchTokPerS != nil || p.BenchPPTokPerS != nil {
+		return nil, fmt.Errorf("%w: name and bench speeds are admin-only model fields", ErrInvalid)
 	}
 	tx, err := db.Begin()
 	if err != nil {

@@ -585,7 +585,8 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 	// Hub-side global naming, transit mirror of the proxy's upstreamFor:
 	// the requester addressed the row by its GLOBAL name (the one string
 	// every box agrees on), but the target spoke serves it under its own
-	// catalog name — the alias the hub carries on its materialized row.
+	// catalog name — the wire name the hub carries on its materialized row
+	// (fed_wire_name since #52; the alias on rows predating the column).
 	// Rewrite the last hop's body so the origin resolves it local-first.
 	// Fails open: an unparseable body or unresolvable name rides unchanged
 	// and the target's own 404 stays honest.
@@ -594,9 +595,15 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 	}
 	if json.Unmarshal(req.Body, &peek) == nil && peek.Model != "" {
 		if tgt, err := store.ResolveTarget(m.db, peek.Model); err == nil && tgt.Kind == store.TargetModel &&
-			tgt.Model != nil && tgt.Model.Alias != "" && tgt.Backend != nil {
+			tgt.Model != nil && tgt.Backend != nil {
 			if _, _, syn := store.SyntheticBaseURL(tgt.Backend.BaseURL); syn {
-				fwd.Body = rewriteWireName(req.Body, tgt.Model.Alias)
+				wire := tgt.Model.FedWireName
+				if wire == "" {
+					wire = tgt.Model.Alias
+				}
+				if wire != "" {
+					fwd.Body = rewriteWireName(req.Body, wire)
+				}
 			}
 		}
 	}

@@ -854,10 +854,14 @@ func untilArgs(until string) []any {
 // LinkGlobalNames reads the materialized rows' canonical names for one
 // link's backend (frame name → global name), so the hub can relay its
 // learned entries to its own spokes under the SAME string it uses
-// (hub-side global naming, mirror of PeerGlobalNames).
+// (hub-side global naming, mirror of PeerGlobalNames). The frame-name key
+// prefers fed_wire_name (#52): the alias may be an admin's local nickname,
+// which must never travel to another box. Rows with no wire name at all
+// (neither column) stay out of the map, as before.
 func LinkGlobalNames(db *sql.DB, linkID int64) (map[string]string, error) {
-	rows, err := db.Query(`SELECT alias, name FROM models
-		WHERE backend_id=(SELECT id FROM backends WHERE base_url=?) AND alias IS NOT NULL AND alias != ''`,
+	rows, err := db.Query(`SELECT COALESCE(NULLIF(fed_wire_name,''), alias), name FROM models
+		WHERE backend_id=(SELECT id FROM backends WHERE base_url=?)
+		  AND COALESCE(NULLIF(fed_wire_name,''), alias, '') != ''`,
 		PeerBackendURLLink(linkID))
 	if err != nil {
 		return nil, err
@@ -865,11 +869,11 @@ func LinkGlobalNames(db *sql.DB, linkID int64) (map[string]string, error) {
 	defer rows.Close()
 	out := map[string]string{}
 	for rows.Next() {
-		var alias, name string
-		if err := rows.Scan(&alias, &name); err != nil {
+		var wire, name string
+		if err := rows.Scan(&wire, &name); err != nil {
 			return nil, err
 		}
-		out[alias] = name
+		out[wire] = name
 	}
 	return out, rows.Err()
 }

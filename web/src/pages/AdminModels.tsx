@@ -370,6 +370,18 @@ export default function AdminModelsPage() {
                           federation
                         </span>
                       )}
+                      {/* Alias tag (#52): the second name this row answers
+                          to. On federation rows it starts as the peer wire
+                          name — showing it here is the point (it is the name
+                          old clients still request). */}
+                      {m.alias && (
+                        <span
+                          className="tag mono"
+                          title="Local alias — a second name clients can request this model by"
+                        >
+                          alias:{m.alias}
+                        </span>
+                      )}
                     </td>
                     <td className="col-owner">
                       {isSynthetic(m) ? `peer: ${m.backend_name}` : m.backend_name}
@@ -672,6 +684,34 @@ function ModelDrawer({
             value={m.name}
             ariaLabel={`Public name of ${m.name}`}
             onCommit={(v) => patch(m.id, { name: v })}
+          />
+        )}
+      </DrawerRow>
+
+      {/* Alias (#52): the one field an admin owns even on a federation row
+          (the server refuses every other field there, and the materializer
+          leaves this one alone across re-pushes once it is no longer the
+          peer wire name). So the edit gate here is NOT `locked` — that flag
+          also covers synthetic rows — but only the fail-closed unknown-
+          backend lock, where every row stays read-only until the backend
+          list catches up. */}
+      <DrawerRow
+        label="Alias"
+        help={
+          synthetic
+            ? 'A local second name clients can request this model by — routes and meters to this row, never listed on /v1/models. This row’s alias starts as the peer’s wire name; your own alias survives catalog re-pushes, and clearing hands the name back to the peer.'
+            : 'A second, globally unique name clients can request this model by — routes and meters to this row, never listed on /v1/models. Empty = none.'
+        }
+      >
+        {locked && !synthetic ? (
+          <span className="mono">{m.alias || '—'}</span>
+        ) : (
+          <EditableText
+            value={m.alias}
+            allowEmpty
+            placeholder="none"
+            ariaLabel={`Alias of ${m.name}`}
+            onCommit={(v) => patch(m.id, { alias: v })}
           />
         )}
       </DrawerRow>

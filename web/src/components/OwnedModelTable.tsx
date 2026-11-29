@@ -4,14 +4,15 @@
 // ModelCells so admin and user pages render one implementation — this file
 // keeps only what genuinely differs: no name editing, no bench speeds, no
 // price calculator, no group section (renames, grouping, benchmarks and
-// removal stay admin-only). The PATCH goes through the caller's patch fn so
-// the parent owns the merge + toasts, typed UserModelPatch so an admin-only
-// field cannot be passed even at compile time.
+// removal stay admin-only) — but the alias (#52) is the owner's to set on
+// their own rows, so it gets an inline editor here. The PATCH goes through
+// the caller's patch fn so the parent owns the merge + toasts, typed
+// UserModelPatch so an admin-only field cannot be passed even at compile time.
 import { Fragment, useState } from 'react';
 import { VISIBILITIES } from '../api';
 import type { CatalogModel, PublicUser, UserModelPatch, Visibility } from '../api';
 import { microToPerM } from '../format';
-import { EditableNumber, Toggle } from './ui';
+import { EditableNumber, EditableText, Toggle } from './ui';
 import { UserAllowlistPicker } from './UserAllowlistPicker';
 import { FastpassCells, PriceContextCells, safePatch, ShareCell } from './ModelCells';
 import { useToast } from './Toast';
@@ -149,6 +150,22 @@ export function OwnedModelTable({
                       <>
                         <PriceContextCells m={m} currency={currency} patch={patch} />
                         <FastpassCells m={m} patch={patch} />
+                        {/* Alias (#52): the owner's local second name for a
+                            model on their own backend — same inline-commit
+                            pattern as the price cells; the server refuses a
+                            collision with 409 and the control reverts. */}
+                        <span className="metric">
+                          <span className="metric-label" title="A second, globally unique name clients can request this model by — routes and meters to this row, never listed on /v1/models">
+                            Alias
+                          </span>
+                          <EditableText
+                            value={m.alias}
+                            allowEmpty
+                            placeholder="none"
+                            ariaLabel={`Alias of ${m.name}`}
+                            onCommit={(v) => patch(m.id, { alias: v })}
+                          />
+                        </span>
                       </>
                     )}
                     {shareTitle && <ShareCell m={m} patch={patch} shareTitle={shareTitle} />}

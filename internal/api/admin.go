@@ -13,6 +13,7 @@ import (
 	"log"
 	"math/rand"
 	"net/http"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -691,8 +692,16 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 		writeErr(w, http.StatusBadRequest, "bad id")
 		return
 	}
+	// Every field must be a pointer (nil = not mentioned by the PATCH):
+	// the federated freeze below reflection-scans ALL fields, so any field
+	// added here is automatically peer-owned on a federated row unless it
+	// is Alias (#52).
 	var in struct {
-		Name             *string `json:"name"`
+		Name *string `json:"name"`
+		// Alias (ticket #52): the admin-set local second name. nil = leave
+		// alone, "" = clear. On a federated row it is the ONLY writable
+		// field — see the carve-out below the federated guard.
+		Alias            *string `json:"alias"`
 		Enabled          *bool   `json:"enabled"`
 		Visibility       *string `json:"visibility"`
 		PriceIn          *int64  `json:"price_in"`
@@ -737,6 +746,10 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 		}
 		in.Name = &trimmed
 	}
+	if in.Alias != nil {
+		trimmed := strings.TrimSpace(*in.Alias)
+		in.Alias = &trimmed
+	}
 	// A federated (materialized) row mirrors a peer's catalog: every field,
 	// `enabled` included, is the peer's — an edit here "succeeds" and the next
 	// catalog push silently overwrites the damage (the upsert re-enables a
@@ -745,14 +758,41 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 	// refused: with no writable field there is nothing a PATCH could legally
 	// say. The durable kill switches are the peer/backend disable in the
 	// Servers section; removal is per-peer there too.
+	//
+	// Ticket #52 carves the alias out of that freeze: it is a LOCAL routing
+	// name — it never travels to the peer (forwarding rides fed_wire_name)
+	// and the materializer leaves an admin alias alone across re-pushes — so
+	// it is the one field this side owns on a foreign row. A PATCH that
+	// mentions the alias AND anything else is still refused whole: the
+	// client must hear "no" for the peer-owned fields, not watch them
+	// silently dropped next to a successful alias write.
 	federated, err := store.ModelIsFederated(s.DB, id)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
 	if federated {
-		writeErr(w, http.StatusBadRequest, "cannot edit a federated model's settings - managed by the peer")
-		return
+		if in.Alias == nil {
+			writeErr(w, http.StatusBadRequest, "cannot edit a federated model's settings - managed by the peer")
+			return
+		}
+		// The freeze is enforced by REFLECTION over the request struct, not
+		// a hand-list (#52 review): every pointer field except Alias is
+		// peer-owned, so a field added to the struct above can never be
+		// silently writable on a federated row — it is refused the day it
+		// exists. Every field is a pointer (nil = not mentioned), which is
+		// what makes the IsNil sweep total.
+		v := reflect.ValueOf(in)
+		for i := range v.NumField() {
+			if v.Type().Field(i).Name == "Alias" {
+				continue
+			}
+			if !v.Field(i).IsNil() {
+				writeErr(w, http.StatusBadRequest,
+					"only the alias can be edited on a federated model - every other field is managed by the peer")
+				return
+			}
+		}
 	}
 	for _, p := range []*int64{in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite} {
 		if p != nil && *p < 0 {
@@ -812,6 +852,25 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 	if in.Visibility != nil && *in.Visibility != "public" && *in.Visibility != "internal" {
 		writeErr(w, http.StatusBadRequest, "visibility must be public or internal")
 		return
+	}
+	// Alias validation (#52): an alias equal to the row's own canonical name
+	// is pointless ambiguity — refused with a precise message (the store
+	// re-checks against the EFFECTIVE name inside the tx, so a PATCH that
+	// also renames is caught there). Collisions with OTHER rows' names,
+	// aliases and group names surface as 409 from the store guard.
+	if in.Alias != nil && *in.Alias != "" {
+		cur, cerr := store.ModelByID(s.DB, id)
+		if errors.Is(cerr, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "model not found")
+			return
+		} else if cerr != nil {
+			writeErr(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if *in.Alias == cur.Name {
+			writeErr(w, http.StatusBadRequest, "alias must differ from the model's own name")
+			return
+		}
 	}
 	// Federation sharing fields validate here, with every other field: a
 	// PATCH that also renames the model must not commit the rename before
@@ -936,6 +995,7 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 	// leaving a half-applied edit behind a "failed" response.
 	m, err := store.UpdateModelPatch(s.DB, id, store.ModelPatch{
 		Name:    in.Name,
+		Alias:   in.Alias,
 		Enabled: in.Enabled,
 		Prices:  [4]*int64{in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite},
 		// Manual visibility edit (group members included: re-exposing a
@@ -967,7 +1027,15 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "model not found")
 	case errors.Is(err, store.ErrConflict):
-		writeErr(w, http.StatusConflict, "model name taken")
+		// The alias guard and the rename guard both answer ErrConflict; the
+		// body says which field walked onto a taken name (#52). A PATCH
+		// naming both fields keeps the rename phrasing — the rename guard
+		// runs first in the store tx, so it is the likelier source.
+		if in.Alias != nil && in.Name == nil {
+			writeErr(w, http.StatusConflict, "alias already in use")
+		} else {
+			writeErr(w, http.StatusConflict, "model name taken")
+		}
 	case errors.Is(err, store.ErrExists):
 		// Rename onto a group-owned name (assertNoGroupName). Fixed
 		// string: the store error text is an internal detail.
@@ -986,6 +1054,13 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 		var changed []string
 		if in.Name != nil {
 			changed = append(changed, "name="+*in.Name)
+		}
+		if in.Alias != nil {
+			if *in.Alias == "" {
+				changed = append(changed, "alias=(cleared)")
+			} else {
+				changed = append(changed, "alias="+*in.Alias)
+			}
 		}
 		if in.Enabled != nil {
 			changed = append(changed, fmt.Sprintf("enabled=%v", *in.Enabled))

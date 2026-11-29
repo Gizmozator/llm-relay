@@ -9,9 +9,11 @@
 //
 // Field set = the admin model PATCH minus the platform fields. Owners edit:
 // prices, context_length, concurrency_limit, busy_threshold_pct, the output-
-// token limits (#37), the fast-pass block (#33), enabled, visibility, and the
-// federation share pair (#21).
-// Admin-only and REFUSED with 400 when mentioned: name and alias (catalog /
+// token limits (#37), the fast-pass block (#33), enabled, visibility, the
+// federation share pair (#21), and the alias (#52 — a local second name for
+// a model on the owner's own backend; the owner guard keeps it off foreign
+// and materialized rows).
+// Admin-only and REFUSED with 400 when mentioned: name (catalog /
 // routing identity), bench speeds (benchmark runs stay admin-only),
 // backend_id (reassignment moves a row across ownership), and group (group
 // membership spans backends — #1/#30). A client that believes it set one must
@@ -114,10 +116,13 @@ func (s *Server) UserUpdateMyModel(w http.ResponseWriter, r *http.Request, c *au
 		FastpassSchedule *string  `json:"fastpass_schedule"`
 		FastpassLimit    *int64   `json:"fastpass_limit"`
 		FastpassSlots    *int64   `json:"fastpass_slots"`
+		// Alias (#52): the owner's local second name — nil = leave alone,
+		// "" = clear. Editable here because the owner guard below already
+		// excludes foreign and materialized rows.
+		Alias *string `json:"alias"`
 		// Admin-only fields, detected by presence: a raw message is nil
 		// exactly when the key is absent from the body.
 		Name           json.RawMessage `json:"name"`
-		Alias          json.RawMessage `json:"alias"`
 		BenchTokPerS   json.RawMessage `json:"bench_tok_per_s"`
 		BenchPPTokPerS json.RawMessage `json:"bench_pp_tok_per_s"`
 		BackendID      json.RawMessage `json:"backend_id"`
@@ -140,11 +145,23 @@ func (s *Server) UserUpdateMyModel(w http.ResponseWriter, r *http.Request, c *au
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	if in.Name != nil || in.Alias != nil || in.BenchTokPerS != nil ||
+	if in.Name != nil || in.BenchTokPerS != nil ||
 		in.BenchPPTokPerS != nil || in.BackendID != nil || in.Group != nil {
 		writeErr(w, http.StatusBadRequest,
-			"name, alias, bench speeds, backend_id and group are admin-only model fields")
+			"name, bench speeds, backend_id and group are admin-only model fields")
 		return
+	}
+	// Alias (#52): same rules as the admin PATCH — trim, and an alias equal
+	// to the row's own canonical name is refused with a precise message
+	// (collisions with other rows answer 409 from the store guard below).
+	// cur is the guard's own read of the row, so this costs no extra query.
+	if in.Alias != nil {
+		trimmed := strings.TrimSpace(*in.Alias)
+		in.Alias = &trimmed
+		if trimmed != "" && trimmed == cur.Name {
+			writeErr(w, http.StatusBadRequest, "alias must differ from the model's own name")
+			return
+		}
 	}
 	// Field validation mirrors the admin PATCH exactly (validate-then-mutate;
 	// the store re-validates the same rules inside the tx).
@@ -279,6 +296,7 @@ func (s *Server) UserUpdateMyModel(w http.ResponseWriter, r *http.Request, c *au
 	}
 	m, err := store.UpdateModelPatchOwned(s.DB, id, c.UserID, store.ModelPatch{
 		Enabled:          in.Enabled,
+		Alias:            in.Alias,
 		Prices:           [4]*int64{in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite},
 		Visibility:       in.Visibility,
 		ContextLength:    in.ContextLength,
@@ -301,7 +319,13 @@ func (s *Server) UserUpdateMyModel(w http.ResponseWriter, r *http.Request, c *au
 		writeErr(w, http.StatusNotFound, "model not found")
 		return
 	case errors.Is(err, store.ErrConflict):
-		writeErr(w, http.StatusConflict, "model name taken")
+		// #52: the alias guard answers ErrConflict too — name the field the
+		// body actually carried (the owner route has no rename).
+		if in.Alias != nil {
+			writeErr(w, http.StatusConflict, "alias already in use")
+		} else {
+			writeErr(w, http.StatusConflict, "model name taken")
+		}
 		return
 	case errors.Is(err, store.ErrFedConfig):
 		writeErr(w, http.StatusBadRequest, "fed_visibility must be off, all, allowlist or owner")
@@ -319,6 +343,13 @@ func (s *Server) UserUpdateMyModel(w http.ResponseWriter, r *http.Request, c *au
 	var changed []string
 	if in.Enabled != nil {
 		changed = append(changed, fmt.Sprintf("enabled=%v", *in.Enabled))
+	}
+	if in.Alias != nil {
+		if *in.Alias == "" {
+			changed = append(changed, "alias=(cleared)")
+		} else {
+			changed = append(changed, "alias="+*in.Alias)
+		}
 	}
 	if in.Visibility != nil {
 		changed = append(changed, "visibility="+*in.Visibility)

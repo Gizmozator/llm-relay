@@ -7,7 +7,7 @@ Group = public name (e.g. `qwen3-coder`) backed by N model rows on N backends; o
 - `model_groups {id, name UNIQUE, enabled, expose_members}` — default `enabled=0`: a bare insert must not advertise what cannot serve. `expose_members=1` marks a **provider pool** (ticket #31): members stay public beside the pool name (see Admin).
 - `model_group_members {group_id, model_id UNIQUE, weight REAL=1, position INT=0, prev_visibility}` — one group per model (no nesting); `weight` seeds HRW (≤0→1), `position` = display order + tie-break.
 - `models.visibility`: joining a group flips member `public→internal` (hidden from `/v1/models`, still directly requestable); leaving restores via `prev_visibility`. Under `expose_members` the rule inverts: joining forces `public`, leaving keeps `public` (the pool exposed the row; the exposure outlives the membership), and a flag flip re-applies the rule to the current members (off → `internal`).
-- `models.alias` (ticket #24): globally unique second name; may not land on any other row's name/alias or a non-empty group's name (409).
+- `models.alias` (ticket #24): globally unique second name; may not land on any other row's name/alias or a non-empty group's name (409). Admin-set on any model row via the model PATCH (**#52**; backend owners set it on their own backends' rows), and on a federated row it is the one writable field — the peer wire name lives separately in `models.fed_wire_name`, so claiming the alias cannot break serving (see [federation.md](federation.md)).
 
 Name ownership: group name may not collide with a public model name (either direction, `assertNoPublicModelName`/`assertNoGroupName`); group-vs-group via UNIQUE. An **empty** group reserves nothing (deleting its last member frees the name).
 

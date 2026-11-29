@@ -531,7 +531,10 @@ type FedModelInput struct {
 // a hub that renames (slug changes) — or a namespacing upgrade meeting a
 // pre-namespacing row — moves the SAME row to the new canonical name
 // instead of inserting a duplicate and orphaning the old one. The frame's
-// alias is always written — it is the row's wire name at its upstream, not
+// alias is written while the row's alias is still the materializer's (equal
+// to the previous wire name or empty — see the #52 guard below); an
+// admin-set alias survives the frame. The wire name itself is always
+// recorded in fed_wire_name: it is the row's wire name at its upstream, not
 // a claim on the plain name globally (see the migration 0022 note).
 func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
 	tx, err := db.Begin()
@@ -546,8 +549,9 @@ func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
 	// that value.
 	var rowID int64
 	var curAlias sql.NullString
+	var curWire string
 	var rowName string
-	q := `SELECT id, alias, name FROM models WHERE backend_id=? AND (name=?`
+	q := `SELECT id, alias, name, fed_wire_name FROM models WHERE backend_id=? AND (name=?`
 	args := []any{backendID, in.Name}
 	if in.Alias != "" {
 		q += ` OR alias=?`
@@ -559,7 +563,7 @@ func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
 	}
 	q += `) ORDER BY CASE WHEN name=? THEN 0 WHEN alias=? THEN 1 ELSE 2 END LIMIT 1`
 	args = append(args, in.Name, in.Alias)
-	err = tx.QueryRow(q, args...).Scan(&rowID, &curAlias, &rowName)
+	err = tx.QueryRow(q, args...).Scan(&rowID, &curAlias, &rowName, &curWire)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
@@ -585,7 +589,24 @@ func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
 	// plain name keeps one stable winner and every row stays reachable by
 	// its namespaced canonical name. The index is unique per backend, which
 	// the upsert-by-name-or-alias above already guarantees.
+	//
+	// #52 alias ownership: an alias equal to the row's previous wire name
+	// (or empty) is the materializer's own — rewrite it freely, that is how
+	// a hub-side rename follows into the alias. An alias that differs was
+	// set by an admin (or owner) through the PATCH path and must survive
+	// the re-push; the wire name itself moves to fed_wire_name, so serving
+	// does not care what the alias says.
 	wantAlias := in.Alias
+	wire := in.Alias
+	if wire == "" {
+		// No separate wire name (spoke-side verbatim GlobalName frames,
+		// hub-side unstamped): the canonical name IS what the upstream
+		// serves the row under.
+		wire = in.Name
+	}
+	if curAlias.Valid && curAlias.String != "" && curAlias.String != curWire {
+		wantAlias = curAlias.String
+	}
 	fpMode, fpSchedule, fpLimit, fpSlots := sanitizeFedFastpass(
 		in.FastpassMode, in.FastpassSchedule, in.FastpassLimit, in.FastpassSlots,
 		in.ConcurrencyLimit)
@@ -598,13 +619,13 @@ func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
 		if _, err := tx.Exec(`UPDATE models SET name=?, upstream_model=?, price_in=?, price_out=?,
 			price_cache_read=?, price_cache_write=?, context_length=?, bench_tok_per_s=?,
 			concurrency_limit=?, busy_threshold_pct=?, max_tokens_cap=?, max_tokens_default=?,
-			enabled=1, alias=?,
+			enabled=1, alias=?, fed_wire_name=?,
 			fastpass_mode=?, fastpass_schedule=?, fastpass_limit=?, fastpass_slots=?,
 			server_owned=? WHERE id=?`,
 			in.Name, in.UpstreamModel, in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite,
 			in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit, in.BusyThresholdPct,
 			capV, defV,
-			nullable(wantAlias), fpMode, fpSchedule, fpLimit, fpSlots,
+			nullable(wantAlias), wire, fpMode, fpSchedule, fpLimit, fpSlots,
 			b2i(in.ServerOwned), rowID); err != nil {
 			return err
 		}
@@ -614,12 +635,12 @@ func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
 	_, err = tx.Exec(`INSERT INTO models(backend_id, upstream_model, name, visibility,
 		enabled, price_in, price_out, price_cache_read, price_cache_write, context_length,
 		bench_tok_per_s, concurrency_limit, busy_threshold_pct, max_tokens_cap, max_tokens_default,
-		alias, fastpass_mode, fastpass_schedule, fastpass_limit, fastpass_slots, server_owned)
-		VALUES(?,?,?,'public',1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		alias, fed_wire_name, fastpass_mode, fastpass_schedule, fastpass_limit, fastpass_slots, server_owned)
+		VALUES(?,?,?,'public',1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		backendID, in.UpstreamModel, in.Name, in.PriceIn, in.PriceOut, in.PriceCacheRead,
 		in.PriceCacheWrite, in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit,
 		orDefault(in.BusyThresholdPct, 80), capV, defV,
-		nullable(wantAlias),
+		nullable(wantAlias), wire,
 		fpMode, fpSchedule, fpLimit, fpSlots, b2i(in.ServerOwned))
 	if err != nil {
 		return err
@@ -800,11 +821,15 @@ func LocalFederatedNames(db *sql.DB, slug string) (map[string]bool, error) {
 // PeerModelRowByName finds the row one spoke-frame entry refers to on the
 // hub side: the canonical candidate first (already migrated/uniquified),
 // then the plain frame name (a pre-namespacing row awaiting migration on
-// this backend). found=false means the frame entry is new.
+// this backend), then the plain name as the row's WIRE name — fed_wire_name
+// since #52, alias before that: an admin may have re-claimed the alias
+// (the headline #52 case), and without this arm the hub would treat the
+// frame as a NEW row and hand out a fresh uniquified name beside the
+// existing one. found=false means the frame entry is new.
 func PeerModelRowByName(db *sql.DB, backendID int64, canonical, plain string) (id int64, name string, found bool, err error) {
-	err = db.QueryRow(`SELECT id, name FROM models WHERE backend_id=? AND (name=? OR name=? OR alias=?)
+	err = db.QueryRow(`SELECT id, name FROM models WHERE backend_id=? AND (name=? OR name=? OR alias=? OR fed_wire_name=?)
 		ORDER BY CASE WHEN name=? THEN 0 ELSE 1 END LIMIT 1`,
-		backendID, canonical, plain, plain, canonical).Scan(&id, &name)
+		backendID, canonical, plain, plain, plain, canonical).Scan(&id, &name)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, "", false, nil
 	}
@@ -815,12 +840,14 @@ func PeerModelRowByName(db *sql.DB, backendID int64, canonical, plain string) (i
 }
 
 // PeerGlobalNames maps one peer's wire names to the hub's canonical names
-// for its materialized backend: COALESCE(alias, name) → name. The hub's
-// relay stamps GlobalName from this map, so every spoke materializes the
-// hub's exact string — uniquify suffixes included — instead of rebuilding
-// (and possibly diverging from) it.
+// for its materialized backend: wire name → name, where the wire name is
+// fed_wire_name since #52 (alias/name on pre-#52 rows — the alias may have
+// been re-claimed by an admin, and stamping from it would leak the
+// nickname into every spoke). The hub's relay stamps GlobalName from this
+// map, so every spoke materializes the hub's exact string — uniquify
+// suffixes included — instead of rebuilding (and possibly diverging from) it.
 func PeerGlobalNames(db *sql.DB, peerID int64) (map[string]string, error) {
-	rows, err := db.Query(`SELECT COALESCE(m.alias, m.name), m.name FROM models m
+	rows, err := db.Query(`SELECT COALESCE(NULLIF(m.fed_wire_name,''), m.alias, m.name), m.name FROM models m
 		JOIN backends b ON b.id=m.backend_id WHERE b.base_url=?`, PeerBackendURL(peerID))
 	if err != nil {
 		return nil, err

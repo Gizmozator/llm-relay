@@ -91,10 +91,11 @@ federation rows never appear on the user surface.
 The models on your backends are yours to manage too (**ticket #36**): each
 server row opens a **Models** panel where you price, tune and share its models
 with the same fields admins edit — prices, context, concurrency, busy
-threshold, the admission fast-pass, visibility and federation sharing. What
-you price is what consumers pay and what your hardware earns: owner-set prices
-feed billing and the fairness ledger exactly like admin-set ones. Platform
-fields stay admin-only — model renames, aliases, benchmark runs, group
+threshold, the admission fast-pass, visibility, federation sharing and the
+local **alias** (**#52** — a second name your model answers to).
+What you price is what consumers pay and what your hardware earns: owner-set
+prices feed billing and the fairness ledger exactly like admin-set ones.
+Platform fields stay admin-only — model renames, benchmark runs, group
 membership and model removal — and mentioning one on the user API is a
 refusal, never a silent drop.
 
@@ -299,7 +300,13 @@ plain name its hub serves it under as an **alias**, so the old name keeps
 resolving everywhere it used to — only the model *listing* shows the
 canonical name. Usage follows the same rule: the by-model rollup and the
 `model` filter on the usage and History views fold alias requests into the
-canonical bucket, so one model never splits into two cost lines. **Share** is a per-model switch on the admin **Models** page and is
+canonical bucket, so one model never splits into two cost lines. An **admin
+may re-claim that alias** for a local nickname (**#52**): requests to the
+alias route and meter to the same row, the peer's wire name moved to its own
+column (`models.fed_wire_name`, what forwarding actually rewrites to) so
+serving is untouched, and re-materialization frames leave an admin alias
+alone — clearing it hands the name back to the materializer on the next
+push. Aliases are never advertised on `/v1/models`, only resolved. **Share** is a per-model switch on the admin **Models** page and is
 about *who can use the model in the federation* — a different question from
 **Visibility** (who can see it on *this* relay): `local` (stored `off`) shares
 nothing, `all` shares it with the hub and every peer, `allowlist` shares it with

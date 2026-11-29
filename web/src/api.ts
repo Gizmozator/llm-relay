@@ -202,6 +202,10 @@ export type CatalogKind = (typeof CATALOG_KINDS)[number];
  *  merge). Exported so callers and the api method share one shape. */
 export type ModelPatch = Partial<{
   name: string;
+  /** Local alias (#52): a second, globally unique name the model answers to
+   *  (routes + meters to this row, never advertised on /v1/models). '' clears
+   *  it. On federation rows it is the only writable field. */
+  alias: string;
   enabled: boolean;
   visibility: Visibility;
   price_in: number;
@@ -239,7 +243,8 @@ export type ModelPatch = Partial<{
 /** Body of PATCH /api/models/{id} (the user surface, #36): the admin-only
  *  keys are OMITTED, not just discouraged — the server refuses them with 400
  *  when mentioned, so the type makes passing one a compile error instead of
- *  a runtime surprise. */
+ *  a runtime surprise. The alias (#52) is NOT omitted: owners set it on their
+ *  own rows. */
 export type UserModelPatch = Omit<ModelPatch, 'name' | 'bench_tok_per_s' | 'bench_pp_tok_per_s'>;
 
 export interface CatalogModel {
@@ -270,6 +275,9 @@ export interface CatalogModel {
    *  fed_visibility is 'allowlist'). */
   fed_visibility: FedVisibility;
   fed_user_ids: number[];
+  /** Local alias (#52): the second, globally unique name this model answers
+   *  to ('' = none). On federation rows this starts as the peer wire name. */
+  alias: string;
   /** Admission fast-pass (ticket #33): mode + allowlist + daily schedule +
    *  armed dynamic limit + priority slot cap. concurrency_limit (above) is
    *  the permanent gate these configure the priority side of. */
