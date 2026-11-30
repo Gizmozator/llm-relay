@@ -266,9 +266,29 @@ func newEdgeEnvWithTimeouts(t *testing.T, channelRate ratelimit.Rate,
 
 	rec := usage.NewRecorder(d)
 	rec.Start()
+	// #80: the recorder's writer goroutine inserts into THIS test's TempDir
+	// SQLite file, and t.TempDir's RemoveAll runs after every cleanup — an
+	// unjoined flush landing after the test returns is the flake ("directory
+	// not empty", under load). Close drains the queue and joins the writer.
+	// Registered after d.Close above and before CloseAll below, so LIFO
+	// teardown order is CloseAll → recorder drain → db.Close → RemoveAll.
+	t.Cleanup(func() { rec.Close(2 * time.Second) })
 	ph := proxy.New(d, rec, false)
 	env.reg = remote.NewRegistry(d, fastOpts(), "test-relay", "test")
-	t.Cleanup(func() { env.reg.CloseAll("teardown") })
+	// Same class of late writer (#80): CloseAll closes the channels on their
+	// own goroutines, and the channel death appends its audit row to this
+	// TempDir database. Wait for that row before the DB closes.
+	t.Cleanup(func() {
+		live := env.reg.Online(env.bX.ID)
+		env.reg.CloseAll("teardown")
+		if live {
+			settle(5*time.Second, func() bool {
+				_, total, err := store.QueryAudit(context.Background(), d,
+					store.AuditFilter{Q: "remote.backend.disconnect", Limit: 1})
+				return err == nil && total > 0
+			})
+		}
+	})
 	ph.Remote = env.reg
 	ph.Health.Remote = env.reg.BackendOnline
 	mux := ph.Mux()
@@ -310,6 +330,24 @@ func newEdgeEnvWithTimeouts(t *testing.T, channelRate ratelimit.Rate,
 	t.Cleanup(env.muxSrv.Close)
 	waitFor(t, remoteWaitTimeout, "box-x channel online", func() bool { return env.reg.Online(env.bX.ID) })
 	return env
+}
+
+// settle waits (bounded, and NON-fatal: it runs in teardown, where a timeout
+// must not bury the test's real failure) for a late async writer to land.
+// #80 uses it to let the writers that outlive the test body — the usage
+// recorder's flush, the disconnect audit row — finish inside the TempDir
+// before RemoveAll walks it.
+func settle(d time.Duration, cond func() bool) bool {
+	deadline := time.Now().Add(d)
+	for {
+		if cond() {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // addBox starts a second connector box (own backend row, engine, edge
