@@ -40,6 +40,12 @@ import (
 // mid-stream-cancel proofs ride that endpoint. "stall-up" never writes a
 // byte (the #62 head-timeout proof) and "slow2-up" sends its second chunk
 // after the shortened head timeouts (the #62 live-stream-survival proof).
+// The #79 trio: "slowbody-up" flushes headers then holds the FIRST body
+// byte past the shortened idle timeouts (pre-first-byte silence is
+// legitimate), "freeze-up" flushes headers then freezes forever before
+// any body byte (the total-cap discriminator), and "drip-up" streams a
+// chunk every 100 ms for ~2 s — under the shortened idle bounds, over
+// the shortened total cap.
 type taggedUpstream struct {
 	*httptest.Server
 	tag       string
@@ -97,6 +103,48 @@ func newTaggedUpstream(t *testing.T, tag string) *taggedUpstream {
 			fl.Flush()
 			return
 		}
+		if in.Model == "slowbody-up" {
+			// #79 option-(b) discriminator: headers NOW, first body
+			// byte well AFTER the tests' shortened idle timeout. A
+			// pump that armed its idle timer at the head would cut this
+			// legitimate slow generation; the correct pump arms only
+			// at the first byte and lets every chunk through.
+			w.Header().Set("Content-Type", "text/event-stream")
+			fl := w.(http.Flusher)
+			fl.Flush() // commit the head with no body yet
+			time.Sleep(600 * time.Millisecond)
+			fmt.Fprintf(w, "data: %s-0\n\n", tag)
+			fl.Flush()
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			fl.Flush()
+			return
+		}
+		if in.Model == "freeze-up" {
+			// #79: headers then a permanent freeze BEFORE the first
+			// body byte — the case the idle timeout must never touch
+			// (no byte was ever forwarded) and the total cap must
+			// bound. Records the cancellation the cap's Cancel sends.
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			u.cancelled.Store(true)
+			return
+		}
+		if in.Model == "drip-up" {
+			// #79: a slow-drip stream — a chunk every 100 ms for ~2 s,
+			// well under the tests' shortened idle timeout but over
+			// the shortened total cap: only the cap can cut it.
+			w.Header().Set("Content-Type", "text/event-stream")
+			fl := w.(http.Flusher)
+			for i := 0; i < 20; i++ {
+				fmt.Fprintf(w, "data: %s-%d\n\n", tag, i)
+				fl.Flush()
+				time.Sleep(100 * time.Millisecond)
+			}
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			fl.Flush()
+			return
+		}
 		if !in.Stream {
 			fmt.Fprintf(w, `{"choices":[{"message":{"content":"from-%s"}}],`+
 				`"usage":{"prompt_tokens":5,"completion_tokens":3}}`, tag)
@@ -149,6 +197,16 @@ func newEdgeEnvWithLimit(t *testing.T, channelRate ratelimit.Rate) *edgeEnv {
 // bound (#62): the timeout proofs shrink it to sub-second instead of
 // sleeping out the shipped 15-minute default.
 func newEdgeEnvWithHead(t *testing.T, channelRate ratelimit.Rate, headTimeout time.Duration) *edgeEnv {
+	return newEdgeEnvWithTimeouts(t, channelRate, headTimeout,
+		remote.DefaultEdgeBodyIdleTimeout, remote.DefaultEdgeMaxResponse)
+}
+
+// newEdgeEnvWithTimeouts builds the same rig with all three edge response
+// bounds under test (#62 head wait, #79 body idle and total cap): the
+// timeout proofs shrink them to sub-second instead of sleeping out the
+// shipped defaults.
+func newEdgeEnvWithTimeouts(t *testing.T, channelRate ratelimit.Rate,
+	headTimeout, bodyIdleTimeout, maxResponse time.Duration) *edgeEnv {
 	t.Helper()
 	d, err := db.Open(t.TempDir() + "/edge.db")
 	if err != nil {
@@ -196,6 +254,15 @@ func newEdgeEnvWithHead(t *testing.T, channelRate ratelimit.Rate, headTimeout ti
 	if _, err := store.CreateModel(d, bY.ID, "slow2-up", "slow2-model"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.CreateModel(d, bY.ID, "slowbody-up", "slowbody-model"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateModel(d, bY.ID, "freeze-up", "freeze-model"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateModel(d, bY.ID, "drip-up", "drip-model"); err != nil {
+		t.Fatal(err)
+	}
 
 	rec := usage.NewRecorder(d)
 	rec.Start()
@@ -226,7 +293,7 @@ func newEdgeEnvWithHead(t *testing.T, channelRate ratelimit.Rate, headTimeout ti
 	// The box-x connector: engine upX, edge listener wrapped in a plain
 	// httptest server (the bind itself is normalizeEdgeAddr's business,
 	// covered by the internal unit test).
-	env.edge, err = remote.NewEdge("127.0.0.1:0", headTimeout, nil)
+	env.edge, err = remote.NewEdge("127.0.0.1:0", headTimeout, bodyIdleTimeout, maxResponse, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +323,8 @@ func (env *edgeEnv) addBox(t *testing.T, name string) (*store.Backend, *taggedUp
 	}
 	env.tokens[token] = b
 	up := newTaggedUpstream(t, name)
-	edge, err := remote.NewEdge("127.0.0.1:0", remote.DefaultEdgeHeadTimeout, nil)
+	edge, err := remote.NewEdge("127.0.0.1:0", remote.DefaultEdgeHeadTimeout,
+		remote.DefaultEdgeBodyIdleTimeout, remote.DefaultEdgeMaxResponse, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -683,6 +751,274 @@ func TestEdgeHeadTimeoutSurvivesLiveStream(t *testing.T) {
 	// timer correctly retired at head arrival lets it through.
 	if len(chunks) != 3 || chunks[0] != "Y-0" || chunks[1] != "Y-1" || chunks[2] != "[DONE]" {
 		t.Fatalf("stream cut at the head timeout: chunks = %v", chunks)
+	}
+}
+
+// streamChunks drains a stream response body into its `data:` payloads,
+// returning the scanner error (nil = the stream ended on its own — the
+// honest truncation an edge timeout leaves behind).
+func streamChunks(resp *http.Response) ([]string, error) {
+	var chunks []string
+	sc := bufio.NewScanner(resp.Body)
+	for sc.Scan() {
+		if s := strings.TrimPrefix(sc.Text(), "data: "); s != "" {
+			chunks = append(chunks, s)
+		}
+	}
+	return chunks, sc.Err()
+}
+
+// #79 option (b): the pump's inter-chunk idle bound arms only AFTER the
+// first body byte. A stream that sent its head and first chunk then went
+// silent forever used to pin its tunnel slot indefinitely — MaxInflight
+// of them wedge the channel. With the bound each stalled stream dies on
+// its own (the client's parser sees the stream close, no [DONE]) and
+// releases its slot: after MaxInflight stalls the tunnel is still
+// usable. Mutation proof: remove the idle arm and every stream here
+// hangs to the client timeout (and the final request 503s on a full
+// channel).
+func TestEdgeBodyIdleTimeoutReleasesSlots(t *testing.T) {
+	env := newEdgeEnvWithTimeouts(t, ratelimit.Rate{Rate: 100, Burst: 200},
+		remote.DefaultEdgeHeadTimeout, 250*time.Millisecond, remote.DefaultEdgeMaxResponse)
+	const n = fed.MaxInflight
+
+	type result struct {
+		chunks []string
+		err    error
+	}
+	results := make(chan result, n)
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// The client timeout only bounds the hang if the bound never
+			// fires; the behavior under test is that the stream ENDS
+			// well before it (the elapsed assertion below).
+			client := &http.Client{Timeout: remoteWaitTimeout}
+			resp, err := client.Do(mustReq(env.edgeURL+"/v1/chat/completions",
+				`{"model":"slow-model","stream":true}`, env.key))
+			if err != nil {
+				results <- result{err: err}
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != 200 {
+				results <- result{err: fmt.Errorf("status %d", resp.StatusCode)}
+				return
+			}
+			chunks, err := streamChunks(resp)
+			results <- result{chunks: chunks, err: err}
+		}()
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	close(results)
+	for r := range results {
+		if r.err != nil {
+			t.Fatalf("stalled stream never terminated on its own: %v", r.err)
+		}
+		if len(r.chunks) != 1 || r.chunks[0] != "Y-first" {
+			t.Fatalf("stream content = %v, want the first chunk then a silent end", r.chunks)
+		}
+	}
+	if elapsed > 10*time.Second {
+		t.Errorf("idle timeout did not bite: %d stalled streams took %v", n, elapsed)
+	}
+
+	// Every slot was released by the idle path (exactly once), so the
+	// tunnel is still usable — a leaked slot surfaces here as 503.
+	resp := edgeDoTimeout(t, remoteWaitTimeout, env.edgeURL+"/v1/chat/completions", "POST",
+		`{"model":"pub-model"}`, env.key)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("after %d idle timeouts: want 200, got %d: %s", n, resp.StatusCode, body)
+	}
+	// The Cancel rode back too: the relay unwound its stalled engine
+	// calls instead of burning the engine forever.
+	waitFor(t, remoteWaitTimeout, "stalled engine calls cancelled via the Cancel chain",
+		func() bool { return env.upY.cancelled.Load() })
+}
+
+// #79, the option-(b) discriminator: silence BEFORE the first body byte
+// is a legitimate long non-streaming generation (headers arrive, the
+// engine computes, then the body) and must NEVER arm the idle timer.
+// This stream goes quiet for 600 ms — 2.4× the shortened idle bound —
+// between its head and its first chunk, and must arrive whole. A pump
+// that armed the idle timer at the head would cut it at 250 ms.
+func TestEdgeIdleTimeoutSurvivesPreFirstByteSilence(t *testing.T) {
+	env := newEdgeEnvWithTimeouts(t, ratelimit.Rate{Rate: 100, Burst: 200},
+		remote.DefaultEdgeHeadTimeout, 250*time.Millisecond, 0)
+	resp := edgeDoTimeout(t, remoteWaitTimeout, env.edgeURL+"/v1/chat/completions", "POST",
+		`{"model":"slowbody-model","stream":true}`, env.key)
+	if resp.StatusCode != 200 {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+	chunks, err := streamChunks(resp)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("stream read: %v", err)
+	}
+	if len(chunks) != 2 || chunks[0] != "Y-0" || chunks[1] != "[DONE]" {
+		t.Fatalf("pre-first-byte silence cut the stream: chunks = %v", chunks)
+	}
+}
+
+// #79, the other side of the idle bound: chunks arriving faster than the
+// timeout keep flowing (the timer restarts on every byte, it is not a
+// deadline). The drip lands a chunk every 100 ms — under the 250 ms
+// bound — for ~2 s, and arrives whole. The total cap is 0 (off) here,
+// so this also proves 0 leaves the pump unbounded: a cap that misread 0
+// as "fire now" would cut the stream at once.
+func TestEdgeIdleTimeoutKeepsFlowingStream(t *testing.T) {
+	env := newEdgeEnvWithTimeouts(t, ratelimit.Rate{Rate: 100, Burst: 200},
+		remote.DefaultEdgeHeadTimeout, 250*time.Millisecond, 0)
+	resp := edgeDoTimeout(t, remoteWaitTimeout, env.edgeURL+"/v1/chat/completions", "POST",
+		`{"model":"drip-model","stream":true}`, env.key)
+	if resp.StatusCode != 200 {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+	chunks, err := streamChunks(resp)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("stream read: %v", err)
+	}
+	if len(chunks) != 21 || chunks[20] != "[DONE]" || chunks[0] != "Y-0" {
+		t.Fatalf("live drip cut short: chunks = %v", chunks)
+	}
+}
+
+// #79: the hard TOTAL cap bounds what the idle timeout cannot — an
+// engine that sends headers then freezes BEFORE the first body byte
+// forever. The idle bound must not touch this case (no byte was ever
+// forwarded): with the idle at 150 ms and the cap at 1 s, a stream cut
+// before 500 ms would prove the idle timer wrongly armed at the head.
+// Each frozen stream ends on its own at the cap and releases its slot:
+// after MaxInflight freezes the tunnel is still usable. Mutation proof:
+// remove the pump's total-timer arm and every stream hangs to the
+// client timeout.
+func TestEdgeMaxResponseCapCutsPreFirstByteFreeze(t *testing.T) {
+	env := newEdgeEnvWithTimeouts(t, ratelimit.Rate{Rate: 100, Burst: 200},
+		remote.DefaultEdgeHeadTimeout, 150*time.Millisecond, time.Second)
+	const n = fed.MaxInflight
+
+	type result struct {
+		chunks []string
+		err    error
+	}
+	results := make(chan result, n)
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			client := &http.Client{Timeout: remoteWaitTimeout}
+			resp, err := client.Do(mustReq(env.edgeURL+"/v1/chat/completions",
+				`{"model":"freeze-model","stream":true}`, env.key))
+			if err != nil {
+				results <- result{err: err}
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != 200 {
+				results <- result{err: fmt.Errorf("status %d", resp.StatusCode)}
+				return
+			}
+			chunks, err := streamChunks(resp)
+			results <- result{chunks: chunks, err: err}
+		}()
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	close(results)
+	for r := range results {
+		if r.err != nil {
+			t.Fatalf("frozen stream never terminated on its own: %v", r.err)
+		}
+		if len(r.chunks) != 0 {
+			t.Fatalf("freeze stream carried body bytes: %v", r.chunks)
+		}
+	}
+	if elapsed < 500*time.Millisecond {
+		t.Errorf("streams died after %v — the idle timeout armed before the first body byte", elapsed)
+	}
+	if elapsed > 10*time.Second {
+		t.Errorf("total cap did not bite: %d frozen streams took %v", n, elapsed)
+	}
+
+	resp := edgeDoTimeout(t, remoteWaitTimeout, env.edgeURL+"/v1/chat/completions", "POST",
+		`{"model":"pub-model"}`, env.key)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("after %d total-cap cuts: want 200, got %d: %s", n, resp.StatusCode, body)
+	}
+	waitFor(t, remoteWaitTimeout, "frozen engine calls cancelled via the Cancel chain",
+		func() bool { return env.upY.cancelled.Load() })
+}
+
+// #79, the cap's second case: a slow-drip stream whose chunks land
+// faster than the idle bound keeps resetting the idle timer forever —
+// only the total cap can cut it. The drip runs ~2 s (100 ms gaps under
+// the 250 ms idle bound) against a 600 ms cap: it must deliver some
+// chunks, then die mid-stream (no [DONE]). Mutation proof: remove the
+// pump's total-timer arm and the drip arrives whole.
+func TestEdgeMaxResponseCapCutsSlowDrip(t *testing.T) {
+	env := newEdgeEnvWithTimeouts(t, ratelimit.Rate{Rate: 100, Burst: 200},
+		remote.DefaultEdgeHeadTimeout, 250*time.Millisecond, 600*time.Millisecond)
+	resp := edgeDoTimeout(t, remoteWaitTimeout, env.edgeURL+"/v1/chat/completions", "POST",
+		`{"model":"drip-model","stream":true}`, env.key)
+	if resp.StatusCode != 200 {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+	chunks, err := streamChunks(resp)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("stream read: %v", err)
+	}
+	if len(chunks) == 0 {
+		t.Fatal("drip cut before any chunk reached the client")
+	}
+	if chunks[len(chunks)-1] == "[DONE]" {
+		t.Fatalf("slow-drip outlived the total cap: chunks = %v", chunks)
+	}
+}
+
+// #79: the cap spans the head wait too — with the head bound disabled
+// (0) it is the only thing bounding a request whose relay never sends
+// headers. stall-model gets an honest 504 and its slot back. Mutation
+// proof: remove the head-wait total-timer arm and the request hangs to
+// the client timeout.
+func TestEdgeMaxResponseCapBoundsHeadWait(t *testing.T) {
+	env := newEdgeEnvWithTimeouts(t, ratelimit.Rate{Rate: 100, Burst: 200},
+		0, 250*time.Millisecond, 250*time.Millisecond)
+	start := time.Now()
+	resp := edgeDoTimeout(t, remoteWaitTimeout, env.edgeURL+"/v1/chat/completions", "POST",
+		`{"model":"stall-model"}`, env.key)
+	elapsed := time.Since(start)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("stalled head with the head bound off: want 504, got %d: %s", resp.StatusCode, body)
+	}
+	if elapsed > 10*time.Second {
+		t.Errorf("total cap did not bound the head wait: %v", elapsed)
+	}
+	resp = edgeDoTimeout(t, remoteWaitTimeout, env.edgeURL+"/v1/chat/completions", "POST",
+		`{"model":"pub-model"}`, env.key)
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("after the cap cut a head stall: want 200, got %d: %s", resp.StatusCode, body)
 	}
 }
 

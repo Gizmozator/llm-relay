@@ -52,7 +52,9 @@ Connector-side LAN `/v1` gateway (`remote/edge.go`): forwards client requests as
 - XFF: connector strips client XFF/X-Real-IP, appends the real client IP — relay sees honest chain (honor needs `TRUST_PROXY_HEADERS`).
 - Loop guard: request arrived over backend X never routed back to X (ctx-stamped, receiver-derived).
 - Cancel both ways: client hangup → Cancel frame; channel death ends streams.
-- Head wait bounded (`PROXY_HEAD_TIMEOUT_SECONDS`, default 900 s, 0 = off): no head in time → Cancel frame + `504` + tunnel slot released (#62) — stalled engines can't pin all 16 slots. The pump stays unbounded: long SSE streams survive their head timer.
+- Head wait bounded (`PROXY_HEAD_TIMEOUT_SECONDS`, default 900 s, 0 = off): no head in time → Cancel frame + `504` + tunnel slot released (#62) — stalled engines can't pin all 16 slots.
+- Pump bounded after first byte (`PROXY_BODY_IDLE_TIMEOUT_SECONDS`, default 300 s, 0 = off): inter-chunk silence once ≥1 body byte has been forwarded → Cancel + stream closed + slot released (#79). Arms only after the first byte, so a legitimate long non-streaming generation (headers, minutes of compute, then body) is never cut.
+- Total response cap (`PROXY_MAX_RESPONSE_SECONDS`, default 3600 s, 0 = off): hard cap on head wait + pump together (#79) — bounds a headers-then-freeze-before-first-byte engine and a slow-drip stream that keeps resetting the idle timer; `504` if the head hasn't arrived, else stream closed + slot released.
 
 ## TLS (`internal/tlscert`, `api/tls.go`)
 

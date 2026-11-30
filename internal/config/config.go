@@ -85,6 +85,26 @@ type Config struct {
 	// envDefault must match remote.DefaultEdgeHeadTimeout (a test guards
 	// the pairing, same idiom as the rate-limit tiers).
 	ProxyHeadTimeoutSec int `env:"PROXY_HEAD_TIMEOUT_SECONDS" envDefault:"900"`
+	// ProxyBodyIdleTimeoutSec (ticket #79) bounds silence BETWEEN body
+	// bytes of an edge-forwarded response, and arms only after the first
+	// byte has been forwarded: pre-first-byte silence is a legitimate
+	// long non-streaming generation and stays unbounded, but a stream
+	// that had started and then froze would otherwise pin one of the
+	// tunnel's 16 in-flight slots forever (SSE keepalives flow every
+	// 20 s at worst, non-streaming bodies arrive in one burst, so the
+	// default 5 min only a true stall reaches). 0 disables the bound.
+	// The envDefault must match remote.DefaultEdgeBodyIdleTimeout (a test
+	// guards the pairing).
+	ProxyBodyIdleTimeoutSec int `env:"PROXY_BODY_IDLE_TIMEOUT_SECONDS" envDefault:"300"`
+	// ProxyMaxResponseSec (ticket #79) is the hard TOTAL cap on one
+	// edge-forwarded response — head wait plus body pump together. It
+	// bounds what the other two cannot: an engine that sends headers
+	// then freezes before the first body byte forever, and a slow-drip
+	// stream that keeps resetting the idle timer. The default 1 h sits
+	// above any honest generation; 0 disables the cap. The envDefault
+	// must match remote.DefaultEdgeMaxResponse (a test guards the
+	// pairing).
+	ProxyMaxResponseSec int `env:"PROXY_MAX_RESPONSE_SECONDS" envDefault:"3600"`
 
 	// Abuse/DDoS protection tiers (ticket #18): one rate/burst pair per
 	// tier plus the login lockout and the global in-flight cap. Every

@@ -73,7 +73,8 @@ func t39WSPair(t *testing.T) (*websocket.Conn, *websocket.Conn) {
 }
 
 func t39Edge() *Edge {
-	e, err := NewEdge("127.0.0.1:0", DefaultEdgeHeadTimeout, func(string, ...any) {})
+	e, err := NewEdge("127.0.0.1:0", DefaultEdgeHeadTimeout,
+		DefaultEdgeBodyIdleTimeout, DefaultEdgeMaxResponse, func(string, ...any) {})
 	if err != nil {
 		panic(err)
 	}
@@ -99,7 +100,7 @@ func TestEdgeHeadValidatesWireStatus(t *testing.T) {
 		w := &strictWriter{}
 		ch := make(chan fed.Frame)
 		pumpEdgeResponse(w, t39Edge(), conn, "r1", ch, func() {},
-			&fed.Res{T: fed.TRes, ID: "r1", Status: tc.in}, context.Background())
+			&fed.Res{T: fed.TRes, ID: "r1", Status: tc.in}, context.Background(), nil)
 		if w.code != tc.want {
 			t.Errorf("status %d: wrote %d, want %d", tc.in, w.code, tc.want)
 		}
