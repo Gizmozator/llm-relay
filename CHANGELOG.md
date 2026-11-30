@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+## v0.3.6 — 2026-11-30
+
 - Live view: a finished stream's end time is now sampled under the tracker's mutex, so concurrent finishes can no longer append the recent-streams list out of End order and trip pruneRecent's window scan (#85)
 - Security: a panicking edge-served request now answers the connector box with a generic "internal error" — the panic value, which can embed local paths or URLs, stays in the server log only; the federation side (served requests and both transit pumps) now answers its peer the same generic way (#84)
 - Security: signup and admin user create now reject usernames over 64 bytes with a 400, mirroring the password cap — a leaked invite code can no longer buy a megabyte user row plus oversized audit copies; admin create and update also cap display_name at the 64-byte bound the self-service path already enforced, and both rejection texts now derive from the constants (#83)
