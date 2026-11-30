@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+## v0.3.8 — 2026-12-01
+
 - Federation setup UX: a spoke now saves the role with **zero hub connections** (standby spoke — the old "spoke requires a hub_url" rule is gone, the dialer idles clean and the status endpoints say so), role=hub **requires a federation name** at the save (400 without one; switching the role select to hub pre-fills an editable `adjective-animal-nn` suggestion and the field is marked required), a peering **listener** link may be created with an **empty partner_url** (required only for a dialer; the UI enables Create accordingly and hints what the URL is for), and the Peering panel moved from an inline Federation-page section into a hub-only **Peering** button in the page head opening a wide lazy drawer — the same shape as Fed performance — so a spoke or standalone never mounts the link list (#90)
 - TLS certificate panel: the host-name box now starts from the certificate's own SANs, and a delete keeps the set it just removed, so regenerating or re-issuing after a delete edits the old list instead of starting empty (the names stay editable) (#93)
 - Settings page: the panel now spans the page like the rest of the dashboard — the shared 320px form column made every explanation paragraph (retention, update check, user backends, the SSRF note) wrap into a tall stack of short lines; the controls keep a 340px measure so a currency box does not stretch (#92)
