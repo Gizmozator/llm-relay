@@ -183,6 +183,31 @@ func TestPeerLinkRotateAndEdit(t *testing.T) {
 	if _, err := store.UpdatePeerLink(d, link.ID, store.PeerLinkPatch{Direction: ptr("flip")}); !errors.Is(err, store.ErrPeerLinkConfig) {
 		t.Fatalf("bad direction edit err = %v", err)
 	}
+	// #90 review: the effective state after a PATCH must be dialable. A
+	// direction-only flip of a URL-less listener to dialer is illegal even
+	// though neither half alone is — and the refused write leaves the row
+	// exactly as it was.
+	urlless, _, err := store.CreatePeerLink(d, "listener-no-url", "", "", store.PeerDirListener)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdatePeerLink(d, urlless.ID, store.PeerLinkPatch{Direction: ptr(store.PeerDirDialer)}); !errors.Is(err, store.ErrPeerLinkConfig) {
+		t.Fatalf("direction-only flip to dialer err = %v, want ErrPeerLinkConfig", err)
+	}
+	if cur, err := store.PeerLinkByID(d, urlless.ID); err != nil || cur.Direction != store.PeerDirListener || cur.PartnerURL != "" {
+		t.Fatalf("refused flip mutated the row: %+v (err %v)", cur, err)
+	}
+	// The legal path: direction and a valid URL arrive together.
+	if up, err := store.UpdatePeerLink(d, urlless.ID, store.PeerLinkPatch{
+		Direction: ptr(store.PeerDirDialer), PartnerURL: ptr("https://relay-b.example")}); err != nil {
+		t.Fatalf("direction+url flip err = %v", err)
+	} else if up.Direction != store.PeerDirDialer || up.PartnerURL != "https://relay-b.example" {
+		t.Fatalf("direction+url flip result %+v", up)
+	}
+	// And clearing the URL back out of a dialer is refused the same way.
+	if _, err := store.UpdatePeerLink(d, urlless.ID, store.PeerLinkPatch{PartnerURL: ptr("")}); !errors.Is(err, store.ErrPeerLinkConfig) {
+		t.Fatalf("clear dialer url err = %v, want ErrPeerLinkConfig", err)
+	}
 	// Dialable list: only enabled dialer rows.
 	if _, err := store.UpdatePeerLink(d, link.ID, store.PeerLinkPatch{Enabled: ptr(true)}); err != nil {
 		t.Fatal(err)

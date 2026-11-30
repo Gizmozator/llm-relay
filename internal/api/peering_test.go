@@ -314,6 +314,39 @@ func TestPeerLinkListenerEmptyPartnerURL(t *testing.T) {
 	}
 	resp.Body.Close()
 
+	// #90 review: a DIRECTION-ONLY PATCH must not smuggle a URL-less listener
+	// into the dialer role — neither half is illegal alone (listener-without-
+	// URL is the bootstrap state, a dialer-with-URL is normal), the effective
+	// combination is undialable and would redial forever. Refused, row intact.
+	resp = e.do(t, "PATCH", "/api/admin/peering/links/1", `{"direction":"dialer"}`, admin)
+	if body := bodyString(t, resp); resp.StatusCode != http.StatusBadRequest ||
+		!strings.Contains(body, "dialer") {
+		t.Fatalf("direction-only flip to dialer = %d %s, want 400 naming the dialer", resp.StatusCode, body)
+	}
+	resp = e.do(t, "GET", "/api/admin/peering/links", "", admin)
+	body = bodyString(t, resp)
+	if !strings.Contains(body, `"direction":"listener"`) {
+		t.Errorf("link after the refused flip = %s, want the row still a listener", body)
+	}
+	// The same flip WITH a valid URL is the legal path: direction and URL
+	// arrive together, the effective state is dialable.
+	resp = e.do(t, "PATCH", "/api/admin/peering/links/1",
+		`{"direction":"dialer","partner_url":"https://127.0.0.1:1"}`, admin)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("direction+url flip to dialer = %d %s, want 200", resp.StatusCode, bodyString(t, resp))
+	}
+	var flipped struct {
+		Direction  string `json:"direction"`
+		PartnerURL string `json:"partner_url"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&flipped); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if flipped.Direction != "dialer" || flipped.PartnerURL != "https://127.0.0.1:1" {
+		t.Errorf("flipped link = %+v, want dialer + the new URL", flipped)
+	}
+
 	// A dialer link cannot have its URL cleared — same rule as create. The
 	// "nowhere" create above was refused, so this dialer is link 2.
 	resp = createLink(t, e, `{"name":"dial","partner_url":"https://127.0.0.1:1","direction":"dialer"}`)

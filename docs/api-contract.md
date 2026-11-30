@@ -251,8 +251,9 @@ only). All routes admin-only:
   the empty URL until a `PATCH` fills it in.
 - `PATCH /api/admin/peering/links/{id}` — partial edit (`name`, `partner_url`, `direction`,
   `peer_token`, `enabled`); kicks the live channel so the change lands both ways. `404` unknown id.
-  An empty `partner_url` clears a listener's URL (#90); a dialer keeps it required, including
-  when the same PATCH flips the direction to `dialer`.
+  An empty `partner_url` clears a listener's URL (#90); a dialer keeps it required — the
+  **effective** state after the PATCH decides, so a direction-only flip of a URL-less listener
+  to `dialer` is also `400` (the row stays a listener).
 - `POST /api/admin/peering/links/{id}/rotate` → `{"peer_token"}` (fresh, shown once; the old token
   stops verifying). `POST …/kick` drops the channel. `DELETE …/{id}` deletes + kicks + purges the
   link's materialized rows.

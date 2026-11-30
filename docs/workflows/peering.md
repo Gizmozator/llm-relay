@@ -75,7 +75,7 @@ stays refused (proof matches no enabled link).
 |---|---|
 | `GET /links` | every link + live `connected` flag; tokens never echoed (`peer_token_set` only) |
 | `POST /links` `{name, partner_url, direction, peer_token?}` | create; response carries the minted `hp-` token ONCE; `400` on a CA-invalid endpoint (probe), on `pin`/`hub_pin`, on role≠hub or missing `fed_name`; transient probe failures save with a `warning`. `partner_url` is **required for a dialer, optional for a listener** (#90 — an empty listener URL skips the probe and shows as an empty cell until the partner shares theirs) |
-| `PATCH /links/{id}` `{name?, partner_url?, direction?, peer_token?, enabled?}` | edit; kicks the live channel (the change alters handshake identity or the grant); empty `peer_token` keeps the stored one; an empty `partner_url` clears the listener's URL (a dialer keeps it required, also when a PATCH flips the direction) |
+| `PATCH /links/{id}` `{name?, partner_url?, direction?, peer_token?, enabled?}` | edit; kicks the live channel (the change alters handshake identity or the grant); empty `peer_token` keeps the stored one; an empty `partner_url` clears the listener's URL — a dialer keeps it required, judged on the **effective** state after the PATCH, so a direction-only flip of a URL-less listener to dialer is `400` and the row stays a listener (#90) |
 | `POST /links/{id}/rotate` | fresh mint-once token; the old one stops verifying; kicks the channel |
 | `POST /links/{id}/kick` | drop the live channel now |
 | `DELETE /links/{id}` | delete + kick + purge materialized rows and the relay cache |
