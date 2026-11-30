@@ -104,7 +104,7 @@ func TestCatalogPushRearmsOnFailure(t *testing.T) {
 	mgr := NewManager(d, &Options{Log: log.New(io.Discard, "", 0),
 		PingInterval: time.Hour, PongTimeout: time.Hour, CatalogDebounce: time.Hour})
 	defer mgr.Close()
-	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub}); err != nil {
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub, FedName: "Test Federation"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := mgr.Reload(); err != nil {
@@ -519,7 +519,7 @@ func TestCatalogRelaySendFailureRearms(t *testing.T) {
 	mgr := NewManager(d, &Options{Log: log.New(io.Discard, "", 0),
 		PingInterval: time.Hour, PongTimeout: time.Hour, CatalogDebounce: time.Hour})
 	defer mgr.Close()
-	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub}); err != nil {
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub, FedName: "Test Federation"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := mgr.Reload(); err != nil {
@@ -606,7 +606,7 @@ func TestCatalogFailureBackoffGrowsAndResets(t *testing.T) {
 	}
 	// A fully delivered push (hub role, nobody online = nothing failed)
 	// clears the streak: the next isolated failure starts at the debounce.
-	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub}); err != nil {
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub, FedName: "Test Federation"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := mgr.Reload(); err != nil {

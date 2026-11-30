@@ -1,9 +1,11 @@
 // Ticket #88: the dashboard nav rework. Five owner requests — Federation
-// absorbs Peering (section) and Fed performance (drawer), Users absorbs
-// Invites (section), the dropped routes redirect, and both nav columns get
-// an exact order. No DOM harness here (node --test only), so the JSX wiring
-// is source-pinned (the hardening.test.ts pattern) and the route/nav tables
-// are imported and asserted directly.
+// absorbs Peering and Fed performance, Users absorbs Invites (section), the
+// dropped routes redirect, and both nav columns get an exact order. No DOM
+// harness here (node --test only), so the JSX wiring is source-pinned (the
+// hardening.test.ts pattern) and the route/nav tables are imported and
+// asserted directly. #90 reshaped the Federation page inside that contract:
+// Peering moved from an inline section to a hub-only head button + drawer
+// (like the perf one), so the peering pins below read the drawer shape.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -106,18 +108,48 @@ test('#88 the conditional user entries keep their visibility gates', () => {
   assert.match(nav, /\{fed\.role === 'hub' && \(\s*<NavLink to=\{ROUTES\.setup\}/);
 });
 
-// ---------- Federation page: peering section + perf drawer ----------
+// ---------- Federation page: peering drawer + perf drawer ----------
 
-test('#88 the Federation page carries the Peering section below its own content', () => {
+test('#90 the Federation page opens Peering from a head button, as a drawer', () => {
   const fed = src('./pages/AdminFederation.tsx');
-  assert.match(fed, /import \{ PeeringSection \} from '\.\/AdminPeering'/);
-  assert.match(fed, /<PeeringSection \/>/);
-  // Below the ledger — the last federation-owned section (the section order
-  // is the ticket's: peering sits under the federation content).
-  assert.ok(
-    fed.indexOf('<PeeringSection />') > fed.indexOf('<Ledger stats='),
-    'the Peering section must render below the federation sections',
+  // The inline section is gone; the body is the lazy drawer content.
+  assert.doesNotMatch(fed, /<PeeringSection \/>/, 'the inline section moved into the drawer');
+  assert.doesNotMatch(fed, /from '\.\/AdminPeering'/, 'the panel no longer lives under pages/');
+  assert.match(fed, /const PeeringContent = lazyPage\(\(\) => import\('\.\.\/components\/PeeringSection'\)\)/);
+  // Trigger button in the page head, drawer state, and the close path —
+  // the same contract the perf drawer uses.
+  assert.match(fed, /const \[peeringOpen, setPeeringOpen\] = useState\(false\)/);
+  assert.match(fed, /onClick=\{\(\) => setPeeringOpen\(true\)\}/);
+  assert.match(
+    fed,
+    /\{peeringOpen && persistedRole === 'hub' && \(\s*<Drawer title="Peering" onClose=\{\(\) => setPeeringOpen\(false\)\} wide>/,
+    'the drawer renders only while open AND on the persisted hub role; onClose clears the flag',
   );
+  assert.match(
+    fed,
+    /<Suspense fallback=\{<Loading label="Loading peering…" \/>}\s*>\s*<PeeringContent \/>\s*<\/Suspense>/,
+  );
+});
+
+test('#90 the Peering button is hub-only: a spoke or standalone never mounts the link list', () => {
+  const fed = src('./pages/AdminFederation.tsx');
+  // Peering requires role=hub with a federation name, so the button — and
+  // with it the drawer body and its peerLinks() fetch — is gated on the
+  // PERSISTED role (#90 review): the draft select must not open a server
+  // surface the box does not have yet.
+  assert.match(
+    fed,
+    /\{persistedRole === 'hub' && \(\s*<button className="btn" onClick=\{\(\) => setPeeringOpen\(true\)\}>/,
+    'no Peering button off a persisted hub: peerLinks() must not fire for spoke/standalone/draft-hub',
+  );
+});
+
+test('#90 the Peering panel is drawer content now, with its data fetch intact', () => {
+  const peering = src('./components/PeeringSection.tsx');
+  assert.match(peering, /export default function PeeringSection/, 'default export: lazyPage needs it');
+  assert.doesNotMatch(peering, /AdminPeeringPage/, 'the page export is gone — it is drawer content');
+  assert.match(peering, /<h3>Peering<\/h3>/);
+  assert.match(peering, /useLoad\(\(\) => api\.peerLinks\(\), \[\]\)/, 'the link list still loads itself');
 });
 
 test('#88 the Fed-performance drawer opens from the page head and closes back', () => {
@@ -135,14 +167,6 @@ test('#88 the Fed-performance drawer opens from the page head and closes back', 
     fed,
     /<Suspense fallback=\{<Loading label="Loading performance…" \/>}>\s*<FedPerfContent \/>\s*<\/Suspense>/,
   );
-});
-
-test('#88 the Peering panel is a section now, with its data fetch intact', () => {
-  const peering = src('./pages/AdminPeering.tsx');
-  assert.match(peering, /export function PeeringSection/);
-  assert.doesNotMatch(peering, /AdminPeeringPage/, 'the page export is gone — it is a section');
-  assert.match(peering, /<h3>Peering<\/h3>/);
-  assert.match(peering, /useLoad\(\(\) => api\.peerLinks\(\), \[\]\)/, 'the link list still loads itself');
 });
 
 test('#88 the FedPerf body is drawer content now, with its data fetch intact', () => {

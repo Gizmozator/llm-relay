@@ -103,6 +103,11 @@ func primaryDial(db *sql.DB) (hubURL, token, pin string, ok bool, err error) {
 // of the change (dropping channels, reconnecting) are the Manager's job —
 // this just persists truth.
 //
+// Validation rules (#90): role=hub REQUIRES a non-empty fed_name (the
+// federation identity every spoke/peer sees); role=spoke is savable with
+// ZERO connections — a standby spoke that adds hubs afterwards through the
+// connection endpoints.
+//
 // The dial triple is the PRIMARY connection's view: a spoke PUT that carries
 // a hub_url upserts that row (creating it when the spoke has none yet), which
 // is what keeps the pre-#24 single-hub client working. A spoke PUT that
@@ -121,17 +126,25 @@ func PutFederationSettings(db *sql.DB, in FederationSettings) error {
 	default:
 		return fmt.Errorf("%w: role must be standalone, hub or spoke", ErrFedConfig)
 	}
-	// The federation name (ticket #22): optional, trimmed, ≤64 chars
-	// (runes, so a non-ASCII label gets the same honest bound). It is a
-	// hub-side label: any other role DROPS it (a client round-tripping a
-	// GET payload while switching role away from hub must not be
-	// rejected over a value the server is about to discard), and the
-	// length bound is validated hub-only for the same reason.
+	// The federation name (ticket #22): trimmed, ≤64 chars (runes, so a
+	// non-ASCII label gets the same honest bound). It is a hub-side label:
+	// any other role DROPS it (a client round-tripping a GET payload while
+	// switching role away from hub must not be rejected over a value the
+	// server is about to discard), and the length bound is validated
+	// hub-only for the same reason. Since #90 the name is REQUIRED for a
+	// hub: it is the identity every spoke and peer sees (the topbar chip,
+	// the <slug>/<model> namespace), so an unnamed hub is refused at the
+	// save door rather than minting the literal "hub" slug fallback.
 	in.FedName = strings.TrimSpace(in.FedName)
 	if in.Role != FedRoleHub {
 		in.FedName = ""
-	} else if utf8.RuneCountInString(in.FedName) > fedNameMaxLen {
-		return fmt.Errorf("%w: federation name must be at most %d characters", ErrFedConfig, fedNameMaxLen)
+	} else {
+		if in.FedName == "" {
+			return fmt.Errorf("%w: hub role requires a federation name — it is what spokes and peers see as this federation's identity", ErrFedConfig)
+		}
+		if utf8.RuneCountInString(in.FedName) > fedNameMaxLen {
+			return fmt.Errorf("%w: federation name must be at most %d characters", ErrFedConfig, fedNameMaxLen)
+		}
 	}
 	tx, err := db.Begin()
 	if err != nil {
@@ -139,18 +152,7 @@ func PutFederationSettings(db *sql.DB, in FederationSettings) error {
 	}
 	defer tx.Rollback()
 	if in.Role == FedRoleSpoke {
-		if strings.TrimSpace(in.HubURL) == "" {
-			// No triple in the payload: the spoke must already have a hub to
-			// dial — the legacy "spoke requires a hub" rule, now satisfiable
-			// through the connection list as well as through this form.
-			n, err := HubConnectionCount(tx)
-			if err != nil {
-				return err
-			}
-			if n == 0 {
-				return fmt.Errorf("%w: spoke requires an https:// hub_url — federation connections require TLS", ErrFedConfig)
-			}
-		} else {
+		if strings.TrimSpace(in.HubURL) != "" {
 			token, pin := in.HubToken, in.HubPin
 			if strings.TrimSpace(token) == "" {
 				// Patch semantics for the token (scan2 #12, ocr round),

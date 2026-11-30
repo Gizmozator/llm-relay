@@ -140,9 +140,21 @@ func CreatePeerLink(db *sql.DB, name, partnerURL, peerToken, direction string) (
 	// in. A listener accepts without it (it verifies proofs against its
 	// own digest); a dialer without it is not dialable (see
 	// ListDialablePeerLinks) and simply waits for the swap.
-	u, err := validatePeerLinkURL(partnerURL)
-	if err != nil {
-		return nil, "", err
+	//
+	// The partner URL follows the same bootstrap logic (#90): a LISTENER
+	// link may be created with an empty partner_url — the partner dials
+	// THIS box, so the listener-side operator often has no partner address
+	// yet; they hand over their own URL+token and PATCH the partner's in
+	// later. A dialer link without a URL has nothing to dial, so it stays
+	// required there.
+	u := strings.TrimSpace(partnerURL)
+	if u != "" {
+		var verr error
+		if u, verr = validatePeerLinkURL(partnerURL); verr != nil {
+			return nil, "", verr
+		}
+	} else if direction == PeerDirDialer {
+		return nil, "", fmt.Errorf("%w: partner_url is required for a dialer link — this box dials the partner", ErrPeerLinkConfig)
 	}
 	if err := requireFedNameForPeering(db); err != nil {
 		return nil, "", err
@@ -308,12 +320,6 @@ func UpdatePeerLink(db *sql.DB, id int64, p PeerLinkPatch) (*PeerLink, error) {
 			return nil, fmt.Errorf("%w: link name is required", ErrPeerLinkConfig)
 		}
 	}
-	if p.PartnerURL != nil {
-		url, err = validatePeerLinkURL(*p.PartnerURL)
-		if err != nil {
-			return nil, err
-		}
-	}
 	if p.Direction != nil {
 		dir = *p.Direction
 		switch dir {
@@ -321,6 +327,26 @@ func UpdatePeerLink(db *sql.DB, id int64, p PeerLinkPatch) (*PeerLink, error) {
 		default:
 			return nil, fmt.Errorf("%w: direction must be dialer or listener", ErrPeerLinkConfig)
 		}
+	}
+	if p.PartnerURL != nil {
+		// #90: an empty partner_url is a legitimate LISTENER state (the
+		// partner dials THIS box; their address arrives later). Whether the
+		// resulting state is dialable is decided once, by the effective-state
+		// guard below — this block only resolves the value.
+		if strings.TrimSpace(*p.PartnerURL) == "" {
+			url = ""
+		} else if url, err = validatePeerLinkURL(*p.PartnerURL); err != nil {
+			return nil, err
+		}
+	}
+	// Effective-state guard (#90 review): after this PATCH lands — absent
+	// fields keep their stored values — a dialer link must have a URL to
+	// dial, or its dialer sits in a permanent redial backoff. This catches
+	// BOTH ways of getting there: clearing the URL on a dialer, and a
+	// DIRECTION-ONLY flip of a URL-less listener to dialer (neither half
+	// alone is illegal; the combination is).
+	if dir == PeerDirDialer && strings.TrimSpace(url) == "" {
+		return nil, fmt.Errorf("%w: partner_url is required for a dialer link — this box dials the partner", ErrPeerLinkConfig)
 	}
 	if p.PeerToken != nil {
 		tok = strings.TrimSpace(*p.PeerToken)

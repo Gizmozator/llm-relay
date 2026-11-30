@@ -107,16 +107,23 @@ flowchart LR
 ## Roles and connections
 
 **Roles** are set on the admin **Federation** page: `standalone` (default, no
-federation), `hub`, `spoke`. A spoke enters the hub URL + token there and sees
-its live channel status; every user mints their own `fed-…` server token on
+federation), `hub`, `spoke`. A spoke saves the role on its own — a **standby
+spoke** with no hub connections yet is a legal, honest state (the page says
+"this spoke has no hub connections yet — add one below", the dialer simply has
+nothing to dial, and the top bar shows the plain `spoke` chip); connections
+are added afterwards in their own card, which saves independently in any
+order. Every user mints their own `fed-…` server token on
 **My keys** and follows the **Connect server** guide (shown while the instance
 is a hub). A spoke can also attach to **several hubs at once**: the Federation
 page lists every hub connection with its own live status, and connections are
 added, edited, disabled or deleted there (the legacy single-hub form keeps
 working — it edits the primary connection). A connection's token is shown once
 when it is saved and never echoed back; later reads only say a token is set.
-A hub admin can also give the federation a human-readable name there
-(**Federation name**, optional, ≤64 characters): while it is set, every
+A hub admin names the federation there (**Federation name**, **required for
+role=hub**, ≤64 characters): it is the identity spokes and peers see, so a hub
+save without one is refused with a 400 (switching the role select to hub
+pre-fills an editable suggestion — and a hub that predates the rule and loads
+without a name gets the same suggestion the moment the page opens). While set, every
 logged-in user sees a 🌐 name chip beside the role chip in the top bar, so
 everyone knows which federation they are on; leaving hub mode clears it.
 
@@ -201,10 +208,12 @@ self-signed hub it pins the hub's certificate fingerprint (the **Hub pin**
 field, from the hub's Settings → TLS page) so an on-path attacker cannot
 steal the token. See [tls.md](tls.md).
 
-Hub↔hub **peering** (org links, share lists, depth cap) lives in the
-**Peering** section at the bottom of the Federation page — its own admin page
-until #88, `/admin/peering` redirects to Federation — and is documented in
+Hub↔hub **peering** (org links, share lists, depth cap) opens from the
+**Peering** button in the Federation page head — a drawer, like Fed
+performance (it was an inline section until #90, and its own admin page until
+#88; `/admin/peering` redirects to Federation) — and is documented in
 `docs/workflows/peering.md`; tunnels and TLS pinning in
-`docs/workflows/tunnels.md`. The **Fed performance** button in the page head
-opens the routing-headroom drawer (the old `/admin/fedperf` page, see
+`docs/workflows/tunnels.md`. The button shows only while the instance is a
+hub (peering requires a named hub). The **Fed performance** button in the page
+head opens the routing-headroom drawer (the old `/admin/fedperf` page, see
 [fairness.md](fairness.md)).

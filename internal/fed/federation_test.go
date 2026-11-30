@@ -188,10 +188,41 @@ func pinOf(srv *httptest.Server) string {
 // becomeHub flips role=hub and re-reads settings.
 func (r *relay) becomeHub() {
 	r.t.Helper()
-	if err := store.PutFederationSettings(r.db, store.FederationSettings{Role: store.FedRoleHub}); err != nil {
+	// The role key is written directly, not through PutFederationSettings:
+	// #90 made fed_name required on a hub SAVE, but these runtime tests
+	// exercise the role itself, and a nameless hub stays a reachable state
+	// (validation is on save only — an upgraded box keeps its stored
+	// settings). Tests that need a named hub set FedName explicitly.
+	if err := store.SetSetting(r.db, store.SettingFedRole, store.FedRoleHub); err != nil {
 		r.t.Fatal(err)
 	}
 	r.mgr.Reload()
+}
+
+// Ticket #90: a STANDBY spoke — role=spoke with ZERO hub connections — must
+// reconcile to a clean idle: Reload succeeds, the role reads spoke, no
+// channel is live, and repeated Reloads stay quiet (no dialer error loop,
+// nothing to dial and nothing logged about it).
+func TestStandbySpokeDialerIdle(t *testing.T) {
+	r := newRelay(t, "standby")
+	if err := store.PutFederationSettings(r.db, store.FederationSettings{Role: store.FedRoleSpoke}); err != nil {
+		t.Fatal(err)
+	}
+	before := r.logs.String()
+	for i := 0; i < 3; i++ {
+		if err := r.mgr.Reload(); err != nil {
+			t.Fatalf("reload %d = %v, want a clean no-op", i, err)
+		}
+	}
+	if r.mgr.Role() != store.FedRoleSpoke {
+		t.Errorf("role = %q, want spoke", r.mgr.Role())
+	}
+	if ok, name, ver := r.mgr.SpokeStatus(); ok || name != "" || ver != "" {
+		t.Errorf("spoke status = %v %q %q, want idle with no channel", ok, name, ver)
+	}
+	if added := r.logs.String()[len(before):]; strings.Contains(added, "dial") {
+		t.Errorf("a spoke with nothing to dial logged dialer activity:\n%s", added)
+	}
 }
 
 // enroll creates a peer (server token) on the hub, owned by the relay's

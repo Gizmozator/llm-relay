@@ -92,7 +92,7 @@ func TestFedStatsEndpoints(t *testing.T) {
 	}
 
 	// ---- hub role ----
-	if resp := e.do(t, "PUT", "/api/admin/federation", `{"role":"hub"}`, tok); resp.StatusCode != 200 {
+	if resp := e.do(t, "PUT", "/api/admin/federation", `{"role":"hub","fed_name":"Test Federation"}`, tok); resp.StatusCode != 200 {
 		t.Fatalf("hub PUT: %s", bodyString(t, resp))
 	} else {
 		resp.Body.Close()
@@ -379,7 +379,7 @@ func TestFedStatsLocalCrossUserCredit(t *testing.T) {
 	e := newTestEnv(t, http.NotFoundHandler())
 	tok := login(t, e)
 	alice := userToken(t, e, "alice")
-	if resp := e.do(t, "PUT", "/api/admin/federation", `{"role":"hub"}`, tok); resp.StatusCode != 200 {
+	if resp := e.do(t, "PUT", "/api/admin/federation", `{"role":"hub","fed_name":"Test Federation"}`, tok); resp.StatusCode != 200 {
 		t.Fatalf("hub PUT: %s", bodyString(t, resp))
 	} else {
 		resp.Body.Close()

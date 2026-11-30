@@ -25,7 +25,11 @@ import (
 func setFedRole(t *testing.T, e *testEnv, admin, role, hubURL, hubToken, hubPin string) {
 	t.Helper()
 	body, _ := json.Marshal(map[string]string{
-		"role": role, "hub_url": hubURL, "hub_token": hubToken, "hub_pin": hubPin})
+		"role": role, "hub_url": hubURL, "hub_token": hubToken, "hub_pin": hubPin,
+		// #90: a hub PUT requires a federation name; every hub in these
+		// tests is a named one.
+		"fed_name": "Test Federation",
+	})
 	resp := e.do(t, "PUT", "/api/admin/federation", string(body), admin)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
