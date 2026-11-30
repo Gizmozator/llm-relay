@@ -132,6 +132,10 @@ func (a *sseAccum) feed(payload []byte) {
 			Usage json.RawMessage `json:"usage"`
 			Delta *struct {
 				Text string `json:"text"`
+				// #63: thinking_delta carries reasoning text in `thinking`;
+				// upstream output_tokens counts it, so the estimate mirror
+				// accumulates it exactly like text_delta.
+				Thinking string `json:"thinking"`
 			} `json:"delta"`
 		}
 		if json.Unmarshal(payload, &v) != nil {
@@ -167,6 +171,7 @@ func (a *sseAccum) feed(payload []byte) {
 		case "content_block_delta":
 			if v.Delta != nil {
 				a.addText(v.Delta.Text)
+				a.addText(v.Delta.Thinking)
 			}
 		}
 	}
