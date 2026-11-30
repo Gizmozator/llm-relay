@@ -57,6 +57,12 @@ func (s *Server) AdminCreateUser(w http.ResponseWriter, r *http.Request, c *auth
 		writeErr(w, http.StatusBadRequest, "password must be at most 72 bytes")
 		return
 	}
+	// Same cap as the public signup (#83): this is the other username
+	// writer, and an uncapped admin request buys the same oversized row.
+	if len(in.Username) > maxUsernameBytes {
+		writeErr(w, http.StatusBadRequest, "username must be at most 64 bytes")
+		return
+	}
 	if in.Role != "admin" && in.Role != "user" {
 		in.Role = "user"
 	}

@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Security: signup and admin user create now reject usernames over 64 bytes with a 400, mirroring the password cap — a leaked invite code can no longer buy a megabyte user row plus oversized audit copies (#83)
 - Security: the connector-reported hello version is now sanitized at the handshake seam — control characters (CR/LF) stripped and the value capped at 64 runes — so a hostile remote backend can no longer forge log lines or bloat the audit row and the admin page with an oversized version (#82)
 - Fedperf: a failing host sampler keeps its own reason when the window has no bucket axis (or an unparseable one) — reason_kind precedence is unwired > sampler > axis/window, so an empty window no longer answers a cgroup failure with widen-the-window advice (#81)
 - Federation serving: the synthetic-member share gate refuses a peering-link request on its own input (LinkID > 0) instead of relying on the frame server also setting LocalOnly, so a future link path cannot silently make materialized rows servable to a partner with no share-list check (#77)

@@ -1083,6 +1083,27 @@ func TestPasswordLengthCap(t *testing.T) {
 	}
 }
 
+// #83: the username cap guards admin create (the signup twin is
+// TestSignupUsernameCap). AdminUpdateUser has no username field — accounts
+// are not renamed — so create is the only admin-side username writer.
+func TestUsernameLengthCap(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	admin := login(t, e)
+	long := `{"username":"` + strings.Repeat("u", 65) + `","password":"bobpass123","role":"user"}`
+	if resp := e.do(t, "POST", "/api/admin/users", long, admin); resp.StatusCode != 400 {
+		t.Errorf("65-byte username on create: %d, want 400", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+	// 64 is the cap, so it is the last size that lands.
+	ok := `{"username":"` + strings.Repeat("u", 64) + `","password":"bobpass123","role":"user"}`
+	resp := e.do(t, "POST", "/api/admin/users", ok, admin)
+	resp.Body.Close()
+	if resp.StatusCode != 201 {
+		t.Errorf("64-byte username on create: %d, want 201", resp.StatusCode)
+	}
+}
+
 func TestAuthDBErrorIs500(t *testing.T) {
 	e := newTestEnv(t, http.NotFoundHandler())
 	admin := login(t, e)

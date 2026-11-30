@@ -167,6 +167,13 @@ func decode(r *http.Request, v any) error {
 // hash function, so reject it as plain input validation instead.
 const maxPassBytes = 72
 
+// maxUsernameBytes bounds the username at its two writers (#83): the public
+// signup and admin user create (AdminUpdateUser has no username field —
+// accounts cannot be renamed). Uncapped, a leaked invite code buys a
+// megabyte user row plus oversized audit copies; 64 bytes is generous for
+// any real account name.
+const maxUsernameBytes = 64
+
 // badEpochLogCap bounds badEpochLogged below: past the cap nothing new is
 // logged (the token is still rejected — only the line is suppressed), so a
 // column of distinct garbage cannot grow the set without bound.

@@ -204,6 +204,26 @@ func TestSignupInputRejections(t *testing.T) {
 	}
 }
 
+// #83: the username cap mirrors the password cap — a leaked invite code
+// must not buy a megabyte user row plus oversized audit copies. 64 bytes
+// is the cap, so 65 is the first refusal.
+func TestSignupUsernameCap(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	tok := login(t, e)
+	code := createInvite(t, e, tok, `{}`)
+	if st, out := signup(t, e, strings.Repeat("u", 64), "passw0rd123", code); st != http.StatusCreated {
+		t.Fatalf("64-byte username = %d (%s), want 201", st, errMsgOf(out))
+	}
+	code2 := createInvite(t, e, tok, `{}`)
+	if st, _ := signup(t, e, strings.Repeat("u", 65), "passw0rd123", code2); st != http.StatusBadRequest {
+		t.Errorf("65-byte username = %d, want 400", st)
+	}
+	// The refusal spent nothing: a legal name still signs up on that code.
+	if st, out := signup(t, e, "legal", "passw0rd123", code2); st != http.StatusCreated {
+		t.Fatalf("signup after cap refusal = %d (%s), want 201", st, errMsgOf(out))
+	}
+}
+
 // Signup rides the tier-1 login bucket: hammering the public form from one
 // source drains it and gets 429 + Retry-After, exactly like password
 // guessing.
