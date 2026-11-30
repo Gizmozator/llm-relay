@@ -148,9 +148,6 @@ export default function Layout() {
           <NavLink to={ROUTES.usage} className={navClass}>
             My usage
           </NavLink>
-          <NavLink to={ROUTES.history} className={navClass}>
-            History
-          </NavLink>
           {(fed.role === 'hub' || fed.role === 'spoke') && (
             <NavLink to={ROUTES.fairness} className={navClass}>
               My fairness
@@ -159,14 +156,20 @@ export default function Layout() {
           <NavLink to={ROUTES.keys} className={navClass}>
             My keys
           </NavLink>
-          {chatOn && (
-            <NavLink to={ROUTES.chat} className={navClass}>
-              Chat
-            </NavLink>
-          )}
           {ub.enabled && (
             <NavLink to={ROUTES.servers} className={navClass}>
               My servers
+            </NavLink>
+          )}
+          {/* #88: the "My *" block above stays contiguous; History sits after
+              it (it is a lookup, not a personal surface), then Chat, then
+              the two guides. Conditional entries keep their visibility gates. */}
+          <NavLink to={ROUTES.history} className={navClass}>
+            History
+          </NavLink>
+          {chatOn && (
+            <NavLink to={ROUTES.chat} className={navClass}>
+              Chat
             </NavLink>
           )}
           <NavLink to={ROUTES.agents} className={navClass}>

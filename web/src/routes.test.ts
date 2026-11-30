@@ -13,7 +13,9 @@ test('every route path is absolute and unique', () => {
 
 test('ADMIN_ROUTES is the admin section: unique, absolute, /admin/ only', () => {
   const paths = ADMIN_ROUTES.map((r) => r.path);
-  assert.equal(paths.length, 12); // + Notices (#51) + Peering (#46)
+  // 9 after #88 merged Invites into Users and Fed performance + Peering into
+  // Federation (they are redirects now); + Notices (#51) before that.
+  assert.equal(paths.length, 9);
   assert.equal(new Set(paths).size, paths.length, 'duplicate admin path');
   assert.ok(paths.every((p) => p.startsWith('/admin/')));
   assert.ok(ADMIN_ROUTES.every((r) => r.label.length > 0));

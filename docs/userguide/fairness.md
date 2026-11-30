@@ -102,14 +102,15 @@ disagree.
 
 ## Fed performance
 
-**How much more could we handle?**: the admin **Fed performance** page reads the same
+**How much more could we handle?**: the **Fed performance** drawer on the admin
+**Federation** page (its own page until #88; `/admin/fedperf` redirects there) reads the same
 history back as routing headroom (ticket #45): per-peer concurrency against the
 16-per-channel cap (headline per peer: "peak used X% of the routing ceiling (N×
 headroom)"), per-peer request rate against the tier-3b sustained ceiling (50/s default
 = 3000/min), latency min/avg/p95/max with fed-served overlaid on local, and an estimated
 tunnel bandwidth series (tokens × 4 B + 33 % base64 overhead). Nothing new is recorded —
 each request's busy window `[ts − latency, ts]` is reconstructed from existing usage
-rows, so the view works retroactively. The page prints the caveat: for **streamed**
+rows, so the view works retroactively. The drawer prints the caveat: for **streamed**
 requests latency is the full stream wall time including queue wait, so the fed-vs-local
 gap is effectively the WAN+tunnel cost. Hub-side only (a spoke's rows carry no per-peer
 attribution); engine occupancy stays on the **Dashboard**.

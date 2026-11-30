@@ -1,5 +1,5 @@
-import { lazy, Suspense } from 'react';
-import type { ComponentType, ReactNode } from 'react';
+import { Suspense } from 'react';
+import type { ReactNode } from 'react';
 import { Navigate, Route, Routes } from 'react-router-dom';
 import { AuthProvider } from './auth';
 import { FedRoleProvider } from './fedrole';
@@ -8,6 +8,7 @@ import { ChatPageProvider } from './chatpage';
 import { ToastProvider } from './components/Toast';
 import Layout, { RequireAdmin, RequireAuth } from './Layout';
 import { Loading } from './components/ui';
+import { lazyPage } from './lazyPage';
 import { ADMIN_ROUTES, ROUTES, childPath } from './routes';
 import type { AdminPath } from './routes';
 
@@ -16,15 +17,8 @@ import type { AdminPath } from './routes';
 // page now loads when it is first visited; the shell (Layout, providers)
 // stays eager because every authenticated route needs it. Suspense lives in
 // Layout's content area (the sidebar and topbar stay up while a chunk
-// loads); the boundary here covers the routes outside Layout.
-//
-// A chunk fetch can fail — a tab left open across a redeploy asks for a hashed
-// file that no longer exists — and React.lazy CACHES the rejection, so the
-// ErrorBoundary's "Try again" would rethrow the same failure forever. One
-// retry per page means a blip costs a moment instead of a dead route (#50 ocr).
-function lazyPage<T extends ComponentType<any>>(load: () => Promise<{ default: T }>) {
-  return lazy(() => load().catch(() => load()));
-}
+// loads); the boundary here covers the routes outside Layout. The one-retry
+// rule lives in lazyPage.ts (shared with the Federation page's perf drawer).
 
 const LoginPage = lazyPage(() => import('./pages/Login'));
 const DashboardPage = lazyPage(() => import('./pages/Dashboard'));
@@ -41,10 +35,7 @@ const ModelsPage = lazyPage(() => import('./pages/Models'));
 const AdminModelsPage = lazyPage(() => import('./pages/AdminModels'));
 const AdminAuditPage = lazyPage(() => import('./pages/AdminAudit'));
 const AdminFederationPage = lazyPage(() => import('./pages/AdminFederation'));
-const AdminFedPerfPage = lazyPage(() => import('./pages/AdminFedPerf'));
-const AdminPeeringPage = lazyPage(() => import('./pages/AdminPeering'));
 const UsersPage = lazyPage(() => import('./pages/Users'));
-const InvitesPage = lazyPage(() => import('./pages/Invites'));
 const AdminNoticesPage = lazyPage(() => import('./pages/AdminNotices'));
 const SettingsPage = lazyPage(() => import('./pages/Settings'));
 
@@ -57,19 +48,31 @@ const SettingsPage = lazyPage(() => import('./pages/Settings'));
  *  the menu without its element is now a compile error, not a blank panel
  *  someone discovers by clicking (#50 ocr). */
 const ADMIN_ELEMENTS: Record<AdminPath, ReactNode> = {
-  [ROUTES.adminBackends]: <BackendsPage />,
   [ROUTES.adminModels]: <AdminModelsPage />,
+  [ROUTES.adminBackends]: <BackendsPage />,
+  [ROUTES.adminNotices]: <AdminNoticesPage />,
   [ROUTES.adminUsers]: <UsersPage />,
-  [ROUTES.adminInvites]: <InvitesPage />,
   [ROUTES.adminUsage]: <UsagePage admin={true} />,
   [ROUTES.adminHistory]: <HistoryPage admin={true} />,
   [ROUTES.adminFederation]: <AdminFederationPage />,
-  [ROUTES.adminFedPerf]: <AdminFedPerfPage />,
-  [ROUTES.adminPeering]: <AdminPeeringPage />,
   [ROUTES.adminSettings]: <SettingsPage />,
   [ROUTES.adminAudit]: <AdminAuditPage />,
-  [ROUTES.adminNotices]: <AdminNoticesPage />,
 };
+
+/** Legacy paths → merged hosts, one table driving the redirect routes below
+ *  (the file's own one-list rule, #50): a redirect cannot exist on one side
+ *  only. The route stays as a redirect so old bookmarks and links keep
+ *  working; replace keeps it out of the back-stack so the browser does not
+ *  ping-pong between the dead URL and the merged page. Servers merged into
+ *  Federation (#7); #88 merged Invites into Users — with the #invites anchor
+ *  so the bookmark lands on the section, not at the top of a long users
+ *  table — and Fed performance + Peering into Federation. */
+const LEGACY_REDIRECTS: { from: string; to: string }[] = [
+  { from: ROUTES.adminServersLegacy, to: ROUTES.adminFederation },
+  { from: ROUTES.adminInvitesLegacy, to: `${ROUTES.adminUsers}#invites` },
+  { from: ROUTES.adminFedPerfLegacy, to: ROUTES.adminFederation },
+  { from: ROUTES.adminPeeringLegacy, to: ROUTES.adminFederation },
+];
 
 export default function App() {
   return (
@@ -105,14 +108,15 @@ export default function App() {
                         element={<RequireAdmin>{ADMIN_ELEMENTS[r.path]}</RequireAdmin>}
                       />
                     ))}
-                    {/* The Servers page merged into Federation (#7). The route stays
-                        as a redirect so old bookmarks and links keep working; replace
-                        keeps it out of the back-stack so the browser does not ping-pong
-                        between the dead URL and the merged page. */}
-                    <Route
-                      path={childPath(ROUTES.adminServersLegacy)}
-                      element={<Navigate to={ROUTES.adminFederation} replace />}
-                    />
+                    {/* Merged pages keep their old URLs as redirects
+                        (semantics per LEGACY_REDIRECTS above). */}
+                    {LEGACY_REDIRECTS.map((r) => (
+                      <Route
+                        key={r.from}
+                        path={childPath(r.from)}
+                        element={<Navigate to={r.to} replace />}
+                      />
+                    ))}
                   </Route>
                   <Route path="*" element={<Navigate to={ROUTES.dashboard} replace />} />
                 </Routes>

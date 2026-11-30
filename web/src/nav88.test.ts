@@ -1,0 +1,229 @@
+// Ticket #88: the dashboard nav rework. Five owner requests — Federation
+// absorbs Peering (section) and Fed performance (drawer), Users absorbs
+// Invites (section), the dropped routes redirect, and both nav columns get
+// an exact order. No DOM harness here (node --test only), so the JSX wiring
+// is source-pinned (the hardening.test.ts pattern) and the route/nav tables
+// are imported and asserted directly.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { ADMIN_ROUTES, ROUTES } from './routes.ts';
+
+const src = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
+
+// ---------- admin nav: exact order, merged entries gone ----------
+
+test('#88 admin nav order is exactly the owner list', () => {
+  assert.deepEqual(
+    ADMIN_ROUTES.map((r) => `${r.label}|${r.path}`),
+    [
+      'Model catalog|/admin/models',
+      'Backends|/admin/backends',
+      'Notices|/admin/notices',
+      'Users|/admin/users',
+      'All usage|/admin/usage',
+      'All history|/admin/history',
+      'Federation|/admin/federation',
+      'Settings|/admin/settings',
+      'Audit log|/admin/audit',
+    ],
+    'admin nav order/labels/paths are pinned as one list',
+  );
+});
+
+test('#88 the merged admin entries are off the menu', () => {
+  for (const gone of ['/admin/fedperf', '/admin/peering', '/admin/invites']) {
+    assert.ok(
+      !ADMIN_ROUTES.some((r) => r.path === gone),
+      `${gone} merged into its host page — it must not keep a menu entry`,
+    );
+  }
+});
+
+// ---------- dropped routes: constants kept, redirects wired ----------
+
+test('#88 the three dropped routes keep legacy constants for their redirects', () => {
+  assert.equal(ROUTES.adminInvitesLegacy, '/admin/invites');
+  assert.equal(ROUTES.adminFedPerfLegacy, '/admin/fedperf');
+  assert.equal(ROUTES.adminPeeringLegacy, '/admin/peering');
+});
+
+test('#88 the dropped routes redirect to their merged hosts (replace, like #7)', () => {
+  const app = src('./App.tsx');
+  // One table drives the redirect routes (the file's own one-list rule, #88
+  // fix round): a redirect cannot exist on one side only.
+  assert.match(app, /const LEGACY_REDIRECTS: \{ from: string; to: string \}\[\] = \[/);
+  const redirects: [string, string][] = [
+    ['adminServersLegacy', 'ROUTES.adminFederation'],
+    ['adminInvitesLegacy', '`${ROUTES.adminUsers}#invites`'],
+    ['adminFedPerfLegacy', 'ROUTES.adminFederation'],
+    ['adminPeeringLegacy', 'ROUTES.adminFederation'],
+  ];
+  for (const [legacy, target] of redirects) {
+    assert.match(
+      app,
+      new RegExp(`\\{ from: ROUTES\\.${legacy}, to: ${target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\}`),
+      `${legacy} must redirect to ${target}`,
+    );
+  }
+  // The table is the only source of the redirect routes.
+  assert.match(
+    app,
+    /LEGACY_REDIRECTS\.map\(\(r\) => \(\s*<Route\s+key=\{r\.from\}\s+path=\{childPath\(r\.from\)\}\s+element=\{<Navigate to=\{r\.to\} replace \/>\}/,
+  );
+});
+
+// ---------- user nav: exact order, gates intact ----------
+
+test('#88 user nav order is exactly the owner list (My * contiguous, History after)', () => {
+  const layout = src('./Layout.tsx');
+  const nav = layout.slice(layout.indexOf('<nav>'), layout.indexOf('</nav>'));
+  const order = [...nav.matchAll(/to=\{ROUTES\.(\w+)\}/g)].map((m) => m[1]);
+  assert.deepEqual(order, [
+    'dashboard',
+    'models',
+    'usage',
+    'fairness',
+    'keys',
+    'servers',
+    'history',
+    'chat',
+    'agents',
+    'setup',
+  ]);
+});
+
+test('#88 the conditional user entries keep their visibility gates', () => {
+  const layout = src('./Layout.tsx');
+  const nav = layout.slice(layout.indexOf('<nav>'), layout.indexOf('</nav>'));
+  // My fairness: only while this box federates.
+  assert.match(nav, /\{\(fed\.role === 'hub' \|\| fed\.role === 'spoke'\) && \(\s*<NavLink to=\{ROUTES\.fairness\}/);
+  // My servers: only while the self-service toggle is on.
+  assert.match(nav, /\{ub\.enabled && \(\s*<NavLink to=\{ROUTES\.servers\}/);
+  // Chat: only while CHAT_PAGE is on.
+  assert.match(nav, /\{chatOn && \(\s*<NavLink to=\{ROUTES\.chat\}/);
+  // Connect server (setup guide): only while this instance is a hub.
+  assert.match(nav, /\{fed\.role === 'hub' && \(\s*<NavLink to=\{ROUTES\.setup\}/);
+});
+
+// ---------- Federation page: peering section + perf drawer ----------
+
+test('#88 the Federation page carries the Peering section below its own content', () => {
+  const fed = src('./pages/AdminFederation.tsx');
+  assert.match(fed, /import \{ PeeringSection \} from '\.\/AdminPeering'/);
+  assert.match(fed, /<PeeringSection \/>/);
+  // Below the ledger — the last federation-owned section (the section order
+  // is the ticket's: peering sits under the federation content).
+  assert.ok(
+    fed.indexOf('<PeeringSection />') > fed.indexOf('<Ledger stats='),
+    'the Peering section must render below the federation sections',
+  );
+});
+
+test('#88 the Fed-performance drawer opens from the page head and closes back', () => {
+  const fed = src('./pages/AdminFederation.tsx');
+  // Trigger button in the page head, drawer state, and the close path.
+  assert.match(fed, /const \[perfOpen, setPerfOpen\] = useState\(false\)/);
+  assert.match(fed, /onClick=\{\(\) => setPerfOpen\(true\)\}/);
+  assert.match(
+    fed,
+    /\{perfOpen && \(\s*<Drawer title="Federation performance" onClose=\{\(\) => setPerfOpen\(false\)\} wide>/,
+    'the drawer renders only while open and its onClose clears the flag',
+  );
+  // The body is the whole old page, code-split behind Suspense.
+  assert.match(
+    fed,
+    /<Suspense fallback=\{<Loading label="Loading performance…" \/>}>\s*<FedPerfContent \/>\s*<\/Suspense>/,
+  );
+});
+
+test('#88 the Peering panel is a section now, with its data fetch intact', () => {
+  const peering = src('./pages/AdminPeering.tsx');
+  assert.match(peering, /export function PeeringSection/);
+  assert.doesNotMatch(peering, /AdminPeeringPage/, 'the page export is gone — it is a section');
+  assert.match(peering, /<h3>Peering<\/h3>/);
+  assert.match(peering, /useLoad\(\(\) => api\.peerLinks\(\), \[\]\)/, 'the link list still loads itself');
+});
+
+test('#88 the FedPerf body is drawer content now, with its data fetch intact', () => {
+  const perf = src('./pages/AdminFedPerf.tsx');
+  assert.match(perf, /export default function FedPerfContent/);
+  assert.doesNotMatch(perf, /AdminFedPerfPage/, 'the page export is gone — it is drawer content');
+  assert.match(perf, /api\.fedAdminPerf\(windowToQuery\(win\)\)/, 'the perf payload still loads');
+  assert.match(perf, /<StatsWindowSelect value=\{win\} onChange=\{setWin\} \/>/, 'its own window select lives in the drawer');
+});
+
+// ---------- Users page: invites section ----------
+
+test('#88 the Users page carries the Invites section below the users table', () => {
+  const users = src('./pages/Users.tsx');
+  assert.match(users, /import \{ InvitesSection \} from '\.\/Invites'/);
+  assert.match(users, /<InvitesSection \/>/);
+  // Below the table: the users table is the only table on the page, so its
+  // close is the marker the section must sit after.
+  assert.ok(
+    users.indexOf('<InvitesSection />') > users.indexOf('</table>'),
+    'the Invites section must render below the users table',
+  );
+});
+
+test('#88 the Invites panel is a section now, with its CRUD intact', () => {
+  const inv = src('./pages/Invites.tsx');
+  assert.match(inv, /export function InvitesSection/);
+  assert.doesNotMatch(inv, /InvitesPage/, 'the page export is gone — it is a section');
+  assert.match(inv, /<h3>Invites<\/h3>/);
+  assert.match(inv, /api\.invites\(\)/, 'the list still loads itself');
+  assert.match(inv, /api\.createInvite/, 'minting still works');
+  assert.match(inv, /api\.revokeInvite/, 'revoking still works');
+});
+
+// ---------- the wide drawer the perf charts need ----------
+
+test('#88 Drawer gained a wide variant and the perf drawer uses it', () => {
+  const drawer = src('./components/Drawer.tsx');
+  assert.match(drawer, /wide = false/, 'wide is an opt-in prop (fairness drawer keeps the narrow width)');
+  assert.match(drawer, /className=\{wide \? 'drawer drawer-wide' : 'drawer'\}/);
+  assert.match(src('./styles.css'), /\.drawer-wide \{[^}]*width: min\(920px/);
+});
+
+// ---------- fix round (ocr review on the base commit) ----------
+
+test('#88 the Fed-performance button is role-gated like the window select', () => {
+  const fed = src('./pages/AdminFederation.tsx');
+  assert.match(
+    fed,
+    /\{curRole !== 'standalone' && \(\s*<button className="btn" onClick=\{\(\) => setPerfOpen\(true\)\}>/,
+    'a standalone has no fed tunnels to measure — no button, no empty drawer',
+  );
+});
+
+test('#88 the perf drawer body uses the SHARED one-retry lazyPage (no hand-rolled copy)', () => {
+  // The retry rule is defined once and both callers import it, so they
+  // cannot drift (the #50 one-source rule applied to the lazy wrapper).
+  assert.match(src('./lazyPage.ts'), /export function lazyPage/);
+  assert.match(src('./lazyPage.ts'), /lazy\(\(\) => load\(\)\.catch\(\(\) => load\(\)\)/);
+  assert.match(src('./App.tsx'), /import \{ lazyPage \} from '\.\/lazyPage'/);
+  assert.doesNotMatch(src('./App.tsx'), /function lazyPage</, 'App must not keep a private copy');
+  assert.match(src('./pages/AdminFederation.tsx'), /import \{ lazyPage \} from '\.\.\/lazyPage'/);
+  assert.doesNotMatch(
+    src('./pages/AdminFederation.tsx'),
+    /\.catch\(\(\) => import\(/,
+    'the drawer must not re-implement the retry inline',
+  );
+});
+
+test('#88 the wide drawer goes full-width below 960px (no 720–958px dead zone)', () => {
+  const css = src('./styles.css');
+  assert.match(css, /@media \(max-width: 960px\) \{\s*\.drawer-wide \{\s*width: 100%;\s*\}/);
+  // The narrow fairness drawer is untouched: base width stays the row-editor
+  // width and the ≤720px full-width rule still belongs to plain .drawer.
+  assert.match(css, /\.drawer \{[^}]*width: min\(460px/);
+});
+
+test('#88 the invites redirect lands ON the section: anchor id, scroll, margin', () => {
+  assert.match(src('./pages/Invites.tsx'), /<section id="invites" className="panel">/);
+  const users = src('./pages/Users.tsx');
+  assert.match(users, /window\.location\.hash === '#invites'/);
+  assert.match(users, /getElementById\('invites'\)\?\.scrollIntoView\(\)/);
+  assert.match(src('./styles.css'), /#invites \{\s*scroll-margin-top: 16px;/);
+});
