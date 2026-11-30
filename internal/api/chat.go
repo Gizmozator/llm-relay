@@ -100,7 +100,15 @@ func (s *Server) chatModelTarget(name string) (*store.Target, error) {
 func backendServes(tgt *store.Target, backendID int64) bool {
 	if tgt.Kind == store.TargetGroup {
 		for _, mem := range tgt.Members {
-			if mem.Backend != nil && mem.Backend.ID == backendID {
+			// Same eligibility rule as the pin-list endpoint and the store's
+			// eligibleMemberSQL: a disabled or price-pending member cannot
+			// serve, so pinning it must fail validation with the honest
+			// "does not serve" instead of a later 503.
+			if mem.Model == nil || mem.Backend == nil || !mem.Model.Enabled ||
+				mem.Model.PricePending || !mem.Backend.Enabled {
+				continue
+			}
+			if mem.Backend.ID == backendID {
 				return true
 			}
 		}
@@ -279,9 +287,13 @@ func (s *Server) ChatBackends(w http.ResponseWriter, r *http.Request, c *auth.Cl
 	}
 	if tgt.Kind == store.TargetGroup {
 		for _, mem := range tgt.Members {
-			// Only members that could actually serve: a disabled model row
-			// or backend is not a pin option.
-			if mem.Model == nil || mem.Backend == nil || !mem.Model.Enabled || !mem.Backend.Enabled {
+			// Only members that could actually serve: the store's eligibility
+			// rule (hasEligibleMember / eligibleMemberSQL) — member model
+			// enabled, backend enabled, not price-gated. Offering a
+			// price-pending member as a pin would promise a box that then
+			// dies with a confusing "no available member" 503.
+			if mem.Model == nil || mem.Backend == nil || !mem.Model.Enabled ||
+				mem.Model.PricePending || !mem.Backend.Enabled {
 				continue
 			}
 			add(mem.Backend)

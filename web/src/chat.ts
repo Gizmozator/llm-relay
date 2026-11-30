@@ -19,17 +19,26 @@ export interface SseChunkResult {
   done: boolean;
 }
 
+export interface ChatStreamParser {
+  /** Feed one decoded chunk; returns what the chunk completed. */
+  push(chunk: string): SseChunkResult;
+  /** End of stream: process any trailing line the buffer still holds
+   *  (an upstream that closes without a final newline must not silently
+   *  lose the usage chunk or the [DONE] sentinel). */
+  flush(): SseChunkResult;
+}
+
 /**
  * Incremental parser for the SSE stream the relay forwards. Feed it decoded
- * text chunks; it keeps the partial line across pushes and answers with what
- * the chunk completed. It ignores SSE comments (the relay's `: keepalive`
- * lines), blank lines, and unparseable payloads (a debug tool must not die
- * on one odd engine line).
+ * text chunks via push; it keeps the partial line across pushes and answers
+ * with what the chunk completed. Call flush() once the reader is done so a
+ * final unterminated line is still parsed. It ignores SSE comments (the
+ * relay's `: keepalive` lines), blank lines, and unparseable payloads (a
+ * debug tool must not die on one odd engine line).
  */
-export function createChatStreamParser(): (chunk: string) => SseChunkResult {
+export function createChatStreamParser(): ChatStreamParser {
   let buf = '';
-  return (chunk: string): SseChunkResult => {
-    buf += chunk;
+  const drain = (): SseChunkResult => {
     let content = '';
     let usage: ChatUsage | undefined;
     let done = false;
@@ -61,6 +70,16 @@ export function createChatStreamParser(): (chunk: string) => SseChunkResult {
     }
     return { content, usage, done };
   };
+  return {
+    push: (chunk: string) => {
+      buf += chunk;
+      return drain();
+    },
+    flush: () => {
+      if (buf !== '') buf += '\n'; // terminate the trailing line, then drain
+      return drain();
+    },
+  };
 }
 
 export interface ReplyTimings {
@@ -85,13 +104,54 @@ export interface ReplySpeeds {
  * counts. Approximations by design (TTFT includes queue and network) — the
  * chat page is a debug tool, and a ballpark PP/TG is what "is this box
  * actually fast" needs. Every division is guarded: missing timings or zero
- * tokens answer null (never Infinity, never NaN).
+ * tokens answer null (never Infinity, never NaN). A zero/absent TTFT (no
+ * content token was ever parsed) yields null TG too — without a measured
+ * first-token time the "generation window" would silently include prefill,
+ * flattering the number the comment promises.
  */
 export function computeSpeeds(t: ReplyTimings): ReplySpeeds {
   const genMs = t.totalMs - t.ttftMs;
-  const tg = t.completion > 0 && genMs > 0 ? (t.completion * 1000) / genMs : null;
+  const tg = t.completion > 0 && t.ttftMs > 0 && genMs > 0 ? (t.completion * 1000) / genMs : null;
   const pp = t.prompt > 0 && t.ttftMs > 0 ? (t.prompt * 1000) / t.ttftMs : null;
   return { tg, pp };
+}
+
+/** Minimal shape the list helpers below need (kept structural so the page's
+ *  ChatMsg satisfies it without an import cycle). */
+export interface ChatMsgLike {
+  role: string;
+  content?: string;
+  truncated?: boolean;
+}
+
+/**
+ * Patch the trailing assistant message, or no-op (same array reference)
+ * when the list is empty or its last entry is not an assistant message —
+ * a stream that outlived a Clear or a re-render must never write into
+ * index -1 or replace some other turn.
+ */
+export function patchLastAssistant<T extends ChatMsgLike>(msgs: T[], make: (last: T) => T): T[] {
+  if (msgs.length === 0) return msgs;
+  const last = msgs[msgs.length - 1];
+  if (!last || last.role !== 'assistant') return msgs;
+  const next = [...msgs];
+  next[next.length - 1] = make(last);
+  return next;
+}
+
+/**
+ * Roll back the in-flight turn after a failed request: only an EMPTY
+ * assistant placeholder is removed together with the user message. If
+ * content already streamed before the failure, the partial answer was
+ * really generated (and metered) — it stays, marked truncated, instead of
+ * vanishing from the transcript.
+ */
+export function rollbackTurn<T extends ChatMsgLike>(msgs: T[]): T[] {
+  if (msgs.length < 2) return msgs;
+  const last = msgs[msgs.length - 1];
+  if (last.role !== 'assistant') return msgs;
+  if ((last.content ?? '') === '') return msgs.slice(0, -2);
+  return patchLastAssistant(msgs, (m) => ({ ...m, truncated: true }));
 }
 
 /**

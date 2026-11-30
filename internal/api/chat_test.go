@@ -414,8 +414,12 @@ func TestChatBackendPinRoutes(t *testing.T) {
 		if resp.StatusCode != 200 {
 			t.Fatalf("pin %s: status = %d (%s)", backend, resp.StatusCode, errBody(t, resp))
 		}
-		if got := resp.Header.Get("X-Relay-Backend"); got != backend {
-			t.Errorf("pin %s: X-Relay-Backend = %q", backend, got)
+		// g-ab hides its membership, so the diagnostics headers carry the
+		// GROUP name only (member boxes are internal wiring — see
+		// TestChatDiagnosticsHeaderDisclosure). The content marker below is
+		// what proves the pin actually routed.
+		if got := resp.Header.Get("X-Relay-Backend"); got != "g-ab" {
+			t.Errorf("pin %s: X-Relay-Backend = %q, want g-ab", backend, got)
 		}
 		body := readSSE(t, resp)
 		if !strings.Contains(body, "hello from "+backend) {
@@ -454,6 +458,130 @@ func TestChatBackendPinRejects(t *testing.T) {
 		t.Fatalf("wrong-backend plain model: status = %d, want 400", resp.StatusCode)
 	}
 	resp.Body.Close()
+}
+
+// ---- diagnostics header disclosure (#87 review round) ---------------------
+
+// The X-Relay-* diagnostics headers must not reveal more than the user
+// already sees: a hidden-membership pool keeps its member model and backend
+// names internal wiring — the same discipline as the #31 attribution echo —
+// while an expose_members pool (members are public catalog rows) may name
+// the box and member that actually served.
+func TestChatDiagnosticsHeaderDisclosure(t *testing.T) {
+	e := newChatEnv(t)
+	tok := e.token(t, e.alice)
+
+	// Hidden-membership group: both headers carry the GROUP name only.
+	resp := e.chat(t, tok, map[string]any{
+		"key_id": e.keyA1.ID, "model": "g-ab",
+		"messages": []map[string]string{{"role": "user", "content": "hi"}},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("hidden group: status = %d (%s)", resp.StatusCode, errBody(t, resp))
+	}
+	for _, h := range []string{"X-Relay-Backend", "X-Relay-Model"} {
+		if got := resp.Header.Get(h); got != "g-ab" {
+			t.Errorf("%s = %q, want g-ab (member names must not leak)", h, got)
+		}
+	}
+	readSSE(t, resp)
+
+	// expose_members pool: its members are public names, so the real
+	// serving backend and member model ride the headers.
+	gmP, err := store.CreateModel(e.db, e.backendB.ID, "up-gm-p", "gm-p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gp, err := store.CreateGroup(e.db, "g-pool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateGroup(e.db, gp.ID, nil, ptr64(true),
+		[]store.GroupMemberInput{{ModelID: gmP.ID, Position: 0}},
+		store.WithExposeMembers(true)); err != nil {
+		t.Fatal(err)
+	}
+	resp = e.chat(t, tok, map[string]any{
+		"key_id": e.keyA1.ID, "model": "g-pool",
+		"messages": []map[string]string{{"role": "user", "content": "hi"}},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("expose pool: status = %d (%s)", resp.StatusCode, errBody(t, resp))
+	}
+	if got := resp.Header.Get("X-Relay-Backend"); got != "engine-b" {
+		t.Errorf("expose pool: X-Relay-Backend = %q, want engine-b", got)
+	}
+	if got := resp.Header.Get("X-Relay-Model"); got != "gm-p" {
+		t.Errorf("expose pool: X-Relay-Model = %q, want gm-p", got)
+	}
+	readSSE(t, resp)
+	// Plain models keep the real names — pinned by
+	// TestChatStreamAndAttributionOnSelectedKey (engine-a / m-alice).
+}
+
+// ---- price-pending members are not pin options ----------------------------
+
+// A price-pending member cannot serve (the store's eligibility rule and the
+// pipeline's candidate filter both exclude it), so it must not be offered as
+// a pin option — and a forced pin to it must fail validation with the honest
+// "does not serve" instead of a later confusing 503.
+func TestChatPinListSkipsPricePendingMember(t *testing.T) {
+	e := newChatEnv(t)
+	tok := e.token(t, e.alice)
+	m1, err := store.CreateModel(e.db, e.backendA.ID, "up-pp1", "m-pp1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2, err := store.CreateModel(e.db, e.backendB.ID, "up-pp2", "m-pp2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := store.CreateGroup(e.db, "g-pp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateGroup(e.db, g.ID, nil, ptr64(true), []store.GroupMemberInput{
+		{ModelID: m1.ID, Position: 0}, {ModelID: m2.ID, Position: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Gate the second member's row the way the fed price gate does (#59):
+	// price_pending=1 disables serving until the price is accepted.
+	if _, err := e.db.Exec(`UPDATE models SET price_pending=1 WHERE id=?`, m2.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pin options: only the serving member's box.
+	resp := e.do(t, tok, http.MethodGet, "/api/chat/backends?model=g-pp", nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("pin list: status = %d (%s)", resp.StatusCode, errBody(t, resp))
+	}
+	var v struct {
+		Backends []struct {
+			ID   int64  `json:"id"`
+			Name string `json:"name"`
+		} `json:"backends"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(v.Backends) != 1 || v.Backends[0].Name != "engine-a" {
+		got := make([]string, 0, len(v.Backends))
+		for _, b := range v.Backends {
+			got = append(got, b.Name)
+		}
+		t.Errorf("g-pp pins = %v, want [engine-a]", got)
+	}
+
+	// A forced pin to the gated box is refused at validation.
+	resp = e.chat(t, tok, map[string]any{
+		"key_id": e.keyA1.ID, "model": "g-pp", "backend_id": e.backendB.ID,
+		"messages": []map[string]string{{"role": "user", "content": "hi"}},
+	})
+	if resp.StatusCode != 400 || !strings.Contains(errBody(t, resp), "does not serve") {
+		t.Fatalf("price-pending pin: status = %d, want 400 does-not-serve", resp.StatusCode)
+	}
 }
 
 func TestChatBackendsPinList(t *testing.T) {

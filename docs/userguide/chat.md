@@ -38,8 +38,10 @@ Under every reply:
 bob-box · 1.2s to first token · PP 1.6k t/s · TG 43 t/s · 312→188 tok · ≈ 0.004 €
 ```
 
-- **served-by** — the backend that actually answered (for a group, the
-  member the routing picked or your pin forced).
+- **served-by** — the backend that actually answered. For a pool that
+  exposes its members (a provider pool) this is the member's box the routing
+  picked or your pin forced; for a pool with hidden membership it is the pool
+  name — who is inside a hidden pool stays the operator's business.
 - **to first token** — client-measured time to first token.
 - **PP / TG** — benchmark-style speeds computed from the timings and the
   usage chunk: prompt tokens / TTFT and completion tokens / generation

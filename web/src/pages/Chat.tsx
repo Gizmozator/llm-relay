@@ -10,6 +10,8 @@ import {
   computeSpeeds,
   fmtMs,
   fmtSpeed,
+  patchLastAssistant,
+  rollbackTurn,
 } from '../chat';
 import type { ChatUsage } from '../chat';
 import { Banner, Empty } from '../components/ui';
@@ -61,6 +63,13 @@ export default function ChatPage() {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
   const listRef = useRef<HTMLDivElement>(null);
+  // The in-flight stream's canceller (#87 fix round): Clear and unmount must
+  // actually stop the fetch — a stream that outlives its conversation would
+  // patch messages that no longer exist (and keep the engine generating).
+  const abortRef = useRef<AbortController | null>(null);
+  useEffect(() => {
+    return () => abortRef.current?.abort(); // navigation away kills the stream
+  }, []);
 
   // Keys are attribution labels: only live (non-revoked) ones can carry
   // usage, so revoked keys are not offered.
@@ -109,6 +118,8 @@ export default function ChatPage() {
     setMessages((prev) => [...prev, { role: 'user', content: text }, { role: 'assistant', content: '' }]);
     setInput('');
 
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
     const t0 = performance.now();
     let ttftMs = 0;
     let usage: ChatUsage | null = null;
@@ -119,6 +130,7 @@ export default function ChatPage() {
           Authorization: 'Bearer ' + (getToken() ?? ''),
           'Content-Type': 'application/json',
         },
+        signal: ctrl.signal,
         body: JSON.stringify({
           key_id: keyId,
           model,
@@ -135,7 +147,7 @@ export default function ChatPage() {
           /* non-JSON error body: keep the status line */
         }
         setError(msg);
-        setMessages((prev) => prev.slice(0, -2)); // roll back the turn
+        setMessages(rollbackTurn); // roll back the turn (empty placeholder only)
         return;
       }
       const backend = resp.headers.get('X-Relay-Backend') ?? 'unknown box';
@@ -143,24 +155,15 @@ export default function ChatPage() {
       const dec = new TextDecoder();
       const parse = createChatStreamParser();
       let done = false;
-      const appendTo = (patch: Partial<ChatMsg>) =>
-        setMessages((prev) => {
-          const next = [...prev];
-          next[next.length - 1] = { ...next[next.length - 1], ...patch };
-          return next;
-        });
       while (reader) {
         const { value, done: rdDone } = await reader.read();
         if (rdDone) break;
-        const ev = parse(dec.decode(value, { stream: true }));
+        const ev = parse.push(dec.decode(value, { stream: true }));
         if (ev.content) {
           if (!ttftMs) ttftMs = performance.now() - t0;
-          setMessages((prev) => {
-            const next = [...prev];
-            const last = next[next.length - 1];
-            next[next.length - 1] = { ...last, content: last.content + ev.content };
-            return next;
-          });
+          setMessages((prev) =>
+            patchLastAssistant(prev, (last) => ({ ...last, content: last.content + ev.content })),
+          );
         }
         if (ev.usage) usage = ev.usage;
         if (ev.done) {
@@ -168,22 +171,47 @@ export default function ChatPage() {
           break;
         }
       }
+      if (!done) {
+        // Stream closed without [DONE]: the last line may still sit in the
+        // parser buffer (an upstream that ends without a trailing newline) —
+        // flush it before deciding the reply is partial.
+        const tail = parse.flush();
+        if (tail.content) {
+          setMessages((prev) =>
+            patchLastAssistant(prev, (last) => ({ ...last, content: last.content + tail.content })),
+          );
+        }
+        if (tail.usage) usage = tail.usage;
+        done = tail.done;
+      }
       const totalMs = performance.now() - t0;
       const plain = selectedModel && selectedModel.kind === 'model';
       const cost =
         usage && plain
           ? estimateCostMicro(selectedModel.price_in, selectedModel.price_out, usage.prompt, usage.completion)
           : null;
-      appendTo({
-        truncated: !done,
-        meta: { backend, ttftMs, totalMs, usage, costMicro: cost },
-      });
+      setMessages((prev) =>
+        patchLastAssistant(prev, (last) => ({
+          ...last,
+          truncated: !done,
+          meta: { backend, ttftMs, totalMs, usage, costMicro: cost },
+        })),
+      );
     } catch (e) {
+      if (ctrl.signal.aborted) return; // intentional cancel (Clear / unmount): no error, no rollback noise
       setError(errMsg(e));
-      setMessages((prev) => prev.slice(0, -2));
+      setMessages(rollbackTurn); // keep a streamed partial (it was metered), drop an empty turn
     } finally {
+      if (abortRef.current === ctrl) abortRef.current = null;
       setSending(false);
     }
+  };
+
+  // Clear is a debug-tool stop: it kills the in-flight stream first (killing
+  // a stuck generation is the point), then empties the transcript.
+  const clearChat = () => {
+    abortRef.current?.abort();
+    setMessages([]);
   };
 
   const totals = useMemo(() => {
@@ -216,15 +244,20 @@ export default function ChatPage() {
     );
   }
 
-  const noKeys = !keys.loading && liveKeys.length === 0;
-  const noModels = !models.loading && (models.data?.length ?? 0) === 0;
+  // A failed load is NOT an empty list: "no keys" when the API is down
+  // misdirects the user to the keys page instead of a retry. Empty-state
+  // banners only render when the load actually succeeded and came back
+  // empty; failures get their own banner with a retry.
+  const noKeys = !keys.loading && !keys.error && liveKeys.length === 0;
+  const noModels = !models.loading && !models.error && (models.data?.length ?? 0) === 0;
+  const loadError = keys.error || models.error || '';
 
   return (
     <div className="page">
       <div className="page-head">
         <h2>Chat</h2>
         <div className="page-head-actions">
-          <button className="btn" onClick={() => setMessages([])} disabled={messages.length === 0}>
+          <button className="btn" onClick={clearChat} disabled={messages.length === 0 && !sending}>
             Clear
           </button>
         </div>
@@ -273,6 +306,20 @@ export default function ChatPage() {
             </label>
           )}
         </div>
+        {loadError && (
+          <Banner>
+            {loadError}{' '}
+            <button
+              className="link-btn"
+              onClick={() => {
+                keys.reload();
+                models.reload();
+              }}
+            >
+              Retry
+            </button>
+          </Banner>
+        )}
         {noKeys && <Banner>No active API keys — create one on the My keys page first.</Banner>}
         {noModels && <Banner>No models are available on this relay yet.</Banner>}
       </section>
@@ -306,8 +353,8 @@ export default function ChatPage() {
           <input
             className="input chat-input"
             value={input}
-            placeholder={noKeys || noModels ? 'Pick setup above first…' : 'Type a message…'}
-            disabled={sending || noKeys || noModels}
+            placeholder={loadError ? 'Load failed — retry above…' : noKeys || noModels ? 'Pick setup above first…' : 'Type a message…'}
+            disabled={sending || !!loadError || noKeys || noModels}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
@@ -316,7 +363,7 @@ export default function ChatPage() {
               }
             }}
           />
-          <button className="btn" onClick={() => void send()} disabled={sending || noKeys || noModels || !input.trim()}>
+          <button className="btn" onClick={() => void send()} disabled={sending || !!loadError || noKeys || noModels || !input.trim()}>
             {sending ? '…' : 'Send'}
           </button>
         </div>

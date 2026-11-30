@@ -11,6 +11,8 @@ import {
   estimateCostMicro,
   fmtSpeed,
   fmtMs,
+  patchLastAssistant,
+  rollbackTurn,
 } from './chat.ts';
 
 const src = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
@@ -19,15 +21,15 @@ const src = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8')
 
 test('parser extracts content deltas across split chunks', () => {
   const p = createChatStreamParser();
-  let out = p('data: {"choices":[{"delta":{"content":"Hel');
+  let out = p.push('data: {"choices":[{"delta":{"content":"Hel');
   assert.equal(out.content, ''); // line not terminated yet
-  out = p('lo"}}]}\n\ndata: {"choices":[{"delta":{"content":" world"}}]}\n\n');
+  out = p.push('lo"}}]}\n\ndata: {"choices":[{"delta":{"content":" world"}}]}\n\n');
   assert.equal(out.content, 'Hello world');
 });
 
 test('parser reads the final usage chunk and [DONE]', () => {
   const p = createChatStreamParser();
-  const out = p(
+  const out = p.push(
     'data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}\n\n' +
       'data: [DONE]\n\n',
   );
@@ -37,7 +39,7 @@ test('parser reads the final usage chunk and [DONE]', () => {
 
 test('parser ignores keepalive comments and unparseable payloads', () => {
   const p = createChatStreamParser();
-  const out = p(': keepalive\n\ndata: {broken json\n\ndata: {"choices":[{"delta":{"content":"x"}}]}\n\n');
+  const out = p.push(': keepalive\n\ndata: {broken json\n\ndata: {"choices":[{"delta":{"content":"x"}}]}\n\n');
   assert.equal(out.content, 'x');
   assert.equal(out.done, false);
   assert.equal(out.usage, undefined);
@@ -45,8 +47,31 @@ test('parser ignores keepalive comments and unparseable payloads', () => {
 
 test('parser handles CRLF lines', () => {
   const p = createChatStreamParser();
-  const out = p('data: {"choices":[{"delta":{"content":"crlf"}}]}\r\n\r\n');
+  const out = p.push('data: {"choices":[{"delta":{"content":"crlf"}}]}\r\n\r\n');
   assert.equal(out.content, 'crlf');
+});
+
+test('flush parses a final line the upstream never terminated', () => {
+  // An engine that closes the socket right after the usage line (no trailing
+  // \n) must not silently lose it: without the flush the reply would read as
+  // truncated AND the token counts would vanish from the diagnostics line.
+  const p = createChatStreamParser();
+  const mid = p.push('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n');
+  assert.equal(mid.content, 'hi');
+  const tail = p.push('data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":4}}');
+  assert.equal(tail.usage, undefined); // still buffered, no newline yet
+  const flushed = p.flush();
+  assert.deepEqual(flushed.usage, { prompt: 9, completion: 4 });
+});
+
+test('flush also recovers an unterminated [DONE] and is idempotent', () => {
+  const p = createChatStreamParser();
+  p.push('data: {"choices":[{"delta":{"content":"x"}}]}\n\ndata: [DONE]');
+  const flushed = p.flush();
+  assert.equal(flushed.done, true);
+  // Nothing left in the buffer: a second flush is a clean no-op.
+  const again = p.flush();
+  assert.deepEqual({ ...again, usage: again.usage ?? null }, { content: '', usage: null, done: false });
 });
 
 // ---- speed math ----------------------------------------------------------
@@ -72,6 +97,15 @@ test('computeSpeeds guards every divide by zero', () => {
   const u = computeSpeeds({ ttftMs: 100, totalMs: 1000, prompt: 0, completion: 0 });
   assert.equal(u.tg, null);
   assert.equal(u.pp, null);
+});
+
+test('computeSpeeds refuses TG when no first token was ever measured', () => {
+  // ttftMs == 0 means the parser never saw a content token (engine errored
+  // mid-stream, usage arrived alone). genMs would silently equal totalMs —
+  // a TG that includes prefill, contradicting the documented formula.
+  const s = computeSpeeds({ ttftMs: 0, totalMs: 5000, prompt: 100, completion: 50 });
+  assert.equal(s.tg, null);
+  assert.equal(s.pp, null);
 });
 
 test('computeSpeeds never returns NaN or Infinity', () => {
@@ -103,6 +137,55 @@ test('speed and ms formatters stay compact', () => {
   assert.equal(fmtSpeed(null), '–');
   assert.equal(fmtMs(1234), '1.2s');
   assert.equal(fmtMs(87), '87ms');
+});
+
+// ---- list lifecycle helpers (stream outliving its conversation) -----------
+
+test('patchLastAssistant no-ops on an empty or non-assistant-terminated list', () => {
+  const empty: { role: string; content: string }[] = [];
+  // The exact crash the guards exist for: a stream still delivering after
+  // Clear emptied the transcript. Old code wrote index -1 silently.
+  assert.equal(patchLastAssistant(empty, (m) => ({ ...m, content: m.content + 'x' })), empty);
+  const userLast = [
+    { role: 'user', content: 'hi' },
+    { role: 'user', content: 'again' },
+  ];
+  const out = patchLastAssistant(userLast, (m) => ({ ...m, content: m.content + 'x' }));
+  assert.equal(out, userLast); // same reference: untouched
+  const assistantLast = [
+    { role: 'user', content: 'hi' },
+    { role: 'assistant', content: 'hel' },
+  ];
+  const patched = patchLastAssistant(assistantLast, (m) => ({ ...m, content: m.content + 'lo' }));
+  assert.equal(patched[1].content, 'hello');
+  assert.equal(assistantLast[1].content, 'hel'); // input not mutated
+});
+
+test('rollbackTurn drops an empty turn but keeps a streamed partial', () => {
+  // Nothing streamed: the whole (user + empty assistant) turn disappears.
+  const clean = [
+    { role: 'user', content: 'a' },
+    { role: 'assistant', content: 'A' },
+    { role: 'user', content: 'b' },
+    { role: 'assistant', content: '' },
+  ];
+  assert.deepEqual(rollbackTurn(clean), [
+    { role: 'user', content: 'a' },
+    { role: 'assistant', content: 'A' },
+  ]);
+  // Content streamed before the failure: the partial answer was really
+  // generated AND metered — it stays, marked truncated, not silently lost.
+  const partial = [
+    { role: 'user', content: 'b' },
+    { role: 'assistant', content: 'half an ans' },
+  ];
+  const kept = rollbackTurn(partial);
+  assert.equal(kept.length, 2);
+  assert.equal(kept[1].content, 'half an ans');
+  assert.equal(kept[1].truncated, true);
+  // Degenerate shapes must not slice into nothing.
+  assert.deepEqual(rollbackTurn([{ role: 'user', content: 'solo' }]), [{ role: 'user', content: 'solo' }]);
+  assert.deepEqual(rollbackTurn([]), []);
 });
 
 // ---- page wiring (source-level pins, no DOM harness) ----------------------
@@ -143,6 +226,30 @@ test('streaming goes through fetch + ReadableStream, not EventSource', () => {
   assert.ok(page.includes("fetch('/api/chat/completions'"), 'chat must POST through fetch');
   assert.ok(page.includes('getReader()'), 'stream must be consumed via ReadableStream');
   assert.ok(!page.includes('EventSource'), 'EventSource cannot carry a POST body');
+});
+
+test('stream lifecycle: abort on Clear and on unmount, guarded list writes', () => {
+  assert.ok(page.includes('AbortController'), 'no AbortController');
+  assert.ok(page.includes('signal: ctrl.signal'), 'fetch must carry the abort signal');
+  assert.ok(/return \(\) => abortRef\.current\?\.abort\(\)/.test(page), 'unmount must abort the stream');
+  assert.ok(/const clearChat = \(\) => \{\s*abortRef\.current\?\.abort\(\)/.test(page), 'Clear must abort first');
+  assert.ok(page.includes('onClick={clearChat}'), 'Clear button must route through clearChat');
+  assert.ok(page.includes('ctrl.signal.aborted'), 'intentional aborts must not surface as errors');
+  // The list writes go through the guarded helpers (no raw slice(0,-2) or
+  // index -1 patching left in the page).
+  assert.ok(page.includes('patchLastAssistant'), 'streaming must patch via patchLastAssistant');
+  assert.ok(page.includes('setMessages(rollbackTurn)'), 'failure rollback must use rollbackTurn');
+  assert.ok(!page.includes('slice(0, -2)'), 'raw turn rollback must be gone');
+  assert.ok(page.includes('parse.flush()'), 'reader end must flush the parser buffer');
+});
+
+test('load failures surface as errors with retry, not as empty lists', () => {
+  // A down API must not tell the user to go create keys.
+  assert.ok(page.includes('!keys.error'), 'empty-keys state must be gated on load success');
+  assert.ok(page.includes('!models.error'), 'empty-models state must be gated on load success');
+  assert.ok(page.includes('keys.reload()'), 'error banner must offer a keys retry');
+  assert.ok(page.includes('models.reload()'), 'error banner must offer a models retry');
+  assert.ok(page.includes('Retry'), 'retry affordance label missing');
 });
 
 test('api surface: flag, fed marker, pin list endpoint', () => {

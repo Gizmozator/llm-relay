@@ -631,9 +631,22 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	// first pick) and the catalog name it served under. They ride response
 	// headers so the stream itself stays byte-identical to the upstream;
 	// ordinary traffic carries no chat identity and gets no extra headers.
+	//
+	// Same discipline as the attribution echo below (#31): a group whose
+	// membership is NOT exposed keeps its members' model and backend names
+	// internal wiring — echoing them here would leak exactly what the echo
+	// refuses to. For such groups both headers carry the GROUP name (what
+	// the user already sees): the reply says "served by the pool", never
+	// "served by member X on box Y". Plain models and expose_members pools
+	// keep the real names.
 	if ci != nil {
-		w.Header().Set("X-Relay-Backend", backend.Name)
-		w.Header().Set("X-Relay-Model", model.Name)
+		if tgt.Kind == store.TargetGroup && tgt.Group != nil && !tgt.Group.ExposeMembers {
+			w.Header().Set("X-Relay-Backend", tgt.Group.Name)
+			w.Header().Set("X-Relay-Model", tgt.Group.Name)
+		} else {
+			w.Header().Set("X-Relay-Backend", backend.Name)
+			w.Header().Set("X-Relay-Model", model.Name)
+		}
 	}
 
 	// Attribution echo (ticket #31): a request that went through an
