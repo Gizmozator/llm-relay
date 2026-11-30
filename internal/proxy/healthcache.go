@@ -250,7 +250,10 @@ func (hc *HealthCache) probe(ctx context.Context, b store.Backend) HealthEntry {
 	// panicking caller reports "health probe panicked". `done` keeps the
 	// stamp off the success path (this defer runs there too), and the zero
 	// At makes the next Status re-probe instead of trusting the degraded
-	// entry for a whole TTL.
+	// entry for a whole TTL. Deliberate trade: StatusCached (display-only
+	// listing path) reads a zero At as "never probed" and shows optimistic
+	// online — routing never consults StatusCached, and the next Status
+	// call re-probes and replaces the stamp.
 	done := false
 	defer func() {
 		hc.mu.Lock()
