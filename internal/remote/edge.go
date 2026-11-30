@@ -312,14 +312,18 @@ func (e *Edge) forward(w http.ResponseWriter, r *http.Request) {
 			}
 		case <-headC:
 			// No head within the bound: the channel is alive but the relay
-			// is stalled behind it. Tell the relay to stop serving this
-			// request (the Cancel unwinds its proxy call and frees the
-			// upstream), release the tunnel slot (sync.Once-guarded, so
-			// exactly once), and answer the local client with an honest
-			// gateway timeout — same envelope as every other head-wait
-			// error path.
-			_ = conn.Send(&fed.Cancel{T: fed.TCancel, ID: id})
+			// is stalled behind it. Release the tunnel slot FIRST
+			// (sync.Once-guarded, so exactly once): conn.Send can block on
+			// a stalled peer's write queue, and freeing the slot is the
+			// whole point of this branch — it must never queue behind the
+			// Cancel. Then tell the relay to stop serving this request (the
+			// Cancel unwinds its proxy call and frees the upstream; a
+			// failed send is harmless — the frame is dropped or the channel
+			// dies, and this arm already returns), and answer the local
+			// client with an honest gateway timeout — same envelope as
+			// every other head-wait error path.
 			release()
+			_ = conn.Send(&fed.Cancel{T: fed.TCancel, ID: id})
 			e.logf("remote: edge: backend channel %s: request %s got no response head within %s — answering 504",
 				e.Addr, id, e.headTimeout)
 			writeEdgeError(w, http.StatusGatewayTimeout, "relay did not send response headers within the head timeout")
