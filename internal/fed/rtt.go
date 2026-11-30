@@ -128,9 +128,11 @@ func (s *rttStore) snapshotSince(since time.Time) map[int64][]RTTSample {
 // cap (~31 MB each at the 32-peer worst case). The ring is a time-ordered
 // FIFO (pong samples arrive on the wall clock), so the `since` boundary is
 // binary-searchable in logical order and the tail from there is the answer.
-// The copy re-checks every sample and the prefix is scanned for stragglers,
-// so a clock-skewed sample out of order can neither leak into the result
-// nor hide from it — identical output to the old per-element filter on any
+// The copy re-checks every sample and the prefix [0, b) is scanned for
+// stragglers — INCLUDING the b == n case, where the prefix is the whole
+// ring: sort.Search only finds the boundary on ordered data and on skewed
+// data its probes can walk past an unprobed in-window sample — so the
+// guarantee "identical output to the old per-element filter" holds on ANY
 // input, one allocation instead of two full materializations.
 func (r *rttRing) sinceCopy(since time.Time) []RTTSample {
 	n := len(r.samples)
@@ -138,9 +140,6 @@ func (r *rttRing) sinceCopy(since time.Time) []RTTSample {
 		return nil
 	}
 	b := sort.Search(n, func(i int) bool { return !r.logicalAt(i).At.Before(since) })
-	if b == n {
-		return nil // every sample is older than since
-	}
 	keep := make([]RTTSample, 0, n-b)
 	for i := b; i < n; i++ {
 		if sm := r.logicalAt(i); !sm.At.Before(since) {

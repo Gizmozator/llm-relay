@@ -185,6 +185,29 @@ func TestRTTSnapshotSinceSingleAllocation(t *testing.T) {
 	}
 }
 
+// The ocr-round pin for the b == n path: sort.Search only probes midpoints
+// (a false probe moves the boundary past it), so with backward skew it can
+// conclude "everything out of window" (returns n) while an UNPROBED earlier
+// sample is still inside. The straggler scan must cover the whole ring
+// there too — the documented any-input guarantee includes this path.
+func TestRTTSnapshotSinceStragglerWhenSearchFindsNoBoundary(t *testing.T) {
+	st := newRTTStore()
+	t0 := time.Now().UTC()
+	// Logical seconds: 90,91,92,100,94,95,96,95. For since = 98 s the
+	// search probes 4 (94 ✗), 6 (96 ✗), 7 (95 ✗) and returns n = 8 —
+	// yet the unprobed index 3 (100) is in window and must survive.
+	for _, s := range []int{90, 91, 92, 100, 94, 95, 96, 95} {
+		st.record(1, t0.Add(time.Duration(s)*time.Second), time.Second)
+	}
+	got := st.snapshotSince(t0.Add(98 * time.Second))
+	if len(got) != 1 || len(got[1]) != 1 {
+		t.Fatalf("b==n straggler dropped: got %v, want the one in-window sample (t0+100s)", got)
+	}
+	if !got[1][0].At.Equal(t0.Add(100 * time.Second)) {
+		t.Errorf("sample = %v, want t0+100s", got[1][0].At)
+	}
+}
+
 func TestRTTRecordRejectsNonPositive(t *testing.T) {
 	st := newRTTStore()
 	now := time.Now().UTC()
