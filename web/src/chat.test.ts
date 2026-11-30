@@ -13,6 +13,8 @@ import {
   firstTokenMs,
   fmtSpeed,
   fmtMs,
+  isFreeModel,
+  markThinking,
   patchLastAssistant,
   rollbackTurn,
 } from './chat.ts';
@@ -127,6 +129,33 @@ test('parser does not flag reasoning on content-only or empty reasoning deltas',
   assert.equal(echo.content, 'y');
 });
 
+test('parser flags array-shaped reasoning_content parts (#89 fix round)', () => {
+  // Compat upstreams may stream reasoning as a content-part ARRAY (the
+  // shape internal/proxy's flattenContent handles server-side): text
+  // parts carry `text`, Anthropic thinking blocks carry `thinking`.
+  const p = createChatStreamParser();
+  const textPart = p.push(
+    'data: {"choices":[{"delta":{"reasoning_content":[{"type":"text","text":"hmm"}]}}]}\n\n',
+  );
+  assert.equal(textPart.reasoning, true);
+  assert.equal(textPart.content, ''); // array text must never leak either
+  const thinkPart = p.push(
+    'data: {"choices":[{"delta":{"reasoning_content":[{"type":"thinking","thinking":"deep"}]}}]}\n\n',
+  );
+  assert.equal(thinkPart.reasoning, true);
+  // Junk parts — empty text, null entries, non-text types — are not tokens.
+  const junk = p.push(
+    'data: {"choices":[{"delta":{"reasoning_content":[{"type":"text","text":""},null,{"type":"image"}]}}]}\n\n',
+  );
+  assert.equal(junk.reasoning, false);
+  // An empty array (final-chunk echo) is not a token either.
+  const echo = p.push(
+    'data: {"choices":[{"delta":{"reasoning_content":[]}}],"usage":{"prompt_tokens":1,"completion_tokens":2}}\n\n',
+  );
+  assert.equal(echo.reasoning, false);
+  assert.deepEqual(echo.usage, { prompt: 1, completion: 2 });
+});
+
 test('flush reports reasoning tokens from an unterminated reasoning line', () => {
   const p = createChatStreamParser();
   p.push('data: {"choices":[{"delta":{"reasoning_content":"tail-thought"}}]}');
@@ -210,11 +239,19 @@ test('estimateCostMicro mirrors the relay per-1M billing', () => {
   assert.equal(estimateCostMicro(0, 0, 123, 456), 0);
 });
 
-test('costLabel says free for a zero estimate (#89)', () => {
-  // A free model must not read "≈ 0.0000 EUR" — that looks like a bug.
-  assert.equal(costLabel(0, 'EUR'), 'free');
+test('costLabel says free from the PRICE, never the rounded estimate (#89)', () => {
+  // A free model (catalog price 0/0) must not read "≈ 0.0000 EUR".
+  assert.ok(isFreeModel(0, 0));
+  assert.equal(costLabel(0, 'EUR', true), 'free');
+  // The trap the estimate-based inference fell into: a PAID model with a
+  // short reply also rounds to 0 micro — it is cheap, not free.
+  assert.equal(estimateCostMicro(100, 200, 10, 10), 0);
+  assert.ok(!isFreeModel(100, 200));
+  assert.ok(!isFreeModel(0, 200)); // half-free is not free
+  assert.ok(!isFreeModel(100, 0));
+  assert.equal(costLabel(0, 'EUR', false), '≈ 0.0000 EUR');
   // Non-zero keeps the dashboard money format.
-  assert.equal(costLabel(400, 'EUR'), '≈ 0.0004 EUR');
+  assert.equal(costLabel(400, 'EUR', false), '≈ 0.0004 EUR');
 });
 
 test('speed and ms formatters stay compact', () => {
@@ -245,6 +282,31 @@ test('patchLastAssistant no-ops on an empty or non-assistant-terminated list', (
   const patched = patchLastAssistant(assistantLast, (m) => ({ ...m, content: m.content + 'lo' }));
   assert.equal(patched[1].content, 'hello');
   assert.equal(assistantLast[1].content, 'hel'); // input not mutated
+});
+
+test('markThinking patches once, then no-ops while the flag is already up (#89 fix round)', () => {
+  // The re-render guard: a reasoning engine streams thinking deltas by the
+  // thousand; every one of them re-creating the array (new identity, full
+  // re-render, scroll effect) for a state that cannot change is the waste
+  // this guard kills. Same reference = React bails out.
+  const base = [
+    { role: 'user', content: 'q' },
+    { role: 'assistant', content: '' },
+  ];
+  const first = markThinking(base);
+  assert.notEqual(first, base); // first reasoning delta: the flag goes up
+  assert.equal(first[1].thinking, true);
+  assert.equal(first[0], base[0]); // earlier turns untouched
+  // Every later thinking-only delta returns the SAME array.
+  assert.equal(markThinking(first), first);
+  // An explicitly cleared flag (content arrived, next turn) re-arms.
+  const cleared = [{ role: 'assistant', content: 'a', thinking: false }];
+  assert.equal(markThinking(cleared)[0].thinking, true);
+  // Degenerate shapes never patch.
+  const empty: { role: string }[] = [];
+  assert.equal(markThinking(empty), empty);
+  const userLast = [{ role: 'user', content: 'u' }];
+  assert.equal(markThinking(userLast), userLast);
 });
 
 test('rollbackTurn drops an empty turn but keeps a streamed partial', () => {
@@ -343,12 +405,22 @@ test('page: TTFT counts any token, thinking state wired, free cost label (#89)',
   // be gone (this pin fails the moment someone reverts to `if (!ttftMs)`).
   assert.ok(page.includes('firstTokenMs'), 'TTFT must be stamped via firstTokenMs');
   assert.ok(!page.includes('if (!ttftMs) ttftMs'), 'content-only TTFT gate must be gone');
-  // The thinking… state: driven by the per-message flag, rendered muted.
+  // The thinking… state: driven by the per-message flag, rendered muted,
+  // and patched through the no-op-guarded helper (no re-render per delta).
   assert.ok(page.includes('ev.reasoning'), 'the page must read the reasoning flag');
   assert.ok(page.includes('m.thinking'), 'the thinking state must drive the indicator');
   assert.ok(page.includes('thinking…'), 'the thinking… indicator label is missing');
-  // The reply cost goes through the free-aware label.
+  assert.ok(page.includes('setMessages(markThinking)'), 'the thinking patch must go through markThinking');
+  // The reply cost goes through the free-aware label, free derived from price.
   assert.ok(page.includes('costLabel('), 'the reply cost must use costLabel');
+  assert.ok(page.includes('isFreeModel('), 'free must be derived from the catalog price');
+  // The streaming placeholder is an extracted helper — no nested ternary
+  // in the JSX (repo style).
+  assert.ok(page.includes('function chatBody('), 'the body render must be an extracted helper');
+  assert.ok(page.includes('chatBody(m,'), 'the message body must call chatBody');
+  // The content-append invariant (append + clear thinking) lives exactly
+  // once — a duplicated block is how the two paths drift apart.
+  assert.equal((page.match(/content: last\.content \+/g) ?? []).length, 1, 'content-append must live in exactly one place');
 });
 
 test('api surface: flag, fed marker, pin list endpoint', () => {

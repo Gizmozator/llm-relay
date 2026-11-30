@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import { api, errMsg, getToken } from '../api';
 import type { ApiKey, PublicModel } from '../api';
 import { fmtMoney } from '../format';
@@ -12,6 +13,8 @@ import {
   firstTokenMs,
   fmtMs,
   fmtSpeed,
+  isFreeModel,
+  markThinking,
   patchLastAssistant,
   rollbackTurn,
 } from '../chat';
@@ -39,6 +42,10 @@ interface ReplyMeta {
   /** Catalog-price estimate; null for group models (billing follows the
    *  member that served, which the browser cannot see). */
   costMicro: number | null;
+  /** The model's catalog price is 0/0 (#89 fix round): the cost shows
+   *  "free" — derived from the PRICE, because a paid model's short reply
+   *  also rounds to 0 micro and must not falsely read free. */
+  free: boolean;
 }
 
 interface ChatMsg {
@@ -128,6 +135,13 @@ export default function ChatPage() {
     const t0 = performance.now();
     let ttftMs = 0;
     let usage: ChatUsage | null = null;
+    // The ONE place that appends streamed content (#89 fix round): the text
+    // lands and the thinking… flag drops — the stream loop and the flush
+    // tail share this so the invariant cannot drift between them.
+    const appendContent = (text: string) =>
+      setMessages((prev) =>
+        patchLastAssistant(prev, (last) => ({ ...last, content: last.content + text, thinking: false })),
+      );
     try {
       const resp = await fetch('/api/chat/completions', {
         method: 'POST',
@@ -169,14 +183,11 @@ export default function ChatPage() {
         // counting only content made PP collapse and TG inflate.
         const stamp = firstTokenMs(ev, ttftMs, performance.now() - t0);
         if (stamp !== null) ttftMs = stamp;
-        if (ev.reasoning && !ev.content) {
-          setMessages((prev) => patchLastAssistant(prev, (last) => ({ ...last, thinking: true })));
-        }
-        if (ev.content) {
-          setMessages((prev) =>
-            patchLastAssistant(prev, (last) => ({ ...last, content: last.content + ev.content, thinking: false })),
-          );
-        }
+        // markThinking returns the same array while the flag is already up,
+        // so a thousand thinking deltas re-render once, not a thousand
+        // times (#89 fix round).
+        if (ev.reasoning && !ev.content) setMessages(markThinking);
+        if (ev.content) appendContent(ev.content);
         if (ev.usage) usage = ev.usage;
         if (ev.done) {
           done = true;
@@ -190,11 +201,7 @@ export default function ChatPage() {
         const tail = parse.flush();
         const tailStamp = firstTokenMs(tail, ttftMs, performance.now() - t0);
         if (tailStamp !== null) ttftMs = tailStamp;
-        if (tail.content) {
-          setMessages((prev) =>
-            patchLastAssistant(prev, (last) => ({ ...last, content: last.content + tail.content, thinking: false })),
-          );
-        }
+        if (tail.content) appendContent(tail.content);
         if (tail.usage) usage = tail.usage;
         done = tail.done;
       }
@@ -204,12 +211,15 @@ export default function ChatPage() {
         usage && plain
           ? estimateCostMicro(selectedModel.price_in, selectedModel.price_out, usage.prompt, usage.completion)
           : null;
+      // "free" is a PRICE statement (#89 fix round): a paid model whose
+      // short reply rounds to 0 micro is cheap, not free.
+      const free = !!selectedModel && isFreeModel(selectedModel.price_in, selectedModel.price_out);
       setMessages((prev) =>
         patchLastAssistant(prev, (last) => ({
           ...last,
           truncated: !done,
           thinking: false, // the stream is over: never leave "thinking…" up
-          meta: { backend, ttftMs, totalMs, usage, costMicro: cost },
+          meta: { backend, ttftMs, totalMs, usage, costMicro: cost, free },
         })),
       );
     } catch (e) {
@@ -350,12 +360,7 @@ export default function ChatPage() {
               <div key={i} className={`chat-msg chat-${m.role}`}>
                 <div className="chat-role">{m.role === 'user' ? 'you' : 'assistant'}</div>
                 <div className="chat-body">
-                  {m.content ||
-                    (sending && i === messages.length - 1
-                      ? m.thinking
-                        ? <span className="dim">thinking…</span>
-                        : '…'
-                      : '')}
+                  {chatBody(m, sending && i === messages.length - 1)}
                   {m.truncated && <span className="dim"> (stream ended early)</span>}
                 </div>
                 {m.meta && <ReplyLine meta={m.meta} currency={currency} />}
@@ -392,6 +397,17 @@ export default function ChatPage() {
   );
 }
 
+/** The message body (#89 fix round): while the newest reply waits for its
+ *  first visible token it shows a muted "thinking…" if reasoning tokens
+ *  have arrived (the wait is explained, not a frozen bubble) or a bare
+ *  ellipsis while nothing has. Extracted so the JSX holds no nested
+ *  ternary. */
+function chatBody(m: ChatMsg, streamingLast: boolean): ReactNode {
+  if (m.content) return m.content;
+  if (!streamingLast) return '';
+  return m.thinking ? <span className="dim">thinking…</span> : '…';
+}
+
 /** The per-reply diagnostics line — the debug value of the whole page:
  *  which box answered, how fast, and (approximate) PP/TG speeds derived
  *  client-side from the timings and the usage chunk. */
@@ -406,7 +422,7 @@ function ReplyLine({ meta, currency }: { meta: ReplyMeta; currency: string }) {
   if (pp !== null) parts.push(`PP ${fmtSpeed(pp)} t/s`);
   if (tg !== null) parts.push(`TG ${fmtSpeed(tg)} t/s`);
   if (meta.usage) parts.push(`${meta.usage.prompt}→${meta.usage.completion} tok`);
-  if (meta.costMicro !== null) parts.push(costLabel(meta.costMicro, currency));
+  if (meta.costMicro !== null) parts.push(costLabel(meta.costMicro, currency, meta.free));
   return (
     <div className="chat-meta" title="Speeds are client-side approximations: TTFT includes queue and network.">
       {parts.join(' · ')}

@@ -66,11 +66,26 @@ export function createChatStreamParser(): ChatStreamParser {
         const delta = j?.choices?.[0]?.delta?.content;
         if (typeof delta === 'string') content += delta;
         // Reasoning engines (#89): thinking deltas arrive as
-        // delta.reasoning_content before any content. Only a non-empty
-        // string counts — engines echo the field as "" on final chunks,
-        // and a non-string value is not a token.
+        // delta.reasoning_content before any content. Two shapes exist:
+        // a plain string, and — on compat upstreams — an ARRAY of content
+        // parts (the shape internal/proxy's flattenContent handles
+        // server-side): text parts carry `text`, Anthropic thinking
+        // blocks carry `thinking`. Presence is all the flag needs; the
+        // text is never appended to content. Engines echo the field as
+        // "" / an empty array on final chunks — not a token.
         const rc = j?.choices?.[0]?.delta?.reasoning_content;
-        if (typeof rc === 'string' && rc !== '') reasoning = true;
+        if (typeof rc === 'string') {
+          if (rc !== '') reasoning = true;
+        } else if (Array.isArray(rc)) {
+          for (const part of rc) {
+            const text = part?.text;
+            const think = part?.thinking;
+            if ((typeof text === 'string' && text !== '') || (typeof think === 'string' && think !== '')) {
+              reasoning = true;
+              break;
+            }
+          }
+        }
         const u = j?.usage;
         if (u && typeof u === 'object') {
           usage = {
@@ -159,6 +174,7 @@ export interface ChatMsgLike {
   role: string;
   content?: string;
   truncated?: boolean;
+  thinking?: boolean;
 }
 
 /**
@@ -174,6 +190,20 @@ export function patchLastAssistant<T extends ChatMsgLike>(msgs: T[], make: (last
   const next = [...msgs];
   next[next.length - 1] = make(last);
   return next;
+}
+
+/**
+ * Raise the thinking… indicator on the trailing assistant message (#89 fix
+ * round): returns the SAME array when the flag is already up. A reasoning
+ * engine streams thinking deltas by the thousand; re-rendering the whole
+ * transcript (new array identity, scroll effect) for a state that cannot
+ * change is pure waste. The content-append path clears the flag, so a
+ * later turn still gets its first patch.
+ */
+export function markThinking<T extends ChatMsgLike>(msgs: T[]): T[] {
+  const last = msgs[msgs.length - 1];
+  if (!last || last.role !== 'assistant' || last.thinking === true) return msgs;
+  return patchLastAssistant(msgs, (m) => ({ ...m, thinking: true }));
 }
 
 /**
@@ -209,13 +239,21 @@ export function estimateCostMicro(
   return inCost + outCost;
 }
 
+/** A model is free when the catalog price is zero on BOTH sides (#89 fix
+ *  round): "free" must come from the price, never from the rounded
+ *  estimate — a paid model with a short reply also rounds to 0 micro. */
+export function isFreeModel(priceIn: number, priceOut: number): boolean {
+  return priceIn === 0 && priceOut === 0;
+}
+
 /**
- * Cost label for one reply (#89): a free model (catalog price 0) reads
- * "free" instead of the meaningless "≈ 0.0000 EUR"; anything else keeps
- * the money format used everywhere else in the dashboard.
+ * Cost label for one reply (#89): a free model reads "free" instead of the
+ * meaningless "≈ 0.0000 EUR"; anything else keeps the money format used
+ * everywhere else in the dashboard — including a paid model whose tiny
+ * reply rounds to 0 micro (that one is cheap, not free).
  */
-export function costLabel(costMicro: number, currency: string): string {
-  return costMicro === 0 ? 'free' : `≈ ${fmtMoney(costMicro, currency)}`;
+export function costLabel(costMicro: number, currency: string, free: boolean): string {
+  return free ? 'free' : `≈ ${fmtMoney(costMicro, currency)}`;
 }
 
 /** Compact one-line speed label: 1612 → "1.6k", 43 → "43". */
