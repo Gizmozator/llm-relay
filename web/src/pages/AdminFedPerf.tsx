@@ -180,8 +180,10 @@ function Body({
   const capSet = Number.isFinite(perf.max_inflight) && perf.max_inflight > 0;
   // #61: tunnel live but the ring still empty (fresh restart) — caption the
   // link-latency chart instead of drawing an invisible empty plot, mirroring
-  // the host chart's `reason` degrade-to-caption.
-  const linkCaption = linkLatencyCaption(perf.peers);
+  // the host chart's `reason` degrade-to-caption. Gated on the payload's
+  // window reaching the present: a past window's empty ring is the ring's
+  // reach, not a restart (linkLatencyCaption returns null there).
+  const linkCaption = linkLatencyCaption(perf.peers, perf.until);
   return (
     <>
       <div className="cards">

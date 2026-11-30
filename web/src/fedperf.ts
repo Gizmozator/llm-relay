@@ -61,23 +61,50 @@ export function numericSeries(values: (number | null)[] | null | undefined): num
 }
 
 /**
+ * windowIncludesPresent is the #61 caption gate: the pong ring is a
+ * right-now store, so "history begins after the last restart" is only a
+ * true statement about a window that reaches the present. Rolling windows
+ * (days=…, all=1) report an empty `until` (the server measures since→now);
+ * calendar months and weeks end at a concrete instant — a past one must not
+ * claim a fresh restart just because the ring is out of its reach. Anything
+ * unprovable (missing or unparseable `until`) says no.
+ */
+export function windowIncludesPresent(
+  until: string | null | undefined,
+  now: number = Date.now(),
+): boolean {
+  if (until === '') return true; // rolling window: ends at now
+  const end = until ? Date.parse(until) : NaN;
+  return Number.isFinite(end) && end > now;
+}
+
+/**
  * linkLatencyCaption is the link-latency chart's empty-state rule (#61),
- * mirroring the host chart's `reason` caption: when at least one peer's
- * tunnel is live (`link_live`) but NO peer has a single pong sample in the
- * window, the ring was wiped by a restart and samples are on their way —
- * caption the chart instead of drawing an invisible empty plot. Any sample
- * anywhere, no live tunnel (or an older server that omits `link_live`), and
- * there is nothing to promise: null (render the chart as before).
+ * mirroring the host chart's `reason` caption: when the window reaches the
+ * present AND at least one peer's tunnel is live (`link_live`) but NO peer
+ * has a single pong sample in the window, the ring was wiped by a restart
+ * and samples are on their way — caption the chart instead of drawing an
+ * invisible empty plot. A past window, any sample anywhere, no live tunnel
+ * (or an older server that omits `link_live`) → nothing to promise: null
+ * (render the chart as before).
  */
 export function linkLatencyCaption(
   peers: { link_live?: boolean; link_latency: (FedPerfLatency | null)[] | null | undefined }[],
+  until: string | null | undefined,
+  now: number = Date.now(),
 ): string | null {
+  if (!windowIncludesPresent(until, now)) return null;
   if (!peers.some((p) => p.link_live === true)) return null;
+  // A bucket that EXISTS counts as a sample — presence proves the ring was
+  // recording; whether its stats are finite is the chart's problem, not the
+  // caption's (chosen semantics, review #61).
   const hasSample = peers.some((p) =>
     (p.link_latency ?? []).some((b) => b !== null && b !== undefined),
   );
   if (hasSample) return null;
-  return 'Link latency history begins after the last restart — the hub times every pong on the live tunnel, so samples arrive every 20 s.';
+  // "20 s" mirrors the fed.Options.PingInterval default (internal/fed) —
+  // grep "20 s" when the interval changes.
+  return 'Link latency history begins after the last restart — new pings are sampled every 20 s (reload to update).';
 }
 
 /**

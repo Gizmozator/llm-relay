@@ -14,6 +14,7 @@ export const SPARSE_MAX_POINTS = 30;
  * draw either way and keeps the line-only radii.
  */
 export function pointRadii(series: number[][]): [number, number] {
+  if (!Array.isArray(series)) return [0, 3]; // bad input (API drift): dense look, never a throw
   let densest = 0;
   for (const values of series) {
     let n = 0;
