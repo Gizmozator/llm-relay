@@ -1266,6 +1266,24 @@ tr.row-click {
   width: min(920px, 96vw);
 }
 
+/* #88 fix round: between 720 and ~960px the wide drawer would sit as a
+   920px panel over the still-transparent wide-screen scrim — the sliver
+   outside it is unusable and click-away is dead. Below 960 it goes properly
+   full-width instead (the ≤720 block already darkens the scrim for the
+   narrow case; here the panel covers the viewport so there is nothing to
+   click past). The narrow fairness drawer keeps its 460px width untouched. */
+@media (max-width: 960px) {
+  .drawer-wide {
+    width: 100%;
+  }
+}
+
+/* #88 fix round: the /admin/invites → /admin/users#invites anchor lands the
+   section just below the top bar, not flush under it. */
+#invites {
+  scroll-margin-top: 16px;
+}
+
 /* Window select at the top of the fed-performance drawer body. */
 .perf-window {
   display: flex;

@@ -51,7 +51,9 @@ export function InvitesSection() {
   };
 
   return (
-    <section className="panel">
+    // id="invites": the /admin/invites redirect lands here (#invites) so the
+    // bookmark reaches the section, not the top of a possibly long table.
+    <section id="invites" className="panel">
       <div className="panel-head">
         <h3>Invites</h3>
         <button className="btn primary" onClick={() => setCreating(true)}>

@@ -50,20 +50,27 @@ test('#88 the three dropped routes keep legacy constants for their redirects', (
 
 test('#88 the dropped routes redirect to their merged hosts (replace, like #7)', () => {
   const app = src('./App.tsx');
+  // One table drives the redirect routes (the file's own one-list rule, #88
+  // fix round): a redirect cannot exist on one side only.
+  assert.match(app, /const LEGACY_REDIRECTS: \{ from: string; to: string \}\[\] = \[/);
   const redirects: [string, string][] = [
-    ['adminInvitesLegacy', 'adminUsers'],
-    ['adminFedPerfLegacy', 'adminFederation'],
-    ['adminPeeringLegacy', 'adminFederation'],
+    ['adminServersLegacy', 'ROUTES.adminFederation'],
+    ['adminInvitesLegacy', '`${ROUTES.adminUsers}#invites`'],
+    ['adminFedPerfLegacy', 'ROUTES.adminFederation'],
+    ['adminPeeringLegacy', 'ROUTES.adminFederation'],
   ];
   for (const [legacy, target] of redirects) {
     assert.match(
       app,
-      new RegExp(
-        `path=\\{childPath\\(ROUTES\\.${legacy}\\)\\}\\s*element=\\{<Navigate to=\\{ROUTES\\.${target}\\} replace \\/>\\}`,
-      ),
-      `${legacy} must <Navigate replace> to ${target}`,
+      new RegExp(`\\{ from: ROUTES\\.${legacy}, to: ${target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\}`),
+      `${legacy} must redirect to ${target}`,
     );
   }
+  // The table is the only source of the redirect routes.
+  assert.match(
+    app,
+    /LEGACY_REDIRECTS\.map\(\(r\) => \(\s*<Route\s+key=\{r\.from\}\s+path=\{childPath\(r\.from\)\}\s+element=\{<Navigate to=\{r\.to\} replace \/>\}/,
+  );
 });
 
 // ---------- user nav: exact order, gates intact ----------
@@ -177,4 +184,46 @@ test('#88 Drawer gained a wide variant and the perf drawer uses it', () => {
   assert.match(drawer, /wide = false/, 'wide is an opt-in prop (fairness drawer keeps the narrow width)');
   assert.match(drawer, /className=\{wide \? 'drawer drawer-wide' : 'drawer'\}/);
   assert.match(src('./styles.css'), /\.drawer-wide \{[^}]*width: min\(920px/);
+});
+
+// ---------- fix round (ocr review on the base commit) ----------
+
+test('#88 the Fed-performance button is role-gated like the window select', () => {
+  const fed = src('./pages/AdminFederation.tsx');
+  assert.match(
+    fed,
+    /\{curRole !== 'standalone' && \(\s*<button className="btn" onClick=\{\(\) => setPerfOpen\(true\)\}>/,
+    'a standalone has no fed tunnels to measure — no button, no empty drawer',
+  );
+});
+
+test('#88 the perf drawer body uses the SHARED one-retry lazyPage (no hand-rolled copy)', () => {
+  // The retry rule is defined once and both callers import it, so they
+  // cannot drift (the #50 one-source rule applied to the lazy wrapper).
+  assert.match(src('./lazyPage.ts'), /export function lazyPage/);
+  assert.match(src('./lazyPage.ts'), /lazy\(\(\) => load\(\)\.catch\(\(\) => load\(\)\)/);
+  assert.match(src('./App.tsx'), /import \{ lazyPage \} from '\.\/lazyPage'/);
+  assert.doesNotMatch(src('./App.tsx'), /function lazyPage</, 'App must not keep a private copy');
+  assert.match(src('./pages/AdminFederation.tsx'), /import \{ lazyPage \} from '\.\.\/lazyPage'/);
+  assert.doesNotMatch(
+    src('./pages/AdminFederation.tsx'),
+    /\.catch\(\(\) => import\(/,
+    'the drawer must not re-implement the retry inline',
+  );
+});
+
+test('#88 the wide drawer goes full-width below 960px (no 720–958px dead zone)', () => {
+  const css = src('./styles.css');
+  assert.match(css, /@media \(max-width: 960px\) \{\s*\.drawer-wide \{\s*width: 100%;\s*\}/);
+  // The narrow fairness drawer is untouched: base width stays the row-editor
+  // width and the ≤720px full-width rule still belongs to plain .drawer.
+  assert.match(css, /\.drawer \{[^}]*width: min\(460px/);
+});
+
+test('#88 the invites redirect lands ON the section: anchor id, scroll, margin', () => {
+  assert.match(src('./pages/Invites.tsx'), /<section id="invites" className="panel">/);
+  const users = src('./pages/Users.tsx');
+  assert.match(users, /window\.location\.hash === '#invites'/);
+  assert.match(users, /getElementById\('invites'\)\?\.scrollIntoView\(\)/);
+  assert.match(src('./styles.css'), /#invites \{\s*scroll-margin-top: 16px;/);
 });

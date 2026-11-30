@@ -1,4 +1,4 @@
-import { Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, errMsg, isSyntheticBackendUrl, FED_ROLES, FED_NAME_MAX_LEN } from '../api';
 import type {
@@ -15,6 +15,7 @@ import { FairnessPanel } from '../components/FairnessPanel';
 import { RedLimitPanel } from '../components/RedLimitPanel';
 import { Drawer } from '../components/Drawer';
 import { PeeringSection } from './AdminPeering';
+import { lazyPage } from '../lazyPage';
 import { useFedRole } from '../fedrole';
 import { useLoad } from '../useLoad';
 import type { LoadState } from '../useLoad';
@@ -58,11 +59,10 @@ import type { StatsWindow } from '../components/ui';
  * the Fed-performance view is a drawer opened from the page head — the same
  * drawer contract the fairness breakdown uses (components/Drawer). The perf
  * body pulls in the chart machinery, so it stays code-split: lazy-loaded when
- * the drawer first opens (one retry, App's lazyPage rule).
+ * the drawer first opens, through the shared one-retry lazyPage rule (the
+ * same helper App wires every routed page through).
  */
-const FedPerfContent = lazy(() =>
-  import('./AdminFedPerf').catch(() => import('./AdminFedPerf')),
-);
+const FedPerfContent = lazyPage(() => import('./AdminFedPerf'));
 
 export default function AdminFederationPage() {
   const toast = useToast();
@@ -368,10 +368,15 @@ export default function AdminFederationPage() {
         <div className="page-head-actions">
           {curRole !== 'standalone' && <StatsWindowSelect value={win} onChange={setWin} />}
           {/* #88: the old Fed performance page lives in this drawer now —
-              same data, same actions, one click away. */}
-          <button className="btn" onClick={() => setPerfOpen(true)}>
-            Fed performance
-          </button>
+              same data, same actions, one click away. Gated on the role like
+              the window select: a standalone has no fed tunnels to measure,
+              so the drawer would only open to its "this instance is
+              standalone" empty state. */}
+          {curRole !== 'standalone' && (
+            <button className="btn" onClick={() => setPerfOpen(true)}>
+              Fed performance
+            </button>
+          )}
         </div>
       </div>
 

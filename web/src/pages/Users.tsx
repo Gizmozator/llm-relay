@@ -24,6 +24,15 @@ export default function UsersPage() {
   // patch round-trip is running would double-submit.
   const [pending, setPending] = useState<Record<string, boolean>>({});
 
+  // #88 fix round: /admin/invites redirects to /admin/users#invites, and the
+  // browser does not scroll for a hash whose element mounts after the
+  // navigation — so the page scrolls the anchor into view once on mount.
+  useEffect(() => {
+    if (window.location.hash === '#invites') {
+      document.getElementById('invites')?.scrollIntoView();
+    }
+  }, []);
+
   const create = async (e: FormEvent) => {
     e.preventDefault();
     if (!username.trim() || passwordTooShort(password)) return;
