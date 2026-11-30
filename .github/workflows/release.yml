@@ -54,15 +54,17 @@ jobs:
 
       - name: Derive image tags
         id: meta
-        # Same tag set as `make docker-release`: :<version> and :latest,
-        # lowercased for ghcr. The version stamp baked into the binary is
-        # the tag itself (Dockerfile ARG VERSION), matching git-describe
-        # output on a release tag.
+        # Same tag set as `make docker-release`: :<version> and :latest.
+        # ghcr requires the FULL image path lowercase (the account is
+        # "Gizmozator" upstream), and the version stamp baked into the
+        # binary is the tag itself (Dockerfile ARG VERSION), matching
+        # git-describe output on a release tag.
         run: |
           lower="$(echo '${{ steps.tag.outputs.name }}' | tr '[:upper:]' '[:lower:]')"
+          repo_lc="$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
           {
-            echo "image=ghcr.io/${GITHUB_REPOSITORY}"
-            echo "tags=ghcr.io/${GITHUB_REPOSITORY}:${lower},ghcr.io/${GITHUB_REPOSITORY}:latest"
+            echo "image=ghcr.io/$repo_lc"
+            echo "tags=ghcr.io/$repo_lc:${lower},ghcr.io/$repo_lc:latest"
             echo "version=${lower}"
           } >> "$GITHUB_OUTPUT"
 
