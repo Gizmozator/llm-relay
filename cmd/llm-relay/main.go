@@ -33,6 +33,7 @@ import (
 	"llm-relay/internal/ratelimit"
 	"llm-relay/internal/remote"
 	"llm-relay/internal/store"
+	"llm-relay/internal/updatecheck"
 	"llm-relay/internal/usage"
 )
 
@@ -185,6 +186,16 @@ func run() error {
 	// feeding the perf page's headroom graphs. Degrades to a caption when
 	// the cgroup is unreadable (bare metal, cgroup v1) — never an error.
 	apiSrv.HostStats = hoststats.FromEnv()
+	// Update check (#86): CONSTRUCTED here, with every other apiSrv field —
+	// the listeners start serving further down, and ServeVersion reads
+	// apiSrv.Update on every /api/version request, so the write must happen
+	// before any handler can run (a later assignment would be a data race).
+	// The poll itself starts only after the shutdown ctx exists.
+	var upChk *updatecheck.Checker
+	if cfg.UpdateCheck {
+		upChk = updatecheck.New(buildVersion(), cfg.UpdateCheckInterval)
+		apiSrv.Update = upChk
+	}
 	ph := proxy.New(d, rec, cfg.TrustProxyHeaders)
 	// Per-model admission gate (ticket #33): rows with a concurrency limit
 	// queue the excess instead of piling onto the engine; the queue state is
@@ -516,6 +527,16 @@ func run() error {
 	// Headroom sampling loop (#54): primes one sample now, then every minute
 	// until shutdown.
 	apiSrv.HostStats.Start(ctx)
+
+	// Update-check poll (#86): the checker was constructed with the other
+	// apiSrv fields BEFORE the listeners started (no handler can observe a
+	// concurrent write); only the timer starts here, once the shutdown ctx
+	// exists. Skipped when UPDATE_CHECK=0 (upChk nil → /api/version reports no
+	// update) or for a dev/describe build (Start is a no-op: a moving target
+	// has no meaningful "newer"). The request carries no instance data.
+	if upChk != nil {
+		upChk.Start(ctx)
+	}
 
 	// Usage retention (plan 2026-11-25-usage-retention-v1): one purge pass
 	// at startup, then daily. The setting is re-read every pass, so changes

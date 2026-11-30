@@ -9,6 +9,7 @@ import (
 	"llm-relay/internal/admission"
 	"llm-relay/internal/ratelimit"
 	"llm-relay/internal/remote"
+	"llm-relay/internal/updatecheck"
 )
 
 func TestLoadValidatesSecret(t *testing.T) {
@@ -426,5 +427,49 @@ func TestEdgeMaxResponseKnob(t *testing.T) {
 	}
 	if c.ProxyMaxResponseSec != 0 {
 		t.Errorf("PROXY_MAX_RESPONSE_SECONDS=0 did not reach config: %d", c.ProxyMaxResponseSec)
+	}
+}
+
+// UPDATE_CHECK / UPDATE_CHECK_INTERVAL (#86): the shipped envDefaults must
+// equal updatecheck.DefaultEnabled / DefaultInterval — the same pairing-guard
+// idiom as the rate-limit tiers, so the two sources can never drift apart
+// silently. Explicit values must reach the config verbatim (0/false turns the
+// check off; a shorter interval re-checks sooner).
+func TestUpdateCheckKnobs(t *testing.T) {
+	for _, key := range []string{"UPDATE_CHECK", "UPDATE_CHECK_INTERVAL"} {
+		if old, ok := os.LookupEnv(key); ok {
+			t.Cleanup(func() { os.Setenv(key, old) })
+		}
+		os.Unsetenv(key)
+	}
+	t.Setenv("JWT_SECRET", "0123456789abcdef0123456789abcdef")
+	t.Setenv("PORT", "8080")
+	t.Setenv("ADMIN_PORT", "8081")
+
+	c, err := Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if c.UpdateCheck != updatecheck.DefaultEnabled {
+		t.Errorf("UPDATE_CHECK default %v drifted from updatecheck.DefaultEnabled %v",
+			c.UpdateCheck, updatecheck.DefaultEnabled)
+	}
+	if c.UpdateCheckInterval != updatecheck.DefaultInterval {
+		t.Errorf("UPDATE_CHECK_INTERVAL default %v drifted from updatecheck.DefaultInterval %v",
+			c.UpdateCheckInterval, updatecheck.DefaultInterval)
+	}
+
+	// Explicit off + a shorter interval must reach the config verbatim.
+	t.Setenv("UPDATE_CHECK", "0")
+	t.Setenv("UPDATE_CHECK_INTERVAL", "6h")
+	c, err = Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if c.UpdateCheck {
+		t.Error("UPDATE_CHECK=0 did not reach config (still enabled)")
+	}
+	if c.UpdateCheckInterval != 6*time.Hour {
+		t.Errorf("UPDATE_CHECK_INTERVAL=6h did not reach config: %v", c.UpdateCheckInterval)
 	}
 }

@@ -1,11 +1,11 @@
-import{n as e}from"./chunk-YDNE64FV-IxMoU9Qv.js";import{i as t,r as n}from"./index-DpPKEF_J.js";import{I as r,U as i,d as a,i as o,o as s,t as c}from"./ui-lzUfir1T.js";import{a as l}from"./relayurl-Ckqmk_T6.js";import{n as u}from"./auth-BYQXz76E.js";var d=`# llm-relay — remote-backend connector: expose one local engine to a relay
+import{n as e}from"./chunk-YDNE64FV-IxMoU9Qv.js";import{i as t,r as n}from"./index-CzUBPx0A.js";import{I as r,U as i,d as a,i as o,o as s,t as c}from"./ui-lzUfir1T.js";import{a as l}from"./relayurl-Ckqmk_T6.js";import{n as u}from"./auth-BYQXz76E.js";var d=`# llm-relay — remote-backend connector: expose one local engine to a relay
 # over an outbound WebSocket. No published ports, no volumes, no state.
 # Copy this file and .env.example (as .env) onto the machine that runs your
 # engine, fill in .env, then:  docker compose up -d
 # Docs: docs/workflows/remote-backend.md
 services:
   llm-relay:
-    image: gitea.example.fi/you/llm-relay:latest
+    image: ghcr.io/gizmozator/llm-relay:latest
     restart: unless-stopped
     env_file: .env
     # The connector dials out only — it binds no ports (unless PROXY_LISTEN
@@ -51,13 +51,26 @@ ENGINE_URL=http://localhost:8080
 # above any legitimate non-streaming generation; 0 disables). Only a
 # wedged-but-connected upstream ever reaches it (#62).
 # PROXY_HEAD_TIMEOUT_SECONDS=900
+
+# Max silence BETWEEN body bytes of an edge response once the first byte has
+# been forwarded, before the edge ends the stream and frees its tunnel slot
+# (default 300 = 5 min; 0 disables). Arms only after the first byte: silence
+# before it is a legitimate long generation and stays unbounded; after it,
+# silence is never legitimate (#79).
+# PROXY_BODY_IDLE_TIMEOUT_SECONDS=300
+
+# Hard TOTAL cap on one edge response — head wait + body together (default
+# 3600 = 1 h; 0 disables). Bounds what the idle timer cannot: an engine that
+# headers then freezes before the first body byte forever, and a slow-drip
+# stream that keeps resetting the idle timer (#79).
+# PROXY_MAX_RESPONSE_SECONDS=3600
 `,p=`# llm-relay — full relay server: dashboard + admin API, several models, users.
 # Copy this file and .env.example (as .env) onto your server, fill in .env,
 # then:  docker compose up -d   — open the dashboard at http://<host>:8081.
 # Docs: README.md
 services:
   llm-relay:
-    image: gitea.example.fi/you/llm-relay:latest
+    image: ghcr.io/gizmozator/llm-relay:latest
     restart: unless-stopped
     ports:
       - "8080:8080"   # relay API (/v1/*) — apps point here

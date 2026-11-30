@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/tls"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -435,5 +436,30 @@ func TestCertCacheLeaderBounded(t *testing.T) {
 	c.mu.Unlock()
 	if _, err := getBounded(); err == nil {
 		t.Fatal("retry over the still-exhausted pool must also fail")
+	}
+}
+
+// #86 review: apiSrv.Update must be ASSIGNED before any listener starts
+// serving — ServeVersion reads the field on every /api/version request, so a
+// write after ListenAndServe is a data race (the window is microseconds, so
+// the race is unpinnable as a runtime test; the ordering is pinned on the
+// source instead). The checker may be Started later (it needs the shutdown
+// ctx) — construction is what must precede the listeners.
+func TestUpdateCheckerWiredBeforeListeners(t *testing.T) {
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(src)
+	assign := strings.Index(s, "apiSrv.Update = upChk")
+	if assign < 0 {
+		t.Fatal("apiSrv.Update assignment not found in main.go")
+	}
+	firstListen := strings.Index(s, "ListenAndServe")
+	if firstListen < 0 {
+		t.Fatal("no ListenAndServe in main.go")
+	}
+	if assign > firstListen {
+		t.Error("apiSrv.Update is assigned after the first ListenAndServe — data race with ServeVersion; construct the checker in the apiSrv field block")
 	}
 }

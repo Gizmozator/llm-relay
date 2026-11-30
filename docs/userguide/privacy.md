@@ -22,6 +22,15 @@ Secrets: `sk-` API keys and invite codes are stored only as SHA-256 hashes and
 shown once; passwords are bcrypt hashes. Upstream backend keys are stored in
 the database like other operator secrets (file permissions are the boundary).
 
+## Outbound calls the relay makes itself
+
+Beyond the upstreams and federation peers *you* configure, the relay makes one
+routine third-party call: the **update check** — an anonymous `GET` to GitHub's
+public releases endpoint about every 12 h to see whether a newer release exists
+([deployment.md](deployment.md)). It carries **no instance data** (a generic
+`User-Agent`, no version, no identifiers), the answer is held in memory only,
+and it is fully off with `UPDATE_CHECK=0` or on any dev build.
+
 ## The trust model
 
 The official build never stores conversation content — but a relay is a

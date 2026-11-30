@@ -1,0 +1,83 @@
+// Ticket #86 pins: the update-available banner policy. The pure rules live in
+// updatecheck.ts and are unit-tested here; the JSX wiring and the localStorage
+// dismissal the node runner cannot execute are source-pinned (same pattern as
+// fedperf61.test.ts / notices.test.ts).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { shouldShowUpdateBanner, RELEASES_URL, DISMISS_STORAGE_KEY } from './updatecheck.ts';
+
+// ---- pure policy (updatecheck.ts) ----
+
+test('#86 the releases URL is the single frontend source, literal-pinned', () => {
+  // Layout must import this constant; if the path ever changes, this pin and
+  // the constant move together (the server keeps its own endpoint constant).
+  assert.equal(RELEASES_URL, 'https://github.com/Gizmozator/llm-relay/releases');
+});
+
+test('#86 the dismiss key carries the app prefix, one key holding the version', () => {
+  // Same prefix family as notices.ts ('llm-relay.notices.dismissed') so a
+  // same-origin neighbour cannot collide with a generic key.
+  assert.equal(DISMISS_STORAGE_KEY, 'llm-relay.update.dismissed');
+});
+
+test('#86 banner shows only for a definite newer release', () => {
+  const never = () => false;
+  assert.equal(shouldShowUpdateBanner({ update_available: true, latest_version: 'v0.4.0' }, never), true);
+});
+
+test('#86 banner stays hidden for anything short of a newer release', () => {
+  const never = () => false;
+  assert.equal(shouldShowUpdateBanner(null, never), false);
+  assert.equal(shouldShowUpdateBanner(undefined, never), false);
+  assert.equal(shouldShowUpdateBanner({}, never), false); // older server: fields absent
+  assert.equal(shouldShowUpdateBanner({ update_available: false, latest_version: 'v0.4.0' }, never), false);
+  // A newer flag with no usable version string cannot be shown honestly.
+  assert.equal(shouldShowUpdateBanner({ update_available: true, latest_version: null }, never), false);
+  assert.equal(shouldShowUpdateBanner({ update_available: true, latest_version: '' }, never), false);
+  assert.equal(shouldShowUpdateBanner({ update_available: true }, never), false);
+});
+
+test('#86 dismissal is per-version, not global', () => {
+  const dismissed = (v: string) => v === 'v0.4.0';
+  // The dismissed version stays hidden…
+  assert.equal(shouldShowUpdateBanner({ update_available: true, latest_version: 'v0.4.0' }, dismissed), false);
+  // …but a newer release (different version) still shows.
+  assert.equal(shouldShowUpdateBanner({ update_available: true, latest_version: 'v0.4.1' }, dismissed), true);
+});
+
+// ---- JSX wiring + localStorage dismissal (source pins) ----
+
+const layout = readFileSync(new URL('./Layout.tsx', import.meta.url), 'utf8');
+const api = readFileSync(new URL('./api.ts', import.meta.url), 'utf8');
+
+test('#86 Layout wires the policy and the releases link', () => {
+  assert.match(layout, /from '\.\/updatecheck'/);
+  assert.match(layout, /shouldShowUpdateBanner\(ver,/);
+  // The link comes from the constant — the URL must not be retyped in JSX.
+  assert.match(layout, /href=\{RELEASES_URL\}/);
+  assert.doesNotMatch(layout, /github\.com\/Gizmozator\/llm-relay\/releases/);
+  // The version string is what is shown and linked.
+  assert.match(layout, /\{ver\.latest_version\}/);
+  // A dismiss affordance exists and calls the handler.
+  assert.match(layout, /onClick=\{dismissUpdate\}/);
+  // No dead style hooks (review round): every class the banner sets has a rule.
+  assert.doesNotMatch(layout, /update-banner-text/);
+});
+
+test('#86 dismissal is read LAZILY so the first paint is already correct', () => {
+  // The flash fix (review round): the stored version must be read in the
+  // useState INITIALIZER, not in a post-paint effect — an effect renders the
+  // banner for one frame before hiding a dismissed release.
+  assert.match(layout, /useState<string \| null>\(\(\) =>/);
+  assert.doesNotMatch(layout, /useEffect\(\(\) => \{\s*const v = ver\?\.latest_version/);
+  // Read on init (to hide an already-dismissed release) and write on dismiss,
+  // both through the single prefixed key.
+  assert.match(layout, /localStorage\.getItem\(DISMISS_STORAGE_KEY\)/);
+  assert.match(layout, /localStorage\.setItem\(DISMISS_STORAGE_KEY, v\)/);
+});
+
+test('#86 the API type carries the update fields (optional for drift)', () => {
+  assert.match(api, /update_available\?: boolean/);
+  assert.match(api, /latest_version\?: string \| null/);
+});

@@ -1017,6 +1017,19 @@ tr.row-click {
   margin: 12px 16px 0;
 }
 
+/* Update-available banner (#86): reuses .banner-info + .version-banner for
+   colour and margin; this only lays out the dismiss button at the far end so
+   the "A new version is available: vX.Y.Z" copy stays on one line. */
+.update-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.update-banner .btn {
+  margin-left: auto;
+}
+
 /* Notice banner stack (ticket #51): shares the version-banner slot. The
    slot itself carries NO margin — it renders even when both children are
    absent, and a margin on an empty flex child would push a permanent gap

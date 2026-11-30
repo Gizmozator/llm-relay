@@ -40,6 +40,10 @@ type Server struct {
 	// dashboard and compared against connected instances' versions
 	// (plan 2026-11-25-version-awareness).
 	Version string
+	// Update reports whether a newer release is known on GitHub (ticket #86).
+	// nil = update checking not wired (UPDATE_CHECK=0): /api/version reports
+	// no update and a null latest.
+	Update UpdateSource
 	// Flight sees the proxy's in-flight request counts (nil = no live data).
 	Flight FlightSource
 	// Queue sees the proxy's admission gate (ticket #33): waiting depth and

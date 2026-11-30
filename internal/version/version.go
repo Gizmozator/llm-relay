@@ -9,6 +9,7 @@ package version
 import (
 	"regexp"
 	"strconv"
+	"strings"
 )
 
 // describeRe matches the stamp shape above. The offset group (commits
@@ -42,6 +43,25 @@ func State(mine, theirs string) string {
 	default:
 		return Same
 	}
+}
+
+// IsRelease reports whether a stamp is a clean release tag — a plain semver
+// triple (v0.1.0) with no git-describe offset and no -dirty tail. Everything
+// else (dev, a bare sha, v0.1.0-5-gabc1234 past the tag, a dirty tree) is a
+// moving target: the next commit is "newer", so an update check against it
+// is meaningless and the caller should skip it. Reuses describeRe rather than
+// hand-rolling a second parse.
+func IsRelease(s string) bool {
+	m := describeRe.FindStringSubmatch(s)
+	// m[4] is the describe commit-offset group: empty on a plain tag. The
+	// -dirty tail is not captured, so it is checked on the string itself.
+	// parse() is the final gate: the regex admits any digit count, and an
+	// absurd triple that would overflow int is not a real stamp.
+	if m == nil || m[4] != "" || strings.HasSuffix(s, "-dirty") {
+		return false
+	}
+	_, ok := parse(s)
+	return ok
 }
 
 // Warn is one connected instance running a different version: Kind is
