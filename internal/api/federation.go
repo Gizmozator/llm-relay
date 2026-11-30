@@ -38,11 +38,15 @@ func (s *Server) PeerAuth(next func(w http.ResponseWriter, r *http.Request, p *s
 		// unlimited stream of failed lookups ran beside it (and any user
 		// can mint their own fed- token). The IP bucket is now refilled by
 		// time only, the way the peering gate (PeerConnectLimit) has always
-		// been refilled. That does not starve a reconnecting peer: a healthy
-		// one holds ONE long-lived channel, its dialer's backoff floor is
-		// 1 s and its ceiling 60 s, so honest reconnect traffic stays far
-		// inside burst 10 at 0.2/s. A peer that does drain the address's
-		// budget waits out Retry-After like any other throttled client.
+		// been refilled. Honest reconnects still fit: a healthy peer holds
+		// ONE long-lived channel and its dialer backs off (first retry
+		// jittered 0.5–1 s, ladder capped at 60 s), so one peer draws well
+		// under 0.2/s sustained. What the per-IP key does mean is that N
+		// peers behind one address (NAT, one lab host) draw N credits at
+		// once — a startup fan-out past the burst gets 429 + Retry-After and
+		// those dialers simply back off and land a second or two later. No
+		// peer is locked out; a drained address is waited out, which is what
+		// Retry-After is for.
 		key := ratelimit.SourceIP(r, s.TrustProxy)
 		if ok, wait := s.connectLimiter().Allow(key, time.Now()); !ok {
 			w.Header().Set("Retry-After", retryAfter(wait))

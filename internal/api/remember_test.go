@@ -434,3 +434,37 @@ func TestTokenEpochUnparseableFailsClosed(t *testing.T) {
 	}
 	expectStatus(t, e, "GET", "/api/me", "", tok, http.StatusOK, "token after a past epoch")
 }
+
+// #75 companion: the logged value is clipped. The column is free-form TEXT, so
+// a tampered row can hold megabytes, and the line reporting the corruption must
+// not become the bigger problem. The token is rejected either way.
+func TestTokenEpochBadValueLogClipped(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	admin := login(t, e)
+	bobID := makeUser(t, e, admin, "bob", "bobpass123", "user")
+	tok := login57(t, e, `{"username":"bob","password":"bobpass123"}`)
+
+	long := fmt.Sprintf("epoch-garbage-%d-%s", time.Now().UnixNano(), strings.Repeat("x", 500))
+	if _, err := e.db.Exec(`UPDATE users SET tokens_valid_after=? WHERE id=?`, long, bobID); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	resp := e.do(t, "GET", "/api/me", "", tok)
+	log.SetOutput(old)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("token with an oversized unparseable epoch = %d, want 401", resp.StatusCode)
+	}
+	out := buf.String()
+	if strings.Contains(out, long) {
+		t.Errorf("log carried the whole %d-byte value:\n%s", len(long), out)
+	}
+	if !strings.Contains(out, long[:40]) {
+		t.Errorf("log line lost the clipped prefix:\n%s", out)
+	}
+	if want := fmt.Sprintf("(+%d bytes)", len(long)-80); !strings.Contains(out, want) {
+		t.Errorf("log line does not state the clipped remainder's size (want %q):\n%s", want, out)
+	}
+}

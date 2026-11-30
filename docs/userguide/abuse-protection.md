@@ -29,9 +29,13 @@ Behaviour notes:
 - **Connect endpoints**: the per-IP bucket refills only with time — a valid
   token spends a credit instead of resetting the bucket, so one honest token
   can no longer keep an unlimited stream of failed token lookups running from
-  the same address (#74). A reconnecting spoke or connector is not affected in
-  practice: it holds one long-lived channel and its dialer backs off, so
-  honest reconnects stay inside the burst.
+  the same address (#74). A single reconnecting spoke or connector is not
+  affected: it holds one long-lived channel and its dialer backs off (first
+  retry jittered 0.5–1 s, up to 60 s), well under the 0.2/s refill. The bucket
+  is keyed per **address**, so N relays behind one NAT or lab host draw N
+  credits at once — a startup fan-out past the burst answers `429` +
+  `Retry-After` and those connectors simply back off and connect a second or
+  two later. Nobody is locked out; a drained address is waited out.
 - **Streaming is never broken**: there is deliberately no blanket
   `WriteTimeout`/`ReadTimeout` on the HTTP servers — long SSE streams stay
   bounded by per-handler deadlines and idle timeouts, not by a wall clock on

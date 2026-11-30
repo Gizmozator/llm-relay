@@ -17,9 +17,13 @@ type Config struct {
 	Login Rate
 	// Connect is tier 1b: per-source-IP bucket on the machine-channel
 	// endpoints (/federation/v1/*, /remote/v1/connect). Same sizing as
-	// login: token guessing costs a hash + DB lookup per attempt, and a
-	// healthy connector resets the bucket on every successful connect, so
-	// only failing traffic drains it.
+	// login: token guessing costs a hash + DB lookup per attempt. Nothing
+	// refills it but time (#74) — a successful connect spends a credit like
+	// any other attempt, so one valid token cannot subsidize a failed-lookup
+	// flood from its own address. The sizing still fits because honest
+	// connectors are rare events: each holds one long-lived channel and its
+	// dialer backs off (first retry jittered 0.5–1 s, ladder capped at 60 s),
+	// so reconnect traffic stays far below 0.2/s sustained.
 	Connect Rate
 	// V1IP is tier 3a: per-source-IP bucket on the public /v1 surface
 	// (pre-auth, so bad-key floods are bounded too). 100 req/s sustained

@@ -134,8 +134,11 @@ row against the client's own key.
 - **429 at connect** (`too many connect attempts`): the per-source-IP
   machine-endpoint bucket is drained — usually repeated bad-token attempts
   (a wrong or rotated token typed into `.env`) or a flapping connector loop.
-  A successful connect resets the bucket; see `RATELIMIT_CONNECT_*` in the
-  user guide (`docs/userguide/configuration.md`) and fix the token rather than raising the limit.
+  A successful connect does **not** clear the bucket (#74): it costs a credit
+  like any other attempt, and only time refills it (0.2/s, burst 10). So the
+  remedy is to stop the failing loop — fix the token rather than raising the
+  limit — and wait out `Retry-After` (≤5 s per credit); see `RATELIMIT_CONNECT_*`
+  in the user guide (`docs/userguide/configuration.md`).
 - **Online but Sync models fails**: the engine is down on the remote box
   (`ENGINE_URL` wrong or the engine not up) — the connector answers the
   probe from the engine, so a dead engine reads as a probe error, not a

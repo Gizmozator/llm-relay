@@ -33,7 +33,7 @@ Single writer goroutine, `out` queue cap 64 (`Send` blocks = backpressure); `pin
 - Endpoint `GET /federation/v1/connect` (+ `/ping` probe) on relay port & TLS listener, `RequireTLS(PeerAuth(…))`, hub-role-gated per request (404 otherwise).
 - Token `fed-`+40hex, SHA-256 in `peers.key_hash`; minted `POST /api/peers`, shown once. Spoke stores verbatim in `hub_connections.fed_token` (read path shows only `token_set`).
 - Handshake: hello ≤5s else 1008; proto mismatch 1002; ack carries `fed_name`. Touch sweep: peer gone/disabled/owner-disabled → 1008 "revoked" (DB error keeps channel).
-- Tier 1b connect limiter shared with `/remote/v1/connect` (0.2/s burst 10 per src IP; valid token resets).
+- Tier 1b connect limiter shared with `/remote/v1/connect` (0.2/s burst 10 per src IP; a successful auth consumes a credit — the bucket refills by time only, #74).
 
 ## Remote-backend channel
 
