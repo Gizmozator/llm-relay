@@ -38,6 +38,22 @@ shas from untagged builds) are never compared or flagged. To cut a release:
 image lands as `:v0.2.0` and `:latest`, and every connected relay learns
 the new stamp from the next handshake.
 
+**Update check.** Independently of the federation comparison above, the relay
+can tell you when a *newer release of llm-relay itself* is published. Every
+`UPDATE_CHECK_INTERVAL` (default 12 h, and once ~30 s after boot) it sends one
+anonymous `GET` to GitHub's public "latest release" endpoint for this repo and,
+if the release tag is newer than this build's stamp, every user sees a calm
+"A new version is available: vX.Y.Z" banner under the topbar (dismissible per
+release, so it nags once, not on every page load). Turn it off with
+`UPDATE_CHECK=0`. **Privacy:** the check is a single outbound request to
+`api.github.com` on that schedule and carries **no instance data** — a generic
+`User-Agent`, no version, no identifiers — so it cannot fingerprint your hub;
+the answer is held in memory only, never stored, and a failed check is silent
+(kept quiet at debug level, never surfaced to users). A `dev`/git-describe/dirty
+build never runs the check. For a release to be discoverable it must exist as a
+GitHub *Release* — the mirror's `release.yml` creates one per `v*` tag
+alongside the image push.
+
 Every non-200 request is mirrored to stdout: a one-line summary (`relay: 499
 …` with user, key, model, IP, duration and token counts) and, for streams, a
 diagnostic of what the relay saw before the connection died — time to the

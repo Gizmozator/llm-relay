@@ -3,6 +3,7 @@ import { NavLink, Navigate, Outlet, useLocation } from 'react-router-dom';
 import { useAuth } from './auth';
 import { api, errMsg } from './api';
 import type { VersionInfo } from './api';
+import { shouldShowUpdateBanner, updateDismissKey } from './updatecheck';
 import { brandName } from './brand';
 import { useFedRole } from './fedrole';
 import { useUserBackends } from './userbackends';
@@ -75,6 +76,32 @@ export default function Layout() {
       cancelled = true;
     };
   }, []);
+  // Update-available banner (#86): shown when the server reports a newer
+  // release. Dismissible per version via localStorage so it nags once per
+  // release, not on every page load; a newer release is a different key and so
+  // re-arms itself. The version arrives with the same one-per-session
+  // /api/version load as the topbar chip.
+  const [dismissedUpdate, setDismissedUpdate] = useState<string | null>(null);
+  useEffect(() => {
+    const v = ver?.latest_version;
+    if (!v) return;
+    try {
+      if (window.localStorage.getItem(updateDismissKey(v)) === '1') setDismissedUpdate(v);
+    } catch {
+      /* private-mode / quota throws: leave the banner shown — never fatal */
+    }
+  }, [ver]);
+  const showUpdate = shouldShowUpdateBanner(ver, (v) => v === dismissedUpdate);
+  const dismissUpdate = () => {
+    const v = ver?.latest_version;
+    if (!v) return;
+    try {
+      window.localStorage.setItem(updateDismissKey(v), '1');
+    } catch {
+      /* dismissal is best-effort: a throw still hides it for this session */
+    }
+    setDismissedUpdate(v);
+  };
   // Self-service backends (ticket #35): the "My servers" nav entry appears
   // only when the admin toggle is on. The flag is shared state (fedrole
   // pattern): /api/info carries it to any user (the settings pair itself is
@@ -206,6 +233,26 @@ export default function Layout() {
               {newerThan.map((w) => `${w.name} (${w.version})`).join(', ')} —{' '}
               {newerThan.length === 1 ? 'it' : 'they'} {newerThan.length === 1 ? 'runs' : 'run'} a
               newer version. Update this server.
+            </div>
+          )}
+          {/* Newer release on GitHub (#86): a calm info banner (not the red
+              outdated alert — that one means a connected peer already runs
+              newer). Shown to every user, dismissible per version. */}
+          {showUpdate && ver?.latest_version && (
+            <div className="banner banner-info version-banner update-banner" role="status">
+              <span className="update-banner-text">
+                A new version is available:{' '}
+                <a
+                  href="https://github.com/Gizmozator/llm-relay/releases"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  {ver.latest_version}
+                </a>
+              </span>
+              <button className="btn small" onClick={dismissUpdate}>
+                Dismiss
+              </button>
             </div>
           )}
         </div>

@@ -157,6 +157,16 @@ type Config struct {
 	QueueMaxWaiting       int64 `env:"QUEUE_MAX_WAITING" envDefault:"0"`
 	QueueMaxWaitSec       int   `env:"QUEUE_MAX_WAIT_SECONDS" envDefault:"300"`
 	QueueRetryAfterSec    int   `env:"QUEUE_RETRY_AFTER_SECONDS" envDefault:"10"`
+
+	// Update check (ticket #86): the dashboard banner that a newer release is
+	// on GitHub. UPDATE_CHECK=0 turns the outbound check off entirely (the
+	// checker never runs); UPDATE_CHECK_INTERVAL is how often it re-checks.
+	// The envDefault strings must match updatecheck.DefaultEnabled /
+	// updatecheck.DefaultInterval (a test guards the pairing, same idiom as
+	// the rate-limit tiers). The check sends no instance data (see
+	// internal/updatecheck); a dev/describe build skips it regardless.
+	UpdateCheck         bool          `env:"UPDATE_CHECK" envDefault:"true"`
+	UpdateCheckInterval time.Duration `env:"UPDATE_CHECK_INTERVAL" envDefault:"12h"`
 }
 
 // AdmissionKnobs assembles the resolved queue sizing (ticket #33).

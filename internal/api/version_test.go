@@ -12,6 +12,60 @@ import (
 	"llm-relay/internal/store"
 )
 
+// fakeUpdate is a fixed UpdateSource for the /api/version update fields.
+type fakeUpdate struct {
+	avail  bool
+	latest string
+}
+
+func (f fakeUpdate) Verdict() (bool, string) { return f.avail, f.latest }
+
+// The /api/version update fields (#86): absent checker → false + null; a
+// newer release → true + the tag; an equal/older known tag → false but the
+// tag is still reported (honest about what it saw, no false alarm).
+func TestVersionUpdateFields(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		update     *fakeUpdate // nil = leave Server.Update unwired
+		wantAvail  bool
+		wantLatest any // string, or nil for JSON null
+	}{
+		{"unwired", nil, false, nil},
+		{"newer release", &fakeUpdate{true, "v9.9.10"}, true, "v9.9.10"},
+		{"known but not newer", &fakeUpdate{false, "v9.9.9"}, false, "v9.9.9"},
+		{"wired, nothing fetched", &fakeUpdate{false, ""}, false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEnv(t, nil)
+			if tc.update != nil {
+				e.api.Update = *tc.update
+			}
+			tok := loginAs(t, e, "admin", "adminpass1")
+			resp := e.do(t, "GET", "/api/version", "", tok)
+			defer resp.Body.Close()
+			// Decode into a generic map so a JSON null is distinguishable from
+			// an absent key (a typed *string cannot tell them apart).
+			var raw map[string]any
+			if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+				t.Fatal(err)
+			}
+			if got := raw["update_available"]; got != tc.wantAvail {
+				t.Errorf("update_available = %v, want %v", got, tc.wantAvail)
+			}
+			switch want := tc.wantLatest.(type) {
+			case nil:
+				if v, ok := raw["latest_version"]; !ok || v != nil {
+					t.Errorf("latest_version = %v, want JSON null", raw["latest_version"])
+				}
+			case string:
+				if raw["latest_version"] != want {
+					t.Errorf("latest_version = %v, want %q", raw["latest_version"], want)
+				}
+			}
+		})
+	}
+}
+
 func TestVersionEndpoint(t *testing.T) {
 	e := newTestEnv(t, nil)
 	tok := loginAs(t, e, "admin", "adminpass1")

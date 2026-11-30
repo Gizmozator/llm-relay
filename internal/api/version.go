@@ -51,11 +51,22 @@ func (s *Server) versionWarnings() []version.Warn {
 	return out
 }
 
+// UpdateSource reports whether a newer release of this software is known
+// (ticket #86). updatecheck.Checker is the production implementation; the
+// interface keeps the api layer free of the fetch machinery and lets tests
+// inject a fixed verdict. available is true only when a release NEWER than
+// this build is known; latest is the newest tag seen ("" until a fetch lands).
+type UpdateSource interface {
+	Verdict() (available bool, latest string)
+}
+
 // ServeVersion serves GET /api/version (session auth, ANY user): this
 // build's version plus the outdated verdict that drives the red banner.
 // outdated is true when a connected instance runs a NEWER version — this
 // server is the old one. warn_enabled carries the admin setting so the UI
-// can hide the banner without a second round-trip.
+// can hide the banner without a second round-trip. update_available /
+// latest_version carry the GitHub release check (#86): a newer published
+// release the dashboard can offer to update to, or null when none is known.
 func (s *Server) ServeVersion(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	warns := s.versionWarnings()
 	newer := []version.Warn{}
@@ -64,10 +75,21 @@ func (s *Server) ServeVersion(w http.ResponseWriter, r *http.Request, c *auth.Cl
 			newer = append(newer, wn)
 		}
 	}
+	updateAvailable := false
+	var latestVersion any // nil → JSON null until a fetch lands
+	if s.Update != nil {
+		avail, latest := s.Update.Verdict()
+		updateAvailable = avail
+		if latest != "" {
+			latestVersion = latest
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":      s.Version,
-		"outdated":     len(newer) > 0,
-		"newer_than":   newer,
-		"warn_enabled": versionWarnEnabled(s.DB),
+		"version":          s.Version,
+		"outdated":         len(newer) > 0,
+		"newer_than":       newer,
+		"warn_enabled":     versionWarnEnabled(s.DB),
+		"update_available": updateAvailable,
+		"latest_version":   latestVersion,
 	})
 }

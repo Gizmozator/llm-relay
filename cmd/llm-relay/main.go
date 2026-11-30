@@ -33,6 +33,7 @@ import (
 	"llm-relay/internal/ratelimit"
 	"llm-relay/internal/remote"
 	"llm-relay/internal/store"
+	"llm-relay/internal/updatecheck"
 	"llm-relay/internal/usage"
 )
 
@@ -516,6 +517,17 @@ func run() error {
 	// Headroom sampling loop (#54): primes one sample now, then every minute
 	// until shutdown.
 	apiSrv.HostStats.Start(ctx)
+
+	// Update check (#86): a slow poll of GitHub's latest-release endpoint,
+	// feeding the dashboard's "a new version is available" banner. Skipped
+	// entirely when UPDATE_CHECK=0 (the field stays nil → /api/version reports
+	// no update) or for a dev/describe build (Start is a no-op: a moving
+	// target has no meaningful "newer"). The request carries no instance data.
+	if cfg.UpdateCheck {
+		upChk := updatecheck.New(buildVersion(), cfg.UpdateCheckInterval)
+		apiSrv.Update = upChk
+		upChk.Start(ctx)
+	}
 
 	// Usage retention (plan 2026-11-25-usage-retention-v1): one purge pass
 	// at startup, then daily. The setting is re-read every pass, so changes

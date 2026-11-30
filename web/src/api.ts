@@ -483,6 +483,10 @@ export interface VersionInfo {
   outdated: boolean;
   newer_than: VersionWarn[];
   warn_enabled: boolean;
+  /** Newer release known on GitHub (#86). Optional for drift: an older server
+   *  omits them, and the banner treats "missing" as "no update". */
+  update_available?: boolean;
+  latest_version?: string | null;
 }
 
 /** Active-notice cap the server enforces — mirrors store.NoticeCap (the

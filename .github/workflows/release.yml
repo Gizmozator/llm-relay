@@ -18,7 +18,7 @@ on:
         default: "v0.3.6"
 
 permissions:
-  contents: read
+  contents: write # create/update the GitHub Release for the tag (#86)
   packages: write
 
 concurrency:
@@ -78,3 +78,16 @@ jobs:
             VERSION=${{ steps.meta.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # Create (or update) the GitHub Release for the tag (#86). The relay's
+      # update check reads /releases/latest, so a Release object must exist for
+      # a tag to be discoverable — publishing the image alone is not enough.
+      # Runs only after the image pushed cleanly (a release should never point
+      # at a missing image). Upserts, so a re-dispatch on the same tag is safe.
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

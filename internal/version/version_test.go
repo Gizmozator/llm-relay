@@ -38,3 +38,30 @@ func TestState(t *testing.T) {
 		}
 	}
 }
+
+func TestIsRelease(t *testing.T) {
+	for _, tc := range []struct {
+		stamp string
+		want  bool
+	}{
+		// Clean release tags: the only stamps worth checking for updates.
+		{"v0.1.0", true},
+		{"v0.3.6", true},
+		{"0.1.0", true}, // un-prefixed tag still a release
+		{"v10.20.30", true},
+		// Moving targets: dev, bare shas, past-tag describes, dirty trees.
+		{"dev", false},
+		{"", false},
+		{"abc1234", false},                   // bare sha (untagged build)
+		{"v0.1.0-5-gabc1234", false},         // commits past the tag
+		{"v0.1.0-5-gabc1234-dirty", false},   // describe + dirty
+		{"v0.1.0-dirty", false},              // dirty tree on a tag
+		{"v0.1", false},                      // incomplete triple
+		{"v1.0.0-rc1", false},                // pre-release suffix
+		{"v99999999999999999999.0.0", false}, // overflow: not a real stamp
+	} {
+		if got := IsRelease(tc.stamp); got != tc.want {
+			t.Errorf("IsRelease(%q) = %v, want %v", tc.stamp, got, tc.want)
+		}
+	}
+}

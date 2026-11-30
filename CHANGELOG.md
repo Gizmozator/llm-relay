@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Update check: the relay now polls GitHub's latest-release endpoint on a timer (`UPDATE_CHECK`, default on; `UPDATE_CHECK_INTERVAL`, default 12h) and shows a dismissible "A new version is available: vX.Y.Z" banner to every user when a newer release exists; the anonymous request carries no instance data, a dev/describe build skips the check entirely, and the mirror's release workflow now publishes a GitHub Release per tag so releases are discoverable (#86)
 - Deploy examples now pull `ghcr.io/gizmozator/llm-relay` (root and all `deploy/` compose files, `.env.example`) instead of the maintainer's Gitea registry — public users get releases from the GitHub mirror with no homelab dependency; `make docker-release` still publishes the Gitea-registry mirror for homelab pulls
 
 ## v0.3.6 — 2026-11-30

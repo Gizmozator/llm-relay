@@ -22,4 +22,4 @@ runbooks live in `docs/workflows/`, the HTTP surface in `../api-contract.md`.
 | [abuse-protection.md](abuse-protection.md) | rate limits, admission queue |
 | [upstreams.md](upstreams.md) | supported upstream dialects |
 | [configuration.md](configuration.md) | every environment variable |
-| [deployment.md](deployment.md) | container deployment, releases, common tasks |
+| [deployment.md](deployment.md) | container deployment, releases, update check, common tasks |
