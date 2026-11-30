@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -1137,7 +1138,10 @@ func TestLiveConnectionsPerStreamIds(t *testing.T) {
 // A standalone PUBLIC model may share the name of some group's INTERNAL
 // member (the store's guards cover group names only). The member-name fold
 // must not swallow the public row's live traffic into the pool row: the
-// name has a visible row of its own and its streams belong there.
+// name has a visible row of its own and its streams belong there. But the
+// pool row still counts that member in its active and its limit, so the
+// member's busy must ALSO reach the pool's util series — exactly once
+// (#65): the copy-fold credits it without moving it.
 func TestLiveMemberNameSharedWithPublicStandalone(t *testing.T) {
 	fl := fakeFlight{streams: map[int64][]proxy.Stream{}, since: map[int64]map[string][]time.Time{},
 		byUser: map[int64]map[string]int{}}
@@ -1207,14 +1211,40 @@ func TestLiveMemberNameSharedWithPublicStandalone(t *testing.T) {
 	if pubRow == nil || pubRow.ID != pub.ID || pubRow.Active != 1 {
 		t.Errorf("public standalone row = %+v, want id %d active 1", pubRow, pub.ID)
 	}
-	utilHas := map[string]bool{}
-	for _, u := range r.Util {
-		utilHas[u.Model] = true
+	// The pool row counts the shadowed member exactly once: active 1,
+	// limit 2 (the member's slots).
+	var poolRow *api.LiveModel
+	for i, m := range r.Models {
+		if m.Name == "pool-s" {
+			poolRow = &r.Models[i]
+		}
 	}
-	if !utilHas["shared"] {
+	if poolRow == nil || !poolRow.Pool || poolRow.Active != 1 || poolRow.ConcurrencyLimit != 2 {
+		t.Errorf("pool row = %+v, want pool-s Pool Active:1 limit:2 (shadowed member counted exactly once)", poolRow)
+	}
+	utilOf := map[string][]float64{}
+	utilLimit := map[string]int64{}
+	for _, u := range r.Util {
+		utilOf[u.Model] = u.Values
+		utilLimit[u.Model] = u.ConcurrencyLimit
+	}
+	if _, ok := utilOf["shared"]; !ok {
 		t.Errorf("util series lost the public standalone's series: %+v", r.Util)
 	}
-	if utilHas["pool-s"] {
-		t.Errorf("util series folded the shared name into the pool: %+v", r.Util)
+	// #65: the pool's util must cover the shadowed member's busy exactly
+	// once — missing was the bug (util under-read the pool's own
+	// active/limit), double-counted would be the over-correction.
+	poolVals, ok := utilOf["pool-s"]
+	if !ok {
+		t.Fatalf("util has no pool-s row: %+v", r.Util)
+	}
+	if len(poolVals) == 0 || poolVals[len(poolVals)-1] <= 0 {
+		t.Errorf("pool-s util carries no busy: %v", poolVals)
+	}
+	if !reflect.DeepEqual(poolVals, utilOf["shared"]) {
+		t.Errorf("pool-s util %v != shared util %v — the member busy must reach the pool exactly once", poolVals, utilOf["shared"])
+	}
+	if utilLimit["pool-s"] != 2 {
+		t.Errorf("pool-s util limit = %d, want 2 (the member's slots)", utilLimit["pool-s"])
 	}
 }
