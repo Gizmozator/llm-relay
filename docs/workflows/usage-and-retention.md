@@ -10,7 +10,7 @@ Handlers `Submit(*store.UsageEvent)` → buffered chan (1024) → single writer 
 - `Close(timeout)` drains; on timeout abandons the queue (logged count) and waits a further bounded grace for the writer to exit its in-flight insert — the writer checks the abandon signal first, so at most one more insert lands, bounded by busy_timeout. If even that grace expires (wedged driver) Close logs loudly and returns anyway: guaranteed return over unbounded hang (#39). Shutdown calls `Close(5s)`.
 - Insert failure = logged `usage insert failed`, event lost; request unaffected.
 
-Row content (highlights): ts UTC RFC3339, user/key, client_ip, session_id, endpoint, model id/requested/upstream, token buckets (prompt incl. cached/cache-write, completion), cost micro-units, price snapshot, plus fed stamps `fed_direction`/`fed_peer_id`/`fed_user`/`fed_conn_id` → [federation.md](federation.md). The same table IS the fairness ledger (query, not structure) → [fairness.md](fairness.md).
+Row content (highlights): ts UTC RFC3339, user/key, client_ip, session_id, endpoint, model id/requested/upstream, token buckets (prompt incl. cached/cache-write, completion), cost micro-units, price snapshot, plus fed stamps `fed_direction`/`fed_peer_id`/`fed_user`/`fed_conn_id` → [federation.md](federation.md). The same table IS the fairness ledger (query, not structure) → [fairness.md](fairness.md). Client `X-Session-Id` is bounded at the proxy boundary before recording (#72): ids ≤128 B are stored verbatim, longer ones collapse to the sessions tracker's stable `h:<sha256>` digest, so oversized headers can never bloat rows.
 
 ## Retention
 

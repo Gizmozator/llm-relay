@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Security: a client `X-Session-Id` over 128 bytes is now stored as the sessions tracker's stable SHA-256 digest instead of the raw header, so an oversized id can no longer bloat usage_log (bounded at the proxy boundary, same digest on both sides of a federation hop) (#72)
 - Billing: the Anthropic `/v1/messages` estimation fallback no longer fails on string-shaped `content` and now counts `thinking` blocks (non-streaming) and `thinking_delta` (streaming), so reasoning output from usage-less compat engines is no longer billed at Completion 0 (#63)
 - Remote edge: configurable head timeout (`PROXY_HEAD_TIMEOUT_SECONDS`, default 900 s) — a stalled-but-alive upstream can no longer pin a tunnel slot forever and wedge the backend's channel; an expired head wait answers 504, cancels the stalled relay call and frees the slot (#62)
 - Security hardening: the federation hub and the remote-connect handler now apply the tunnel read limit right after the WS upgrade, before the handshake read, so an oversized first frame is refused (1009) instead of buffered (#71)
