@@ -215,6 +215,10 @@ func flattenContent(raw json.RawMessage) string {
 	var parts []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
+		// #63: Anthropic thinking blocks carry their text in `thinking`,
+		// not `text` — upstream output_tokens counts them, so the estimate
+		// fallback must see them too.
+		Thinking string `json:"thinking"`
 	}
 	if json.Unmarshal(raw, &parts) == nil {
 		// strings.Builder, not `out +=`: a body with ~10^6 content parts
@@ -224,6 +228,8 @@ func flattenContent(raw json.RawMessage) string {
 		for _, p := range parts {
 			if p.Type == "text" || p.Text != "" {
 				b.WriteString(p.Text)
+			} else if p.Thinking != "" {
+				b.WriteString(p.Thinking)
 			}
 		}
 		return b.String()
@@ -367,14 +373,15 @@ func completionTextStats(endpoint string, body []byte) (chars, words int64) {
 		}
 	case EpMessages:
 		var v struct {
-			Content []struct {
-				Text string `json:"text"`
-			} `json:"content"`
+			// RawMessage (#63): Anthropic allows content as a plain string
+			// (compat upstreams emit it), and a typed block array fails the
+			// whole unmarshal on that shape → 0 stats → the estimate bills a
+			// text-producing response at 0 completion — the #47 class.
+			// flattenContent takes both shapes and counts thinking blocks.
+			Content json.RawMessage `json:"content"`
 		}
 		if json.Unmarshal(body, &v) == nil {
-			for _, c := range v.Content {
-				add(c.Text)
-			}
+			add(flattenContent(v.Content))
 		}
 	}
 	return chars, words
