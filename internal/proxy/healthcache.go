@@ -244,9 +244,19 @@ func (hc *HealthCache) probe(ctx context.Context, b store.Backend) HealthEntry {
 	// the inflight slot is cleared and the waiters' channel closed on EVERY
 	// exit — a panic inside the probe must not leave the slot registered
 	// with an unclosed channel, or every later caller for this backend
-	// parks on it forever.
+	// parks on it forever. It also owes the waiters an answer (#76): without
+	// a stamp they wake and read the zero entry (no reason at all) or the
+	// stale pre-TTL one — "online" from an expired probe — while the
+	// panicking caller reports "health probe panicked". `done` keeps the
+	// stamp off the success path (this defer runs there too), and the zero
+	// At makes the next Status re-probe instead of trusting the degraded
+	// entry for a whole TTL.
+	done := false
 	defer func() {
 		hc.mu.Lock()
+		if !done {
+			hc.entries[b.ID] = HealthEntry{Online: false, Err: "health probe panicked"}
+		}
 		delete(hc.inflight, b.ID)
 		close(ch)
 		hc.mu.Unlock()
@@ -270,6 +280,7 @@ func (hc *HealthCache) probe(ctx context.Context, b store.Backend) HealthEntry {
 		e.Err = err.Error()
 	}
 	hc.entries[b.ID] = e
+	done = true // the real answer landed: the defer must not overwrite it (#76)
 	hc.mu.Unlock()
 	return e
 }

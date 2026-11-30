@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Health cache: a probe that panics after claiming its slot now stamps the backend offline with the panic note, so callers parked on that probe get the same degraded answer as the panicking caller instead of the zero entry or a stale "online" from an expired probe (#76)
+
 - Remote edge: the in-flight cancel registry is keyed per backend channel (backend id + request id) instead of by request id alone, so a box that mints an id another box already has is neither refused as a duplicate nor cancelled by the other channel's Cancel (#70)
 
 - Remote edge: two pump-phase guards after the #62 head timeout — `PROXY_BODY_IDLE_TIMEOUT_SECONDS` (default 300 s) ends a stream that goes silent after its first body byte (arms only after that byte, so a legitimate long non-streaming generation is never cut), and `PROXY_MAX_RESPONSE_SECONDS` (default 3600 s) is a hard total cap on head+body that bounds a headers-then-freeze engine and a slow-drip that resets the idle timer; either frees the tunnel slot and cancels the stalled relay call (#79)

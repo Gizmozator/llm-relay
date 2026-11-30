@@ -204,3 +204,76 @@ func TestHealthFanOutProbePanicContained(t *testing.T) {
 		t.Errorf("re-probe after panic = %+v, want online (slot must not stay wedged)", status[1])
 	}
 }
+
+// #76: a probe that panics AFTER claiming the inflight slot owes the waiters
+// parked on that slot the same honest answer the panicking caller gets. The
+// defer used to release the slot and close their channel without stamping
+// hc.entries, so a waiter woke onto the zero entry (no reason at all) or the
+// stale pre-TTL one — "online" from an expired probe.
+func TestHealthProbePanicStampsWaiters(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	hc := NewHealthCache()
+	b := store.Backend{ID: 1, BaseURL: srv.URL, Enabled: true}
+	// A stale "online" entry: the claim path leaves it in place, so this is
+	// exactly what an unstamped waiter reads back.
+	hc.mu.Lock()
+	hc.entries[1] = HealthEntry{Online: true, At: time.Now().Add(-2 * HealthTTL)}
+	hc.mu.Unlock()
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	var hooked atomic.Bool
+	probeHook = func(g store.Backend) {
+		if g.ID != 1 || !hooked.CompareAndSwap(false, true) {
+			return
+		}
+		close(entered)
+		<-release
+		panic("boom")
+	}
+	t.Cleanup(func() { probeHook = nil })
+
+	// A: the claiming probe. Its panic escapes to the caller's recovery (on
+	// the single-stale path Status calls probe inline, inside the HTTP
+	// handler's recover), so this goroutine stands in for that handler.
+	panicked := make(chan struct{})
+	go func() {
+		defer func() { recover(); close(panicked) }()
+		hc.probe(context.Background(), b)
+	}()
+	<-entered
+
+	// B: probe's own waiter branch, replayed against the claimed slot —
+	// take the inflight channel, wait for the probe to end, read the entry.
+	hc.mu.Lock()
+	ch := hc.inflight[1]
+	hc.mu.Unlock()
+	close(release)
+	<-panicked
+	<-ch
+	hc.mu.Lock()
+	got := hc.entries[1]
+	hc.mu.Unlock()
+	if got.Online || got.Err != "health probe panicked" {
+		t.Errorf("waiter read %+v, want offline with the panic note", got)
+	}
+	if !got.At.IsZero() {
+		t.Errorf("waiter read At=%v, want the zero time so the next Status re-probes", got.At)
+	}
+
+	// The stamp must NOT follow a successful probe: the same defer runs on
+	// that path too, and clobbering the fresh entry there would mark a
+	// healthy backend offline for a whole TTL.
+	probeHook = nil
+	if e := hc.probe(context.Background(), b); !e.Online || e.Err != "" {
+		t.Fatalf("clean re-probe = %+v, want online", e)
+	}
+	hc.mu.Lock()
+	cached := hc.entries[1]
+	hc.mu.Unlock()
+	if !cached.Online || cached.At.IsZero() {
+		t.Errorf("cached entry after a clean probe = %+v, want the fresh online stamp", cached)
+	}
+}
