@@ -166,6 +166,31 @@ func decode(r *http.Request, v any) error {
 // hash function, so reject it as plain input validation instead.
 const maxPassBytes = 72
 
+// badEpochLogCap bounds badEpochLogged below: past the cap nothing new is
+// logged (the token is still rejected — only the line is suppressed), so a
+// column of distinct garbage cannot grow the set without bound.
+const badEpochLogCap = 64
+
+// badEpochLogged remembers the unparseable tokens_valid_after values already
+// reported (#75). The epoch is read on EVERY authenticated request, so a
+// corrupt row would otherwise log once per request — a flood that becomes its
+// own problem and buries the row it is warning about. One line per distinct
+// bad value; the rejection itself is unconditional.
+var (
+	badEpochMu     sync.Mutex
+	badEpochLogged = map[string]struct{}{}
+)
+
+func logBadEpoch(userID int64, raw string) {
+	badEpochMu.Lock()
+	defer badEpochMu.Unlock()
+	if _, done := badEpochLogged[raw]; done || len(badEpochLogged) >= badEpochLogCap {
+		return
+	}
+	badEpochLogged[raw] = struct{}{}
+	log.Printf("api: user %d tokens_valid_after %q does not parse as RFC3339 — epoch cannot be checked, token rejected (#75)", userID, raw)
+}
+
 // Auth wraps a handler requiring a valid dashboard JWT.
 func (s *Server) Auth(next func(w http.ResponseWriter, r *http.Request, c *auth.Claims)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -200,11 +225,24 @@ func (s *Server) Auth(next func(w http.ResponseWriter, r *http.Request, c *auth.
 		// stamps iat — only a hand-forged token lacks it).
 		if user.TokensValidAfter != "" {
 			valid, perr := time.Parse(time.RFC3339, user.TokensValidAfter)
-			if perr == nil {
-				if c.IssuedAt == nil || c.IssuedAt.Before(valid) {
-					writeErr(w, http.StatusUnauthorized, "session expired, sign in again")
-					return
-				}
+			if perr != nil {
+				// #75: fail closed. An epoch this relay cannot read is not
+				// an epoch that is absent — skipping the check here would
+				// switch revocation off on exactly the row that is broken,
+				// which is the one state where being strict is cheap. No
+				// honest writer produces it (every insert and every epoch
+				// bump writes store.now(), and migration 0032 backfilled
+				// RFC3339), so arriving here means DB tampering or a future
+				// writer bug; the user signs in again rather than riding a
+				// token the epoch was meant to kill. '' above stays
+				// fail-open: that value is the documented "no epoch".
+				logBadEpoch(user.ID, user.TokensValidAfter)
+				writeErr(w, http.StatusUnauthorized, "session expired, sign in again")
+				return
+			}
+			if c.IssuedAt == nil || c.IssuedAt.Before(valid) {
+				writeErr(w, http.StatusUnauthorized, "session expired, sign in again")
+				return
 			}
 		}
 		// Role belt (ticket #57): the token's role must match the live row.

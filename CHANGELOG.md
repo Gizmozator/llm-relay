@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Security hardening: a user row whose `tokens_valid_after` is non-empty but not RFC3339 now rejects the dashboard token instead of skipping the epoch check (fail closed, logged once per distinct bad value) — a corrupt row can no longer silently switch session revocation off (#75)
 - Security hardening: a successful federation/remote connect no longer refills the shared per-source-IP connect bucket — one valid token can no longer keep an unlimited stream of failed token lookups alive from its own address; the bucket refills with time only (#74)
 - Security hardening: `fed_user_ids` and `fastpass_user_ids` are capped at 256 entries per model (both admin and self-service model routes) and existence is checked in one batched query — an oversized list can no longer tax every later read of the row, only the save (#73)
 - Fedperf: the host headroom states are distinct and honest — availability is window-scoped (a ring outside the window no longer renders invisible charts), a typed `reason_kind` gates the cgroup-v2 remediation to machine-side causes only, and the no-fed-traffic view derives its time axis from the payload (#69)
