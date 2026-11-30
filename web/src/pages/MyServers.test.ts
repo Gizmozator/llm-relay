@@ -1,4 +1,4 @@
-// Source-level pins for the My servers page (ticket #35 review). No DOM
+// Source-level pins for the My backends page (ticket #35 review). No DOM
 // harness here (node --test only — see Backends.test.ts for the pattern),
 // and each pin below maps to a reviewed defect a loose edit would re-open:
 // remote rows must route to the rename-only modal (a base_url edit on them

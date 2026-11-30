@@ -277,7 +277,7 @@ export default function KeysPage() {
 
       {(isHub || (peers.data?.length ?? 0) > 0) && (
         <section className="panel">
-          <h3>My servers</h3>
+          <h3>My backends</h3>
           {peers.loading && !peers.data ? (
             <Loading />
           ) : peers.error ? (

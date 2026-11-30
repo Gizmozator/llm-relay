@@ -14,7 +14,7 @@ export default function SettingsPage() {
   const toast = useToast();
   const settings = useLoad(() => api.settings(), []);
   const info = useLoad(() => api.info(), []);
-  // The sidebar's "My servers" entry gates on this shared flag; a save here
+  // The sidebar's "My backends" entry gates on this shared flag; a save here
   // pushes the echoed value into it so the nav reacts without a reload.
   const ubFlags = useUserBackends();
   const [currency, setCurrency] = useState<string | null>(null);
@@ -70,7 +70,7 @@ export default function SettingsPage() {
           userBackendsAllowPrivate: ubAllowPrivate ?? undefined,
         }),
       );
-      // The nav's "My servers" entry follows the echoed truth immediately.
+      // The nav's "My backends" entry follows the echoed truth immediately.
       ubFlags.saved(echo.user_backends);
       toast.push('success', 'Settings saved.');
       setCurrency(null);
@@ -164,7 +164,7 @@ export default function SettingsPage() {
                 </span>
               </label>
             </CheckboxField>
-            <CheckboxField label="Let users register their own servers">
+            <CheckboxField label="Let users register their own backends">
               <label className="checkbox-line">
                 <input
                   type="checkbox"
@@ -172,14 +172,14 @@ export default function SettingsPage() {
                   onChange={(e) => setUserBackends(e.target.checked)}
                 />
                 <span>
-                  Users get a “My servers” page to register and sync their own
+                  Users get a “My backends” page to register and sync their own
                   backends (owned by them, credited in the fairness ledger).
                   Meant for spoke / standalone boxes — on a hub keep this off:
                   user capacity arrives through federation instead.
                 </span>
               </label>
             </CheckboxField>
-            <CheckboxField label="Allow private targets for user servers">
+            <CheckboxField label="Allow private targets for user backends">
               <label className="checkbox-line">
                 <input
                   type="checkbox"
@@ -193,12 +193,12 @@ export default function SettingsPage() {
                   title={
                     currentUserBackends
                       ? undefined
-                      : 'Turn on user server registration first — while that is off this flag is kept off'
+                      : 'Turn on user backend registration first — while that is off this flag is kept off'
                   }
                   onChange={(e) => setUbAllowPrivate(e.target.checked)}
                 />
                 <span>
-                  By default user-supplied server URLs may not point at link-local
+                  By default user-supplied backend URLs may not point at link-local
                   or cloud-metadata addresses (169.254.0.0/16, fe80::/10 — cheap
                   SSRF defence; private LAN ranges and localhost are always
                   allowed). Check this to drop that block entirely. Only

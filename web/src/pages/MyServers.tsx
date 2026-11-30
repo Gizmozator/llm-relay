@@ -1,4 +1,4 @@
-// My servers (tickets #35 + #36): self-service backend registration for
+// My backends (tickets #35 + #36): self-service backend registration for
 // ordinary users — own backends only, CRUD + probe/sync, and the model
 // settings for the models on them (per-backend Models panel with inline
 // editing: prices, context, concurrency, fast-pass, sharing). The whole page
@@ -126,7 +126,7 @@ export default function MyServersPage() {
   const remove = async (id: number) => {
     try {
       await api.deleteMyBackend(id);
-      toast.push('success', 'Server removed.');
+      toast.push('success', 'Backend removed.');
       backends.reload();
     } catch (e: unknown) {
       // The 409 is the dead end the row's Models count already warns about:
@@ -135,7 +135,7 @@ export default function MyServersPage() {
       if (e instanceof ApiError && e.status === 409) {
         toast.push(
           'error',
-          'This server still has catalog models — model removal stays admin-only; ask an admin to remove them first.',
+          'This backend still has catalog models — model removal stays admin-only; ask an admin to remove them first.',
         );
       } else {
         toast.push('error', errMsg(e));
@@ -149,12 +149,12 @@ export default function MyServersPage() {
     return (
       <div className="page">
         <div className="page-head">
-          <h2>My servers</h2>
+          <h2>My backends</h2>
         </div>
         <Banner kind="info">
-          Self-service server registration is disabled on this relay. An admin
+          Self-service backend registration is disabled on this relay. An admin
           can turn it on on the Settings page (“Let users register their own
-          servers”).
+          backends”).
         </Banner>
       </div>
     );
@@ -163,18 +163,18 @@ export default function MyServersPage() {
   return (
     <div className="page">
       <div className="page-head">
-        <h2>My servers</h2>
+        <h2>My backends</h2>
         <div className="page-head-actions">
           <button className="btn primary" onClick={() => setShowAdd(true)}>
-            + Add server
+            + Add backend
           </button>
         </div>
       </div>
 
       <Banner kind="info">
-        A server you register here is yours: its uptime and what its hardware
+        A backend you register here is yours: its uptime and what its hardware
         serves count as your contribution in the fairness ledger. Models you
-        sync in enter the shared catalog — open a server’s <b>Models</b> panel
+        sync in enter the shared catalog — open a backend’s <b>Models</b> panel
         to price, tune and share them: the prices you set are what consumers
         pay and what your hardware earns. Renames, grouping, benchmarks and
         model removal stay with admins.
@@ -187,7 +187,7 @@ export default function MyServersPage() {
       ) : (
         <section className="panel">
           {list.length === 0 ? (
-            <Empty label="You have no servers registered yet." />
+            <Empty label="You have no backends registered yet." />
           ) : (
             <div className="table-scroll">
               <table>
@@ -262,7 +262,7 @@ export default function MyServersPage() {
                         <span
                           title={
                             b.model_count > 0
-                              ? `${b.model_count} catalog model(s) still point at this server — ask an admin to remove them first`
+                              ? `${b.model_count} catalog model(s) still point at this backend — ask an admin to remove them first`
                               : undefined
                           }
                         >
@@ -281,7 +281,7 @@ export default function MyServersPage() {
                           ) : models.error ? (
                             <Banner>Model list unavailable: {models.error}</Banner>
                           ) : (rows ?? []).filter((m) => m.backend_id === b.id).length === 0 ? (
-                            <Empty label="No models on this server yet — use Sync models to add some." />
+                            <Empty label="No models on this backend yet — use Sync models to add some." />
                           ) : (
                             <OwnedModelTable
                               models={(rows ?? []).filter((m) => m.backend_id === b.id)}
@@ -307,11 +307,11 @@ export default function MyServersPage() {
 
       {showAdd && (
         <BackendFormModal
-          title="Add server"
+          title="Add backend"
           onClose={() => setShowAdd(false)}
           onSubmit={async (name, base_url, api_key) => {
             await api.createMyBackend(name, base_url, api_key || undefined);
-            toast.push('success', 'Server added.');
+            toast.push('success', 'Backend added.');
             setShowAdd(false);
             backends.reload();
           }}
@@ -320,7 +320,7 @@ export default function MyServersPage() {
 
       {editTarget && (
         <BackendFormModal
-          title={`Edit server — ${editTarget.name}`}
+          title={`Edit backend — ${editTarget.name}`}
           backend={editTarget}
           onClose={() => setEditTarget(null)}
           onSubmit={async (name, base_url, api_key, clearKey) => {
@@ -328,7 +328,7 @@ export default function MyServersPage() {
             if (clearKey) p.api_key = '';
             else if (api_key) p.api_key = api_key;
             await api.patchMyBackend(editTarget.id, p);
-            toast.push('success', 'Server updated.');
+            toast.push('success', 'Backend updated.');
             setEditTarget(null);
             backends.reload();
           }}
@@ -343,7 +343,7 @@ export default function MyServersPage() {
             // Rename only: no owner selector (fairness owner is the caller
             // already) and no token rotate (admin-only endpoint).
             await api.patchMyBackend(remoteEditTarget.id, { name });
-            toast.push('success', 'Server renamed.');
+            toast.push('success', 'Backend renamed.');
             setRemoteEditTarget(null);
             backends.reload();
           }}

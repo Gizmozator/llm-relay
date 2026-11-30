@@ -8,7 +8,7 @@
 // implicit-submit Copy (token destroyed mid-rename), dismissal during the
 // rotate round-trip, and a stale "Copied" state across a second rotation.
 // The modals live in components/BackendModals.tsx since the #35 review —
-// shared with the self-service My servers page.
+// shared with the self-service My backends page.
 //
 // The rest (#55) guard the Backends page rework: the table is a scan layer
 // with the #53 trigger contract (whole-row click + name as the focusable
@@ -165,7 +165,7 @@ test('#55 the connect-token rotation keeps the one-time-token lock on the drawer
 
 test('#55 creation stays a one-shot modal; the drawer owns editing afterwards', () => {
   // The owner-approved lean: Add (plain + remote) are modals; the Edit
-  // modals are gone from this page (My servers keeps its own copy).
+  // modals are gone from this page (My backends keeps its own copy).
   assert.match(page, /<BackendFormModal\s+title="Add backend"/);
   assert.match(page, /<RemoteCreateModal/);
   assert.doesNotMatch(page, /title=\{`Edit backend/, 'the plain edit modal must not come back');

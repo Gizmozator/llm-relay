@@ -8,7 +8,7 @@ interface UserBackendsContextValue {
    *  load lands, and reset to false on logout — the same fail-closed default
    *  as the API gate. A LATER load that fails keeps the last known value
    *  (the entry does not blink off on a transient error); the harm case,
-   *  walking into My servers while the toggle is off, is already handled by
+   *  walking into My backends while the toggle is off, is already handled by
    *  that page's own disabled state (#50: this sentence used to promise the
    *  value also fell back on a failed reload, which it never did). */
   enabled: boolean;
@@ -20,7 +20,7 @@ const UserBackendsContext = createContext<UserBackendsContextValue | null>(null)
 
 /**
  * The user_backends toggle as shared state (ticket #35 review): the sidebar's
- * "My servers" entry gates on it, so an admin who flips it on the Settings
+ * "My backends" entry gates on it, so an admin who flips it on the Settings
  * page must see the entry appear at once — not at the next reload. Same
  * machinery as FedRoleProvider (#50), both on useInstanceValue: one load
  * keyed on navigation, `saved` covers the in-app change, and a writeSeq

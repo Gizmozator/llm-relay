@@ -102,7 +102,7 @@ export default function Layout() {
     }
     setDismissedUpdate(v);
   };
-  // Self-service backends (ticket #35): the "My servers" nav entry appears
+  // Self-service backends (ticket #35): the "My backends" nav entry appears
   // only when the admin toggle is on. The flag is shared state (fedrole
   // pattern): /api/info carries it to any user (the settings pair itself is
   // admin-only), and the Settings page's save updates it in place — so an
@@ -158,7 +158,7 @@ export default function Layout() {
           </NavLink>
           {ub.enabled && (
             <NavLink to={ROUTES.servers} className={navClass}>
-              My servers
+              My backends
             </NavLink>
           )}
           {/* #88: the "My *" block above stays contiguous; History sits after

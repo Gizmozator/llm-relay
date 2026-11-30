@@ -23,8 +23,8 @@ Pick three things and type:
 - **Model:** every model this relay shows you (the same list as the Models
   page — public models, groups, and federated ones marked `(fed)`).
 - **Pin backend** (optional, when the model has backends you may pin):
-  forces the reply to a specific machine — your own servers for users,
-  any server for admins. For a group it restricts the pool to that box;
+  forces the reply to a specific machine — your own backends for
+  users, any backend for admins. For a group it restricts the pool to that box;
   the reply line then proves which box actually served.
 
 Each turn streams token by token, and the browser resends the whole

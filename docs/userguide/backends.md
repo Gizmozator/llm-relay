@@ -1,7 +1,7 @@
 # Self-service backends
 
 By default only admins can add backends. The **Settings** toggle
-`user_backends` (off by default) opens a **My servers** page to ordinary
+`user_backends` (off by default) opens a **My backends** page to ordinary
 users: they register their own machines (name + base URL + optional key),
 sync models from them with the usual probe-and-propose flow, rename them,
 toggle them, and delete them. Every registered backend is automatically
@@ -12,7 +12,7 @@ admin-only; another user's backend answers `404` everywhere, and materialized
 federation rows never appear on the user surface.
 
 The models on your backends are yours to manage too (**ticket #36**): each
-server row opens a **Models** panel where you price, tune and share its models
+backend row opens a **Models** panel where you price, tune and share its models
 with the same fields admins edit — prices, context, concurrency, busy
 threshold, the admission fast-pass, visibility, federation sharing and the
 local **alias** (**#52** — a second name your model answers to).

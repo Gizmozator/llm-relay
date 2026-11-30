@@ -1,6 +1,6 @@
 // Shared backend modals (ticket #35 review): the add/edit form, the model-sync
 // modal and the remote rename modal live here so the admin Backends page and
-// the self-service My servers page run ONE implementation — the clone that
+// the self-service My backends page run ONE implementation — the clone that
 // briefly existed in MyServers.tsx started drifting immediately (remote rows,
 // vanished block, dismissal lock). Every behaviour difference is an explicit
 // prop:
