@@ -112,12 +112,12 @@ func (s *Server) AdminFedPerf(w http.ResponseWriter, r *http.Request, c *auth.Cl
 		return
 	}
 	// Live telemetry folds (#54). The bucket axis is UTC-aligned by
-	// construction ("YYYY-MM-DDTHH:MM"), so axisMin parses straight back
-	// out of the first label; an empty axis (no rows at all in the window)
-	// folds to nothing.
+	// construction, so axisMin parses straight back out of the first
+	// label; an empty axis (no rows at all in the window) folds to
+	// nothing.
 	bucketDur := time.Duration(bucketMinutes) * time.Minute
-	axisMin, axisOK := time.Parse("2006-01-02T15:04", firstBucket(data.Buckets))
-	if axisOK == nil && s.Fed != nil {
+	axisMin, axisErr := fedPerfAxis(data.Buckets)
+	if axisErr == nil && s.Fed != nil {
 		if sinceT, err := time.Parse(time.RFC3339, since); err == nil {
 			samples := s.Fed.PeerRTTSamples(sinceT)
 			for i := range data.Peers {
@@ -134,8 +134,23 @@ func (s *Server) AdminFedPerf(w http.ResponseWriter, r *http.Request, c *auth.Cl
 		"role": role, "since": since, "until": until, "bucket": bucket,
 		"max_inflight": fed.MaxInflight, "req_per_min_ceiling": fedPerfReqPerMinCeiling,
 		"buckets": data.Buckets, "peers": data.Peers, "local_latency": data.LocalLatency,
-		"host": s.fedPerfHost(axisMin, axisOK == nil, bucketDur, len(data.Buckets)),
+		"host": s.fedPerfHost(axisMin, axisErr == nil, bucketDur, len(data.Buckets)),
 	})
+}
+
+// fedPerfAxis parses the axis start back out of the first store-minted
+// bucket label. The layout is the store's exported constant (#68): two
+// private copies of the format string drifted in silence, and a drift drops
+// both live-telemetry folds — so a label the shared layout cannot parse on
+// a NON-empty axis (drift, not just an empty window) is logged, never
+// swallowed.
+func fedPerfAxis(buckets []string) (time.Time, error) {
+	first := firstBucket(buckets)
+	axis, err := time.Parse(store.FedPerfBucketLayout, first)
+	if err != nil && len(buckets) > 0 {
+		log.Printf("api: fed perf axis label %q does not parse as %q (%v) — live-telemetry folds skipped", first, store.FedPerfBucketLayout, err)
+	}
+	return axis, err
 }
 
 // fedPerfHost folds the hoststats ring into the perf bucket axis (#54):

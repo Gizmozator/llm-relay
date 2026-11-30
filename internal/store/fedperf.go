@@ -75,6 +75,14 @@ var fedPerfMaxRows = 200_000
 // guard.
 var ErrFedPerfWindow = errors.New("fed perf window too large to reconstruct")
 
+// FedPerfBucketLayout is the format FedPerf mints its bucket-axis labels
+// with ("YYYY-MM-DDTHH:MM", UTC-aligned). Exported (#68) because the API
+// layer parses the first label back out of the axis to anchor its
+// live-telemetry folds: two private copies of this string in two packages
+// could drift silently, and a drift drops both folds without a trace.
+// Mint and parse through this one constant.
+const FedPerfBucketLayout = "2006-01-02T15:04"
+
 // FedPerfLatency is one bucket's latency distribution over the rows that
 // completed in it. P95 is nearest-rank (see package comment).
 type FedPerfLatency struct {
@@ -155,7 +163,7 @@ func FedPerf(db *sql.DB, since, until string, bucketMinutes int) (*FedPerfData, 
 	bucketSecs := int64(bucketDur / time.Second)
 	idx := func(t time.Time) int64 { return t.Truncate(bucketDur).Unix() / bucketSecs }
 	label := func(i int64) string {
-		return time.Unix(i*bucketSecs, 0).UTC().Format("2006-01-02T15:04")
+		return time.Unix(i*bucketSecs, 0).UTC().Format(FedPerfBucketLayout)
 	}
 
 	axisMin, axisMax := int64(0), int64(-1) // empty until first row
