@@ -335,7 +335,9 @@ func fedMemberFilter(fs *FedServe) func(mem store.GroupMember) bool {
 // share list instead of the fed_visibility ladder — the share list is the
 // explicit per-link opt-in, and user allowlists are never bent to a new
 // principal. Synthetic members stay unservable either way (LocalOnly is the
-// depth-cap backstop: a hub never routes a partner request onward).
+// depth-cap backstop: a hub never routes a partner request onward), and the
+// link case is refused by the gate itself (#77) rather than by a flag another
+// package promises to set beside LinkID.
 func fedShareVisible(db *sql.DB, mem store.GroupMember, fs *FedServe) (bool, error) {
 	if mem.Model == nil || mem.Backend == nil {
 		return false, nil
@@ -345,8 +347,9 @@ func fedShareVisible(db *sql.DB, mem store.GroupMember, fs *FedServe) (bool, err
 		// A spoke serving a frame (LocalOnly) may only use its own engines:
 		// a materialized (hub-origin) member is never servable here (ticket
 		// #24 isolation point 2). On the hub, a materialized member is
-		// shareable to everyone except its own origin.
-		if fs.LocalOnly {
+		// shareable to everyone except its own origin — but never onward on
+		// a peering link, whose share list can name no synthetic row (#77).
+		if fs.LocalOnly || fs.LinkID > 0 {
 			return false, nil
 		}
 		return kind == store.FedSchemePeer && peerID != fs.OriginPeer, nil
