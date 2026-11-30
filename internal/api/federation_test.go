@@ -219,6 +219,81 @@ func TestAdminPeerManagement(t *testing.T) {
 	}
 }
 
+// #66: the enable/disable commit and the echo read were two separate
+// statements, and a failing read after the commit (the shape a concurrent
+// delete leaves behind) answered 500 AFTER the change had taken effect and
+// skipped the audit line for the landed change. The fix reads first: an
+// unresolvable row is a clean 404 with nothing mutated, and a landed change
+// is always audited. An orphaned peer row (owner gone: the bare enabled
+// UPDATE still hits the row while PeerByID's owner JOIN finds nothing)
+// reproduces that read-failure window deterministically.
+func TestAdminUpdatePeerAuditsLandedChange(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	tok := login(t, e)
+	alice := userToken(t, e, "alice")
+	id, _ := createPeer(t, e, alice, "home")
+
+	// A change that takes effect is answered AND audited (audit-after-
+	// commit, the file's own convention).
+	resp := e.do(t, "PATCH", pathf("/api/admin/peers/%d", id), `{"enabled":false}`, tok)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("disable = %s", bodyString(t, resp))
+	}
+	var body map[string]any
+	json.NewDecoder(resp.Body).Decode(&body)
+	resp.Body.Close()
+	if body["enabled"] != false {
+		t.Errorf("disable response = %v, want enabled=false", body)
+	}
+	entries, n, err := store.QueryAudit(context.Background(), e.db, store.AuditFilter{Category: "peer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n == 0 || entries[0].Action != "peer.update" || entries[0].Target != "home" ||
+		entries[0].Detail != "enabled=false" {
+		t.Errorf("audit after a landed disable = %+v (n=%d), want newest peer.update target=home detail=enabled=false", entries, n)
+	}
+
+	// Orphan the peer on one dedicated connection (FK off there only): the
+	// row stays, its owner does not — PeerByID now finds nothing while the
+	// bare enabled UPDATE still lands. This is exactly the shape the old
+	// echo read died in when a delete raced the commit.
+	ctx := context.Background()
+	c, err := e.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ExecContext(ctx, `PRAGMA foreign_keys=OFF`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ExecContext(ctx, `UPDATE peers SET owner_user_id=999999 WHERE id=?`, id); err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+
+	resp = e.do(t, "PATCH", pathf("/api/admin/peers/%d", id), `{"enabled":true}`, tok)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("PATCH on an unresolvable peer = %d, want 404 (read-first: no mutation, no 500 after commit)", resp.StatusCode)
+	}
+	resp.Body.Close()
+	// The refused change leaves no audit line...
+	_, n2, err := store.QueryAudit(context.Background(), e.db, store.AuditFilter{Category: "peer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n2 != n {
+		t.Errorf("audit grew for a change that did not take effect: %d -> %d", n, n2)
+	}
+	// ...and the row was not flipped (the old code committed first, then 500'd).
+	var enabled int
+	if err := e.db.QueryRow(`SELECT enabled FROM peers WHERE id=?`, id).Scan(&enabled); err != nil {
+		t.Fatal(err)
+	}
+	if enabled != 0 {
+		t.Errorf("enabled = %d after a 404 PATCH, want 0 — a change that answers 404 must not take effect", enabled)
+	}
+}
+
 func TestFederationSettingsAPI(t *testing.T) {
 	e := newTestEnv(t, http.NotFoundHandler())
 	tok := login(t, e)

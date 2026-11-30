@@ -502,14 +502,19 @@ func (s *Server) Live(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		// member's slots, so a group session resolved to a public member
 		// must not be missing from the numerator (the active map already
 		// double-counts this way — pool row and member row both carry it).
-		// COPY, not move: the member keeps its own entry.
+		// COPY, not move: the member keeps its own entry. The same holds
+		// for an INTERNAL member whose name a public standalone row also
+		// carries: the move-fold skipped it (publicName gate), so the copy
+		// gate must not skip it too — the pool's active and limit already
+		// count that member, and folding it into neither left the pool's
+		// util under-reading its own row (ticket #65).
 		for _, p := range pools {
 			for name := range p.memberNames {
 				if name == p.name {
 					continue // already keyed to the group name
 				}
-				if _, folded := memberNameToPool[name]; folded {
-					continue // internal: moved into the pool above
+				if _, folded := memberNameToPool[name]; folded && !publicName[name] {
+					continue // internal-only: moved into the pool above
 				}
 				vals, ok := series[name]
 				if !ok {

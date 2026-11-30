@@ -360,6 +360,22 @@ func (s *Server) AdminUpdatePeer(w http.ResponseWriter, r *http.Request, c *auth
 		writeErr(w, http.StatusBadRequest, "enabled required")
 		return
 	}
+	// Read the row FIRST (#66): the echo read used to sit AFTER the commit,
+	// so a failing read (a concurrent delete landing in between) answered
+	// 500 after the change had already taken effect — and returned before
+	// s.audit, leaving the landed change unaudited. Reading first gives the
+	// clean 404 before anything mutates and puts the row in hand for the
+	// audit line, matching the file's audit-after-commit convention
+	// (rotate, delete).
+	p, err := store.PeerByID(s.DB, id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "peer not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return
+	}
 	err = store.SetPeerEnabled(s.DB, id, *in.Enabled)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "peer not found")
@@ -372,12 +388,8 @@ func (s *Server) AdminUpdatePeer(w http.ResponseWriter, r *http.Request, c *auth
 	if !*in.Enabled {
 		s.kickPeer(id, "disabled")
 	}
-	p, err := store.PeerByID(s.DB, id)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal error")
-		return
-	}
 	s.audit(c, "peer.update", p.Name, fmt.Sprintf("enabled=%v", *in.Enabled))
+	p.Enabled = *in.Enabled
 	writeJSON(w, http.StatusOK, p)
 }
 

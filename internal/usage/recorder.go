@@ -14,17 +14,25 @@ import (
 	"llm-relay/internal/store"
 )
 
-// abandonGrace bounds the FINAL wait in Close after the drain was abandoned
-// (ticket #39): run() exits within busy_timeout of its current insert, but a
-// wedged driver must not hang process shutdown forever. Tests shrink it.
-var abandonGrace = 10 * time.Second
-
 // insertTimeout bounds ONE recorder write (scan2 #76). The old bare Exec
 // parked forever on conn acquisition or a wedged write lock: one stalled
 // insert stopped the whole drain queue behind it and outran any Close
 // budget. A per-insert deadline makes the writer fail loud on one event and
 // keep going. Tests shrink it.
 var insertTimeout = 10 * time.Second
+
+// abandonGrace bounds the FINAL wait in Close after the drain was abandoned
+// (ticket #39). It must cover the worst-case post-abandon loop iteration,
+// which is TWO bounded writes — the insert plus the key touch, each at most
+// insertTimeout long — so it is derived as 2×insertTimeout (ticket #64). The
+// old fixed 10 s equalled ONE insertTimeout, so a healthy writer that had
+// just landed its insert and was mid-touch could be cut off mid-write while
+// Close logged a misleading "stuck" and raced the caller's db.Close. The
+// writer also re-checks stop between the two writes (see run), so it usually
+// abandons right after the insert; the 2× bound keeps the guarantee honest
+// even when it cannot. A wedged driver must not hang shutdown forever, so
+// this stays finite. Tests shrink it.
+var abandonGrace = 2 * insertTimeout
 
 type Recorder struct {
 	db      *sql.DB
@@ -101,9 +109,11 @@ func (r *Recorder) Submit(e *store.UsageEvent) {
 // Close drains the queue, waiting up to timeout for pending writes. In the
 // normal case it returns with the writer goroutine finished: if the drain
 // overruns the timeout the queue is abandoned (counted in the log) and Close
-// waits a further bounded grace for run() to land its in-flight insert
-// (writer-side stop priority means at most one more insert, and one insert
-// is at most busy_timeout long). If even that grace expires — a wedged
+// waits a further bounded grace for run() to land its in-flight iteration
+// (writer-side stop priority means at most one more iteration, and one
+// iteration is at most two insertTimeouts long — the insert plus the key
+// touch — which is exactly what abandonGrace is sized for; ticket #64). If
+// even that grace expires — a wedged
 // driver — Close logs loudly and returns anyway: a guaranteed return beats
 // an unbounded hang, at the cost of a possible race with the caller's
 // db.Close (ticket #39 review: the old contract "always returns with the
@@ -127,7 +137,9 @@ func (r *Recorder) Close(timeout time.Duration) {
 		log.Printf("usage recorder: drain exceeded %v, abandoning queued events", timeout)
 		close(r.stop)
 		// The final wait is bounded too (ticket #39): normally run() lands
-		// its in-flight insert within busy_timeout and exits, but a wedged
+		// its in-flight iteration within abandonGrace (2×insertTimeout:
+		// insert + touch, or just the insert when the mid-iteration stop
+		// check fires) and exits, but a wedged
 		// driver (a connection wait with no deadline) must not hang process
 		// shutdown forever. Giving up here trades a possible race with
 		// db.Close for a guaranteed return — the honest failure is a loud
@@ -169,6 +181,18 @@ func (r *Recorder) run() {
 			if err != nil {
 				log.Printf("usage insert failed: %v", err)
 				continue
+			}
+			// Re-check the abandon signal between the two writes of one
+			// event (ticket #64): an iteration is TWO bounded writes, and
+			// without this check a stop signal landing mid-insert still
+			// pays the full touch deadline after the insert returns.
+			// Abandoning here leaves the usage row durable and skips only
+			// the best-effort key touch.
+			select {
+			case <-r.stop:
+				r.abandon()
+				return
+			default:
 			}
 			if e.KeyID != 0 {
 				ctx, cancel := context.WithTimeout(context.Background(), insertTimeout)
