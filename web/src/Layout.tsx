@@ -7,6 +7,7 @@ import { shouldShowUpdateBanner, DISMISS_STORAGE_KEY, RELEASES_URL } from './upd
 import { brandName } from './brand';
 import { useFedRole } from './fedrole';
 import { useUserBackends } from './userbackends';
+import { useChatPage } from './chatpage';
 import { ADMIN_ROUTES, ROUTES } from './routes';
 import { Loading } from './components/ui';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -107,6 +108,10 @@ export default function Layout() {
   // admin-only), and the Settings page's save updates it in place — so an
   // admin who flips the toggle sees the entry without a reload.
   const ub = useUserBackends();
+  // Dashboard chat playground (#87): the "Chat" nav entry appears only when
+  // CHAT_PAGE is on — the flag rides /api/info (the env switch itself is
+  // deployment config), and the API 404s the surface when it is off.
+  const chatOn = useChatPage();
   // The setup guide only makes sense while this instance is a hub, so the nav
   // entry follows the shared federation role — the same state the Federation
   // page updates when an admin saves a new one, which is what makes the menu
@@ -154,6 +159,11 @@ export default function Layout() {
           <NavLink to={ROUTES.keys} className={navClass}>
             My keys
           </NavLink>
+          {chatOn && (
+            <NavLink to={ROUTES.chat} className={navClass}>
+              Chat
+            </NavLink>
+          )}
           {ub.enabled && (
             <NavLink to={ROUTES.servers} className={navClass}>
               My servers

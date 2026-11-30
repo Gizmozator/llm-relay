@@ -1,0 +1,97 @@
+// Dashboard chat dispatch (ticket #87): the admin listener's chat endpoint
+// authenticates the dashboard session, resolves the selected API key row,
+// and runs the request through THIS pipeline in-process — no token minting,
+// no loopback HTTP. The seam is a context-injected identity that replaces
+// wire authentication, so selection, admission, fairness, streaming and
+// usage recording run exactly as for ordinary relay traffic.
+//
+// The identity is deliberately NOT a FedServe: a dashboard user is a local
+// principal, not a tunneled peer. With fs staying nil the local-traffic
+// rules apply unchanged — the fairness red limit runs, the tier-3b bucket
+// keys on the real key id (k:<keyID>), and no federation attribution is
+// stamped (a hub user chatting with a consumed federated model still earns
+// the consumed stamp, because that derives from the resolved backend, not
+// from fs — see fedAttribFor).
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"net/http"
+
+	"llm-relay/internal/store"
+)
+
+// ChatIdentity is the pre-resolved (key, user) pair a dashboard chat request
+// carries through the pipeline in place of API-key authentication, plus the
+// optional backend pin.
+type ChatIdentity struct {
+	Key  *store.APIKey
+	User *store.User
+	// BackendPin restricts candidate selection to the backend with this id
+	// (0 = no pin). The dashboard handler validates the pin against the
+	// catalog before dispatch; the pipeline enforces it as a backstop so a
+	// stale pin (backend moved between validation and dispatch) can never
+	// silently route to a different machine.
+	BackendPin int64
+}
+
+type chatIdentityKey struct{}
+
+// WithChatIdentity attaches the pre-resolved identity to a request context.
+func WithChatIdentity(ctx context.Context, ci *ChatIdentity) context.Context {
+	return context.WithValue(ctx, chatIdentityKey{}, ci)
+}
+
+// ChatIdentityFrom returns the injected identity, nil for ordinary traffic.
+func ChatIdentityFrom(ctx context.Context) *ChatIdentity {
+	ci, _ := ctx.Value(chatIdentityKey{}).(*ChatIdentity)
+	return ci
+}
+
+// ServeDashboardChat runs one dashboard chat request through the full proxy
+// pipeline with a pre-resolved identity instead of API-key auth. r supplies
+// the context (cancellation = the browser tab) and the client address for
+// metering; body carries the OpenAI chat-completions JSON and is dispatched
+// as POST /v1/chat/completions. w receives the upstream reply exactly as on
+// the relay port, SSE included (the caller's ResponseWriter must be the live
+// one — flushing passes through). Usage records on the injected key with
+// endpoint=chat.
+func (h *Handler) ServeDashboardChat(w http.ResponseWriter, r *http.Request, key *store.APIKey, user *store.User, backendPin int64, body []byte) {
+	ctx := WithChatIdentity(r.Context(), &ChatIdentity{Key: key, User: user, BackendPin: backendPin})
+	inner, err := http.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+	if err != nil {
+		// Only reachable with a broken context — the body reader never
+		// errors here. Still answer honestly rather than half-serving.
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	inner.Header.Set("Content-Type", "application/json")
+	// Metering identity carries over: the usage row's client IP is the
+	// dashboard user's own address (XFF included when the relay trusts it),
+	// exactly as if the same browser called the relay port with the key.
+	inner.RemoteAddr = r.RemoteAddr
+	for _, xff := range r.Header.Values("X-Forwarded-For") {
+		inner.Header.Add("X-Forwarded-For", xff)
+	}
+	h.handle(w, inner, EpChat, true)
+}
+
+// chatBackendPin returns the pinned backend id for this request (0 = none).
+func chatBackendPin(ctx context.Context) int64 {
+	if ci := ChatIdentityFrom(ctx); ci != nil {
+		return ci.BackendPin
+	}
+	return 0
+}
+
+// pinMembersToBackend keeps only the members running on the pinned backend.
+func pinMembersToBackend(members []store.GroupMember, pin int64) []store.GroupMember {
+	keep := make([]store.GroupMember, 0, len(members))
+	for _, mem := range members {
+		if mem.Backend != nil && mem.Backend.ID == pin {
+			keep = append(keep, mem)
+		}
+	}
+	return keep
+}

@@ -6,6 +6,7 @@ runbooks live in `docs/workflows/`, the HTTP surface in `../api-contract.md`.
 | page | covers |
 |---|---|
 | [dashboard.md](dashboard.md) | live dashboard, History + CSV export, Agent API, draining |
+| [chat.md](chat.md) | chat page: backend testing, key attribution, diagnostics |
 | [signup.md](signup.md) | invite-only signup |
 | [sessions.md](sessions.md) | login sessions, remember-me, session revocation |
 | [backends.md](backends.md) | self-service backends (My servers) |

@@ -79,6 +79,14 @@ type Server struct {
 	// self-service surface (ticket #35, USER_BACKENDS_MAX). 0 takes the
 	// default 5; negative means unlimited.
 	UserBackendsMax int
+	// Chat dispatches dashboard chat requests into the proxy pipeline
+	// (ticket #87). nil = not wired: the chat endpoints answer 404 like
+	// they do not exist (ChatGate).
+	Chat ChatRunner
+	// ChatPage is the CHAT_PAGE kill switch (ticket #87): off = the chat
+	// endpoints answer 404 and /api/info omits the flag, so the dashboard
+	// hides the page.
+	ChatPage bool
 
 	limitsOnce        sync.Once
 	loginLimit        *ratelimit.Store
@@ -507,6 +515,12 @@ func (s *Server) Info(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	if s.userBackendsEnabled() {
 		out["user_backends"] = true
 	}
+	// Dashboard chat page (#87): the flag the Chat nav entry gates on.
+	// Added only when on AND wired, so an off deployment's /api/info stays
+	// the pre-feature payload (same additive rule as user_backends).
+	if s.ChatPage && s.Chat != nil {
+		out["chat_page"] = true
+	}
 	// The instance cert fingerprint, when one is configured (plan
 	// 2026-11-24-remote-tls-v1). Public-safe: a fingerprint is a hash of a
 	// public certificate, and the SetupGuide must show it to any user
@@ -559,6 +573,20 @@ func (s *Server) PublicModels(w http.ResponseWriter, r *http.Request, c *auth.Cl
 		BenchTokPerS     float64 `json:"bench_tok_per_s"`
 		BenchPPTokPerS   float64 `json:"bench_pp_tok_per_s"`
 		BenchAt          string  `json:"bench_at"`
+		// Fed marks a federated entry (#87): a materialized row (its
+		// backend is a synthetic peer://…/hub://… location), or a group
+		// with at least one federated member. Additive field — clients
+		// that predate it ignore it.
+		Fed bool `json:"fed,omitempty"`
+	}
+	// Synthetic-backend id set for the fed marker: one cheap full read,
+	// not a per-row lookup. A failure degrades to "nothing marked" with a
+	// log line (display data, not a gate — same idiom as the group
+	// members lookup below), never to a 500 of the whole catalog.
+	synth, err := store.SyntheticBackendIDs(s.DB)
+	if err != nil {
+		log.Printf("api: /api/models synthetic backend lookup failed: %v", err)
+		synth = map[int64]bool{}
 	}
 	// Pool ranges are batched (ticket #31 review): ONE members query for
 	// every group row and ONE cached health read, so the listing costs a
@@ -609,6 +637,12 @@ func (s *Server) PublicModels(w http.ResponseWriter, r *http.Request, c *auth.Cl
 				return memberBillable(mem, online)
 			})
 			p.Ranges = &r
+			for _, mem := range membersByGroup[en.GroupID] {
+				if mem.Backend != nil && synth[mem.Backend.ID] {
+					p.Fed = true
+					break
+				}
+			}
 			out = append(out, p)
 			continue
 		}
@@ -620,6 +654,7 @@ func (s *Server) PublicModels(w http.ResponseWriter, r *http.Request, c *auth.Cl
 			ContextLength: m.ContextLength, ConcurrencyLimit: m.ConcurrencyLimit,
 			MaxTokensCap: m.MaxTokensCap, MaxTokensDefault: m.MaxTokensDefault,
 			BenchTokPerS: m.BenchTokPerS, BenchPPTokPerS: m.BenchPPTokPerS, BenchAt: m.BenchAt,
+			Fed: synth[m.BackendID],
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"models": out})

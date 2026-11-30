@@ -497,6 +497,24 @@ func KeyBelongsToUser(db *sql.DB, keyID, userID int64) (bool, error) {
 	return true, nil
 }
 
+// KeyByID loads one key row by id (no ownership check here — callers that
+// scope must check ownership themselves, e.g. KeyBelongsToUser). The chat
+// page (#87) resolves the selected key this way: the row carries revoked_at,
+// which the dispatch needs to refuse a revoked key before any proxy work.
+func KeyByID(db *sql.DB, id int64) (*APIKey, error) {
+	k := &APIKey{}
+	err := db.QueryRow(`SELECT id, user_id, name, key_prefix, created_at, last_used_at, revoked_at
+		FROM api_keys WHERE id=?`, id).
+		Scan(&k.ID, &k.UserID, &k.Name, &k.Prefix, &k.CreatedAt, &k.LastUsedAt, &k.RevokedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return k, nil
+}
+
 func RevokeKey(db *sql.DB, id, userID int64) error {
 	res, err := db.Exec(`UPDATE api_keys SET revoked_at=? WHERE id=? AND user_id=? AND revoked_at IS NULL`, now(), id, userID)
 	if err != nil {

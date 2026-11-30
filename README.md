@@ -27,6 +27,9 @@ NAT dial *in*. One static binary and one SQLite file run the whole thing.
   export** → [dashboard](docs/userguide/dashboard.md)
 - **Remember-me** sessions with real revocation: a password change or an admin sign-out
   kills every dashboard session of an account → [sessions](docs/userguide/sessions.md)
+- **Chat page**: an ephemeral backend-testing playground in the dashboard — test a box,
+  pin a backend, watch served-by / PP / TG; usage meters to a key you pick, conversations
+  are never stored → [chat](docs/userguide/chat.md)
 - Notices, append-only audit log, usage retention windows →
   [notices](docs/userguide/notices.md), [audit log](docs/userguide/audit-log.md),
   [retention](docs/userguide/retention.md)

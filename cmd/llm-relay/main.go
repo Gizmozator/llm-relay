@@ -232,6 +232,12 @@ func run() error {
 	ph.Health.Synthetic = fedMgr.SyntheticOnline
 	ph.Remote = remoteReg
 	ph.Health.Remote = remoteReg.BackendOnline
+	// Dashboard chat dispatch (#87): the admin listener's chat endpoint
+	// runs requests through this same pipeline in-process with a
+	// pre-resolved key identity — no token minting, no loopback. CHAT_PAGE
+	// off answers 404 at the gate before any of this is reached.
+	apiSrv.Chat = ph
+	apiSrv.ChatPage = cfg.ChatPage
 
 	healthz := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -337,6 +343,11 @@ func run() error {
 	// same toggle, same gate-before-auth shape as the backend surface.
 	adminMux.Handle("GET /api/models/mine", apiSrv.UserBackends(apiSrv.UserListMyModels))
 	adminMux.Handle("PATCH /api/models/{id}", apiSrv.UserBackends(apiSrv.UserUpdateMyModel))
+	// Dashboard chat page (ticket #87): session-authed chat dispatched
+	// in-process into the proxy pipeline (usage lands on the selected key,
+	// endpoint=chat). CHAT_PAGE off = 404 like these routes never existed.
+	adminMux.Handle("POST /api/chat/completions", apiSrv.ChatGate(apiSrv.ChatCompletions))
+	adminMux.Handle("GET /api/chat/backends", apiSrv.ChatGate(apiSrv.ChatBackends))
 	// Minimal identity list for the share / fast-pass allowlist pickers.
 	adminMux.Handle("GET /api/users", apiSrv.UserBackends(apiSrv.UserListUsers))
 

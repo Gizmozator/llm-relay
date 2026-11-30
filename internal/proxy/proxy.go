@@ -204,15 +204,25 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	start := time.Now()
 
 	// A tunneled request arrives with an injected identity (fed frame
-	// server); ordinary traffic authenticates its relay API key. The
-	// predicate is shared with keyBucket (fedIdentityActive): the identity
-	// chosen here and the tier-3b bucket chosen below must agree.
+	// server); a dashboard chat request arrives with a pre-resolved local
+	// identity the admin handler injected after session auth (#87);
+	// ordinary traffic authenticates its relay API key. The fed predicate
+	// is shared with keyBucket (fedIdentityActive): the identity chosen
+	// here and the tier-3b bucket chosen below must agree.
 	fs := FedServeFrom(r.Context())
+	ci := ChatIdentityFrom(r.Context())
 	var key *store.APIKey
 	var user *store.User
-	if fedIdentityActive(fs) {
+	switch {
+	case ci != nil:
+		// Dashboard chat (#87): the api layer authenticated the session and
+		// resolved the key row; the raw secret never existed here. fs stays
+		// nil, so every local-traffic rule below (red limit, per-key bucket,
+		// fed attribution from the resolved backend) applies unchanged.
+		key, user = ci.Key, ci.User
+	case fedIdentityActive(fs):
 		key, user = fs.Key, fs.User
-	} else {
+	default:
 		var err error
 		key, user, err = h.authKey(r)
 		if err != nil {
@@ -354,6 +364,31 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 			if !vis {
 				writeError(w, http.StatusForbidden,
 					fmt.Sprintf("model %q is not shared with this peer", peek.Model))
+				return
+			}
+		}
+	}
+	// Dashboard chat backend pin (#87): when the chat page pinned this
+	// reply to a specific backend, candidate selection is restricted to it —
+	// a group keeps only its members on that backend, a plain model must BE
+	// on it. The api handler validates the pin against the catalog before
+	// dispatch; this is the backstop that fails a stale pin (member moved
+	// backend between validation and dispatch) honestly instead of silently
+	// routing to a machine the user did not pick. Ordinary traffic never
+	// carries a pin and skips this entirely.
+	if pin := chatBackendPin(r.Context()); pin != 0 {
+		switch tgt.Kind {
+		case store.TargetGroup:
+			tgt.Members = pinMembersToBackend(tgt.Members, pin)
+			if len(tgt.Members) == 0 {
+				writeError(w, http.StatusBadRequest,
+					fmt.Sprintf("pinned backend does not serve model %q", peek.Model))
+				return
+			}
+		case store.TargetModel:
+			if tgt.Backend == nil || tgt.Backend.ID != pin {
+				writeError(w, http.StatusBadRequest,
+					fmt.Sprintf("pinned backend does not serve model %q", peek.Model))
 				return
 			}
 		}
@@ -590,6 +625,16 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 		}
 	}
 	defer resp.Body.Close()
+
+	// Per-reply diagnostics for the dashboard chat page (#87): name the
+	// backend that ACTUALLY served (the failover walk may have moved off the
+	// first pick) and the catalog name it served under. They ride response
+	// headers so the stream itself stays byte-identical to the upstream;
+	// ordinary traffic carries no chat identity and gets no extra headers.
+	if ci != nil {
+		w.Header().Set("X-Relay-Backend", backend.Name)
+		w.Header().Set("X-Relay-Model", model.Name)
+	}
 
 	// Attribution echo (ticket #31): a request that went through an
 	// expose_members pool answers with the relay name of the member that
