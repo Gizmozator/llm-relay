@@ -117,7 +117,7 @@ export default function SettingsPage() {
               </button>
             </Banner>
           )}
-          <form className="panel form-stack settings-form" onSubmit={save}>
+          <form className="panel form-stack settings-form settings-form-wide" onSubmit={save}>
             <Field label="Currency code (ISO 4217, shown with every cost)">
               <input
                 className="input"

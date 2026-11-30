@@ -321,6 +321,21 @@ a {
   max-width: 320px;
 }
 
+/* #92: the Settings page used to inherit that 320px column, so every
+   explanation paragraph under a field wrapped into a tall stack of short
+   lines while the rest of the dashboard uses the full page width. The page
+   opts out with this modifier: the panel spans the page like any other, and
+   only the controls keep a readable measure (a currency code never needs
+   1600px of box). The Federation page keeps the plain class — its form
+   already fills its cell inside .panel-row. */
+.settings-form-wide {
+  max-width: none;
+}
+
+.settings-form-wide .input {
+  max-width: 340px;
+}
+
 /* #56: two panels side by side on wide screens (the Federation page's role
    card + fairness red limit), stacking to one column when they no longer fit
    side by side — auto-fit collapses the empty track, so a lone card (a
