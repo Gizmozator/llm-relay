@@ -16,9 +16,10 @@ Pick three things and type:
   tag*, not access control — keys are your usage-tracking labels, and every
   model you can see works with any of your keys. Metering runs like normal
   traffic (fairness ledger, red limits and the key's own rate limits all
-  apply), and the usage rows carry `endpoint=chat` so you can filter
-  playground traffic in History. A dedicated key named `test` keeps chat
-  usage out of your apps' numbers.
+  apply). Usage rows carry `endpoint=chat` — the same tag ordinary
+  `/v1/chat/completions` API traffic uses, so the endpoint alone does not
+  isolate playground rows in History. A dedicated key named `test` does:
+  picking it here keeps chat usage out of your apps' numbers entirely.
 - **Model:** every model this relay shows you (the same list as the Models
   page — public models, groups, and federated ones marked `(fed)`).
 - **Pin backend** (optional, when the model has backends you may pin):
