@@ -638,6 +638,17 @@ func (s *Server) PublicModels(w http.ResponseWriter, r *http.Request, c *auth.Cl
 			})
 			p.Ranges = &r
 			for _, mem := range membersByGroup[en.GroupID] {
+				// Only PUBLIC members may mark the pool fed. A hidden
+				// membership's members are forced internal by the store,
+				// and their names — including "one of them is a federation
+				// member" — are internal wiring (same rule as the live.go
+				// internal-member fold: those names must never surface).
+				// An expose_members pool keeps its members public, so a
+				// fed marker there only ever reflects rows the catalog
+				// already lists beside the pool.
+				if mem.Model == nil || mem.Model.Visibility == "internal" {
+					continue
+				}
 				if mem.Backend != nil && synth[mem.Backend.ID] {
 					p.Fed = true
 					break

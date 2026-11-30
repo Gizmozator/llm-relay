@@ -697,3 +697,85 @@ func TestChatCatalogMarksFedModels(t *testing.T) {
 		}
 	}
 }
+
+// The fed marker must not disclose hidden membership: a group's federated
+// member is an internal-visibility row (membership forces members internal),
+// so marking the GROUP fed:true would tell every dashboard user that the pool
+// contains a federation member — internal wiring. Only public members may
+// carry the marker; an expose_members pool (members stay public) still does.
+func TestChatFedMarkerIgnoresInternalMembers(t *testing.T) {
+	e := newChatEnv(t)
+	// g-hm: hidden-membership pool — a local member plus a federated member
+	// (both forced internal by membership). Must NOT be marked fed.
+	loc, err := store.CreateModel(e.db, e.backendA.ID, "up-hm1", "m-hm1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fed, err := store.CreateModel(e.db, e.backendFed.ID, "up-hm2", "m-hm2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := store.CreateGroup(e.db, "g-hm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateGroup(e.db, g.ID, nil, ptr64(true), []store.GroupMemberInput{
+		{ModelID: loc.ID, Position: 0}, {ModelID: fed.ID, Position: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// g-hm-pool: expose_members pool with a public federated member → fed
+	// true (the member row itself is public and listed beside the pool).
+	loc2, err := store.CreateModel(e.db, e.backendA.ID, "up-hp1", "m-hp1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fed2, err := store.CreateModel(e.db, e.backendFed.ID, "up-hp2", "m-hp2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gp, err := store.CreateGroup(e.db, "g-hm-pool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateGroup(e.db, gp.ID, nil, ptr64(true),
+		[]store.GroupMemberInput{
+			{ModelID: loc2.ID, Position: 0}, {ModelID: fed2.ID, Position: 1},
+		}, store.WithExposeMembers(true)); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := e.do(t, e.token(t, e.alice), http.MethodGet, "/api/models", nil)
+	defer resp.Body.Close()
+	var v struct {
+		Models []struct {
+			Name string `json:"name"`
+			Fed  bool   `json:"fed"`
+		} `json:"models"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, m := range v.Models {
+		got[m.Name] = m.Fed
+	}
+	// Hidden pool: present in the catalog (it serves) but never marked fed,
+	// and its internal members are not listed as rows at all.
+	if _, present := got["g-hm"]; !present {
+		t.Fatal("g-hm missing from the catalog")
+	}
+	if got["g-hm"] {
+		t.Error("g-hm fed = true: hidden membership's federated member leaked")
+	}
+	if _, listed := got["m-hm2"]; listed {
+		t.Error("internal member m-hm2 listed in the public catalog")
+	}
+	// Expose pool: marked fed, and its public federated member row too.
+	if !got["g-hm-pool"] {
+		t.Error("g-hm-pool fed = false, want true (public federated member)")
+	}
+	if !got["m-hp2"] {
+		t.Error("m-hp2 fed = false, want true (public materialized row)")
+	}
+}
