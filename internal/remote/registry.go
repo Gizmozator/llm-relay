@@ -198,6 +198,10 @@ func (r *Registry) ServeConn(w http.ResponseWriter, req *http.Request, b *store.
 		log.Printf("remote: accept backend %d: %v", b.ID, err)
 		return
 	}
+	// Bound the socket BEFORE the handshake read: fed.NewConn's own
+	// SetReadLimit only lands after the handshake, so without this an
+	// oversized hello is buffered in full (#71).
+	ws.SetReadLimit(fed.ReadLimit)
 	ver, err := r.handshake(ws, b)
 	if err != nil {
 		log.Printf("remote: handshake backend %d: %v", b.ID, err)

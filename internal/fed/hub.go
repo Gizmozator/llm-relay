@@ -280,6 +280,10 @@ func (h *Hub) ServeConn(w http.ResponseWriter, r *http.Request, peer *store.Peer
 		h.opts.Log.Printf("fed: accept peer %d: %v", peer.ID, err)
 		return
 	}
+	// Bound the socket BEFORE the handshake read: NewConn's own
+	// SetReadLimit only lands after the handshake, so without this an
+	// oversized hello is buffered in full (#71).
+	ws.SetReadLimit(ReadLimit)
 	ver, err := h.handshake(ws, peer, f.FedName)
 	if err != nil {
 		h.opts.Log.Printf("fed: handshake peer %d: %v", peer.ID, err)
