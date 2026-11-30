@@ -57,8 +57,13 @@ func (d *schemeDispatch) RoundTrip(req *http.Request) (*http.Response, error) {
 	return d.inner.RoundTrip(req)
 }
 
+// isFedScheme is the transport's dispatch test for the federation schemes.
+// It compares against the store's constants (#78): the materializer mints the
+// base_urls, so a scheme rename must fail to compile here rather than fall
+// through to the plain transport and die as an "unsupported protocol scheme"
+// 502 at request time.
 func isFedScheme(scheme string) bool {
-	return scheme == "peer" || scheme == "hub"
+	return scheme == store.FedSchemePeer || scheme == store.FedSchemeHub
 }
 
 // RemoteTransport is the remote.Registry's tunnel seam (implemented by
@@ -335,7 +340,9 @@ func fedMemberFilter(fs *FedServe) func(mem store.GroupMember) bool {
 // share list instead of the fed_visibility ladder — the share list is the
 // explicit per-link opt-in, and user allowlists are never bent to a new
 // principal. Synthetic members stay unservable either way (LocalOnly is the
-// depth-cap backstop: a hub never routes a partner request onward).
+// depth-cap backstop: a hub never routes a partner request onward), and the
+// link case is refused by the gate itself (#77) rather than by a flag another
+// package promises to set beside LinkID.
 func fedShareVisible(db *sql.DB, mem store.GroupMember, fs *FedServe) (bool, error) {
 	if mem.Model == nil || mem.Backend == nil {
 		return false, nil
@@ -345,8 +352,9 @@ func fedShareVisible(db *sql.DB, mem store.GroupMember, fs *FedServe) (bool, err
 		// A spoke serving a frame (LocalOnly) may only use its own engines:
 		// a materialized (hub-origin) member is never servable here (ticket
 		// #24 isolation point 2). On the hub, a materialized member is
-		// shareable to everyone except its own origin.
-		if fs.LocalOnly {
+		// shareable to everyone except its own origin — but never onward on
+		// a peering link, whose share list can name no synthetic row (#77).
+		if fs.LocalOnly || fs.LinkID > 0 {
 			return false, nil
 		}
 		return kind == store.FedSchemePeer && peerID != fs.OriginPeer, nil

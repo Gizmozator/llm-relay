@@ -14,8 +14,9 @@ import (
 	"llm-relay/internal/fed"
 )
 
-// [62] edgeServed is keyed by the frame-supplied id. Two in-flight
-// requests sharing an id: the second registration overwrites the first's
+// [62] edgeServed is keyed by the frame-supplied id, per channel (#70). Two
+// in-flight requests on one channel sharing an id: the second registration
+// overwrites the first's
 // cancel, and the first's deferred delete then removes the SECOND's entry
 // — a later Cancel finds nothing and the request runs to completion,
 // billing a client that is already gone (the exact failure the
@@ -35,14 +36,14 @@ func TestEdgeRefusesDuplicateRequestID(t *testing.T) {
 	})
 	r := &Registry{
 		serve:      handler,
-		edgeServed: map[string]context.CancelFunc{},
+		edgeServed: map[edgeServedKey]context.CancelFunc{},
 	}
 
 	// Seed the live entry (the first request's cancel) and hand the
 	// duplicate frame to the pump handler directly.
 	sentinel := func() {}
 	r.edgeMu.Lock()
-	r.edgeServed["dup"] = sentinel
+	r.edgeServed[edgeServedKey{backendID: 1, id: "dup"}] = sentinel
 	r.edgeMu.Unlock()
 
 	r.onEdgeReq(c, 1, "box", "192.0.2.1:5",
@@ -74,7 +75,7 @@ func TestEdgeRefusesDuplicateRequestID(t *testing.T) {
 
 	// The live entry survived untouched (not overwritten by the duplicate).
 	r.edgeMu.Lock()
-	cur := r.edgeServed["dup"]
+	cur := r.edgeServed[edgeServedKey{backendID: 1, id: "dup"}]
 	r.edgeMu.Unlock()
 	if reflect.ValueOf(cur).Pointer() != reflect.ValueOf(sentinel).Pointer() {
 		t.Fatal("the duplicate overwrote the in-flight cancel entry")

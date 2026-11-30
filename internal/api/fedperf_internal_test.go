@@ -132,4 +132,26 @@ func TestFedPerfHostAvailability(t *testing.T) {
 	if n != 1 {
 		t.Errorf("blip folded %d cpu points, want the one sample still in the ring", n)
 	}
+
+	// #81: the same failing sampler over an EMPTY window (n == 0 — no usage
+	// rows, so no bucket axis) must still name the sampler. The axis
+	// message used to overwrite the sampler's reason here, and the page then
+	// advised widening a window that cannot fix a broken cgroup read.
+	// Precedence: unwired > sampler > axis/window.
+	out = s.fedPerfHost(time.Time{}, false, time.Minute, 0)
+	if out["available"] != false {
+		t.Errorf("sampler failure at n=0 = %v, want unavailable", out)
+	}
+	if r, _ := out["reason"].(string); !strings.Contains(r, "cpu.stat unreadable") || out["reason_kind"] != "sampler" {
+		t.Errorf("empty-window sampler reason/kind = %v/%v, want the sampler's cause as a sampler-kind",
+			out["reason"], out["reason_kind"])
+	}
+	// Same precedence on an unparseable axis with rows in the window: the
+	// drift is logged by fedPerfAxis, the operator-facing cause is the
+	// sampler.
+	out = s.fedPerfHost(time.Time{}, false, time.Minute, 120)
+	if out["reason_kind"] != "sampler" {
+		t.Errorf("axis-fail with a failing sampler = %v/%v, want the sampler kind",
+			out["reason"], out["reason_kind"])
+	}
 }

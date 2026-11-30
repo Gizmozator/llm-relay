@@ -1,9 +1,11 @@
 // #72 across the federation boundary: an oversized client X-Session-Id must
 // never reach usage_log.session_id raw. Two boundaries are pinned here: the
 // hub's own metering of the client header, and the fed SERVE path — a
-// malicious or buggy hub can push any header at a spoke (the honest hub
-// never forwards X-Session-Id; the spoke derives its own bounded id), and
-// the spoke's serve path re-enters the same proxy handler that normalizes.
+// malicious or buggy hub can push any header at a spoke (an honest hub
+// forwards X-Session-Id ON PURPOSE — affinity must survive the hop, see
+// fed.StripRequestHeaders — so the bound is the spoke's own seam, never the
+// sender's manners), and the spoke's serve path re-enters the same proxy
+// handler that normalizes.
 package fed_test
 
 import (

@@ -7,6 +7,10 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Fedperf: a failing host sampler keeps its own reason when the window has no bucket axis (or an unparseable one) — reason_kind precedence is unwired > sampler > axis/window, so an empty window no longer answers a cgroup failure with widen-the-window advice (#81)
+- Federation serving: the synthetic-member share gate refuses a peering-link request on its own input (LinkID > 0) instead of relying on the frame server also setting LocalOnly, so a future link path cannot silently make materialized rows servable to a partner with no share-list check (#77)
+- Health cache: a probe that panics after claiming its slot now stamps the backend offline with the panic note, so callers parked on that probe get the same degraded answer as the panicking caller instead of the zero entry or a stale "online" from an expired probe (#76)
+- Remote edge: the in-flight cancel registry is keyed per backend channel (backend id + request id) instead of by request id alone, so a box that mints an id another box already has is neither refused as a duplicate nor cancelled by the other channel's Cancel (#70)
 - Security hardening (review round on #73–#75): the #75 log line now clips the offending value at 80 bytes, and the connect-bucket sites still promising a success-refill (remote-backend runbook, tunnels, the tier's own config doc) now state the time-only refill honestly, NAT fan-out included (#74 #75)
 - Security hardening: a user row whose `tokens_valid_after` is non-empty but not RFC3339 now rejects the dashboard token instead of skipping the epoch check (fail closed, logged once per distinct bad value) — a corrupt row can no longer silently switch session revocation off (#75)
 - Security hardening: a successful federation/remote connect no longer refills the shared per-source-IP connect bucket — one valid token can no longer keep an unlimited stream of failed token lookups alive from its own address; the bucket refills with time only (#74)

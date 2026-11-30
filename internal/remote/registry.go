@@ -74,9 +74,11 @@ type Registry struct {
 	channelLim *ratelimit.Store
 
 	// edgeServed maps an in-flight forwarded request id to its cancel,
-	// so Cancel frames from the connector can abort the served work.
+	// so Cancel frames from the connector can abort the served work. The
+	// key carries the backend channel too (#70): ids are minted per
+	// connection, so one box's id can never refuse or cancel another's.
 	edgeMu     sync.Mutex
-	edgeServed map[string]context.CancelFunc
+	edgeServed map[edgeServedKey]context.CancelFunc
 
 	mu      sync.Mutex
 	entries map[int64]*entry
@@ -104,7 +106,7 @@ func NewRegistry(db *sql.DB, opts *Options, name, version string) *Registry {
 	if o.Version == "" {
 		o.Version = "dev"
 	}
-	return &Registry{db: db, opts: o, entries: map[int64]*entry{}, edgeServed: map[string]context.CancelFunc{}}
+	return &Registry{db: db, opts: o, entries: map[int64]*entry{}, edgeServed: map[edgeServedKey]context.CancelFunc{}}
 }
 
 // Online reports whether the backend currently holds a live channel.
@@ -244,7 +246,7 @@ func (r *Registry) ServeConn(w http.ResponseWriter, req *http.Request, b *store.
 	// headers (the edge listener appends the LAN client to XFF).
 	remoteAddr := req.RemoteAddr
 	conn.On(fed.TReq, func(c *fed.Conn, f fed.Frame) { r.onEdgeReq(c, b.ID, b.Name, remoteAddr, f) })
-	conn.On(fed.TCancel, func(c *fed.Conn, f fed.Frame) { r.onEdgeCancel(f) })
+	conn.On(fed.TCancel, func(c *fed.Conn, f fed.Frame) { r.onEdgeCancel(b.ID, f) })
 	e := &entry{conn: conn, backendID: b.ID, name: b.Name, version: ver, connectedAt: time.Now()}
 	r.register(e)
 	log.Printf("remote: backend %q (#%d) connected (client %s)", b.Name, b.ID, orUnknown(ver))
