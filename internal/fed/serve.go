@@ -442,8 +442,12 @@ func (m *Manager) runServed(c *Conn, fs *proxy.FedServe, req *Req) {
 	w := &servedWriter{id: req.ID, send: c.Send}
 	defer func() {
 		if r := recover(); r != nil {
-			m.opts.Log.Printf("fed: served request %s panicked: %v", req.ID, r)
-			_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: fmt.Sprintf("internal error: %v", r)})
+			// The panic value can embed local paths, DSNs or struct dumps
+			// and this frame crosses the tunnel to the peer — the peer gets
+			// a generic string; the full value (with stack) stays in the
+			// local log, server-side only (#84, mirroring the remote side).
+			m.opts.Log.Printf("fed: served request %s panicked: %v\n%s", req.ID, r, debug.Stack())
+			_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: "internal error"})
 			return
 		}
 		// Handler returned without a head: mirror net/http's 204 rule so the
@@ -502,8 +506,10 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 			if release != nil {
 				release()
 			}
+			// Generic on the wire (#84): the panic value stays in the log
+			// line above, never crosses the tunnel to the requester.
 			_ = m.hub.Send(fromPeer, &ResEnd{T: TResEnd, ID: req.ID,
-				Error: fmt.Sprintf("internal error: %v", r)})
+				Error: "internal error"})
 		}
 	}()
 	if origin == req.TargetPeer {
@@ -667,8 +673,10 @@ func (m *Manager) pumpTransit(from *Conn, fromPeer int64, req *Req, ch <-chan Fr
 		if r := recover(); r != nil {
 			m.opts.Log.Printf("fed: transit pump %s panicked: %v\n%s", req.ID, r, debug.Stack())
 			if from != nil && !from.Closed() {
+				// Generic on the wire (#84): the panic value stays in the
+				// log line above, never crosses the tunnel to the requester.
 				_ = from.Send(&ResEnd{T: TResEnd, ID: req.ID,
-					Error: fmt.Sprintf("internal error: %v", r)})
+					Error: "internal error"})
 			}
 			_ = m.sendToTarget(req.TargetPeer, &Cancel{T: TCancel, ID: req.ID})
 		}

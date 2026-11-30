@@ -222,14 +222,19 @@ func (s *Server) Signup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Same policy as admin user create (AdminCreateUser): non-empty
-	// username, 8..72-byte password. Invitees always land as role=user
-	// with the standard DB defaults — there is no role field here.
+	// username of at most maxUsernameBytes, 8..72-byte password. Invitees
+	// always land as role=user with the standard DB defaults — there is no
+	// role field here.
 	if in.Username == "" || len(in.Password) < 8 {
 		writeErr(w, http.StatusBadRequest, "username required; password must be at least 8 characters")
 		return
 	}
 	if len(in.Password) > maxPassBytes {
 		writeErr(w, http.StatusBadRequest, "password must be at most 72 bytes")
+		return
+	}
+	if len(in.Username) > maxUsernameBytes {
+		writeErr(w, http.StatusBadRequest, errUsernameTooLong)
 		return
 	}
 	hash, err := auth.HashPassword(in.Password)

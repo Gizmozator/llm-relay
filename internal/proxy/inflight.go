@@ -87,8 +87,13 @@ func (f *InFlight) Leave(id int64) {
 	if f == nil || id == 0 {
 		return
 	}
-	now := time.Now()
 	f.mu.Lock()
+	// Sampled UNDER the lock (#85): the recent list is append-ordered by
+	// End and pruneRecent's prefix scan depends on it. Sampling before the
+	// lock lets a goroutine that sampled first append after one that
+	// sampled later — out-of-order entries make the scan prune live
+	// entries while stale ones survive.
+	now := time.Now()
 	if s, ok := f.streams[id]; ok {
 		done := *s
 		done.End = now

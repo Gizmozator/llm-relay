@@ -194,7 +194,11 @@ func (d *dialer) dialOnce() error {
 	// without a name (old hub, or the hub cleared its name) overwrites the
 	// stored one with "" — the last handshake is the truth. A failed write
 	// only costs the label; the channel is healthy, so log and go.
-	if err := store.SetHubConnectionName(d.db, d.connID, ack.FedName); err != nil {
+	// The ack has authenticated nothing yet (the hub is untrusted input at
+	// this point), so every remote-controlled identity string on it is
+	// sanitized before it reaches the store or the registry (#82).
+	hubName, hubVer, hubFedName := SanitizeVersion(ack.Name), SanitizeVersion(ack.Version), SanitizeVersion(ack.FedName)
+	if err := store.SetHubConnectionName(d.db, d.connID, hubFedName); err != nil {
 		d.opts.Log.Printf("fed: store hub federation name (conn %d): %v", d.connID, err)
 	}
 	// The slug may have moved with the reported name (slugSource prefers it),
@@ -220,7 +224,7 @@ func (d *dialer) dialOnce() error {
 	slug := hc.Slug
 	conn := NewConn(ws, d.opts)
 	d.mgr.attachChannel(conn, nil, d.connID)
-	d.mgr.setSpokeConn(d.connID, conn, ack.Name, ack.Version, slug)
+	d.mgr.setSpokeConn(d.connID, conn, hubName, hubVer, slug)
 	d.mgr.mat.connOnline(d.connID)
 	defer func() {
 		d.mgr.clearSpokeConn(d.connID, conn)

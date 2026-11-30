@@ -1083,6 +1083,144 @@ func TestPasswordLengthCap(t *testing.T) {
 	}
 }
 
+// #83: the username cap guards admin create (the signup twin is
+// TestSignupUsernameCap). AdminUpdateUser has no username field — accounts
+// are not renamed — so create is the only admin-side username writer.
+func TestUsernameLengthCap(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	admin := login(t, e)
+	long := `{"username":"` + strings.Repeat("u", 65) + `","password":"bobpass123","role":"user"}`
+	if resp := e.do(t, "POST", "/api/admin/users", long, admin); resp.StatusCode != 400 {
+		t.Errorf("65-byte username on create: %d, want 400", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+	// 64 is the cap, so it is the last size that lands.
+	ok := `{"username":"` + strings.Repeat("u", 64) + `","password":"bobpass123","role":"user"}`
+	resp := e.do(t, "POST", "/api/admin/users", ok, admin)
+	resp.Body.Close()
+	if resp.StatusCode != 201 {
+		t.Errorf("64-byte username on create: %d, want 201", resp.StatusCode)
+	}
+}
+
+// #83 (ocr round): boundary table pinning maxUsernameBytes at BOTH writers.
+// Byte semantics matter — the cap is len(bytes), not a rune count, so a
+// multi-byte name hits it sooner (pinned so nobody later "fixes" the byte
+// cap into a rune cap and silently changes which accounts are registrable).
+// The rejection text must carry the constant's number (derived, not a
+// hardcoded literal that can desync from a future bump).
+func TestUsernameCapBoundary(t *testing.T) {
+	cases := []struct {
+		name string
+		user string
+		ok   bool
+	}{
+		{"64 ascii bytes", strings.Repeat("u", 64), true},
+		{"65 ascii bytes", strings.Repeat("u", 65), false},
+		{"21 CJK runes = 63 bytes", strings.Repeat("日", 21), true},
+		{"30 CJK runes = 90 bytes", strings.Repeat("日", 30), false},
+	}
+	const msg = "username must be at most 64 bytes" // tracks maxUsernameBytes
+	e := newTestEnv(t, http.NotFoundHandler())
+	admin := login(t, e)
+	for _, tc := range cases {
+		body, _ := json.Marshal(map[string]string{"username": tc.user, "password": "bobpass123", "role": "user"})
+		resp := e.do(t, "POST", "/api/admin/users", string(body), admin)
+		want := http.StatusCreated
+		if !tc.ok {
+			want = http.StatusBadRequest
+		}
+		if resp.StatusCode != want {
+			t.Errorf("admin create %s: %d, want %d", tc.name, resp.StatusCode, want)
+		}
+		if !tc.ok {
+			var out map[string]any
+			json.NewDecoder(resp.Body).Decode(&out)
+			if errMsgOf(out) != msg {
+				t.Errorf("admin create %s: message %q, want %q", tc.name, errMsgOf(out), msg)
+			}
+		}
+		resp.Body.Close()
+	}
+	// Fresh env: the accepted admin-create names are taken here already.
+	e = newTestEnv(t, http.NotFoundHandler())
+	admin = login(t, e)
+	for _, tc := range cases {
+		code := createInvite(t, e, admin, `{}`)
+		want := http.StatusCreated
+		if !tc.ok {
+			want = http.StatusBadRequest
+		}
+		st, out := signup(t, e, tc.user, "passw0rd123", code)
+		if st != want {
+			t.Errorf("signup %s: %d (%s), want %d", tc.name, st, errMsgOf(out), want)
+		}
+		if !tc.ok && errMsgOf(out) != msg {
+			t.Errorf("signup %s: message %q, want %q", tc.name, errMsgOf(out), msg)
+		}
+	}
+}
+
+// #83 (ocr round): display_name — the sibling free-text field on the same
+// admin requests — is capped at all three writers (admin create, admin
+// PATCH, self-service UpdateMe) at the bound UpdateMe already enforced.
+func TestDisplayNameCap(t *testing.T) {
+	const msg = "display name must be at most 64 bytes" // tracks maxDisplayNameBytes
+	long, fit := strings.Repeat("d", 65), strings.Repeat("d", 64)
+	e := newTestEnv(t, http.NotFoundHandler())
+	admin := login(t, e)
+
+	body, _ := json.Marshal(map[string]any{"username": "dnuser", "password": "bobpass123",
+		"role": "user", "display_name": long})
+	resp := e.do(t, "POST", "/api/admin/users", string(body), admin)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("admin create oversized display_name: %d, want 400", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	body, _ = json.Marshal(map[string]any{"username": "dnuser", "password": "bobpass123",
+		"role": "user", "display_name": fit})
+	resp = e.do(t, "POST", "/api/admin/users", string(body), admin)
+	if resp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("admin create 64-byte display_name: %d %s", resp.StatusCode, b)
+	}
+	var created struct {
+		ID int64 `json:"id"`
+	}
+	json.NewDecoder(resp.Body).Decode(&created)
+	resp.Body.Close()
+	if created.ID == 0 {
+		t.Fatal("created user carries no id")
+	}
+
+	patch := `{"display_name":"` + long + `"}`
+	resp = e.do(t, "PATCH", "/api/admin/users/"+fmt.Sprint(created.ID), patch, admin)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("admin PATCH oversized display_name: %d, want 400", resp.StatusCode)
+	}
+	var out map[string]any
+	json.NewDecoder(resp.Body).Decode(&out)
+	if errMsgOf(out) != msg {
+		t.Errorf("admin PATCH message %q, want %q", errMsgOf(out), msg)
+	}
+	resp.Body.Close()
+
+	// The self-service writer keeps its boundary (now shared, not magic).
+	resp = e.do(t, "PATCH", "/api/me", `{"display_name":"`+long+`"}`, admin)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("UpdateMe oversized display_name: %d, want 400", resp.StatusCode)
+	}
+	resp.Body.Close()
+	resp = e.do(t, "PATCH", "/api/me", `{"display_name":"`+fit+`"}`, admin)
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("UpdateMe 64-byte display_name: %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
 func TestAuthDBErrorIs500(t *testing.T) {
 	e := newTestEnv(t, http.NotFoundHandler())
 	admin := login(t, e)

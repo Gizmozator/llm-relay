@@ -279,8 +279,9 @@ func (r *Registry) ServeConn(w http.ResponseWriter, req *http.Request, b *store.
 
 // handshake reads+validates hello and replies hello_ack with raw socket
 // reads (the Conn pumps only start afterwards). Returns the client's
-// reported version. Same shape as the hub's: a proper 1008 close on timeout,
-// because cancelling a pending Read tears the socket down without one.
+// reported version, sanitized at this seam (#82). Same shape as the hub's:
+// a proper 1008 close on timeout, because cancelling a pending Read tears
+// the socket down without one.
 func (r *Registry) handshake(ws *websocket.Conn, b *store.Backend) (string, error) {
 	type readRes struct {
 		data []byte
@@ -329,7 +330,13 @@ func (r *Registry) handshake(ws *websocket.Conn, b *store.Backend) (string, erro
 		_ = ws.Close(websocket.StatusInternalError, "ack write failed")
 		return "", err
 	}
-	return hello.Version, nil
+	// The connector's version string is remote-controlled: sanitize at this
+	// seam so every downstream consumer — the registry entry (admin page,
+	// VersionWarnings), the connect log line, the audit row and the
+	// buildver.State compare — sees one bounded, single-line value (#82).
+	// The shared helper lives in fed (the federation handshakes apply the
+	// same seam rule); remote already imports fed for the frame codec.
+	return fed.SanitizeVersion(hello.Version), nil
 }
 
 // register installs e, closing any previous channel for the same backend.

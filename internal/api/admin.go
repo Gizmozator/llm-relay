@@ -57,6 +57,20 @@ func (s *Server) AdminCreateUser(w http.ResponseWriter, r *http.Request, c *auth
 		writeErr(w, http.StatusBadRequest, "password must be at most 72 bytes")
 		return
 	}
+	// Same cap as the public signup (#83): this is the other username
+	// writer, and an uncapped admin request buys the same oversized row.
+	if len(in.Username) > maxUsernameBytes {
+		writeErr(w, http.StatusBadRequest, errUsernameTooLong)
+		return
+	}
+	// display_name is the sibling free-text field on this request (#83
+	// ocr round): trim + cap it here too, or one admin POST still parks
+	// a megabyte row (decode caps the body at 1 MiB).
+	in.DisplayName = strings.TrimSpace(in.DisplayName)
+	if len(in.DisplayName) > maxDisplayNameBytes {
+		writeErr(w, http.StatusBadRequest, errDisplayNameTooLong)
+		return
+	}
 	if in.Role != "admin" && in.Role != "user" {
 		in.Role = "user"
 	}
@@ -65,7 +79,7 @@ func (s *Server) AdminCreateUser(w http.ResponseWriter, r *http.Request, c *auth
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	user, err := store.CreateUser(s.DB, in.Username, strings.TrimSpace(in.DisplayName), hash, in.Role)
+	user, err := store.CreateUser(s.DB, in.Username, in.DisplayName, hash, in.Role)
 	if errors.Is(err, store.ErrExists) {
 		writeErr(w, http.StatusConflict, "username taken")
 		return
@@ -163,6 +177,17 @@ func (s *Server) AdminUpdateUser(w http.ResponseWriter, r *http.Request, c *auth
 	if in.Role != nil && *in.Role != "admin" && *in.Role != "user" {
 		writeErr(w, http.StatusBadRequest, "role must be admin or user")
 		return
+	}
+	// display_name gets the same trim + cap as the other writers (#83
+	// ocr round): this PATCH passed it through untrimmed and uncapped, so
+	// an admin edit could park a megabyte value in the row.
+	if in.DisplayName != nil {
+		trimmed := strings.TrimSpace(*in.DisplayName)
+		if len(trimmed) > maxDisplayNameBytes {
+			writeErr(w, http.StatusBadRequest, errDisplayNameTooLong)
+			return
+		}
+		in.DisplayName = &trimmed
 	}
 	user, err := store.UpdateUser(s.DB, id, hash, in.Disabled, in.Role, in.DisplayName, in.PriceMultiplier)
 	switch {

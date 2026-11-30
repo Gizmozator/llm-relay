@@ -10,6 +10,7 @@ package remote_test
 import (
 	"context"
 	"crypto/tls"
+	"database/sql"
 	"errors"
 	"io"
 	"log"
@@ -48,7 +49,7 @@ func dialRogue(t *testing.T, srv *httptest.Server, token string) *websocket.Conn
 	return ws
 }
 
-func rogueRegistry(t *testing.T) (*remote.Registry, *httptest.Server, *store.Backend, string) {
+func rogueRegistry(t *testing.T) (*remote.Registry, *httptest.Server, *store.Backend, string, *sql.DB) {
 	t.Helper()
 	d, err := db.Open(t.TempDir() + "/remote.db")
 	if err != nil {
@@ -79,13 +80,13 @@ func rogueRegistry(t *testing.T) (*remote.Registry, *httptest.Server, *store.Bac
 	}))
 	srv := httptest.NewTLSServer(mux)
 	t.Cleanup(srv.Close)
-	return reg, srv, b, token
+	return reg, srv, b, token, d
 }
 
 // A first frame past fed.ReadLimit must die with the read limit's 1009
 // close and never register the backend.
 func TestRemoteOversizedFirstFrameRefused(t *testing.T) {
-	reg, srv, b, token := rogueRegistry(t)
+	reg, srv, b, token, _ := rogueRegistry(t)
 	ws := dialRogue(t, srv, token)
 	defer ws.CloseNow()
 
@@ -122,7 +123,7 @@ func TestRemoteOversizedFirstFrameRefused(t *testing.T) {
 // the handshake. Drop the early call and the 32 KiB default refuses this
 // frame with 1009 — the mutation this test guards.
 func TestRemoteFirstFrameLimitIsReadLimit(t *testing.T) {
-	reg, srv, b, token := rogueRegistry(t)
+	reg, srv, b, token, _ := rogueRegistry(t)
 	ws := dialRogue(t, srv, token)
 	defer ws.CloseNow()
 

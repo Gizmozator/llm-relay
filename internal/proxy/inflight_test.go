@@ -212,3 +212,47 @@ func TestInFlightConcurrent(t *testing.T) {
 		t.Fatalf("snapshot = %v, want empty", got)
 	}
 }
+
+// #85: Leave samples its End time UNDER the mutex, so concurrent finishes
+// append the recent list in End order — the invariant pruneRecent's
+// prefix scan depends on. Mutation proof: move `now := time.Now()` back
+// above f.mu.Lock() and run this with -race (the widened instrumentation
+// lands the inversion within these rounds).
+func TestInFlightLeaveAppendsInEndOrder(t *testing.T) {
+	const goroutines = 64
+	const rounds = 200
+	for round := 0; round < rounds; round++ {
+		f := NewInFlight()
+		ids := make([]int64, goroutines)
+		for i := range ids {
+			ids[i] = f.Enter(Stream{UserID: 1, Model: "m"})
+		}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < goroutines; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				f.Leave(ids[i])
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		f.mu.Lock()
+		n, bad := len(f.recent), -1
+		for i := 1; i < n; i++ {
+			if f.recent[i].End.Before(f.recent[i-1].End) {
+				bad = i
+				break
+			}
+		}
+		f.mu.Unlock()
+		if n != goroutines {
+			t.Fatalf("round %d: recent = %d entries, want %d", round, n, goroutines)
+		}
+		if bad >= 0 {
+			t.Fatalf("round %d: recent[%d].End precedes recent[%d].End — append order broken", round, bad, bad-1)
+		}
+	}
+}
