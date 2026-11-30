@@ -2,7 +2,9 @@
 
 `deploy/` ships a sample container-compose stack. Point it at your own registry and
 data directory, set `JWT_SECRET` (+ optional bootstrap admin) in the stack `.env`,
-and publish a new image version with `make docker-release`. That
+and publish a new image version with `make docker-release` (Gitea registry;
+the GitHub mirror additionally publishes the same release tags to
+`ghcr.io/gizmozator/llm-relay` automatically on `v*` tags). That
 target cross-builds a multi-arch manifest (`linux/amd64` + `linux/arm64` by
 default, override with `PLATFORMS=…`), tags it with the git stamp (or your
 `VERSION=…`) **and** `:latest`, and pushes both in one step via BuildKit —

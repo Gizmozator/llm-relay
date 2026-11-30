@@ -79,6 +79,11 @@ cut, rename `## Unreleased` to `## vX.X.X — YYYY-MM-DD` and start a fresh empt
 `## Unreleased` above it — so a release is exactly one version header with all
 its lines under it.
 
+**Images**: `make docker-release` publishes the Gitea registry image; pushing a
+`v*` tag to the GitHub mirror also publishes `ghcr.io/gizmozator/llm-relay`
+(multi-arch, `.github/workflows/release.yml` — fires on tags and manual
+dispatch only, never on branch pushes).
+
 ## Current work
 
 Newest plan in `docs/plans/`. When you finish or change scope, update that plan

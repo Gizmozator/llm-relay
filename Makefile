@@ -84,8 +84,9 @@ FED_PKG := ./internal/fed
 # instrumentation; a regression anywhere is caught raced at most one nightly
 # later. The full sweep — every package under -race, fed still alone first —
 # is `make test-full-race` / `make ci-full-race`: run nightly and before
-# releases (see README; this repo has no CI workflow file, so the schedule is
-# an operator habit). RACE_PKGS references FED_PKG so the fed-alone rule
+# releases (see README; the only workflow file this repo carries is the
+# ghcr image publish on v* tags — the -race sweep schedule stays an operator
+# habit). RACE_PKGS references FED_PKG so the fed-alone rule
 # cannot drift from the race list.
 RACE_PKGS := $(FED_PKG) ./internal/admission ./internal/proxy ./internal/remote ./internal/store ./internal/ratelimit
 
