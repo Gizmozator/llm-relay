@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import Chart from 'chart.js/auto';
+import { pointRadii } from '../pointdensity';
 
 interface LineChartProps {
   labels: string[];
@@ -36,7 +37,7 @@ const SINGLE_FILL = 'rgba(56, 189, 248, 0.12)';
 // Dataset descriptors, one definition each (ticket #41): the create and the
 // update effect used to carry two hand-copied versions of the same object,
 // which is how they would drift.
-function multiDataset(label: string, i: number, data: number[]) {
+function multiDataset(label: string, i: number, data: number[], radius: number, hover: number) {
   return {
     label,
     data,
@@ -44,8 +45,8 @@ function multiDataset(label: string, i: number, data: number[]) {
     backgroundColor: 'transparent',
     fill: false,
     tension: 0.25,
-    pointRadius: 0,
-    pointHoverRadius: 3,
+    pointRadius: radius,
+    pointHoverRadius: hover,
     borderWidth: 2,
   };
 }
@@ -68,7 +69,9 @@ function singleDataset(label: string) {
 export default function LineChart({ labels, values, label, format, series, legend, yMax }: LineChartProps) {
   const multi = Boolean(series && series.length > 0);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const chartRef = useRef<Chart | null>(null);
+  // Typed as a line chart (it always is): the generic Chart union has no
+  // pointRadius on its dataset type, which the sparse rule (#61) sets.
+  const chartRef = useRef<Chart<'line'> | null>(null);
   const formatRef = useRef(format);
   // Keep the ref current in an effect, not during render (#41): a
   // render-phase ref write is a side effect a discarded render could leave
@@ -81,12 +84,15 @@ export default function LineChart({ labels, values, label, format, series, legen
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
+    // Sparse rule (#61) rides the incoming data even on the first draw: the
+    // update effect refills the empty datasets in the same commit.
+    const [r0, h0] = pointRadii((series ?? []).map((s) => s.values));
     chartRef.current = new Chart(canvas, {
       type: 'line',
       data: {
         labels: [],
         datasets: multi
-          ? (series ?? []).map((s, i) => multiDataset(s.label, i, []))
+          ? (series ?? []).map((s, i) => multiDataset(s.label, i, [], r0, h0))
           : [singleDataset(label ?? '')],
       },
       options: {
@@ -149,12 +155,18 @@ export default function LineChart({ labels, values, label, format, series, legen
       // Rebuild datasets when the model set changes; update data in place
       // when it matches (keeps Chart.js diffing cheap).
       const src = series ?? [];
+      // Sparse rule (#61): points appear while the densest series is still
+      // sparse (see pointdensity.ts) — recomputed with every data refresh, so
+      // a chart grows out of the point look as samples accumulate.
+      const [r, h] = pointRadii(src.map((s) => s.values));
       if (chart.data.datasets.length !== src.length) {
-        chart.data.datasets = src.map((s, i) => multiDataset(s.label, i, s.values));
+        chart.data.datasets = src.map((s, i) => multiDataset(s.label, i, s.values, r, h));
       } else {
         src.forEach((s, i) => {
           chart.data.datasets[i].label = s.label;
           chart.data.datasets[i].data = s.values;
+          chart.data.datasets[i].pointRadius = r;
+          chart.data.datasets[i].pointHoverRadius = h;
         });
       }
     } else {

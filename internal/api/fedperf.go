@@ -41,7 +41,7 @@ const fedPerfReqPerMinCeiling = 3000
 //	 "peers":[{"peer_id":3,"peer":"spoke-a","requests":42,"peak_concurrency":5,
 //	           "concurrency":[…],"req_per_min":[…],"bandwidth_bytes":[…],
 //	           "latency":[{"min":…,"avg":…,"p95":…,"max":…,"n":…}|null,…],
-//	           "link_latency":[{…}|null,…]}],
+//	           "link_latency":[{…}|null,…],"link_live":bool}],
 //	 "local_latency":[{…}|null,…],
 //	 "host":{"available":bool,"reason":…|null,"mem_limit_bytes":…|null,
 //	         "cpu_pct":[…|null,…],"mem_bytes":[…|null,…]}}
@@ -57,7 +57,10 @@ const fedPerfReqPerMinCeiling = 3000
 // #54 renamed the chart "Request latency" and added "Link latency": the
 // per-peer "link_latency" is pong round-trip on the live tunnel channel
 // (the WS keepalive, zero extra traffic), folded from the hub's in-memory
-// ring. "host" is this container's own cgroup CPU %/RAM (peak per bucket),
+// ring. "link_live" is a live reading of whether that peer's tunnel channel
+// is connected right now (#61, no new recording) — the page captions
+// "history begins after the last restart" while it is true but the ring is
+// still empty. "host" is this container's own cgroup CPU %/RAM (peak per bucket),
 // folded from the hoststats ring; unavailable with a reason when the cgroup
 // cannot be read. Both are gaps (null), never zeros, where no sample exists.
 // Concurrency counts one row per peer-hosted request (the 'served' mirror;
@@ -120,6 +123,10 @@ func (s *Server) AdminFedPerf(w http.ResponseWriter, r *http.Request, c *auth.Cl
 			for i := range data.Peers {
 				data.Peers[i].LinkLatency = linkLatencySeries(
 					samples[data.Peers[i].PeerID], axisMin, bucketDur, len(data.Buckets))
+				// #61: live-channel reading (no new recording) — the page
+				// captions "collecting history" when this is true but the
+				// ring above is still empty (fresh restart).
+				data.Peers[i].LinkLive = s.Fed.Online(data.Peers[i].PeerID)
 			}
 		}
 	}

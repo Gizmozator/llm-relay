@@ -36,6 +36,7 @@ type fedPerfJSON struct {
 		Requests    int64             `json:"requests"`
 		Peak        int64             `json:"peak_concurrency"`
 		LinkLatency []*fedPerfLatJSON `json:"link_latency"`
+		LinkLive    bool              `json:"link_live"`
 	} `json:"peers"`
 	LocalLatency []*fedPerfLatJSON `json:"local_latency"`
 	Host         struct {
@@ -237,6 +238,12 @@ func TestFedPerfLinkLatencyAndHost(t *testing.T) {
 	for _, p := range perf.Peers {
 		if len(p.LinkLatency) != len(perf.Buckets) {
 			t.Fatalf("peer %s link_latency misaligned: %d vs %d buckets", p.Peer, len(p.LinkLatency), len(perf.Buckets))
+		}
+		// #61: link_live is a live reading of the hub's channel registry —
+		// no channel is connected in this test, so it must be honestly false
+		// (the page only captions "collecting history" on a live tunnel).
+		if p.LinkLive {
+			t.Errorf("peer %s link_live = true, want false (no live channel)", p.Peer)
 		}
 	}
 	// Peer A: exactly the three in-window samples in the last bucket; the

@@ -114,5 +114,12 @@ requests latency is the full stream wall time including queue wait, so the fed-v
 gap is effectively the WAN+tunnel cost. Hub-side only (a spoke's rows carry no per-peer
 attribution); engine occupancy stays on the **Dashboard**.
 
+The two live-telemetry series — link latency (the tunnel's pong round-trip, sampled every
+20 s) and the container's own CPU/RAM headroom — come from in-memory rings, so after a
+restart their history starts from zero: sparse series render as visible points until
+enough samples accumulate to draw a line, and while a tunnel is live but no pong has
+landed yet the link-latency chart says "history begins after the last restart" instead
+of showing an empty plot (#61).
+
 The internals of the fairness ledger and the red limit live in
 `docs/workflows/fairness.md`.

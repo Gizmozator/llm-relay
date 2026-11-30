@@ -757,6 +757,11 @@ export interface FedPerfPeer {
    *  (ticket #54): true link latency from the WS keepalive, not the
    *  request. Same gap contract — null where no pong sample landed. */
   link_latency: (FedPerfLatency | null)[];
+  /** Whether this peer's tunnel channel is connected right now (#61): the
+   *  page captions "history begins after the last restart" while the tunnel
+   *  is live but link_latency is still all gaps. Optional for API drift —
+   *  an older server omits it and the caption simply never fires. */
+  link_live?: boolean;
 }
 
 /** This relay's own cgroup CPU/RAM folded onto the perf bucket axis
