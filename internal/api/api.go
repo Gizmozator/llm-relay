@@ -174,6 +174,19 @@ const maxPassBytes = 72
 // any real account name.
 const maxUsernameBytes = 64
 
+// maxDisplayNameBytes bounds the display name at its three writers: admin
+// create, admin update and self-service UpdateMe — the last already refused
+// 64 bytes before #83, so the admin paths were the only way to park a
+// megabyte display_name in a row (ocr round: same oversized-row class).
+const maxDisplayNameBytes = 64
+
+// The rejection texts derive the bound from the constants so a future bump
+// cannot silently leave stale numbers in the user-facing messages.
+var (
+	errUsernameTooLong    = fmt.Sprintf("username must be at most %d bytes", maxUsernameBytes)
+	errDisplayNameTooLong = fmt.Sprintf("display name must be at most %d bytes", maxDisplayNameBytes)
+)
+
 // badEpochLogCap bounds badEpochLogged below: past the cap nothing new is
 // logged (the token is still rejected — only the line is suppressed), so a
 // column of distinct garbage cannot grow the set without bound.
@@ -622,8 +635,8 @@ func (s *Server) UpdateMe(w http.ResponseWriter, r *http.Request, c *auth.Claims
 		return
 	}
 	name := strings.TrimSpace(*in.DisplayName)
-	if len(name) > 64 {
-		writeErr(w, http.StatusBadRequest, "display name too long (max 64)")
+	if len(name) > maxDisplayNameBytes {
+		writeErr(w, http.StatusBadRequest, errDisplayNameTooLong)
 		return
 	}
 	user, err := store.UpdateUser(s.DB, c.UserID, nil, nil, nil, &name, nil)

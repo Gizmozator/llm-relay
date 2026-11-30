@@ -25,10 +25,8 @@ import (
 	"net/url"
 	"os"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/coder/websocket"
 	"llm-relay/internal/fed"
@@ -332,36 +330,13 @@ func (r *Registry) handshake(ws *websocket.Conn, b *store.Backend) (string, erro
 		_ = ws.Close(websocket.StatusInternalError, "ack write failed")
 		return "", err
 	}
-	return sanitizeVersion(hello.Version), nil
-}
-
-// maxVersionRunes bounds the connector-reported version (#82): a real
-// version is short semver, and the value is interpolated with raw %s into
-// the connect log line, the audit detail and the admin page — uncapped, a
-// hostile hello could forge log lines with CR/LF and write megabyte rows.
-const maxVersionRunes = 64
-
-// sanitizeVersion cleans hello.Version at the handshake seam (#82) so every
-// downstream consumer — the registry entry (admin page, VersionWarnings),
-// the connect log line, the audit row and the buildver.State compare —
-// sees one bounded, single-line value. Control characters (CR/LF included)
-// are dropped; the result is cut at maxVersionRunes runes without splitting
-// a UTF-8 rune, the same rune-safe clip #75 introduced for log values.
-func sanitizeVersion(s string) string {
-	s = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return -1
-		}
-		return r
-	}, s)
-	n := 0
-	for i := range s {
-		if n == maxVersionRunes {
-			return s[:i] + "…"
-		}
-		n++
-	}
-	return s
+	// The connector's version string is remote-controlled: sanitize at this
+	// seam so every downstream consumer — the registry entry (admin page,
+	// VersionWarnings), the connect log line, the audit row and the
+	// buildver.State compare — sees one bounded, single-line value (#82).
+	// The shared helper lives in fed (the federation handshakes apply the
+	// same seam rule); remote already imports fed for the frame codec.
+	return fed.SanitizeVersion(hello.Version), nil
 }
 
 // register installs e, closing any previous channel for the same backend.

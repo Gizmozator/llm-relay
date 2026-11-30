@@ -362,9 +362,10 @@ func (h *Hub) ServeConn(w http.ResponseWriter, r *http.Request, peer *store.Peer
 
 // handshake reads+validates hello and replies hello_ack, using raw socket
 // reads: the Conn pumps only start afterwards, so exactly one frame is
-// consumed here. It returns the spoke's reported version. fedName is the
-// hub's federation name from the settings the role gate already read
-// (ticket #23; empty when unset — the field is then omitted).
+// consumed here. It returns the spoke's reported version, sanitized at this
+// seam (#82). fedName is the hub's federation name from the settings the
+// role gate already read (ticket #23; empty when unset — the field is then
+// omitted).
 //
 // The hello read runs on its own goroutine rather than a context timeout:
 // cancelling a pending websocket.Read tears the socket down without a
@@ -421,12 +422,17 @@ func (h *Hub) handshake(ws *websocket.Conn, peer *store.Peer, fedName string) (s
 		_ = ws.Close(websocket.StatusInternalError, "ack write failed")
 		return "", err
 	}
+	// The spoke's reported version is remote-controlled: sanitize at this
+	// seam so every sink — the peers row, the connect/version-warning logs,
+	// PeerInfo (admin page) and the version.State compare — sees one
+	// bounded, single-line value (#82, mirroring the remote side).
 	// Version bookkeeping starts here; the Conn's throttled Touch keeps
 	// last_seen fresh while the channel lives.
-	if err := store.TouchPeer(h.db, peer.ID, time.Now().UTC().Format(time.RFC3339), hello.Version); err != nil {
+	ver := SanitizeVersion(hello.Version)
+	if err := store.TouchPeer(h.db, peer.ID, time.Now().UTC().Format(time.RFC3339), ver); err != nil {
 		h.opts.Log.Printf("fed: touch peer %d: %v", peer.ID, err)
 	}
-	return hello.Version, nil
+	return ver, nil
 }
 
 // register installs e, replacing (and closing) any previous channel for

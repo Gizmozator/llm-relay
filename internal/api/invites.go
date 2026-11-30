@@ -234,7 +234,7 @@ func (s *Server) Signup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(in.Username) > maxUsernameBytes {
-		writeErr(w, http.StatusBadRequest, "username must be at most 64 bytes")
+		writeErr(w, http.StatusBadRequest, errUsernameTooLong)
 		return
 	}
 	hash, err := auth.HashPassword(in.Password)

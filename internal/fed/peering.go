@@ -386,8 +386,13 @@ func (m *Manager) peerAccept(ws *websocket.Conn, cs *tls.ConnectionState) error 
 		_ = ws.Close(websocket.StatusInternalError, "ack write failed")
 		return fmt.Errorf("ack write: %w", err)
 	}
-	m.opts.Log.Printf("fed peering: link %q up (partner %q, version %s)", link.Name, hello.FedName, hello.Version)
-	m.attachPeerChannel(ws, link.ID, hello.FedName, hello.Version)
+	// The partner's identity strings are remote-controlled: sanitize at
+	// this seam before the log line and before anything stores them
+	// (TouchPeerLink, setPeerLinkConn → the peering page) — same rule as
+	// the spoke hello (#82).
+	partnerName, ver := SanitizeVersion(hello.FedName), SanitizeVersion(hello.Version)
+	m.opts.Log.Printf("fed peering: link %q up (partner %q, version %s)", link.Name, partnerName, ver)
+	m.attachPeerChannel(ws, link.ID, partnerName, ver)
 	return nil
 }
 
@@ -747,15 +752,19 @@ func (d *peerDialer) handshake(ws *websocket.Conn, resp *http.Response) error {
 		// partner holds a wrong/stale copy of OUR token.
 		return errors.New("token proof failed (partner proof did not verify against our mint)")
 	}
-	d.partner = partnerInfo{name: ack.FedName, version: ack.Version}
-	if err := store.TouchPeerLink(d.db, d.linkID, time.Now().UTC().Format(time.RFC3339), ack.Version, ack.FedName); err != nil {
+	// The partner's ack identity is remote-controlled (the proof verifies
+	// the token, not these strings): sanitize once for every sink below —
+	// the partner row, the version-warning logs and d.partner (#82).
+	ver, partnerName := SanitizeVersion(ack.Version), SanitizeVersion(ack.FedName)
+	d.partner = partnerInfo{name: partnerName, version: ver}
+	if err := store.TouchPeerLink(d.db, d.linkID, time.Now().UTC().Format(time.RFC3339), ver, partnerName); err != nil {
 		d.opts.Log.Printf("fed peering: touch link %d: %v", d.linkID, err)
 	}
-	switch st := version.State(d.opts.Version, ack.Version); st {
+	switch st := version.State(d.opts.Version, ver); st {
 	case version.Newer:
-		d.opts.Log.Printf("VERSION WARNING: peering partner %q runs %s, newer than this server (%s) - update this relay", ack.FedName, ack.Version, d.opts.Version)
+		d.opts.Log.Printf("VERSION WARNING: peering partner %q runs %s, newer than this server (%s) - update this relay", partnerName, ver, d.opts.Version)
 	case version.Older:
-		d.opts.Log.Printf("fed peering: partner %q runs %s, older than this server (%s)", ack.FedName, ack.Version, d.opts.Version)
+		d.opts.Log.Printf("fed peering: partner %q runs %s, older than this server (%s)", partnerName, ver, d.opts.Version)
 	}
 	return nil
 }
