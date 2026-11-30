@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Usage recorder: the final shutdown grace is derived as 2×insertTimeout and the writer re-checks the abandon signal between the insert and the key touch, so Close no longer expires its grace beside a healthy writer mid-touch and races db.Close with a misleading "stuck" log (#64)
 - Billing: the Anthropic `/v1/messages` estimation fallback no longer fails on string-shaped `content` and now counts `thinking` blocks (non-streaming) and `thinking_delta` (streaming), so reasoning output from usage-less compat engines is no longer billed at Completion 0 (#63)
 - Remote edge: configurable head timeout (`PROXY_HEAD_TIMEOUT_SECONDS`, default 900 s) — a stalled-but-alive upstream can no longer pin a tunnel slot forever and wedge the backend's channel; an expired head wait answers 504, cancels the stalled relay call and frees the slot (#62)
 - Security hardening: the federation hub and the remote-connect handler now apply the tunnel read limit right after the WS upgrade, before the handshake read, so an oversized first frame is refused (1009) instead of buffered (#71)
