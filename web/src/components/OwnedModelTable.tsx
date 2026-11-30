@@ -1,4 +1,4 @@
-// Per-backend model table for My servers (ticket #36): the owner's own models
+// Per-backend model table for My backends (ticket #36): the owner's own models
 // with inline editing mirroring the Admin Models cells. The shared cells
 // (prices + context, fast-pass block, share select) live in components/
 // ModelCells so admin and user pages render one implementation — this file

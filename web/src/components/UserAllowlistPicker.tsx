@@ -2,7 +2,7 @@
 // pairs (fed_user_ids ↔ fed_visibility and fastpass_user_ids ↔ fastpass_mode):
 // same states (error / empty / picker), same commit shape — only the label,
 // tooltip and the fields the caller's onCommit writes differ. Lives here
-// since #36 so the user-side model editor (My servers) mirrors the admin
+// since #36 so the user-side model editor (My backends) mirrors the admin
 // Models cells with the exact same control.
 //
 // #53: the old ctrl/⌘-click listbox was hostile — nobody found the modifier,

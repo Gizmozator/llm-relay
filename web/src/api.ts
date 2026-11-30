@@ -428,7 +428,7 @@ export interface Settings {
    *  (plan 2026-11-25-version-awareness); default on. */
   version_warn: boolean;
   /** Self-service backends (ticket #35): gates the /api/backends surface
-   *  and the "My servers" nav entry; default off (spoke/standalone feature,
+   *  and the "My backends" nav entry; default off (spoke/standalone feature,
    *  hubs keep it off — user capacity arrives through federation). */
   user_backends: boolean;
   /** Relax the link-local / cloud-metadata block on user-supplied
@@ -938,7 +938,7 @@ export interface Info {
    *  2026-11-24-remote-tls-v1): the fingerprint spokes/connectors pin. */
   tls_fingerprint?: string;
   /** Present only when the self-service backends toggle is ON (ticket #35):
-   *  the flag the "My servers" nav entry gates on (the settings pair itself
+   *  the flag the "My backends" nav entry gates on (the settings pair itself
    *  is admin-only). Absent = off, so an off deployment's payload is exactly
    *  the pre-feature one. */
   user_backends?: boolean;
@@ -1230,7 +1230,7 @@ export const api = {
   adminKeys: (user_id: number) =>
     request<{ keys: AdminKeyRow[] }>('GET', '/api/admin/keys', { query: { user_id } }),
 
-  // self-service backends (own, ticket #35 — the My servers page; the whole
+  // self-service backends (own, ticket #35 — the My backends page; the whole
   // surface 404s unless an admin turned the user_backends toggle on)
   myBackends: () => request<{ backends: Backend[] }>('GET', '/api/backends'),
   createMyBackend: (name: string, base_url: string, api_key?: string) =>

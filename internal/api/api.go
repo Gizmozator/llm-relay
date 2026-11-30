@@ -509,7 +509,7 @@ func (s *Server) Info(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		"currency":      currency,
 	}
 	// Self-service backends (ticket #35): the flag the dashboard gates the
-	// "My servers" nav entry on (the settings pair itself is admin-only).
+	// "My backends" nav entry on (the settings pair itself is admin-only).
 	// Added only when ON, so an off deployment's /api/info stays byte-for-
 	// byte the pre-feature payload.
 	if s.userBackendsEnabled() {

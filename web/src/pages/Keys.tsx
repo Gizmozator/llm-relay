@@ -277,6 +277,11 @@ export default function KeysPage() {
 
       {(isHub || (peers.data?.length ?? 0) > 0) && (
         <section className="panel">
+          {/* The label here is deliberate (#91 review): this section lists the
+              caller's federation tokens (api.myPeers(), minted above as type
+              "Server token") — connected spokes, not the user's own backends,
+              so it belongs to the token vocabulary and not to the renamed
+              self-service page. */}
           <h3>My servers</h3>
           {peers.loading && !peers.data ? (
             <Loading />

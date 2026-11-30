@@ -9,7 +9,7 @@ runbooks live in `docs/workflows/`, the HTTP surface in `../api-contract.md`.
 | [chat.md](chat.md) | chat page: backend testing, key attribution, diagnostics |
 | [signup.md](signup.md) | invite-only signup |
 | [sessions.md](sessions.md) | login sessions, remember-me, session revocation |
-| [backends.md](backends.md) | self-service backends (My servers) |
+| [backends.md](backends.md) | self-service backends (My backends) |
 | [models.md](models.md) | benchmark, price calculator, output limits, aliases |
 | [model-groups.md](model-groups.md) | model groups, provider pools, visibility |
 | [federation.md](federation.md) | hub/spoke, naming, sharing, price gate, security |

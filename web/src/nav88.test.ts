@@ -98,7 +98,7 @@ test('#88 the conditional user entries keep their visibility gates', () => {
   const nav = layout.slice(layout.indexOf('<nav>'), layout.indexOf('</nav>'));
   // My fairness: only while this box federates.
   assert.match(nav, /\{\(fed\.role === 'hub' \|\| fed\.role === 'spoke'\) && \(\s*<NavLink to=\{ROUTES\.fairness\}/);
-  // My servers: only while the self-service toggle is on.
+  // My backends: only while the self-service toggle is on.
   assert.match(nav, /\{ub\.enabled && \(\s*<NavLink to=\{ROUTES\.servers\}/);
   // Chat: only while CHAT_PAGE is on.
   assert.match(nav, /\{chatOn && \(\s*<NavLink to=\{ROUTES\.chat\}/);
