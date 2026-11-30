@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Live view: a finished stream's end time is now sampled under the tracker's mutex, so concurrent finishes can no longer append the recent-streams list out of End order and trip pruneRecent's window scan (#85)
 - Security: a panicking edge-served request now answers the connector box with a generic "internal error" — the panic value, which can embed local paths or URLs, stays in the server log only (#84)
 - Security: signup and admin user create now reject usernames over 64 bytes with a 400, mirroring the password cap — a leaked invite code can no longer buy a megabyte user row plus oversized audit copies (#83)
 - Security: the connector-reported hello version is now sanitized at the handshake seam — control characters (CR/LF) stripped and the value capped at 64 runes — so a hostile remote backend can no longer forge log lines or bloat the audit row and the admin page with an oversized version (#82)
