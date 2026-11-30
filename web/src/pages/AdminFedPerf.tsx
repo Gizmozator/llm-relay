@@ -337,8 +337,13 @@ function Body({
 }
 
 /** The relay's own physical headroom (#54, #45 phase 2): cgroup CPU % and RAM
- *  beside the policy headroom. Degrades to a caption when the sampler cannot
- *  read the cgroup (bare metal, cgroup v1) — never an error state. */
+ *  beside the policy headroom. #69: an empty time axis is honest emptiness of
+ *  the WINDOW (the axis follows fed traffic), so it captions before anything
+ *  is said about the sampler. A transient sampler blip no longer drops the
+ *  block — the ring's history still renders and the sampler's `reason` shows
+ *  as a warning beside the charts. Only a payload with nothing to draw
+ *  (unwired sampler, no samples, unparseable axis) degrades to the caption —
+ *  never an error state. */
 function HostHeadroom({
   host,
   labels,
@@ -348,6 +353,19 @@ function HostHeadroom({
   labels: string[];
   winLabel: string;
 }) {
+  if (labels.length === 0) {
+    return (
+      <section className="panel">
+        <div className="panel-head">
+          <h3>Physical headroom — CPU / RAM</h3>
+        </div>
+        <p className="dim">
+          No time axis in this window (the axis follows fed traffic); widen the window to see
+          the CPU/RAM headroom.
+        </p>
+      </section>
+    );
+  }
   if (!host || !host.available) {
     return (
       <section className="panel">
@@ -362,21 +380,13 @@ function HostHeadroom({
       </section>
     );
   }
-  if (labels.length === 0) {
-    return (
-      <section className="panel">
-        <div className="panel-head">
-          <h3>Physical headroom — CPU / RAM</h3>
-        </div>
-        <p className="dim">
-          No time axis in this window (the axis follows fed traffic); widen the window to see
-          the CPU/RAM headroom.
-        </p>
-      </section>
-    );
-  }
   return (
     <>
+      {host.reason && (
+        <p className="dim footnote">
+          Sampling warning: {host.reason} — the charts show the samples that did land.
+        </p>
+      )}
       <PerfChartPanel
         title={`CPU headroom (${winLabel})`}
         note={

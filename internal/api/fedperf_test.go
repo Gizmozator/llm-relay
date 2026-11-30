@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -301,5 +302,75 @@ func TestFedPerfLinkLatencyAndHost(t *testing.T) {
 				t.Errorf("cpu bucket %d before the sample = %v, want null gap", i, *perf.Host.CPUPct[i])
 			}
 		}
+	}
+}
+
+// #69b end-to-end: a transient sampler failure (one unreadable cgroup read)
+// must NOT hide the ring's valid history — the endpoint keeps the host
+// available with the sampler's reason as a warning beside the series,
+// matching the sampler's "the ring keeps its honest gaps" contract.
+func TestFedPerfHostBlipKeepsHistory(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	tok := login(t, e)
+	if resp := e.do(t, "PUT", "/api/admin/federation", `{"role":"hub"}`, tok); resp.StatusCode != 200 {
+		t.Fatalf("hub PUT: %s", bodyString(t, resp))
+	} else {
+		resp.Body.Close()
+	}
+	var adminID int64
+	if err := e.db.QueryRow(`SELECT id FROM users WHERE username='admin'`).Scan(&adminID); err != nil {
+		t.Fatal(err)
+	}
+	peer, _, err := store.CreatePeer(e.db, "spoke-a", adminID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mid := time.Now().UTC().Truncate(time.Minute).Add(30 * time.Second)
+	insertFedRow(t, e, &store.UsageEvent{FedDirection: "served", FedPeerID: &peer.ID, LatencyMS: 400, Prompt: 10,
+		TS: mid.Format(time.RFC3339)})
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "cpu.stat"), []byte("usage_usec 1000000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "memory.current"), []byte("20971520\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "memory.max"), []byte("max\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	clk := mid.Add(-time.Second)
+	smp := hoststats.New(dir, time.Minute, func() time.Time { return clk })
+	smp.SampleNow() // prime
+	if err := os.WriteFile(filepath.Join(dir, "cpu.stat"), []byte("usage_usec 1500000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	clk = mid
+	smp.SampleNow() // one sample in the ring
+	// The blip: the next read fails; the ring keeps its history.
+	if err := os.Remove(filepath.Join(dir, "cpu.stat")); err != nil {
+		t.Fatal(err)
+	}
+	smp.SampleNow()
+	e.api.HostStats = smp
+
+	var perf fedPerfJSON
+	if code := getJSON(t, e, "/api/admin/federation/perf?days=1", tok, &perf); code != 200 {
+		t.Fatalf("hub perf = %d", code)
+	}
+	if !perf.Host.Available {
+		t.Errorf("sampler blip dropped the host history: available=false, reason=%v", perf.Host.Reason)
+	}
+	if perf.Host.Reason == nil || !strings.Contains(*perf.Host.Reason, "cpu.stat unreadable") {
+		t.Errorf("blip reason = %v, want the sampler's warning beside the data", perf.Host.Reason)
+	}
+	var nCPU int
+	for _, v := range perf.Host.CPUPct {
+		if v != nil {
+			nCPU++
+		}
+	}
+	if nCPU == 0 {
+		t.Error("blip folded away the samples that landed: cpu_pct has no points")
 	}
 }

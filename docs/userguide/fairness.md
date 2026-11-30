@@ -119,7 +119,10 @@ The two live-telemetry series — link latency (the tunnel's pong round-trip, sa
 restart their history starts from zero: sparse series render as visible points until
 enough samples accumulate to draw a line, and while a tunnel is live but no pong has
 landed yet the link-latency chart says "history begins after the last restart" instead
-of showing an empty plot (#61).
+of showing an empty plot (#61). The CPU/RAM headroom stays on screen through a transient
+sampler blip: availability follows the samples actually present (and a usable time axis),
+so the sampler's reason shows as a warning beside the charts instead of hiding days of
+valid history (#69).
 
 The internals of the fairness ledger and the red limit live in
 `docs/workflows/fairness.md`.

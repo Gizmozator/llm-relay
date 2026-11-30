@@ -766,10 +766,12 @@ export interface FedPerfPeer {
 
 /** This relay's own cgroup CPU/RAM folded onto the perf bucket axis
  *  (ticket #54, #45 phase 2): peak CPU % (of one core) and peak RAM bytes
- *  per bucket. `available` false means the sampler could not read the
- *  cgroup (bare metal, cgroup v1) — `reason` explains and the page shows
- *  a caption instead of the charts. Optional for API drift: an older
- *  server simply omits it. */
+ *  per bucket. `available` means there is something to draw (#69): a bucket
+ *  axis AND at least one sample. `reason` is a warning that can accompany
+ *  an available payload — a transient sampler failure shows beside the
+ *  charts, whose history stays rendered; only a payload with nothing to
+ *  draw replaces the charts with the caption. Optional for API drift: an
+ *  older server simply omits it. */
 export interface FedPerfHost {
   available: boolean;
   reason?: string | null;

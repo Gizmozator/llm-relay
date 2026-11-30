@@ -61,8 +61,10 @@ const fedPerfReqPerMinCeiling = 3000
 // is connected right now (#61, no new recording) — the page captions
 // "history begins after the last restart" while it is true but the ring is
 // still empty. "host" is this container's own cgroup CPU %/RAM (peak per bucket),
-// folded from the hoststats ring; unavailable with a reason when the cgroup
-// cannot be read. Both are gaps (null), never zeros, where no sample exists.
+// folded from the hoststats ring; "available" means there is something to
+// draw — an axis and at least one sample — and a transient sampler failure
+// rides along as a "reason" warning beside the series instead of hiding the
+// ring's history (#69). Both are gaps (null), never zeros, where no sample exists.
 // Concurrency counts one row per peer-hosted request (the 'served' mirror;
 // see store/fedperf.go for why not both double-entry halves).
 func (s *Server) AdminFedPerf(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
@@ -156,8 +158,12 @@ func fedPerfAxis(buckets []string) (time.Time, error) {
 // fedPerfHost folds the hoststats ring into the perf bucket axis (#54):
 // per bucket the PEAK CPU % and PEAK RAM bytes sampled inside it (peak is
 // the headroom signal — an averaged minute hides the burst that matters).
-// Buckets with no sample are null. When the sampler is unwired or its
-// latest read failed, available=false carries the reason the page captions.
+// Buckets with no sample are null. available means there is something to
+// draw (#69): a bucket axis to align to AND at least one sample in the
+// ring. The sampler's latest failure rides along as a reason warning
+// BESIDE the series — a one-minute cgroup read blip no longer hides days of
+// valid history (the sampler's own contract is "the ring keeps its honest
+// gaps", hoststats/sampler.go).
 func (s *Server) fedPerfHost(axisMin time.Time, axisOK bool, bucketDur time.Duration, n int) map[string]any {
 	out := map[string]any{
 		"available": false, "reason": "host sampling is not enabled on this relay",
@@ -202,10 +208,21 @@ func (s *Server) fedPerfHost(axisMin time.Time, axisOK bool, bucketDur time.Dura
 		}
 	}
 	reason := r.Reason
-	if reason == "" && len(r.Samples) == 0 {
+	switch {
+	case n == 0:
+		reason = "no time axis in this window to align samples to"
+	case !axisOK:
+		reason = "the bucket axis could not be parsed"
+	case len(r.Samples) == 0 && reason == "":
 		reason = "host sampling started; the first sample lands within a minute"
 	}
-	out["available"] = reason == ""
+	// #69a: an unparseable or empty axis leaves nothing to align the series
+	// to, so "available" would promise an empty chart with no explanation —
+	// fold the axis into availability. #69b: a transient sampler failure
+	// must NOT flip available (the ring still holds valid history — the
+	// old behavior threw days of it away on a one-minute cgroup blip); the
+	// reason stays a warning beside the data.
+	out["available"] = axisOK && n > 0 && len(r.Samples) > 0
 	out["reason"] = reasonOrNull(reason)
 	out["cpu_pct"] = cpu
 	out["mem_bytes"] = mem

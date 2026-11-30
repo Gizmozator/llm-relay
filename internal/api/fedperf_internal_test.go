@@ -7,9 +7,13 @@ package api
 import (
 	"bytes"
 	"log"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"llm-relay/internal/hoststats"
 )
 
 func TestFedPerfAxisSharedLayout(t *testing.T) {
@@ -45,5 +49,71 @@ func TestFedPerfAxisSharedLayout(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "2026-11-28 14:03") {
 		t.Errorf("drift log = %q, want it to name the offending label", buf.String())
+	}
+}
+
+// #69: availability is axis- and sample-count-driven — an unparseable or
+// empty axis is not "available" (nothing to align to, no empty-chart-with-
+// no-reason), and a transient sampler failure keeps the ring's history
+// available with the reason as a warning beside the data.
+func TestFedPerfHostAvailability(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("cpu.stat", "usage_usec 1000000\n")
+	write("memory.current", "20971520\n")
+	write("memory.max", "max\n")
+	clk := time.Date(2026, 11, 28, 14, 0, 0, 0, time.UTC)
+	smp := hoststats.New(dir, time.Minute, func() time.Time { return clk })
+	smp.SampleNow() // prime the usage baseline
+	write("cpu.stat", "usage_usec 1500000\n")
+	clk = clk.Add(time.Minute)
+	smp.SampleNow() // one real sample in the ring
+	s := &Server{HostStats: smp}
+	axis := time.Date(2026, 11, 28, 13, 0, 0, 0, time.UTC)
+
+	// Healthy: axis + samples → available, no reason.
+	out := s.fedPerfHost(axis, true, time.Minute, 120)
+	if out["available"] != true || out["reason"] != nil {
+		t.Errorf("healthy host = %v, want available with no reason", out)
+	}
+	// #69a: unparseable axis (store/API drift) — the fold is skipped, so
+	// "available" would promise an empty chart with no explanation.
+	out = s.fedPerfHost(time.Time{}, false, time.Minute, 120)
+	if out["available"] != false || out["reason"] == nil {
+		t.Errorf("axis-fail host = %v, want unavailable with a reason", out)
+	}
+	// Empty axis (no rows in the window): same — nothing to plot.
+	out = s.fedPerfHost(time.Time{}, false, time.Minute, 0)
+	if out["available"] != false || out["reason"] == nil {
+		t.Errorf("empty-axis host = %v, want unavailable with a reason", out)
+	}
+
+	// #69b: transient sampler failure with history — the ring keeps its
+	// honest gaps: available stays true, the reason is a warning beside
+	// the data, and the folded series still carries the sample that landed.
+	if err := os.Remove(filepath.Join(dir, "cpu.stat")); err != nil {
+		t.Fatal(err)
+	}
+	smp.SampleNow() // fails: reason set, ring untouched
+	out = s.fedPerfHost(axis, true, time.Minute, 120)
+	if out["available"] != true {
+		t.Errorf("sampler blip dropped the history: %v, want available", out)
+	}
+	if r, _ := out["reason"].(string); !strings.Contains(r, "cpu.stat unreadable") {
+		t.Errorf("blip reason = %v, want the sampler's warning", out["reason"])
+	}
+	cpu, _ := out["cpu_pct"].([]*float64)
+	var n int
+	for _, v := range cpu {
+		if v != nil {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("blip folded %d cpu points, want the one sample still in the ring", n)
 	}
 }
