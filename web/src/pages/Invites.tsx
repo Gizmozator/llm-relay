@@ -17,7 +17,13 @@ const STATUS_CLASS: Record<Invite['status'], string> = {
   expired: 'badge warn',
 };
 
-export default function InvitesPage() {
+/**
+ * The Invites section of the Users page (#88 — it used to be its own
+ * /admin/invites page). Signup is invite-only, so minting a code belongs
+ * beside the account it creates: this renders below the users table and
+ * keeps the old page's fetch, table, create/revoke flows untouched.
+ */
+export function InvitesSection() {
   const toast = useToast();
   const invites = useLoad(() => api.invites().then((r) => r.invites), []);
   const [creating, setCreating] = useState(false);
@@ -45,9 +51,9 @@ export default function InvitesPage() {
   };
 
   return (
-    <div className="page">
-      <div className="page-head">
-        <h2>Invites</h2>
+    <section className="panel">
+      <div className="panel-head">
+        <h3>Invites</h3>
         <button className="btn primary" onClick={() => setCreating(true)}>
           New invite code
         </button>
@@ -57,63 +63,61 @@ export default function InvitesPage() {
         account on the sign-in page. Every code works exactly once.
       </p>
 
-      <section className="panel">
-        {invites.loading && !invites.data ? (
-          <Loading />
-        ) : !invites.data || invites.data.length === 0 ? (
-          invites.error ? (
-            <Banner>{invites.error}</Banner>
-          ) : (
-            <Empty label="No invite codes yet." />
-          )
+      {invites.loading && !invites.data ? (
+        <Loading />
+      ) : !invites.data || invites.data.length === 0 ? (
+        invites.error ? (
+          <Banner>{invites.error}</Banner>
         ) : (
-          <>
-            {invites.error && (
-              <Banner>Refresh failed — showing the last loaded values. {invites.error}</Banner>
-            )}
-            <div className="table-scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>ID</th>
-                    <th>Label</th>
-                    <th>Created</th>
-                    <th>Expires</th>
-                    <th>Status</th>
-                    <th>Used by</th>
-                    <th></th>
+          <Empty label="No invite codes yet." />
+        )
+      ) : (
+        <>
+          {invites.error && (
+            <Banner>Refresh failed — showing the last loaded values. {invites.error}</Banner>
+          )}
+          <div className="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Label</th>
+                  <th>Created</th>
+                  <th>Expires</th>
+                  <th>Status</th>
+                  <th>Used by</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {invites.data.map((inv) => (
+                  <tr key={inv.id}>
+                    <td className="num">{inv.id}</td>
+                    <td>{inv.label || <span className="dim">—</span>}</td>
+                    <td className="nowrap">{fmtDateTime(inv.created_at)}</td>
+                    <td className="nowrap">
+                      {inv.expires_at ? fmtDateTime(inv.expires_at) : <span className="dim">never</span>}
+                    </td>
+                    <td>
+                      <span className={STATUS_CLASS[inv.status]}>{inv.status}</span>
+                    </td>
+                    <td>{inv.used_by_name || <span className="dim">—</span>}</td>
+                    <td className="actions">
+                      {inv.status === 'unused' && (
+                        <ConfirmButton
+                          label="Revoke"
+                          disabled={Boolean(revoking[inv.id])}
+                          onConfirm={() => revoke(inv)}
+                        />
+                      )}
+                    </td>
                   </tr>
-                </thead>
-                <tbody>
-                  {invites.data.map((inv) => (
-                    <tr key={inv.id}>
-                      <td className="num">{inv.id}</td>
-                      <td>{inv.label || <span className="dim">—</span>}</td>
-                      <td className="nowrap">{fmtDateTime(inv.created_at)}</td>
-                      <td className="nowrap">
-                        {inv.expires_at ? fmtDateTime(inv.expires_at) : <span className="dim">never</span>}
-                      </td>
-                      <td>
-                        <span className={STATUS_CLASS[inv.status]}>{inv.status}</span>
-                      </td>
-                      <td>{inv.used_by_name || <span className="dim">—</span>}</td>
-                      <td className="actions">
-                        {inv.status === 'unused' && (
-                          <ConfirmButton
-                            label="Revoke"
-                            disabled={Boolean(revoking[inv.id])}
-                            onConfirm={() => revoke(inv)}
-                          />
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </>
-        )}
-      </section>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
 
       {creating && (
         <CreateInviteModal
@@ -126,7 +130,7 @@ export default function InvitesPage() {
         />
       )}
       {shown && <ShownCodeModal code={shown.code} label={shown.label} onClose={() => setShown(null)} />}
-    </div>
+    </section>
   );
 }
 

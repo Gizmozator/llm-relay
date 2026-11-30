@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, errMsg, isSyntheticBackendUrl, FED_ROLES, FED_NAME_MAX_LEN } from '../api';
 import type {
@@ -13,6 +13,8 @@ import type {
 import { fmtAgo, fmtDateTime, fmtInt, fmtMoney, inNewTokens } from '../format';
 import { FairnessPanel } from '../components/FairnessPanel';
 import { RedLimitPanel } from '../components/RedLimitPanel';
+import { Drawer } from '../components/Drawer';
+import { PeeringSection } from './AdminPeering';
 import { useFedRole } from '../fedrole';
 import { useLoad } from '../useLoad';
 import type { LoadState } from '../useLoad';
@@ -50,7 +52,18 @@ import type { StatsWindow } from '../components/ui';
  * connection + its ledger panels (no peer registry), a standalone sees the role
  * switch only. The role is read from the shared {@link useFedRole} context (the
  * same state the sidebar keys on) so a saved change re-shapes the page at once.
+ *
+ * #88 merged the two sibling admin pages in: the Peering panel is a section
+ * below the ledger (its own component, data fetch and controls unchanged), and
+ * the Fed-performance view is a drawer opened from the page head — the same
+ * drawer contract the fairness breakdown uses (components/Drawer). The perf
+ * body pulls in the chart machinery, so it stays code-split: lazy-loaded when
+ * the drawer first opens (one retry, App's lazyPage rule).
  */
+const FedPerfContent = lazy(() =>
+  import('./AdminFedPerf').catch(() => import('./AdminFedPerf')),
+);
+
 export default function AdminFederationPage() {
   const toast = useToast();
   const fedRole = useFedRole();
@@ -77,6 +90,10 @@ export default function AdminFederationPage() {
   // Peer-registry UI state (moved from the old Servers page).
   const [rotateToken, setRotateToken] = useState<{ name: string; token: string } | null>(null);
   const [expanded, setExpanded] = useState<number | null>(null);
+  // Fed-performance drawer (#88, old /admin/fedperf page): open state only —
+  // the drawer body owns its window select and its own data load, exactly as
+  // the old page did, so opening it shows the same figures and actions.
+  const [perfOpen, setPerfOpen] = useState(false);
 
   const cur = settings.data;
   // The persisted role drives which sections show. Read it from the shared
@@ -348,7 +365,14 @@ export default function AdminFederationPage() {
     <div className="page">
       <div className="page-head">
         <h2>Federation</h2>
-        {curRole !== 'standalone' && <StatsWindowSelect value={win} onChange={setWin} />}
+        <div className="page-head-actions">
+          {curRole !== 'standalone' && <StatsWindowSelect value={win} onChange={setWin} />}
+          {/* #88: the old Fed performance page lives in this drawer now —
+              same data, same actions, one click away. */}
+          <button className="btn" onClick={() => setPerfOpen(true)}>
+            Fed performance
+          </button>
+        </div>
       </div>
 
       {settings.loading && !settings.data ? (
@@ -746,6 +770,12 @@ export default function AdminFederationPage() {
         </>
       )}
 
+      {/* ---- Section 4: Peering — the old /admin/peering page, merged (#88).
+          Rendered outside the settings ternary on purpose: the link list has
+          nothing to do with the role settings load, and a failed settings read
+          must not swallow it (the old page always rendered). ---- */}
+      <PeeringSection />
+
       {rotateToken && (
         <Modal title={`Token rotated — ${rotateToken.name}`} onClose={() => setRotateToken(null)}>
           <Banner kind="info">
@@ -846,6 +876,17 @@ export default function AdminFederationPage() {
             </div>
           </form>
         </Modal>
+      )}
+
+      {/* Fed-performance drawer (#88): the whole old page, same data and
+          actions, behind one button in the page head. Escape / the × close
+          it (Drawer's contract); the body loads on first open. */}
+      {perfOpen && (
+        <Drawer title="Federation performance" onClose={() => setPerfOpen(false)} wide>
+          <Suspense fallback={<Loading label="Loading performance…" />}>
+            <FedPerfContent />
+          </Suspense>
+        </Drawer>
       )}
     </div>
   );

@@ -201,6 +201,10 @@ self-signed hub it pins the hub's certificate fingerprint (the **Hub pin**
 field, from the hub's Settings → TLS page) so an on-path attacker cannot
 steal the token. See [tls.md](tls.md).
 
-Hub↔hub **peering** (org links, share lists, depth cap) is documented in
+Hub↔hub **peering** (org links, share lists, depth cap) lives in the
+**Peering** section at the bottom of the Federation page — its own admin page
+until #88, `/admin/peering` redirects to Federation — and is documented in
 `docs/workflows/peering.md`; tunnels and TLS pinning in
-`docs/workflows/tunnels.md`.
+`docs/workflows/tunnels.md`. The **Fed performance** button in the page head
+opens the routing-headroom drawer (the old `/admin/fedperf` page, see
+[fairness.md](fairness.md)).

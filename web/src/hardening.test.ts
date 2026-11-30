@@ -220,9 +220,13 @@ test('useLoad generation gate: only the newest load commits (#41 ocr round)', ()
 
 test('#50[3] every page is code-split, the shell stays eager', () => {
   const app = src('./App.tsx');
-  // 21 pages, all behind lazyPage() (lazy + one retry); a new page must join
-  // the same pattern.
-  assert.equal((app.match(/lazyPage\(\(\) => import\('\.\/pages\//g) ?? []).length, 21);
+  // 18 routed pages, all behind lazyPage() (lazy + one retry); a new page
+  // must join the same pattern. #88 merged three pages into their hosts
+  // (Invites → Users section, Peering → Federation section, Fed performance →
+  // Federation drawer); the drawer body stays code-split — it lazy-loads
+  // inside AdminFederation with the same one-retry rule.
+  assert.equal((app.match(/lazyPage\(\(\) => import\('\.\/pages\//g) ?? []).length, 18);
+  assert.match(src('./pages/AdminFederation.tsx'), /lazy\(\(\) =>\s*import\('\.\/AdminFedPerf'\)\.catch\(\(\) => import\('\.\/AdminFedPerf'\)\)/);
   assert.doesNotMatch(app, /^import \w+ from '\.\/pages\//m);
   // Suspense must exist both for the routes outside Layout and inside the
   // content area (the shell must not unmount while a chunk loads).

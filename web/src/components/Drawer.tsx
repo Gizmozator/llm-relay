@@ -15,6 +15,7 @@ export function Drawer({
   onClose,
   children,
   dismissable = true,
+  wide = false,
 }: {
   title: string;
   /** Identity of the shown content (model/group id). When the parent swaps
@@ -25,6 +26,9 @@ export function Drawer({
   children: ReactNode;
   /** Set false while a commit must not be walked away from (Modal's rule). */
   dismissable?: boolean;
+  /** Widened panel for chart-bearing content (#88 fed-performance drawer);
+   *  the default width is the row-editor width. */
+  wide?: boolean;
 }) {
   const titleId = useId();
   const boxRef = useRef<HTMLDivElement | null>(null);
@@ -128,7 +132,7 @@ export function Drawer({
       <div className="drawer-scrim" onClick={dismissable ? onClose : undefined} aria-hidden="true" />
       <div
         ref={boxRef}
-        className="drawer"
+        className={wide ? 'drawer drawer-wide' : 'drawer'}
         role="dialog"
         // aria-modal while the table stays mouse-browsable is a deliberate
         // trade (review #53): AT users get a proper dialog (table hidden from

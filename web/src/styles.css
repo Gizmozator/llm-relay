@@ -1260,6 +1260,19 @@ tr.row-click {
   animation: drawer-slide 160ms ease-out;
 }
 
+/* #88: the fed-performance drawer carries charts — the row-editor width
+   would squash every plot into a column. Same slide, wider panel. */
+.drawer-wide {
+  width: min(920px, 96vw);
+}
+
+/* Window select at the top of the fed-performance drawer body. */
+.perf-window {
+  display: flex;
+  justify-content: flex-end;
+  margin: 10px 0 2px;
+}
+
 @keyframes drawer-slide {
   from {
     transform: translateX(30%);

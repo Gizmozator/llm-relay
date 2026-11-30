@@ -7,6 +7,7 @@ import { useLoad } from '../useLoad';
 import { useToast } from '../components/Toast';
 import { Banner, ConfirmButton, EditableNumber, EditableText, Empty, Field, Loading, Modal } from '../components/ui';
 import { useAuth } from '../auth';
+import { InvitesSection } from './Invites';
 
 export default function UsersPage() {
   const toast = useToast();
@@ -304,6 +305,11 @@ export default function UsersPage() {
           </>
         )}
       </section>
+
+      {/* Invites merged into this page (#88): minting a one-time signup code
+          belongs beside the accounts it creates, so the old /admin/invites
+          page is this section below the users table. */}
+      <InvitesSection />
 
       {resetFor !== null && (
         <ResetPasswordModal

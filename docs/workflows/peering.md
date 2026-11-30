@@ -56,7 +56,7 @@ stays refused (proof matches no enabled link).
 
 1. Both boxes: role=hub + `fed_name` set (Federation page) — required, the slug namespaces every
    shared model.
-2. Side A (the CA-valid endpoint): Peering page → New link, direction **listener**. Response shows
+2. Side A (the CA-valid endpoint): Federation page → Peering section → New link, direction **listener**. Response shows
    A's token once → hand it to B's admin.
 3. Side B: New link, direction **dialer**, partner URL = A's address, paste A's token. B's
    response shows B's token → hand it to A's admin.

@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Dashboard nav rework: Federation absorbs Peering (a section below the ledger) and Fed performance (a drawer opened from the page head — same data, same actions), Users absorbs Invites (a section below the users table), and the dropped routes `/admin/peering`, `/admin/fedperf`, `/admin/invites` redirect to their merged hosts; admin nav now runs Model catalog → Backends → Notices → Users → All usage → All history → Federation → Settings → Audit log, and the user nav keeps every `My *` entry contiguous with History below them (#88)
 - Chat page: an ephemeral dashboard playground for testing backends — pick one of your own keys as the usage-attribution tag, any model visible to you (federated marked), optionally pin a backend; replies stream through the full proxy pipeline in-process (no token minting, no loopback) and meter to the selected key with `endpoint=chat`, each reply showing served-by / time-to-first-token / PP / TG. `CHAT_PAGE` env gates the surface (default on); conversations live in the browser only and nothing is stored server-side (#87)
 
 ## v0.3.7 — 2026-11-30

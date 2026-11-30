@@ -24,25 +24,23 @@ export const ROUTES = {
   adminBackends: '/admin/backends',
   adminModels: '/admin/models',
   adminUsers: '/admin/users',
-  adminInvites: '/admin/invites',
   adminUsage: '/admin/usage',
   adminHistory: '/admin/history',
   adminFederation: '/admin/federation',
-  // Federation performance (ticket #45): separate route so the Federation nav
-  // entry does not double-light.
-  adminFedPerf: '/admin/fedperf',
-  // Hub↔hub peering (ticket #46): org-to-org links, its own page beside
-  // Federation (spoke links) rather than a section inside it.
-  adminPeering: '/admin/peering',
   adminSettings: '/admin/settings',
   adminAudit: '/admin/audit',
   // Admin notices (ticket #51): announcements every user sees as banners.
   adminNotices: '/admin/notices',
-  // Legacy path the Federation page replaced. A redirect, not a page: it is
-  // deliberately NOT in ADMIN_ROUTES (no menu entry, no guard of its own — it
-  // navigates to one that has both), it just may not be the one path the
-  // table does not know about (#50 ocr).
+  // Legacy paths the merged pages replaced. Redirects, not pages: they are
+  // deliberately NOT in ADMIN_ROUTES (no menu entry, no guard of their own —
+  // each navigates to a guarded route that has both), they just may not be
+  // paths the table does not know about (#50 ocr). /admin/servers folded
+  // into Federation (#7); /admin/invites folded into Users and
+  // /admin/fedperf + /admin/peering folded into Federation (#88).
   adminServersLegacy: '/admin/servers',
+  adminInvitesLegacy: '/admin/invites',
+  adminFedPerfLegacy: '/admin/fedperf',
+  adminPeeringLegacy: '/admin/peering',
 } as const;
 
 /** The admin section: one entry per guarded route. `path` is what App wires
@@ -50,22 +48,24 @@ export const ROUTES = {
  *  menu and the routing cannot drift apart.
  *
  *  `as const` keeps each `path` a literal, so `AdminPath` is the union of the
- *  ten admin paths and App's element map is typed against it: add a row here
+ *  admin paths and App's element map is typed against it: add a row here
  *  and forget the element there and `tsc` fails instead of shipping a guarded
  *  panel that renders nothing (#50 ocr). */
 export const ADMIN_ROUTES = [
-  { path: ROUTES.adminBackends, label: 'Backends' },
+  // Order is the owner's (#88): catalog first (what exists), then the engines
+  // that serve it, then Notices (3rd), the people pages (Users carries the
+  // merged Invites section), the two admin-wide reports, Federation (which
+  // carries the merged Peering section + Fed-performance drawer), then the
+  // box's own Settings and the Audit log last.
   { path: ROUTES.adminModels, label: 'Model catalog' },
+  { path: ROUTES.adminBackends, label: 'Backends' },
+  { path: ROUTES.adminNotices, label: 'Notices' },
   { path: ROUTES.adminUsers, label: 'Users' },
-  { path: ROUTES.adminInvites, label: 'Invites' },
   { path: ROUTES.adminUsage, label: 'All usage' },
   { path: ROUTES.adminHistory, label: 'All history' },
   { path: ROUTES.adminFederation, label: 'Federation' },
-  { path: ROUTES.adminFedPerf, label: 'Fed performance' },
-  { path: ROUTES.adminPeering, label: 'Peering' },
   { path: ROUTES.adminSettings, label: 'Settings' },
   { path: ROUTES.adminAudit, label: 'Audit log' },
-  { path: ROUTES.adminNotices, label: 'Notices' },
 ] as const satisfies readonly { path: string; label: string }[];
 
 /** The union of the admin route paths, derived from the table above. */

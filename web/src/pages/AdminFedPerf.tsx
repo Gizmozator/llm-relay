@@ -21,8 +21,9 @@ import type { LatencyStat } from '../fedperf';
 import type { FedPerfHost } from '../api';
 
 /**
- * Federation performance (admin, hub-side) — how much routing capacity is
- * still free. The engines' occupancy lives on the Dashboard; this page
+ * Federation performance — the drawer body opened from the Federation page
+ * (#88; it used to be its own /admin/fedperf route). How much routing capacity
+ * is still free. The engines' occupancy lives on the Dashboard; this view
  * covers the relay's own routing layer and the fed tunnels: per-peer
  * concurrency against the per-channel MaxInflight cap, request rate against
  * the server-configured sustained ceiling, request latency (fed-served vs
@@ -43,8 +44,11 @@ import type { FedPerfHost } from '../api';
  * downsamples adaptively (minute ≤ 24 h, hour ≤ 31 d, day beyond) so a
  * year-long window ships hundreds of buckets, not tens of thousands; the
  * payload's `bucket` drives both the axis labels and the averaging copy.
+ *
+ * The window select lives here (not on the Federation page): these figures
+ * have their own window, independent of the ledger's.
  */
-export default function AdminFedPerfPage() {
+export default function FedPerfContent() {
   const [win, setWin] = useState<StatsWindow>({ kind: 'days', days: 7 });
   const [stat, setStat] = useState<LatencyStat>('p95');
   const [linkStat, setLinkStat] = useState<LatencyStat>('avg');
@@ -69,9 +73,8 @@ export default function AdminFedPerfPage() {
   const winLabel = windowLabel(shown.win);
 
   return (
-    <div className="page">
-      <div className="page-head">
-        <h2>Federation performance</h2>
+    <>
+      <div className="perf-window">
         <StatsWindowSelect value={win} onChange={setWin} />
       </div>
 
@@ -97,7 +100,7 @@ export default function AdminFedPerfPage() {
         linkStat={linkStat}
         setLinkStat={setLinkStat}
       />
-    </div>
+    </>
   );
 }
 

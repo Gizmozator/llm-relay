@@ -4,6 +4,10 @@
 // mutually-proven WebSocket channel. Peering requires role=hub with a
 // federation name, and a publicly CA-valid TLS endpoint on the listening
 // side — pins are not supported here.
+//
+// #88: this used to be its own /admin/peering page; it is now a section of
+// the Federation page. The panel, its data fetch and every control are the
+// old page's, unchanged — only the page wrapper became a section panel.
 import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, errMsg } from '../api';
@@ -15,7 +19,7 @@ import type { LoadState } from '../useLoad';
 import { useToast, staleRefresh } from '../components/Toast';
 import { Banner, ConfirmButton, CopyField, Empty, Field, Loading, Modal } from '../components/ui';
 
-export default function AdminPeeringPage() {
+export function PeeringSection() {
   const toast = useToast();
   const links = useLoad(() => api.peerLinks(), []);
   const [editing, setEditing] = useState<PeerLink | 'new' | null>(null);
@@ -68,9 +72,9 @@ export default function AdminPeeringPage() {
   };
 
   return (
-    <div className="page">
-      <div className="page-head">
-        <h2>Peering</h2>
+    <section className="panel">
+      <div className="panel-head">
+        <h3>Peering</h3>
         <button className="btn primary" onClick={() => setEditing('new')}>
           New link
         </button>
@@ -81,19 +85,17 @@ export default function AdminPeeringPage() {
         partner&apos;s shared models here as <code>partner/model</code>. The side with the publicly
         CA-valid HTTPS endpoint listens; the other side dials. Certificates are verified against
         public CAs; pins are not supported. Requires role = hub with a federation name set on the
-        Federation page.
+        Instance role section above.
       </p>
 
-      <section className="panel">
-        <LinkPanel
-          state={links}
-          busy={busyId}
-          onEdit={setEditing}
-          onShare={setSharing}
-          onRotate={rotate}
-          onAct={act}
-        />
-      </section>
+      <LinkPanel
+        state={links}
+        busy={busyId}
+        onEdit={setEditing}
+        onShare={setSharing}
+        onRotate={rotate}
+        onAct={act}
+      />
 
       {editing && (
         <LinkModal
@@ -133,7 +135,7 @@ export default function AdminPeeringPage() {
           </div>
         </Modal>
       )}
-    </div>
+    </section>
   );
 }
 

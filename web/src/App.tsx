@@ -41,10 +41,7 @@ const ModelsPage = lazyPage(() => import('./pages/Models'));
 const AdminModelsPage = lazyPage(() => import('./pages/AdminModels'));
 const AdminAuditPage = lazyPage(() => import('./pages/AdminAudit'));
 const AdminFederationPage = lazyPage(() => import('./pages/AdminFederation'));
-const AdminFedPerfPage = lazyPage(() => import('./pages/AdminFedPerf'));
-const AdminPeeringPage = lazyPage(() => import('./pages/AdminPeering'));
 const UsersPage = lazyPage(() => import('./pages/Users'));
-const InvitesPage = lazyPage(() => import('./pages/Invites'));
 const AdminNoticesPage = lazyPage(() => import('./pages/AdminNotices'));
 const SettingsPage = lazyPage(() => import('./pages/Settings'));
 
@@ -57,18 +54,15 @@ const SettingsPage = lazyPage(() => import('./pages/Settings'));
  *  the menu without its element is now a compile error, not a blank panel
  *  someone discovers by clicking (#50 ocr). */
 const ADMIN_ELEMENTS: Record<AdminPath, ReactNode> = {
-  [ROUTES.adminBackends]: <BackendsPage />,
   [ROUTES.adminModels]: <AdminModelsPage />,
+  [ROUTES.adminBackends]: <BackendsPage />,
+  [ROUTES.adminNotices]: <AdminNoticesPage />,
   [ROUTES.adminUsers]: <UsersPage />,
-  [ROUTES.adminInvites]: <InvitesPage />,
   [ROUTES.adminUsage]: <UsagePage admin={true} />,
   [ROUTES.adminHistory]: <HistoryPage admin={true} />,
   [ROUTES.adminFederation]: <AdminFederationPage />,
-  [ROUTES.adminFedPerf]: <AdminFedPerfPage />,
-  [ROUTES.adminPeering]: <AdminPeeringPage />,
   [ROUTES.adminSettings]: <SettingsPage />,
   [ROUTES.adminAudit]: <AdminAuditPage />,
-  [ROUTES.adminNotices]: <AdminNoticesPage />,
 };
 
 export default function App() {
@@ -108,9 +102,23 @@ export default function App() {
                     {/* The Servers page merged into Federation (#7). The route stays
                         as a redirect so old bookmarks and links keep working; replace
                         keeps it out of the back-stack so the browser does not ping-pong
-                        between the dead URL and the merged page. */}
+                        between the dead URL and the merged page. #88 merged three more
+                        pages the same way: Invites into Users, Fed performance and
+                        Peering into Federation. */}
                     <Route
                       path={childPath(ROUTES.adminServersLegacy)}
+                      element={<Navigate to={ROUTES.adminFederation} replace />}
+                    />
+                    <Route
+                      path={childPath(ROUTES.adminInvitesLegacy)}
+                      element={<Navigate to={ROUTES.adminUsers} replace />}
+                    />
+                    <Route
+                      path={childPath(ROUTES.adminFedPerfLegacy)}
+                      element={<Navigate to={ROUTES.adminFederation} replace />}
+                    />
+                    <Route
+                      path={childPath(ROUTES.adminPeeringLegacy)}
                       element={<Navigate to={ROUTES.adminFederation} replace />}
                     />
                   </Route>
