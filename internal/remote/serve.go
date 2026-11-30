@@ -63,6 +63,17 @@ func channelLimitKey(backendID int64) string {
 	return "rb:" + strconv.FormatInt(backendID, 10)
 }
 
+// edgeServedKey namespaces the cancel registry by channel (#70). Request ids
+// are minted per connection (registry.go's newRequestID), so two boxes may in
+// principle mint the same one. Keyed on the id alone, box B's request would be
+// refused as a "duplicate" of box A's (a spurious 502 for an innocent client)
+// and a Cancel on A's channel would abort B's work — the dedupe and the cancel
+// lookup must agree on one id space PER CHANNEL.
+type edgeServedKey struct {
+	backendID int64
+	id        string
+}
+
 // onEdgeReq handles a client request forwarded over a backend's channel.
 // Runs on the read pump: everything expensive goes to a goroutine.
 func (r *Registry) onEdgeReq(c *fed.Conn, backendID int64, backendName, remoteAddr string, f fed.Frame) {
@@ -115,22 +126,24 @@ func (r *Registry) onEdgeReq(c *fed.Conn, backendID int64, backendName, remoteAd
 	// lived inside serveEdgeReq (a different goroutine) the Cancel lookup
 	// could run first, find nothing, and drop the cancel, letting the request
 	// run to completion and bill a client that is already gone.
+	key := edgeServedKey{backendID: backendID, id: req.ID}
 	r.edgeMu.Lock()
-	if _, dup := r.edgeServed[req.ID]; dup {
+	if _, dup := r.edgeServed[key]; dup {
 		r.edgeMu.Unlock()
-		// Two in-flight requests sharing one id: this registration would
-		// overwrite the first's cancel, and the first's deferred delete
-		// would then remove the SECOND's entry — a later Cancel finds
-		// nothing and the request runs to completion billing a client that
-		// is already gone (the exact failure the comment above prevents).
-		// Refuse the duplicate instead (fed OpenRequest's rule).
+		// Two in-flight requests on THIS channel sharing one id: this
+		// registration would overwrite the first's cancel, and the first's
+		// deferred delete would then remove the SECOND's entry — a later
+		// Cancel finds nothing and the request runs to completion billing a
+		// client that is already gone (the exact failure the comment above
+		// prevents). Refuse the duplicate instead (fed OpenRequest's rule).
+		// Another box minting the same id is not a duplicate at all (#70).
 		_ = c.Send(&fed.ResEnd{T: fed.TResEnd, ID: req.ID, Error: "duplicate request id"})
 		return
 	}
 	// Made under the lock, after the duplicate check: the loser of the
 	// race above must not leak a context it never hands to anyone.
 	ctx, cancel := context.WithCancel(context.Background())
-	r.edgeServed[req.ID] = cancel
+	r.edgeServed[key] = cancel
 	r.edgeMu.Unlock()
 	go r.serveEdgeReq(ctx, cancel, c, handler, backendID, backendName, remoteAddr, req)
 }
@@ -154,7 +167,7 @@ func (r *Registry) serveEdgeReq(ctx context.Context, cancel context.CancelFunc, 
 	defer func() {
 		close(watchStop)
 		r.edgeMu.Lock()
-		delete(r.edgeServed, req.ID)
+		delete(r.edgeServed, edgeServedKey{backendID: backendID, id: req.ID})
 		r.edgeMu.Unlock()
 		cancel()
 	}()
@@ -220,14 +233,16 @@ func (r *Registry) serveEdgeReq(ctx context.Context, cancel context.CancelFunc, 
 // onEdgeCancel aborts a forwarded request the connector's client hung up
 // on: the edge listener sends Cancel when its local HTTP request dies,
 // and cancelling the internal request's context unwinds the whole chain
-// (proxy → upstream call → its own tunnel).
-func (r *Registry) onEdgeCancel(f fed.Frame) {
+// (proxy → upstream call → its own tunnel). backendID is the channel the
+// frame arrived on — the same namespace the registration used, so a Cancel
+// can only ever reach a request that box forwarded (#70).
+func (r *Registry) onEdgeCancel(backendID int64, f fed.Frame) {
 	cancel, ok := f.(*fed.Cancel)
 	if !ok {
 		return
 	}
 	r.edgeMu.Lock()
-	fn := r.edgeServed[cancel.ID]
+	fn := r.edgeServed[edgeServedKey{backendID: backendID, id: cancel.ID}]
 	r.edgeMu.Unlock()
 	if fn != nil {
 		fn()

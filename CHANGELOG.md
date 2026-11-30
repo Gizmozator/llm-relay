@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Remote edge: the in-flight cancel registry is keyed per backend channel (backend id + request id) instead of by request id alone, so a box that mints an id another box already has is neither refused as a duplicate nor cancelled by the other channel's Cancel (#70)
+
 - Remote edge: two pump-phase guards after the #62 head timeout — `PROXY_BODY_IDLE_TIMEOUT_SECONDS` (default 300 s) ends a stream that goes silent after its first body byte (arms only after that byte, so a legitimate long non-streaming generation is never cut), and `PROXY_MAX_RESPONSE_SECONDS` (default 3600 s) is a hard total cap on head+body that bounds a headers-then-freeze engine and a slow-drip that resets the idle timer; either frees the tunnel slot and cancels the stalled relay call (#79)
 - Fedperf: the host headroom states are distinct and honest — availability is window-scoped (a ring outside the window no longer renders invisible charts), a typed `reason_kind` gates the cgroup-v2 remediation to machine-side causes only, and the no-fed-traffic view derives its time axis from the payload (#69)
 - Fedperf: host CPU/RAM headroom stays on screen through a transient sampler blip — availability now follows the samples actually present (and a usable bucket axis), with the sampler's reason shown as a warning beside the charts instead of hiding days of valid ring history (#69)
