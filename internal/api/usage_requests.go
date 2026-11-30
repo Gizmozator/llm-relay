@@ -103,9 +103,10 @@ var csvHeader = []string{
 
 // csvGuard neutralizes spreadsheet formula injection (CWE-1236): a cell
 // whose first character is = + - @ tab or CR is executed as a formula by
-// Excel/LibreOffice when the export is opened, and session_id (raw client
-// X-Session-Id), key names, model names and error text are all
-// user-influenced. A leading apostrophe makes such a cell literal text.
+// Excel/LibreOffice when the export is opened, and session_id (the client's
+// X-Session-Id — normalized at the proxy seam, still client-chosen), key
+// names, model names and error text are all user-influenced. A leading
+// apostrophe makes such a cell literal text.
 // Applied to EVERY column: numeric ones never start with a guard char in
 // practice, and running them through the same helper keeps the rule
 // one-line and total rather than a hand-picked subset.

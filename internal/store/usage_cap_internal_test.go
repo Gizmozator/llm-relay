@@ -1,5 +1,6 @@
 // scan2 #74: group_by=session/ip bucket on client-influenced values (the
-// raw X-Session-Id), so the materialized bucket list needs a hard bound.
+// client's X-Session-Id — normalized at the proxy seam, still whatever the
+// client mints), so the materialized bucket list needs a hard bound.
 // The cap must cut the LIST (truncated=true) while totals stay exact.
 package store
 
