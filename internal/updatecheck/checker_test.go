@@ -201,3 +201,30 @@ func TestVerdictBeforeAnyFetch(t *testing.T) {
 		t.Errorf("nil Verdict() = (%v,%q), want (false,\"\")", avail, latest)
 	}
 }
+
+// The interval floor (#86 review): a unitless UPDATE_CHECK_INTERVAL typo
+// ("12" → 12ns) must fall back to the default instead of turning the slow
+// poll into a hot loop against api.github.com. At and above the floor the
+// operator's value stands.
+func TestIntervalFloor(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   time.Duration
+		want time.Duration
+	}{
+		{"unitless typo (12ns)", 12, DefaultInterval},
+		{"one second", time.Second, DefaultInterval},
+		{"just under the floor", time.Hour - time.Nanosecond, DefaultInterval},
+		{"zero takes the default", 0, DefaultInterval},
+		{"negative takes the default", -3 * time.Hour, DefaultInterval},
+		{"exactly the floor stands", time.Hour, time.Hour},
+		{"sane shorter interval stands", 6 * time.Hour, 6 * time.Hour},
+		{"default stands", DefaultInterval, DefaultInterval},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := New("v0.3.6", tc.in).interval; got != tc.want {
+				t.Errorf("New(stamp, %v).interval = %v, want %v", tc.in, got, tc.want)
+			}
+		})
+	}
+}

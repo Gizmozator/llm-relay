@@ -3,7 +3,7 @@ import { NavLink, Navigate, Outlet, useLocation } from 'react-router-dom';
 import { useAuth } from './auth';
 import { api, errMsg } from './api';
 import type { VersionInfo } from './api';
-import { shouldShowUpdateBanner, updateDismissKey } from './updatecheck';
+import { shouldShowUpdateBanner, DISMISS_STORAGE_KEY, RELEASES_URL } from './updatecheck';
 import { brandName } from './brand';
 import { useFedRole } from './fedrole';
 import { useUserBackends } from './userbackends';
@@ -77,26 +77,25 @@ export default function Layout() {
     };
   }, []);
   // Update-available banner (#86): shown when the server reports a newer
-  // release. Dismissible per version via localStorage so it nags once per
-  // release, not on every page load; a newer release is a different key and so
-  // re-arms itself. The version arrives with the same one-per-session
-  // /api/version load as the topbar chip.
-  const [dismissedUpdate, setDismissedUpdate] = useState<string | null>(null);
-  useEffect(() => {
-    const v = ver?.latest_version;
-    if (!v) return;
+  // release. Dismissible per version: the dismissed version lives in one
+  // localStorage key, read LAZILY in the useState initializer so the first
+  // paint that carries the version is already correct — a post-paint effect
+  // would flash the banner for a release the user already dismissed. A newer
+  // release is a different version, so the banner re-arms itself. The version
+  // arrives with the same one-per-session /api/version load as the topbar chip.
+  const [dismissedUpdate, setDismissedUpdate] = useState<string | null>(() => {
     try {
-      if (window.localStorage.getItem(updateDismissKey(v)) === '1') setDismissedUpdate(v);
+      return window.localStorage.getItem(DISMISS_STORAGE_KEY);
     } catch {
-      /* private-mode / quota throws: leave the banner shown — never fatal */
+      return null; // private-mode / quota throws: the banner just always shows
     }
-  }, [ver]);
+  });
   const showUpdate = shouldShowUpdateBanner(ver, (v) => v === dismissedUpdate);
   const dismissUpdate = () => {
     const v = ver?.latest_version;
     if (!v) return;
     try {
-      window.localStorage.setItem(updateDismissKey(v), '1');
+      window.localStorage.setItem(DISMISS_STORAGE_KEY, v);
     } catch {
       /* dismissal is best-effort: a throw still hides it for this session */
     }
@@ -240,13 +239,9 @@ export default function Layout() {
               newer). Shown to every user, dismissible per version. */}
           {showUpdate && ver?.latest_version && (
             <div className="banner banner-info version-banner update-banner" role="status">
-              <span className="update-banner-text">
+              <span>
                 A new version is available:{' '}
-                <a
-                  href="https://github.com/Gizmozator/llm-relay/releases"
-                  target="_blank"
-                  rel="noreferrer"
-                >
+                <a href={RELEASES_URL} target="_blank" rel="noreferrer">
                   {ver.latest_version}
                 </a>
               </span>

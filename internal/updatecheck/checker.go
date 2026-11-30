@@ -16,6 +16,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -50,6 +51,12 @@ const (
 	// maxBody caps the decoded payload: a release JSON is a few KB, and a
 	// hostile or confused endpoint must not be able to balloon our memory.
 	maxBody = 64 << 10
+	// minInterval floors UPDATE_CHECK_INTERVAL: a unitless value (the
+	// plausible typo "12" where 12h was meant) parses as 12 NANOSECONDS, and
+	// an unfloored loop would hammer api.github.com into a rate-limit ban
+	// with only debug-level evidence. Anything below the floor is treated as
+	// that typo: the default stands and the operator gets one log line.
+	minInterval = time.Hour
 )
 
 // startupDelay spaces the first check away from boot so it never competes with
@@ -83,11 +90,17 @@ type Checker struct {
 	state State
 }
 
-// New builds a checker for this build's stamp. A non-positive interval takes
-// DefaultInterval. The returned checker is inert until Start, and Start is a
-// no-op for a non-release stamp.
+// New builds a checker for this build's stamp. A non-positive interval, or
+// one below minInterval (a unitless env typo parses as nanoseconds), takes
+// DefaultInterval — with a log line for the typo, since the silent default
+// would otherwise be a hot loop against the releases endpoint. The returned
+// checker is inert until Start, and Start is a no-op for a non-release stamp.
 func New(stamp string, interval time.Duration) *Checker {
 	if interval <= 0 {
+		interval = DefaultInterval
+	} else if interval < minInterval {
+		log.Printf("updatecheck: UPDATE_CHECK_INTERVAL %s is below the %s floor (a unitless value parses as nanoseconds) — using the %s default",
+			interval, minInterval, DefaultInterval)
 		interval = DefaultInterval
 	}
 	return &Checker{
