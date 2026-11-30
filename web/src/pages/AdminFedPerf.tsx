@@ -129,14 +129,19 @@ function PerfPanel({
   }
   if (perf.data.peers.length === 0) {
     // No fed traffic — but the machine's own headroom (#54) is still worth
-    // showing; it does not depend on peer traffic (only the shared time
-    // axis does, hence the empty labels).
+    // showing; it does not depend on peer traffic. The labels come from the
+    // payload's own axis (#ocr): the axis follows fed AND local rows
+    // (store.FedPerf grows it for both), so hard-coding [] here used to
+    // hide real CPU/RAM history behind a "no time axis" caption. Empty
+    // labels now honestly mean the window has no axis at all.
+    const bucketKind = perf.data.bucket;
+    const labels = perf.data.buckets.map((b) => chartBucketLabel(bucketKind, b));
     return (
       <>
         <section className="panel">
           <Empty label={`No federation traffic in this window (${winLabel}).`} />
         </section>
-        <HostHeadroom host={perf.data.host} labels={[]} winLabel={winLabel} />
+        <HostHeadroom host={perf.data.host} labels={labels} winLabel={winLabel} />
       </>
     );
   }
@@ -336,9 +341,35 @@ function Body({
   );
 }
 
+/** One caption panel for the headroom block (#ocr): the degrade paths kept
+ *  repeating the skeleton verbatim — heading spelled once here, copy varies. */
+function HostCaption({ children }: { children: ReactNode }) {
+  return (
+    <section className="panel">
+      <div className="panel-head">
+        <h3>Physical headroom — CPU / RAM</h3>
+      </div>
+      <p className="dim">{children}</p>
+    </section>
+  );
+}
+
 /** The relay's own physical headroom (#54, #45 phase 2): cgroup CPU % and RAM
- *  beside the policy headroom. Degrades to a caption when the sampler cannot
- *  read the cgroup (bare metal, cgroup v1) — never an error state. */
+ *  beside the policy headroom. #69 + ocr round: the states are distinct and
+ *  each gets its own honest copy —
+ *    · unwired sampler / unreadable cgroup: a machine problem, and ONLY
+ *      these (or an older server omitting `host`, whose sole failure mode
+ *      was the cgroup) get the cgroup-v2 remediation — reason_kind says
+ *      which cause it is;
+ *    · no time axis in the window: widening is the fix (both call sites
+ *      derive labels from the payload, so empty labels really mean an
+ *      empty axis — but a machine-side cause outranks this advice,
+ *      widening cannot fix it);
+ *    · axis unparseable / first sample pending / ring holds nothing inside
+ *      THIS window: the backend reason says which, no cgroup lecture;
+ *    · data with a sampler warning: the charts render and the warning
+ *      rides along in its own panel directly above them.
+ *  Never an error state. */
 function HostHeadroom({
   host,
   labels,
@@ -348,35 +379,37 @@ function HostHeadroom({
   labels: string[];
   winLabel: string;
 }) {
-  if (!host || !host.available) {
+  const cgroupCause = !host || host.reason_kind === 'unwired' || host.reason_kind === 'sampler';
+  if (labels.length === 0 && !cgroupCause) {
     return (
-      <section className="panel">
-        <div className="panel-head">
-          <h3>Physical headroom — CPU / RAM</h3>
-        </div>
-        <p className="dim">
-          Host sampling is unavailable on this machine{host?.reason ? `: ${host.reason}` : ''}.
-          The graphs need cgroup v2 (the Docker default); on other setups point{' '}
-          <code>RELAY_CGROUP_PATH</code> at the cgroup directory.
-        </p>
-      </section>
+      <HostCaption>
+        No time axis in this window (the axis follows fed and local traffic); widen the window
+        to see the CPU/RAM headroom.
+      </HostCaption>
     );
   }
-  if (labels.length === 0) {
+  if (!host || !host.available) {
     return (
-      <section className="panel">
-        <div className="panel-head">
-          <h3>Physical headroom — CPU / RAM</h3>
-        </div>
-        <p className="dim">
-          No time axis in this window (the axis follows fed traffic); widen the window to see
-          the CPU/RAM headroom.
-        </p>
-      </section>
+      <HostCaption>
+        {host?.reason ?? 'Host sampling is unavailable on this machine.'}
+        {cgroupCause && (
+          <>
+            {' '}The graphs need cgroup v2 (the Docker default); on other setups point{' '}
+            <code>RELAY_CGROUP_PATH</code> at the cgroup directory.
+          </>
+        )}
+      </HostCaption>
     );
   }
   return (
     <>
+      {host.reason && (
+        <section className="panel">
+          <p className="dim">
+            Sampling warning: {host.reason} — the charts show the samples that did land.
+          </p>
+        </section>
+      )}
       <PerfChartPanel
         title={`CPU headroom (${winLabel})`}
         note={

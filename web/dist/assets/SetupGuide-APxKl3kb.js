@@ -1,4 +1,4 @@
-import{n as e}from"./chunk-YDNE64FV-IxMoU9Qv.js";import{i as t,r as n}from"./index-CQY8eq4q.js";import{I as r,U as i,d as a,i as o,o as s,t as c}from"./ui-lzUfir1T.js";import{a as l}from"./relayurl-Ckqmk_T6.js";import{n as u}from"./auth-BYQXz76E.js";var d=`# llm-relay — remote-backend connector: expose one local engine to a relay
+import{n as e}from"./chunk-YDNE64FV-IxMoU9Qv.js";import{i as t,r as n}from"./index-DpPKEF_J.js";import{I as r,U as i,d as a,i as o,o as s,t as c}from"./ui-lzUfir1T.js";import{a as l}from"./relayurl-Ckqmk_T6.js";import{n as u}from"./auth-BYQXz76E.js";var d=`# llm-relay — remote-backend connector: expose one local engine to a relay
 # over an outbound WebSocket. No published ports, no volumes, no state.
 # Copy this file and .env.example (as .env) onto the machine that runs your
 # engine, fill in .env, then:  docker compose up -d
@@ -45,6 +45,12 @@ ENGINE_URL=http://localhost:8080
 # elsewhere — the relay cannot defend a public connector box, keep it on
 # the LAN. Clients then point their OpenAI base URL at http://THIS-BOX:8080/v1.
 # PROXY_LISTEN=8080
+
+# How long an edge-forwarded request waits for the relay's response HEAD
+# before answering 504 and freeing its tunnel slot (default 900 = 15 min,
+# above any legitimate non-streaming generation; 0 disables). Only a
+# wedged-but-connected upstream ever reaches it (#62).
+# PROXY_HEAD_TIMEOUT_SECONDS=900
 `,p=`# llm-relay — full relay server: dashboard + admin API, several models, users.
 # Copy this file and .env.example (as .env) onto your server, fill in .env,
 # then:  docker compose up -d   — open the dashboard at http://<host>:8081.

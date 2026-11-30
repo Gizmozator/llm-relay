@@ -7,6 +7,10 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Fedperf: the host headroom states are distinct and honest — availability is window-scoped (a ring outside the window no longer renders invisible charts), a typed `reason_kind` gates the cgroup-v2 remediation to machine-side causes only, and the no-fed-traffic view derives its time axis from the payload (#69)
+- Fedperf: host CPU/RAM headroom stays on screen through a transient sampler blip — availability now follows the samples actually present (and a usable bucket axis), with the sampler's reason shown as a warning beside the charts instead of hiding days of valid ring history (#69)
+- Fedperf: the bucket-label layout is now one constant exported by the store and parsed by the API, and an axis that layout cannot parse is logged instead of silently dropping both live-telemetry folds (#68)
+- Fedperf: the pong-ring copy-out (`PeerRTTSamples`) now index-walks the ring with a binary-searched window boundary — one allocation per peer per page load instead of two full ring materializations (~60 MB transient at the full 30 240 × 32-peer ring) (#67)
 - Federation: admin peer enable/disable reads the peer row before committing — a failing follow-up read (e.g. a concurrent delete) no longer answers 500 after the change already took effect and silently skipped its audit line; the landed change is now always audited (#66)
 - Live dashboard: an internal group member whose name a public standalone row also carries now credits its busy to the pool's utilization series (copy, like any public member) — before, both folds skipped it while the pool row's active and limit still counted it, so the pool util under-read its own row (#65)
 - Usage recorder: the final shutdown grace is derived as 2×insertTimeout and the writer re-checks the abandon signal between the insert and the key touch, so Close no longer expires its grace beside a healthy writer mid-touch and races db.Close with a misleading "stuck" log (#64)

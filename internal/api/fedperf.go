@@ -43,8 +43,8 @@ const fedPerfReqPerMinCeiling = 3000
 //	           "latency":[{"min":…,"avg":…,"p95":…,"max":…,"n":…}|null,…],
 //	           "link_latency":[{…}|null,…],"link_live":bool}],
 //	 "local_latency":[{…}|null,…],
-//	 "host":{"available":bool,"reason":…|null,"mem_limit_bytes":…|null,
-//	         "cpu_pct":[…|null,…],"mem_bytes":[…|null,…]}}
+//	 "host":{"available":bool,"reason":…|null,"reason_kind":…|null,
+//	         "mem_limit_bytes":…|null,"cpu_pct":[…|null,…],"mem_bytes":[…|null,…]}}
 //	{"role":"spoke"|"standalone"}
 //
 // Every per-peer series array is aligned with "buckets". "bucket" is the
@@ -61,8 +61,11 @@ const fedPerfReqPerMinCeiling = 3000
 // is connected right now (#61, no new recording) — the page captions
 // "history begins after the last restart" while it is true but the ring is
 // still empty. "host" is this container's own cgroup CPU %/RAM (peak per bucket),
-// folded from the hoststats ring; unavailable with a reason when the cgroup
-// cannot be read. Both are gaps (null), never zeros, where no sample exists.
+// folded from the hoststats ring; "available" means there is something to
+// draw — at least one sample landed inside this window's axis — and a
+// transient sampler failure rides along as a "reason" warning beside the
+// series instead of hiding the ring's history (#69). Both are gaps (null),
+// never zeros, where no sample exists.
 // Concurrency counts one row per peer-hosted request (the 'served' mirror;
 // see store/fedperf.go for why not both double-entry halves).
 func (s *Server) AdminFedPerf(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
@@ -112,12 +115,12 @@ func (s *Server) AdminFedPerf(w http.ResponseWriter, r *http.Request, c *auth.Cl
 		return
 	}
 	// Live telemetry folds (#54). The bucket axis is UTC-aligned by
-	// construction ("YYYY-MM-DDTHH:MM"), so axisMin parses straight back
-	// out of the first label; an empty axis (no rows at all in the window)
-	// folds to nothing.
+	// construction, so axisMin parses straight back out of the first
+	// label; an empty axis (no rows at all in the window) folds to
+	// nothing.
 	bucketDur := time.Duration(bucketMinutes) * time.Minute
-	axisMin, axisOK := time.Parse("2006-01-02T15:04", firstBucket(data.Buckets))
-	if axisOK == nil && s.Fed != nil {
+	axisMin, axisErr := fedPerfAxis(data.Buckets)
+	if axisErr == nil && s.Fed != nil {
 		if sinceT, err := time.Parse(time.RFC3339, since); err == nil {
 			samples := s.Fed.PeerRTTSamples(sinceT)
 			for i := range data.Peers {
@@ -134,19 +137,43 @@ func (s *Server) AdminFedPerf(w http.ResponseWriter, r *http.Request, c *auth.Cl
 		"role": role, "since": since, "until": until, "bucket": bucket,
 		"max_inflight": fed.MaxInflight, "req_per_min_ceiling": fedPerfReqPerMinCeiling,
 		"buckets": data.Buckets, "peers": data.Peers, "local_latency": data.LocalLatency,
-		"host": s.fedPerfHost(axisMin, axisOK == nil, bucketDur, len(data.Buckets)),
+		"host": s.fedPerfHost(axisMin, axisErr == nil, bucketDur, len(data.Buckets)),
 	})
+}
+
+// fedPerfAxis parses the axis start back out of the first store-minted
+// bucket label. The layout is the store's exported constant (#68): two
+// private copies of the format string drifted in silence, and a drift drops
+// both live-telemetry folds — so a label the shared layout cannot parse on
+// a NON-empty axis (drift, not just an empty window) is logged, never
+// swallowed.
+func fedPerfAxis(buckets []string) (time.Time, error) {
+	first := firstBucket(buckets)
+	axis, err := time.Parse(store.FedPerfBucketLayout, first)
+	if err != nil && len(buckets) > 0 {
+		log.Printf("api: fed perf axis label %q does not parse as %q (%v) — live-telemetry folds skipped", first, store.FedPerfBucketLayout, err)
+	}
+	return axis, err
 }
 
 // fedPerfHost folds the hoststats ring into the perf bucket axis (#54):
 // per bucket the PEAK CPU % and PEAK RAM bytes sampled inside it (peak is
 // the headroom signal — an averaged minute hides the burst that matters).
-// Buckets with no sample are null. When the sampler is unwired or its
-// latest read failed, available=false carries the reason the page captions.
+// Buckets with no sample are null. available means there is something to
+// draw (#69, ocr round): at least one sample landed INSIDE this window's
+// axis — ring existence is not enough, the ring only holds ~7 days and a
+// past calendar window would otherwise render two invisible charts. The
+// reason explains what is missing and reason_kind classes it for the page
+// (unwired | sampler | axis | window | startup, null when healthy) so only
+// a machine-side cause earns the cgroup remediation. A sampler failure with
+// data in the window rides along as a warning BESIDE the series — a
+// one-minute cgroup read blip never hides valid history (the sampler's own
+// contract is "the ring keeps its honest gaps", hoststats/sampler.go).
 func (s *Server) fedPerfHost(axisMin time.Time, axisOK bool, bucketDur time.Duration, n int) map[string]any {
 	out := map[string]any{
 		"available": false, "reason": "host sampling is not enabled on this relay",
-		"cpu_pct": []any{}, "mem_bytes": []any{}, "mem_limit_bytes": nil,
+		"reason_kind": "unwired",
+		"cpu_pct":     []any{}, "mem_bytes": []any{}, "mem_limit_bytes": nil,
 	}
 	if s.HostStats == nil {
 		return out
@@ -154,13 +181,13 @@ func (s *Server) fedPerfHost(axisMin time.Time, axisOK bool, bucketDur time.Dura
 	r := s.HostStats.Reading()
 	cpu := make([]*float64, n)
 	mem := make([]*int64, n)
+	type peak struct {
+		cpu float64
+		mem int64
+		any bool
+	}
+	peaks := map[int64]*peak{}
 	if axisOK && n > 0 {
-		type peak struct {
-			cpu float64
-			mem int64
-			any bool
-		}
-		peaks := map[int64]*peak{}
 		for _, sm := range r.Samples {
 			i := int64(sm.At.UTC().Truncate(bucketDur).Sub(axisMin) / bucketDur)
 			if i < 0 || i >= int64(n) {
@@ -186,12 +213,26 @@ func (s *Server) fedPerfHost(axisMin time.Time, axisOK bool, bucketDur time.Dura
 			mem[int(i)] = &m
 		}
 	}
-	reason := r.Reason
-	if reason == "" && len(r.Samples) == 0 {
-		reason = "host sampling started; the first sample lands within a minute"
+	// drawn: the fold put at least one sample inside the axis. Availability
+	// is window-scoped, not ring-wide (ocr): "available" must never promise
+	// an all-null chart with no reason.
+	drawn := len(peaks) > 0
+	reason, kind := r.Reason, ""
+	switch {
+	case n == 0:
+		reason, kind = "no time axis in this window to align samples to", "axis"
+	case !axisOK:
+		reason, kind = "the bucket axis could not be parsed", "axis"
+	case !drawn && len(r.Samples) > 0:
+		reason, kind = "no host samples fall inside this window", "window"
+	case len(r.Samples) == 0 && reason == "":
+		reason, kind = "host sampling started; the first sample lands within a minute", "startup"
+	case reason != "":
+		kind = "sampler"
 	}
-	out["available"] = reason == ""
+	out["available"] = drawn
 	out["reason"] = reasonOrNull(reason)
+	out["reason_kind"] = reasonOrNull(kind)
 	out["cpu_pct"] = cpu
 	out["mem_bytes"] = mem
 	if r.MemLimit > 0 {
