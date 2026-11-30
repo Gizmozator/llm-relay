@@ -4,7 +4,7 @@ Two independent outbound-WS tunnel systems share one frame codec + `fed.Conn` (`
 
 ## Frame protocol (`fed/frames.go`, `Protocol=1`)
 
-JSON text frames `{"t":type,"id"?:reqid,…}`. `ReadLimit=6MiB`; `MaxBody=3MiB−4KiB` body/frame (base64 on wire). Unknown `t` ignored (forward-compat); bad envelope → close 1008 "bad frame".
+JSON text frames `{"t":type,"id"?:reqid,…}`. `ReadLimit=6MiB`; `MaxBody=3MiB−4KiB` body/frame (base64 on wire). Unknown `t` ignored (forward-compat); bad envelope → close 1008 "bad frame". The limit is applied right after `Accept`, before the first (hello) read, so the handshake frame itself is bounded by the same cap (#71).
 
 | `t` | direction | payload/purpose |
 |---|---|---|
