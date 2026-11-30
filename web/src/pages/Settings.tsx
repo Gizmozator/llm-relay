@@ -6,7 +6,7 @@ import { useLoad } from '../useLoad';
 import { retentionOptions } from '../retention';
 import { apiBaseUrl } from '../relayurl';
 import { buildSettingsPut } from '../settingsPut';
-import { seedHosts } from '../tlsSans';
+import { seedHosts, sansText } from '../tlsSans';
 import { useUserBackends } from '../userbackends';
 import { useToast, staleRefresh } from '../components/Toast';
 import { Banner, CheckboxField, ConfirmButton, CopyField, Field, Loading } from '../components/ui';
@@ -256,11 +256,12 @@ function TlsPanel() {
   const [busy, setBusy] = useState(false);
   const [certPem, setCertPem] = useState('');
   // #93: the box carries the certificate's names instead of starting empty.
-  // `edited` marks admin input — a seeded box follows the next load, their
-  // own text never gets overwritten by one. `keptSans` is the set the last
-  // DELETE removed: with no cert left the server has nothing to read, and an
-  // immediate re-generate should start from the old names, not from nothing.
-  const [edited, setEdited] = useState(false);
+  // `held` means the box holds text a view load must not overwrite — what the
+  // admin typed, or the names a mutation just committed while the view behind
+  // it is stale. `keptSans` is the set the last DELETE removed: with no cert
+  // left the server has nothing to read, and an immediate re-generate should
+  // start from the old names, not from nothing.
+  const [held, setHeld] = useState(false);
   const [keptSans, setKeptSans] = useState<string[]>([]);
   const [seed, setSeed] = useState<string | null>(null);
   const view: TlsView | null = tls.data;
@@ -268,7 +269,7 @@ function TlsPanel() {
   // Render-phase seed (the MyServers pattern): the box is adjusted before the
   // paint, so it never shows one frame of an empty list.
   const wanted = seedHosts(view, keptSans);
-  if (!edited && wanted !== seed) {
+  if (!held && wanted !== seed) {
     setSeed(wanted);
     setHosts(wanted);
   }
@@ -293,19 +294,28 @@ function TlsPanel() {
         regenerate ? 'Certificate regenerated.' : 'Certificate generated.',
       );
       setCertPem(res.cert_pem);
-      // Those names are the certificate's now, so hand the box back to the
-      // seed: it shows what the cert actually holds, not what was typed (#93).
-      setEdited(false);
-      setKeptSans([]);
-      setSeed(null);
       // Await the refresh (#41, the #6 pattern): a failed re-read would
       // leave the OLD fingerprint on screen beside the success toast —
       // exactly the value peers pin, so staleness must be loud.
+      let refreshed = true;
       try {
         await tls.reloadAsync();
       } catch (err: unknown) {
+        refreshed = false;
         staleRefresh(toast, 'Generated', err);
       }
+      // Hand the box back only once the re-read has landed (#93 review):
+      // useLoad keeps the OLD view through and after a failed refetch, so
+      // handing back before it re-seeded the box from that stale view — the
+      // pre-generate names on screen, and they stayed when the reload failed.
+      // Seeding to the committed list (not null) states what the cert holds
+      // now: a fresh view that agrees confirms it, one that normalises the
+      // names corrects it, and a view that never refreshed is not followed.
+      const generated = sansText(list);
+      setKeptSans([]);
+      setSeed(generated);
+      setHosts(generated);
+      setHeld(!refreshed);
     } catch (err: unknown) {
       toast.push('error', errMsg(err));
     } finally {
@@ -322,14 +332,20 @@ function TlsPanel() {
       await api.tlsDelete();
       toast.push('success', 'Certificate deleted.');
       setCertPem('');
-      setKeptSans(deleted);
-      setEdited(false);
-      setSeed(null);
+      let refreshed = true;
       try {
         await tls.reloadAsync();
       } catch (err: unknown) {
+        refreshed = false;
         staleRefresh(toast, 'Deleted', err);
       }
+      // Same hand-back shape as generate (#93 review): the kept set is the
+      // box's content now, and a view that never refreshed may not take it.
+      const kept = sansText(deleted);
+      setKeptSans(deleted);
+      setSeed(kept);
+      setHosts(kept);
+      setHeld(!refreshed);
     } catch (err: unknown) {
       toast.push('error', errMsg(err));
     } finally {
@@ -358,7 +374,7 @@ function TlsPanel() {
         placeholder={'relay.example.fi\n192.0.2.10'}
         value={hosts}
         onChange={(e) => {
-          setEdited(true);
+          setHeld(true);
           setHosts(e.target.value);
         }}
       />

@@ -45,7 +45,7 @@ test('#93 nothing to seed is an empty box, never "undefined"', () => {
 test('#93 the box is editable and rendered in both states', () => {
   // One shared element, used by the configured and the empty view.
   assert.equal((page.match(/\{hostsBox\}/g) ?? []).length, 2, 'both branches render the same box');
-  assert.match(page, /setEdited\(true\);\s*\n\s*setHosts\(e\.target\.value\);/);
+  assert.match(page, /setHeld\(true\);\s*\n\s*setHosts\(e\.target\.value\);/);
   assert.doesNotMatch(page, /<textarea[^>]*(readOnly|disabled)/, 'the seed is a starting point, not a locked field');
 });
 
@@ -53,8 +53,30 @@ test('#93 the seed follows the cert but never overwrites what the admin typed', 
   assert.match(page, /const wanted = seedHosts\(view, keptSans\);/);
   assert.match(
     page,
-    /if \(!edited && wanted !== seed\) \{\s*\n\s*setSeed\(wanted\);\s*\n\s*setHosts\(wanted\);/,
-    'an unedited box reseeds when the view changes; typed text is left alone',
+    /if \(!held && wanted !== seed\) \{\s*\n\s*setSeed\(wanted\);\s*\n\s*setHosts\(wanted\);/,
+    'an unheld box reseeds when the view changes; held text is left alone',
+  );
+});
+
+test('#93 the hand-back waits for the re-read and seeds the committed names', () => {
+  // useLoad keeps the OLD view through a refetch and after a failed one, so a
+  // hand-back before the reload re-seeded the box from that stale view — the
+  // pre-generate names on screen, staying there when the reload failed
+  // (#93 review). The box is handed back after the re-read, seeded to what
+  // was just committed rather than to null.
+  const gen = page.slice(page.indexOf('const generate = async'), page.indexOf('const remove = async'));
+  const reload = gen.indexOf('await tls.reloadAsync()');
+  const hand = gen.indexOf('setSeed(generated)');
+  assert.ok(reload > 0 && hand > reload, 'the hand-back must follow the re-read, never precede it');
+  assert.match(gen, /const generated = sansText\(list\);/, 'seeded from the names just committed');
+  assert.match(gen, /refreshed = false/, 'a failed re-read is noticed');
+  assert.match(gen, /setHeld\(!refreshed\)/, 'with no fresh view the box is held, not followed');
+  assert.doesNotMatch(page, /setSeed\(null\)/, 'a null seed re-seeds from whatever view is on screen');
+  // The delete hands back in the same shape.
+  const del = page.slice(page.indexOf('const remove = async'));
+  assert.ok(
+    del.indexOf('setSeed(kept)') > del.indexOf('await tls.reloadAsync()'),
+    'the kept set is applied after the re-read too',
   );
 });
 
@@ -63,10 +85,4 @@ test('#93 the delete reads the SANs before the server forgets them', () => {
   const del = page.indexOf('await api.tlsDelete()');
   assert.ok(grab > 0 && del > 0 && grab < del, 'the set must be captured before the DELETE lands');
   assert.match(page, /setKeptSans\(deleted\)/);
-});
-
-test('#93 a successful generate hands the box back to the certificate', () => {
-  // The typed names are committed, so the seed takes over again and the
-  // pre-delete set is no longer needed.
-  assert.match(page, /setEdited\(false\);\s*\n\s*setKeptSans\(\[\]\);\s*\n\s*setSeed\(null\);/);
 });
