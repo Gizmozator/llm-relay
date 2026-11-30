@@ -26,9 +26,12 @@ Behaviour notes:
   failures for one (IP, username) pair lock that pair out for 30 s,
   doubling per additional failure up to 15 min — the correct password is
   refused with 429 until the window passes, then works again.
-- **Connect endpoints**: a valid token resets the bucket, so a legitimately
-  reconnecting spoke/connector never drains its own credits; only failing
-  traffic does.
+- **Connect endpoints**: the per-IP bucket refills only with time — a valid
+  token spends a credit instead of resetting the bucket, so one honest token
+  can no longer keep an unlimited stream of failed token lookups running from
+  the same address (#74). A reconnecting spoke or connector is not affected in
+  practice: it holds one long-lived channel and its dialer backs off, so
+  honest reconnects stay inside the burst.
 - **Streaming is never broken**: there is deliberately no blanket
   `WriteTimeout`/`ReadTimeout` on the HTTP servers — long SSE streams stay
   bounded by per-handler deadlines and idle timeouts, not by a wall clock on

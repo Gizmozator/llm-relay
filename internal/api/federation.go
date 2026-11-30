@@ -30,9 +30,19 @@ func (s *Server) PeerAuth(next func(w http.ResponseWriter, r *http.Request, p *s
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Tier 1 (ticket #18): pre-auth per-source-IP bucket, shared with
 		// /remote/v1/connect. Every attempt costs a hash + DB lookup
-		// before the 401, so token guessing must not be free. A valid
-		// token resets the bucket: a legitimately reconnecting spoke never
-		// drains its own credits.
+		// before the 401, so token guessing must not be free.
+		//
+		// #74: a successful auth used to Reset this bucket, which made the
+		// bound per-valid-token instead of per-IP — one honest token used
+		// once per 5 s kept the whole address's credits full while an
+		// unlimited stream of failed lookups ran beside it (and any user
+		// can mint their own fed- token). The IP bucket is now refilled by
+		// time only, the way the peering gate (PeerConnectLimit) has always
+		// been refilled. That does not starve a reconnecting peer: a healthy
+		// one holds ONE long-lived channel, its dialer's backoff floor is
+		// 1 s and its ceiling 60 s, so honest reconnect traffic stays far
+		// inside burst 10 at 0.2/s. A peer that does drain the address's
+		// budget waits out Retry-After like any other throttled client.
 		key := ratelimit.SourceIP(r, s.TrustProxy)
 		if ok, wait := s.connectLimiter().Allow(key, time.Now()); !ok {
 			w.Header().Set("Retry-After", retryAfter(wait))
@@ -55,7 +65,6 @@ func (s *Server) PeerAuth(next func(w http.ResponseWriter, r *http.Request, p *s
 			// debugging a disabled peer sees the real reason.
 			writeErr(w, http.StatusForbidden, "peer disabled")
 		default:
-			s.connectLimiter().Reset(key)
 			next(w, r, p)
 		}
 	}

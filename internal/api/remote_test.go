@@ -180,8 +180,8 @@ func TestProbeOfflineRemoteBackend(t *testing.T) {
 
 // Token guessing must not be free: every attempt costs a DB lookup, so the
 // connect endpoint carries the login limiter's mechanism (own bucket
-// space). After the burst, bad tokens get 429 + Retry-After; a valid token
-// resets the bucket so legitimate connectors never drain it.
+// space). After the burst, bad tokens get 429 + Retry-After; the bucket
+// refills with time only, so a flood cannot outlast the burst (#74).
 func TestRemoteConnectThrottled(t *testing.T) {
 	e := newTestEnv(t, http.NotFoundHandler())
 
@@ -198,22 +198,32 @@ func TestRemoteConnectThrottled(t *testing.T) {
 
 // The throttle runs before auth (that is the point — the DB lookup is what
 // it protects), so a drained bucket locks out the address until refill,
-// valid token included: the same fail-closed trade-off login makes. What a
-// valid token DOES do is reset the bucket on every success — a connector
-// flapping next to an attacker on the same address never drains its own
-// credits.
-func TestRemoteConnectResetOnAuth(t *testing.T) {
+// valid token included: the same fail-closed trade-off login makes.
+//
+// #74 inverted what this test used to pin. A valid token used to RESET the
+// shared per-IP bucket, so interleaving one honest auth per guess kept the
+// address's credits permanently full — the bound was per-valid-token, not
+// per-IP, and any logged-in user could mint the token that did it. A success
+// now consumes a credit like any other attempt, so the interleave drains the
+// burst and the guess stream starts paying 429.
+func TestRemoteConnectNoResetOnAuth(t *testing.T) {
 	e := newTestEnv(t, http.NotFoundHandler())
 	admin := login(t, e)
 	_, tok := createRemoteBackend(t, e, admin, "fresh-box")
 
+	throttled := false
 	for i := 0; i < 12; i++ {
 		resp := e.do(t, "GET", "/remote/v1/connect", "", "rb-guess-guess-guess")
+		code := resp.StatusCode
 		resp.Body.Close()
-		if resp.StatusCode == http.StatusTooManyRequests {
-			t.Fatalf("interleaved attempt %d: valid-token resets must keep the bucket alive, got 429", i)
+		if code == http.StatusTooManyRequests {
+			throttled = true
+			break
 		}
 		resp = e.do(t, "GET", "/remote/v1/connect", "", tok)
 		resp.Body.Close()
+	}
+	if !throttled {
+		t.Error("12 interleaved guess/success rounds never hit 429: a successful auth must not refill the shared IP bucket (#74)")
 	}
 }
