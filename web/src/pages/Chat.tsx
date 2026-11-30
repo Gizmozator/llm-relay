@@ -8,6 +8,8 @@ import {
   createChatStreamParser,
   estimateCostMicro,
   computeSpeeds,
+  costLabel,
+  firstTokenMs,
   fmtMs,
   fmtSpeed,
   patchLastAssistant,
@@ -45,6 +47,9 @@ interface ChatMsg {
   meta?: ReplyMeta;
   /** The stream ended before [DONE] — the reply is partial. */
   truncated?: boolean;
+  /** Only reasoning ("thinking") tokens have arrived so far (#89): the
+   *  reply shows a muted "thinking…" instead of a frozen empty bubble. */
+  thinking?: boolean;
 }
 
 export default function ChatPage() {
@@ -159,10 +164,17 @@ export default function ChatPage() {
         const { value, done: rdDone } = await reader.read();
         if (rdDone) break;
         const ev = parse.push(dec.decode(value, { stream: true }));
+        // TTFT stops at the first token of ANY kind (#89): reasoning
+        // engines stream thinking deltas before visible content, and
+        // counting only content made PP collapse and TG inflate.
+        const stamp = firstTokenMs(ev, ttftMs, performance.now() - t0);
+        if (stamp !== null) ttftMs = stamp;
+        if (ev.reasoning && !ev.content) {
+          setMessages((prev) => patchLastAssistant(prev, (last) => ({ ...last, thinking: true })));
+        }
         if (ev.content) {
-          if (!ttftMs) ttftMs = performance.now() - t0;
           setMessages((prev) =>
-            patchLastAssistant(prev, (last) => ({ ...last, content: last.content + ev.content })),
+            patchLastAssistant(prev, (last) => ({ ...last, content: last.content + ev.content, thinking: false })),
           );
         }
         if (ev.usage) usage = ev.usage;
@@ -176,9 +188,11 @@ export default function ChatPage() {
         // parser buffer (an upstream that ends without a trailing newline) —
         // flush it before deciding the reply is partial.
         const tail = parse.flush();
+        const tailStamp = firstTokenMs(tail, ttftMs, performance.now() - t0);
+        if (tailStamp !== null) ttftMs = tailStamp;
         if (tail.content) {
           setMessages((prev) =>
-            patchLastAssistant(prev, (last) => ({ ...last, content: last.content + tail.content })),
+            patchLastAssistant(prev, (last) => ({ ...last, content: last.content + tail.content, thinking: false })),
           );
         }
         if (tail.usage) usage = tail.usage;
@@ -194,6 +208,7 @@ export default function ChatPage() {
         patchLastAssistant(prev, (last) => ({
           ...last,
           truncated: !done,
+          thinking: false, // the stream is over: never leave "thinking…" up
           meta: { backend, ttftMs, totalMs, usage, costMicro: cost },
         })),
       );
@@ -335,7 +350,12 @@ export default function ChatPage() {
               <div key={i} className={`chat-msg chat-${m.role}`}>
                 <div className="chat-role">{m.role === 'user' ? 'you' : 'assistant'}</div>
                 <div className="chat-body">
-                  {m.content || (sending && i === messages.length - 1 ? '…' : '')}
+                  {m.content ||
+                    (sending && i === messages.length - 1
+                      ? m.thinking
+                        ? <span className="dim">thinking…</span>
+                        : '…'
+                      : '')}
                   {m.truncated && <span className="dim"> (stream ended early)</span>}
                 </div>
                 {m.meta && <ReplyLine meta={m.meta} currency={currency} />}
@@ -386,7 +406,7 @@ function ReplyLine({ meta, currency }: { meta: ReplyMeta; currency: string }) {
   if (pp !== null) parts.push(`PP ${fmtSpeed(pp)} t/s`);
   if (tg !== null) parts.push(`TG ${fmtSpeed(tg)} t/s`);
   if (meta.usage) parts.push(`${meta.usage.prompt}→${meta.usage.completion} tok`);
-  if (meta.costMicro !== null) parts.push(`≈ ${fmtMoney(meta.costMicro, currency)}`);
+  if (meta.costMicro !== null) parts.push(costLabel(meta.costMicro, currency));
   return (
     <div className="chat-meta" title="Speeds are client-side approximations: TTFT includes queue and network.">
       {parts.join(' · ')}
