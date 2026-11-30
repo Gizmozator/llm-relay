@@ -37,7 +37,9 @@ import (
 // it, so tests can tell which engine served a response. The "slow-up"
 // upstream model streams one chunk and then holds until its request
 // context dies (recording the cancellation) — the channel-full and
-// mid-stream-cancel proofs ride that endpoint.
+// mid-stream-cancel proofs ride that endpoint. "stall-up" never writes a
+// byte (the #62 head-timeout proof) and "slow2-up" sends its second chunk
+// after the shortened head timeouts (the #62 live-stream-survival proof).
 type taggedUpstream struct {
 	*httptest.Server
 	tag       string
@@ -69,6 +71,30 @@ func newTaggedUpstream(t *testing.T, tag string) *taggedUpstream {
 			fl.Flush()
 			<-r.Context().Done()
 			u.cancelled.Store(true)
+			return
+		}
+		if in.Model == "stall-up" {
+			// #62: a stalled-but-alive engine — accepts the request and
+			// never writes a byte (no head, no body) until the caller
+			// gives up. The head-timeout proof rides this endpoint.
+			<-r.Context().Done()
+			u.cancelled.Store(true)
+			return
+		}
+		if in.Model == "slow2-up" {
+			// #62: head + first chunk now, second chunk well AFTER the
+			// tests' shortened head timeout — proves a live stream
+			// outlives the head timer (the bound covers the head wait
+			// only, never the pump).
+			w.Header().Set("Content-Type", "text/event-stream")
+			fl := w.(http.Flusher)
+			fmt.Fprintf(w, "data: %s-0\n\n", tag)
+			fl.Flush()
+			time.Sleep(600 * time.Millisecond)
+			fmt.Fprintf(w, "data: %s-1\n\n", tag)
+			fl.Flush()
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			fl.Flush()
 			return
 		}
 		if !in.Stream {
@@ -116,6 +142,13 @@ func newEdgeEnv(t *testing.T) *edgeEnv {
 }
 
 func newEdgeEnvWithLimit(t *testing.T, channelRate ratelimit.Rate) *edgeEnv {
+	return newEdgeEnvWithHead(t, channelRate, remote.DefaultEdgeHeadTimeout)
+}
+
+// newEdgeEnvWithHead builds the same rig with a custom edge head-wait
+// bound (#62): the timeout proofs shrink it to sub-second instead of
+// sleeping out the shipped 15-minute default.
+func newEdgeEnvWithHead(t *testing.T, channelRate ratelimit.Rate, headTimeout time.Duration) *edgeEnv {
 	t.Helper()
 	d, err := db.Open(t.TempDir() + "/edge.db")
 	if err != nil {
@@ -157,6 +190,12 @@ func newEdgeEnvWithLimit(t *testing.T, channelRate ratelimit.Rate) *edgeEnv {
 	if _, err := store.CreateModel(d, bY.ID, "slow-up", "slow-model"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.CreateModel(d, bY.ID, "stall-up", "stall-model"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateModel(d, bY.ID, "slow2-up", "slow2-model"); err != nil {
+		t.Fatal(err)
+	}
 
 	rec := usage.NewRecorder(d)
 	rec.Start()
@@ -187,7 +226,7 @@ func newEdgeEnvWithLimit(t *testing.T, channelRate ratelimit.Rate) *edgeEnv {
 	// The box-x connector: engine upX, edge listener wrapped in a plain
 	// httptest server (the bind itself is normalizeEdgeAddr's business,
 	// covered by the internal unit test).
-	env.edge, err = remote.NewEdge("127.0.0.1:0", nil)
+	env.edge, err = remote.NewEdge("127.0.0.1:0", headTimeout, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +256,7 @@ func (env *edgeEnv) addBox(t *testing.T, name string) (*store.Backend, *taggedUp
 	}
 	env.tokens[token] = b
 	up := newTaggedUpstream(t, name)
-	edge, err := remote.NewEdge("127.0.0.1:0", nil)
+	edge, err := remote.NewEdge("127.0.0.1:0", remote.DefaultEdgeHeadTimeout, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -544,6 +583,106 @@ func TestEdgeBodyErrorReleasesSlot(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Fatalf("after %d oversized bodies: want 200, got %d: %s",
 			fed.MaxInflight, resp.StatusCode, body)
+	}
+}
+
+// #62: the head wait has its own deadline. A stalled-but-alive upstream
+// (accepts the request, never sends headers) used to pin the request
+// goroutine AND one of the fed.MaxInflight tunnel slots forever — the
+// relay's proxy client has no response-header timeout on purpose — and
+// MaxInflight stalls wedge the backend's channel for ALL relay-side
+// routing. With the head timeout each stalled request answers 504 and
+// releases its slot: after MaxInflight stalls the tunnel is still usable.
+// Mutation proof: remove the timer arm and the stalled requests hang to
+// the client timeout (and the final request 503s on a full channel).
+func TestEdgeHeadTimeoutReleasesSlots(t *testing.T) {
+	env := newEdgeEnvWithHead(t, ratelimit.Rate{Rate: 100, Burst: 200}, 250*time.Millisecond)
+	const n = fed.MaxInflight
+
+	type result struct {
+		code int
+		err  error
+	}
+	results := make(chan result, n)
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			client := &http.Client{Timeout: remoteWaitTimeout}
+			resp, err := client.Do(mustReq(env.edgeURL+"/v1/chat/completions",
+				`{"model":"stall-model"}`, env.key))
+			if err != nil {
+				results <- result{err: err}
+				return
+			}
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			results <- result{code: resp.StatusCode}
+		}()
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	close(results)
+	for r := range results {
+		if r.err != nil {
+			t.Fatalf("stalled request never answered: %v", r.err)
+		}
+		if r.code != http.StatusGatewayTimeout {
+			t.Fatalf("stalled request: want 504, got %d", r.code)
+		}
+	}
+	if elapsed > 10*time.Second {
+		t.Errorf("head timeout did not bite: %d stalled requests took %v", n, elapsed)
+	}
+
+	// Every slot was released by the timeout path (exactly once), so the
+	// tunnel is still usable — a leaked slot surfaces here as 503
+	// "channel at capacity" (the TestEdgeBodyErrorReleasesSlot idiom).
+	resp := edgeDoTimeout(t, remoteWaitTimeout, env.edgeURL+"/v1/chat/completions", "POST",
+		`{"model":"pub-model"}`, env.key)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("after %d head timeouts: want 200, got %d: %s", n, resp.StatusCode, body)
+	}
+	// The Cancel rode back too: the relay unwound its stalled upstream
+	// call instead of burning the engine forever.
+	waitFor(t, remoteWaitTimeout, "stalled engine calls cancelled via the Cancel chain",
+		func() bool { return env.upY.cancelled.Load() })
+}
+
+// #62, the opposite failure: the head timer bounds the HEAD WAIT only. A
+// stream whose head arrives promptly must survive chunks landing long
+// after the (shortened) timeout — an implementation that kept the deadline
+// in play during the pump would cut this stream at the deadline instead of
+// delivering the post-timeout chunks.
+func TestEdgeHeadTimeoutSurvivesLiveStream(t *testing.T) {
+	env := newEdgeEnvWithHead(t, ratelimit.Rate{Rate: 100, Burst: 200}, 200*time.Millisecond)
+	resp := edgeDo(t, env.edgeURL+"/v1/chat/completions", "POST",
+		`{"model":"slow2-model","stream":true}`, env.key)
+	if resp.StatusCode != 200 {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+	var chunks []string
+	sc := bufio.NewScanner(resp.Body)
+	for sc.Scan() {
+		if s := strings.TrimPrefix(sc.Text(), "data: "); s != "" {
+			chunks = append(chunks, s)
+		}
+	}
+	scErr := sc.Err()
+	resp.Body.Close()
+	if scErr != nil {
+		t.Fatalf("stream read: %v", scErr)
+	}
+	// The second chunk lands ~600 ms in, 3× the head timeout: only a
+	// timer correctly retired at head arrival lets it through.
+	if len(chunks) != 3 || chunks[0] != "Y-0" || chunks[1] != "Y-1" || chunks[2] != "[DONE]" {
+		t.Fatalf("stream cut at the head timeout: chunks = %v", chunks)
 	}
 }
 

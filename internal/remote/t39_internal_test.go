@@ -73,7 +73,7 @@ func t39WSPair(t *testing.T) (*websocket.Conn, *websocket.Conn) {
 }
 
 func t39Edge() *Edge {
-	e, err := NewEdge("127.0.0.1:0", func(string, ...any) {})
+	e, err := NewEdge("127.0.0.1:0", DefaultEdgeHeadTimeout, func(string, ...any) {})
 	if err != nil {
 		panic(err)
 	}
