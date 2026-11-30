@@ -217,17 +217,11 @@ func (s *Server) UserUpdateMyModel(w http.ResponseWriter, r *http.Request, c *au
 	}
 	// Unknown user ids are a client mistake, not a 404 about the model (same
 	// split as the admin handler): checked here so the store's ErrNotFound
-	// stays model-only.
-	if in.FedUserIDs != nil {
-		for _, uid := range *in.FedUserIDs {
-			if _, uerr := store.UserByID(s.DB, uid); errors.Is(uerr, store.ErrNotFound) {
-				writeErr(w, http.StatusBadRequest, "fed_user_ids contains an unknown user")
-				return
-			} else if uerr != nil {
-				writeErr(w, http.StatusInternalServerError, "internal error")
-				return
-			}
-		}
+	// stays model-only. The cap applies here too (#73) — this route takes the
+	// same list shape and is not admin-gated, so leaving it uncapped would
+	// leave the flood open one level down.
+	if in.FedUserIDs != nil && !s.checkUserIDs(w, "fed_user_ids", *in.FedUserIDs) {
+		return
 	}
 	if in.FastpassMode != nil {
 		switch *in.FastpassMode {
@@ -248,14 +242,8 @@ func (s *Server) UserUpdateMyModel(w http.ResponseWriter, r *http.Request, c *au
 			writeErr(w, http.StatusBadRequest, "fastpass_user_ids requires fastpass_mode=allowlist")
 			return
 		}
-		for _, uid := range *in.FastpassUserIDs {
-			if _, uerr := store.UserByID(s.DB, uid); errors.Is(uerr, store.ErrNotFound) {
-				writeErr(w, http.StatusBadRequest, "fastpass_user_ids contains an unknown user")
-				return
-			} else if uerr != nil {
-				writeErr(w, http.StatusInternalServerError, "internal error")
-				return
-			}
+		if !s.checkUserIDs(w, "fastpass_user_ids", *in.FastpassUserIDs) {
+			return
 		}
 	}
 	// Cross-field fast-pass invariants against the EFFECTIVE post-PATCH state

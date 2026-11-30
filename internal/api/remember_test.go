@@ -5,10 +5,13 @@
 package api_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -365,4 +368,103 @@ func TestTokenEpochIatEdges(t *testing.T) {
 		t.Fatal(err)
 	}
 	expectStatus(t, e, "GET", "/api/me", "", before, http.StatusOK, "pre-epoch row with stale token")
+}
+
+// #75: a tokens_valid_after that is non-empty but unparseable is an epoch this
+// relay cannot read, not an epoch that is absent — the check fails CLOSED and
+// the row is named in the log exactly once (the epoch is read on every
+// authenticated request, so per-request logging would be its own flood).
+// An empty epoch keeps meaning "no epoch" and a parseable epoch is untouched.
+func TestTokenEpochUnparseableFailsClosed(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	admin := login(t, e)
+	bobID := makeUser(t, e, admin, "bob", "bobpass123", "user")
+	tok := login57(t, e, `{"username":"bob","password":"bobpass123"}`)
+	expectStatus(t, e, "GET", "/api/me", "", tok, http.StatusOK, "honest epoch")
+
+	// A distinct value per run: the once-per-value assertion below is about
+	// this row, whatever else the binary has already logged.
+	garbage := fmt.Sprintf("not-a-timestamp-%d", time.Now().UnixNano())
+	if _, err := e.db.Exec(`UPDATE users SET tokens_valid_after=? WHERE id=?`, garbage, bobID); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	// Three requests: before #75 the parse error skipped the check entirely
+	// (200, silent), and after it the rejection repeats without repeating
+	// the line.
+	for i := range 3 {
+		resp := e.do(t, "GET", "/api/me", "", tok)
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("request %d with an unparseable epoch = %d, want 401", i+1, resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
+	log.SetOutput(old)
+	out := buf.String()
+	if n := strings.Count(out, garbage); n != 1 {
+		t.Errorf("unparseable epoch appeared in %d log lines, want exactly 1:\n%s", n, out)
+	}
+	if !strings.Contains(out, "RFC3339") {
+		t.Errorf("log line does not name the parse failure:\n%s", out)
+	}
+
+	// '' still means "no epoch" (the documented fail-open value).
+	if _, err := e.db.Exec(`UPDATE users SET tokens_valid_after='' WHERE id=?`, bobID); err != nil {
+		t.Fatal(err)
+	}
+	expectStatus(t, e, "GET", "/api/me", "", tok, http.StatusOK, "empty epoch = no epoch")
+
+	// A parseable epoch is unchanged: future kills the session, past lets it
+	// ride (the ±1 s boundary itself is TestTokenEpochIatEdges).
+	future := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	if _, err := e.db.Exec(`UPDATE users SET tokens_valid_after=? WHERE id=?`, future, bobID); err != nil {
+		t.Fatal(err)
+	}
+	resp := e.do(t, "GET", "/api/me", "", tok)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("token before a future epoch = %d, want 401", resp.StatusCode)
+	}
+	resp.Body.Close()
+	past := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	if _, err := e.db.Exec(`UPDATE users SET tokens_valid_after=? WHERE id=?`, past, bobID); err != nil {
+		t.Fatal(err)
+	}
+	expectStatus(t, e, "GET", "/api/me", "", tok, http.StatusOK, "token after a past epoch")
+}
+
+// #75 companion: the logged value is clipped. The column is free-form TEXT, so
+// a tampered row can hold megabytes, and the line reporting the corruption must
+// not become the bigger problem. The token is rejected either way.
+func TestTokenEpochBadValueLogClipped(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	admin := login(t, e)
+	bobID := makeUser(t, e, admin, "bob", "bobpass123", "user")
+	tok := login57(t, e, `{"username":"bob","password":"bobpass123"}`)
+
+	long := fmt.Sprintf("epoch-garbage-%d-%s", time.Now().UnixNano(), strings.Repeat("x", 500))
+	if _, err := e.db.Exec(`UPDATE users SET tokens_valid_after=? WHERE id=?`, long, bobID); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	resp := e.do(t, "GET", "/api/me", "", tok)
+	log.SetOutput(old)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("token with an oversized unparseable epoch = %d, want 401", resp.StatusCode)
+	}
+	out := buf.String()
+	if strings.Contains(out, long) {
+		t.Errorf("log carried the whole %d-byte value:\n%s", len(long), out)
+	}
+	if !strings.Contains(out, long[:40]) {
+		t.Errorf("log line lost the clipped prefix:\n%s", out)
+	}
+	if want := fmt.Sprintf("(+%d bytes)", len(long)-80); !strings.Contains(out, want) {
+		t.Errorf("log line does not state the clipped remainder's size (want %q):\n%s", want, out)
+	}
 }

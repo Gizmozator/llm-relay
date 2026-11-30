@@ -51,10 +51,12 @@ func (s *Server) RemoteAuth(next func(w http.ResponseWriter, r *http.Request, b 
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Tier 1 (ticket #18): throttle before the DB lookup — this is the
 		// only endpoint that answers unauthenticated callers with a query
-		// per attempt, so token guessing must not be free. Successful auth
-		// resets the bucket — a legitimately reconnecting connector never
-		// drains it. Shares the machine-channel bucket space with
-		// /federation/v1/* (same identity class: relay-port sockets).
+		// per attempt, so token guessing must not be free. Shares the
+		// machine-channel bucket space with /federation/v1/* (same identity
+		// class: relay-port sockets). Like the peer gate (#74), a success
+		// consumes a credit instead of refilling the address's bucket:
+		// one valid rb- token must not keep an unlimited failed-lookup
+		// stream alive from its own IP.
 		key := ratelimit.SourceIP(r, s.TrustProxy)
 		if ok, wait := s.connectLimiter().Allow(key, time.Now()); !ok {
 			w.Header().Set("Retry-After", retryAfter(wait))
@@ -76,7 +78,6 @@ func (s *Server) RemoteAuth(next func(w http.ResponseWriter, r *http.Request, b 
 		case !b.Enabled:
 			writeErr(w, http.StatusForbidden, "backend disabled")
 		default:
-			s.connectLimiter().Reset(key)
 			next(w, r, b, hash)
 		}
 	}

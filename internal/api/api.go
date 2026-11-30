@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"llm-relay/internal/auth"
 	"llm-relay/internal/hoststats"
@@ -166,6 +167,53 @@ func decode(r *http.Request, v any) error {
 // hash function, so reject it as plain input validation instead.
 const maxPassBytes = 72
 
+// badEpochLogCap bounds badEpochLogged below: past the cap nothing new is
+// logged (the token is still rejected — only the line is suppressed), so a
+// column of distinct garbage cannot grow the set without bound.
+const badEpochLogCap = 64
+
+// badEpochLogged remembers the unparseable tokens_valid_after values already
+// reported (#75). The epoch is read on EVERY authenticated request, so a
+// corrupt row would otherwise log once per request — a flood that becomes its
+// own problem and buries the row it is warning about. One line per distinct
+// bad value; the rejection itself is unconditional.
+var (
+	badEpochMu     sync.Mutex
+	badEpochLogged = map[string]struct{}{}
+)
+
+// badEpochLogBytes bounds how much of the offending value reaches the log
+// (#75): the column is free-form TEXT, so a tampered row could hold megabytes,
+// and the line reporting the corruption must not become the bigger problem.
+// The dedupe key below is the clipped form too, so the remembered set is
+// bounded in bytes as well as in entries — two corrupt rows sharing the first
+// 80 bytes are reported once, which is the right trade for a line whose job is
+// to point at the column, not to archive it.
+const badEpochLogBytes = 80
+
+// clipForLog cuts s at badEpochLogBytes without splitting a UTF-8 rune.
+func clipForLog(s string) string {
+	if len(s) <= badEpochLogBytes {
+		return s
+	}
+	cut := badEpochLogBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + fmt.Sprintf("…(+%d bytes)", len(s)-cut)
+}
+
+func logBadEpoch(userID int64, raw string) {
+	clip := clipForLog(raw)
+	badEpochMu.Lock()
+	defer badEpochMu.Unlock()
+	if _, done := badEpochLogged[clip]; done || len(badEpochLogged) >= badEpochLogCap {
+		return
+	}
+	badEpochLogged[clip] = struct{}{}
+	log.Printf("api: user %d tokens_valid_after %q does not parse as RFC3339 — epoch cannot be checked, token rejected (#75)", userID, clip)
+}
+
 // Auth wraps a handler requiring a valid dashboard JWT.
 func (s *Server) Auth(next func(w http.ResponseWriter, r *http.Request, c *auth.Claims)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -200,11 +248,28 @@ func (s *Server) Auth(next func(w http.ResponseWriter, r *http.Request, c *auth.
 		// stamps iat — only a hand-forged token lacks it).
 		if user.TokensValidAfter != "" {
 			valid, perr := time.Parse(time.RFC3339, user.TokensValidAfter)
-			if perr == nil {
-				if c.IssuedAt == nil || c.IssuedAt.Before(valid) {
-					writeErr(w, http.StatusUnauthorized, "session expired, sign in again")
-					return
-				}
+			if perr != nil {
+				// #75: fail closed. An epoch this relay cannot read is not
+				// an epoch that is absent — skipping the check here would
+				// switch revocation off on exactly the row that is broken,
+				// which is the one state where being strict is cheap. No
+				// honest writer produces it (every insert and every epoch
+				// bump writes store.now(), and migration 0032 backfilled
+				// RFC3339), so arriving here means DB tampering or a future
+				// writer bug. Note this is NOT healed by signing in again:
+				// login mints a fresh token but the row stays unreadable, so
+				// every authed call keeps failing. Repair means stamping a
+				// real epoch — an admin password reset, a role change or
+				// Sign-out-all (all write now()) — or editing the row. ''
+				// above stays fail-open: that value is the documented "no
+				// epoch".
+				logBadEpoch(user.ID, user.TokensValidAfter)
+				writeErr(w, http.StatusUnauthorized, "session expired, sign in again")
+				return
+			}
+			if c.IssuedAt == nil || c.IssuedAt.Before(valid) {
+				writeErr(w, http.StatusUnauthorized, "session expired, sign in again")
+				return
 			}
 		}
 		// Role belt (ticket #57): the token's role must match the live row.
