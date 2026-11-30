@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Remote edge: configurable head timeout (`PROXY_HEAD_TIMEOUT_SECONDS`, default 900 s) — a stalled-but-alive upstream can no longer pin a tunnel slot forever and wedge the backend's channel; an expired head wait answers 504, cancels the stalled relay call and frees the slot (#62)
 - Security hardening: the federation hub and the remote-connect handler now apply the tunnel read limit right after the WS upgrade, before the handshake read, so an oversized first frame is refused (1009) instead of buffered (#71)
 - Fedperf charts: sparse series (fewer than 30 samples in the window) now draw visible points instead of an invisible line-only plot, and the link-latency chart captions "history begins after the last restart" while a live tunnel has no samples yet (#61)
 - Fairness ledger: compact one-row-per-user table (Net · Served · Consumed · Own · Local) + explained side drawer with the full labeled breakdown — the #56 two-row pair is gone (#60)

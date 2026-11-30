@@ -56,6 +56,14 @@ const (
 	edgeReadHeaderTimeout = 15 * time.Second
 	edgeReadTimeout       = 120 * time.Second
 	edgeIdleTimeout       = 120 * time.Second
+	// DefaultEdgeHeadTimeout is the shipped default for the head-wait
+	// deadline (#62). It sits deliberately ABOVE the longest legitimate
+	// non-streaming generation (the relay's proxy client has no
+	// response-header timeout on purpose — 10+ min requests are normal),
+	// so only a true stall — a wedged-but-connected upstream that never
+	// sends headers — ever reaches it. The PROXY_HEAD_TIMEOUT_SECONDS
+	// envDefault must match; a config test guards the pairing.
+	DefaultEdgeHeadTimeout = 15 * time.Minute
 )
 
 // Edge is the connector's local proxy listener. One Edge survives
@@ -66,6 +74,9 @@ type Edge struct {
 	// Addr is the normalized host:port the listener binds.
 	Addr string
 	logf func(string, ...any)
+	// headTimeout bounds how long a forwarded request waits for the
+	// relay's response head (#62); <= 0 disables the bound.
+	headTimeout time.Duration
 
 	slots chan struct{} // pre-auth concurrency cap
 
@@ -76,8 +87,11 @@ type Edge struct {
 // NewEdge resolves the PROXY_LISTEN value. An empty value is the caller's
 // signal to not build an Edge at all (the connector binds nothing unless
 // asked); here it is an error so a misconfigured call cannot silently
-// create a listener-less Edge.
-func NewEdge(listen string, logf func(string, ...any)) (*Edge, error) {
+// create a listener-less Edge. headTimeout bounds how long a forwarded
+// request waits for the relay's response head (#62, PROXY_HEAD_TIMEOUT_
+// SECONDS); <= 0 disables the bound and waits forever, the pre-#62
+// behavior.
+func NewEdge(listen string, headTimeout time.Duration, logf func(string, ...any)) (*Edge, error) {
 	addr, err := normalizeEdgeAddr(listen)
 	if err != nil {
 		return nil, err
@@ -85,7 +99,8 @@ func NewEdge(listen string, logf func(string, ...any)) (*Edge, error) {
 	if logf == nil {
 		logf = log.Printf
 	}
-	return &Edge{Addr: addr, logf: logf, slots: make(chan struct{}, edgeMaxConcurrent)}, nil
+	return &Edge{Addr: addr, logf: logf, headTimeout: headTimeout,
+		slots: make(chan struct{}, edgeMaxConcurrent)}, nil
 }
 
 // normalizeEdgeAddr resolves the PROXY_LISTEN value to a host:port. A
@@ -256,11 +271,34 @@ func (e *Edge) forward(w http.ResponseWriter, r *http.Request) {
 	// Wait for the response head. A ResEnd before any Res is a serving-
 	// side refusal (path gate, oversized body, edge not wired) — surface
 	// it as a 502 with the reason.
+	//
+	// The wait needs its OWN deadline (#62): the relay's proxy client
+	// deliberately has no response-header timeout (generations run for
+	// minutes), so a stalled-but-alive upstream ships no head at all — and
+	// without a timer this loop would pin the request goroutine plus one
+	// of the fed.MaxInflight tunnel slots forever. MaxInflight stalls wedge
+	// the channel for ALL relay-side routing, not just this request. The
+	// bound is generous by design (default 15 min): a late head is
+	// legitimate for long non-streaming generations, only a true stall
+	// reaches it. The pump below stays unbounded — long SSE streams must
+	// survive their head timer.
+	var headTimer *time.Timer
+	if e.headTimeout > 0 {
+		headTimer = time.NewTimer(e.headTimeout)
+		defer headTimer.Stop()
+	}
+	var headC <-chan time.Time // nil when the bound is disabled: never fires
+	if headTimer != nil {
+		headC = headTimer.C
+	}
 	for {
 		select {
 		case f := <-ch:
 			switch t := f.(type) {
 			case *fed.Res:
+				if headTimer != nil {
+					headTimer.Stop()
+				}
 				pumpEdgeResponse(w, e, conn, id, ch, release, t, r.Context())
 				return
 			case *fed.ResEnd:
@@ -272,6 +310,24 @@ func (e *Edge) forward(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
+		case <-headC:
+			// No head within the bound: the channel is alive but the relay
+			// is stalled behind it. Release the tunnel slot FIRST
+			// (sync.Once-guarded, so exactly once): conn.Send can block on
+			// a stalled peer's write queue, and freeing the slot is the
+			// whole point of this branch — it must never queue behind the
+			// Cancel. Then tell the relay to stop serving this request (the
+			// Cancel unwinds its proxy call and frees the upstream; a
+			// failed send is harmless — the frame is dropped or the channel
+			// dies, and this arm already returns), and answer the local
+			// client with an honest gateway timeout — same envelope as
+			// every other head-wait error path.
+			release()
+			_ = conn.Send(&fed.Cancel{T: fed.TCancel, ID: id})
+			e.logf("remote: edge: backend channel %s: request %s got no response head within %s — answering 504",
+				e.Addr, id, e.headTimeout)
+			writeEdgeError(w, http.StatusGatewayTimeout, "relay did not send response headers within the head timeout")
+			return
 		case <-conn.Done():
 			release()
 			writeEdgeError(w, http.StatusBadGateway, "relay channel lost")

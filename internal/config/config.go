@@ -74,6 +74,17 @@ type Config struct {
 	// A bare port or ":port" binds 127.0.0.1; only an explicit host binds
 	// elsewhere — see remote.NewEdge and the README warning.
 	ProxyListen string `env:"PROXY_LISTEN"`
+	// ProxyHeadTimeoutSec (ticket #62) bounds how long an edge-forwarded
+	// request waits for the relay's response HEAD. The relay's proxy
+	// client has no response-header timeout on purpose (non-streaming
+	// generations legitimately run 10+ min), so a stalled-but-alive
+	// upstream would otherwise pin the request and one of the tunnel's
+	// 16 in-flight slots forever — 16 stalls wedge the backend's channel.
+	// The default (15 min) sits above the longest legitimate generation;
+	// 0 disables the bound (wait forever, the pre-#62 behavior). The
+	// envDefault must match remote.DefaultEdgeHeadTimeout (a test guards
+	// the pairing, same idiom as the rate-limit tiers).
+	ProxyHeadTimeoutSec int `env:"PROXY_HEAD_TIMEOUT_SECONDS" envDefault:"900"`
 
 	// Abuse/DDoS protection tiers (ticket #18): one rate/burst pair per
 	// tier plus the login lockout and the global in-flight cap. Every

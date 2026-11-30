@@ -24,6 +24,7 @@ on its own.
 | `ENGINE_URL` | — **required** | the local OpenAI-compatible engine to expose |
 | `ENGINE_TOKEN` | — | bearer token for the engine (optional) |
 | `PROXY_LISTEN` | — (off) | **edge proxy mode**: bind a local `/v1` listener on this box that forwards its clients' traffic over the channel to the relay (see below). Empty = the connector binds nothing |
+| `PROXY_HEAD_TIMEOUT_SECONDS` | `900` | edge proxy mode: how long a forwarded request waits for the relay's response **head** before the edge answers `504` and frees its tunnel slot. Generous by design — non-streaming generations legitimately run 10+ min, so only a wedged-but-connected upstream ever reaches the bound; `0` disables it (wait forever) |
 
 One connector = one engine; run one connector per engine. The connector
 serves only `/v1/*` and `/health` to the relay — the tunnel never becomes a
@@ -50,7 +51,12 @@ the box instead of the relay; no keys live on the box.
 Guards on the path: a per-channel rate limit (tier 5, keyed on the backend,
 `RATELIMIT_REMOTE_CHANNEL_*`), a local concurrency cap with immediate `503`
 shed (never a queue), a body-size cap, and a loop guard — traffic arriving
-over a backend's channel is never routed back to that same backend.
+over a backend's channel is never routed back to that same backend. A
+forwarded request that sees no response head within
+`PROXY_HEAD_TIMEOUT_SECONDS` (default 15 min, above any legitimate
+generation) gets an honest `504`: the edge cancels the stalled request on
+the relay and releases its tunnel slot, so a wedged upstream can never
+occupy the channel forever.
 
 Ready-made copies live in `deploy/remote-backend/`. Bring-up steps, how to
 verify on the relay and common failures: `docs/workflows/remote-backend.md`.

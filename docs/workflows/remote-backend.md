@@ -94,6 +94,14 @@ them as to any other traffic.
 - **Cancel both ways**: the local client hanging up sends a `Cancel`
   frame and the relay aborts the upstream call; a dead channel ends all
   streams it was serving.
+- **Head-wait bound** (`PROXY_HEAD_TIMEOUT_SECONDS`, default `900`): a
+  forwarded request whose response head never arrives (a stalled-but-alive
+  upstream behind the relay — the proxy client has no header timeout on
+  purpose) waits at most this long, then answers `504`, sends a `Cancel`
+  so the relay unwinds the stalled call, and releases its tunnel slot.
+  Without the bound, `fed.MaxInflight` (16) stalled requests wedge the
+  whole channel for all relay-side routing (#62). Generations legitimately
+  run 10+ min, hence the generous default; `0` disables the bound.
 - **Loop guard**: a request that arrived over backend X's channel is
   never routed back to X — a group falls over to its other members, a
   single-model request hosted on X is refused. Ordinary (non-edge)

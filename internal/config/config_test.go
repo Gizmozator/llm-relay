@@ -4,9 +4,11 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"llm-relay/internal/admission"
 	"llm-relay/internal/ratelimit"
+	"llm-relay/internal/remote"
 )
 
 func TestLoadValidatesSecret(t *testing.T) {
@@ -311,5 +313,44 @@ func TestRateLimitZeroDisables(t *testing.T) {
 	}
 	if lim.GlobalMax != 0 {
 		t.Errorf("RATELIMIT_GLOBAL_MAX_INFLIGHT=0 did not reach config: %d", lim.GlobalMax)
+	}
+}
+
+// PROXY_HEAD_TIMEOUT_SECONDS (#62): the edge head-wait bound must reach the
+// value main hands to remote.NewEdge, and the shipped envDefault must
+// equal remote.DefaultEdgeHeadTimeout — the same pairing-guard idiom as
+// TestRateLimitDefaultsMatchesPackage (drift would ship an unreviewed
+// default for the one timer standing between a stalled engine and a
+// wedged tunnel).
+func TestEdgeHeadTimeoutKnob(t *testing.T) {
+	if old, ok := os.LookupEnv("PROXY_HEAD_TIMEOUT_SECONDS"); ok {
+		t.Cleanup(func() { os.Setenv("PROXY_HEAD_TIMEOUT_SECONDS", old) })
+	}
+	os.Unsetenv("PROXY_HEAD_TIMEOUT_SECONDS")
+	headlessEnv(t)
+	c, err := Load()
+	if err != nil {
+		t.Fatalf("valid headless config rejected: %v", err)
+	}
+	if got := time.Duration(c.ProxyHeadTimeoutSec) * time.Second; got != remote.DefaultEdgeHeadTimeout {
+		t.Errorf("env default %v drifted from remote.DefaultEdgeHeadTimeout %v",
+			got, remote.DefaultEdgeHeadTimeout)
+	}
+	t.Setenv("PROXY_HEAD_TIMEOUT_SECONDS", "42")
+	c, err = Load()
+	if err != nil {
+		t.Fatalf("valid headless config rejected: %v", err)
+	}
+	if c.ProxyHeadTimeoutSec != 42 {
+		t.Errorf("PROXY_HEAD_TIMEOUT_SECONDS=42 did not reach config: %d", c.ProxyHeadTimeoutSec)
+	}
+	// 0 is the documented escape hatch (no head bound) and must survive.
+	t.Setenv("PROXY_HEAD_TIMEOUT_SECONDS", "0")
+	c, err = Load()
+	if err != nil {
+		t.Fatalf("PROXY_HEAD_TIMEOUT_SECONDS=0 rejected: %v", err)
+	}
+	if c.ProxyHeadTimeoutSec != 0 {
+		t.Errorf("PROXY_HEAD_TIMEOUT_SECONDS=0 did not reach config: %d", c.ProxyHeadTimeoutSec)
 	}
 }
