@@ -165,7 +165,10 @@ func fedPerfAxis(buckets []string) (time.Time, error) {
 // past calendar window would otherwise render two invisible charts. The
 // reason explains what is missing and reason_kind classes it for the page
 // (unwired | sampler | axis | window | startup, null when healthy) so only
-// a machine-side cause earns the cgroup remediation. A sampler failure with
+// a machine-side cause earns the cgroup remediation. The kinds are exclusive
+// and ordered unwired > sampler > axis/window/startup (#81): the cause the
+// operator can actually act on wins, even when the window is empty too.
+// A sampler failure with
 // data in the window rides along as a warning BESIDE the series — a
 // one-minute cgroup read blip never hides valid history (the sampler's own
 // contract is "the ring keeps its honest gaps", hoststats/sampler.go).
@@ -219,16 +222,20 @@ func (s *Server) fedPerfHost(axisMin time.Time, axisOK bool, bucketDur time.Dura
 	drawn := len(peaks) > 0
 	reason, kind := r.Reason, ""
 	switch {
+	case reason != "":
+		// A wired sampler that is failing is the machine-side cause, and it
+		// outranks every window-shaped message below (#81): at n == 0 the
+		// axis message used to overwrite it, and the page then advised
+		// widening a window that cannot fix a broken cgroup read.
+		kind = "sampler"
 	case n == 0:
 		reason, kind = "no time axis in this window to align samples to", "axis"
 	case !axisOK:
 		reason, kind = "the bucket axis could not be parsed", "axis"
 	case !drawn && len(r.Samples) > 0:
 		reason, kind = "no host samples fall inside this window", "window"
-	case len(r.Samples) == 0 && reason == "":
+	case len(r.Samples) == 0:
 		reason, kind = "host sampling started; the first sample lands within a minute", "startup"
-	case reason != "":
-		kind = "sampler"
 	}
 	out["available"] = drawn
 	out["reason"] = reasonOrNull(reason)

@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Fedperf: a failing host sampler keeps its own reason when the window has no bucket axis (or an unparseable one) — reason_kind precedence is unwired > sampler > axis/window, so an empty window no longer answers a cgroup failure with widen-the-window advice (#81)
 - Federation serving: the synthetic-member share gate refuses a peering-link request on its own input (LinkID > 0) instead of relying on the frame server also setting LocalOnly, so a future link path cannot silently make materialized rows servable to a partner with no share-list check (#77)
 - Health cache: a probe that panics after claiming its slot now stamps the backend offline with the panic note, so callers parked on that probe get the same degraded answer as the panicking caller instead of the zero entry or a stale "online" from an expired probe (#76)
 - Remote edge: the in-flight cancel registry is keyed per backend channel (backend id + request id) instead of by request id alone, so a box that mints an id another box already has is neither refused as a duplicate nor cancelled by the other channel's Cancel (#70)
