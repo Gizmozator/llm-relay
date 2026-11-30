@@ -122,8 +122,8 @@ test('#90 the Federation page opens Peering from a head button, as a drawer', ()
   assert.match(fed, /onClick=\{\(\) => setPeeringOpen\(true\)\}/);
   assert.match(
     fed,
-    /\{peeringOpen && \(\s*<Drawer title="Peering" onClose=\{\(\) => setPeeringOpen\(false\)\} wide>/,
-    'the drawer renders only while open and its onClose clears the flag',
+    /\{peeringOpen && persistedRole === 'hub' && \(\s*<Drawer title="Peering" onClose=\{\(\) => setPeeringOpen\(false\)\} wide>/,
+    'the drawer renders only while open AND on the persisted hub role; onClose clears the flag',
   );
   assert.match(
     fed,
@@ -134,11 +134,13 @@ test('#90 the Federation page opens Peering from a head button, as a drawer', ()
 test('#90 the Peering button is hub-only: a spoke or standalone never mounts the link list', () => {
   const fed = src('./pages/AdminFederation.tsx');
   // Peering requires role=hub with a federation name, so the button — and
-  // with it the drawer body and its peerLinks() fetch — is gated on hub.
+  // with it the drawer body and its peerLinks() fetch — is gated on the
+  // PERSISTED role (#90 review): the draft select must not open a server
+  // surface the box does not have yet.
   assert.match(
     fed,
-    /\{curRole === 'hub' && \(\s*<button className="btn" onClick=\{\(\) => setPeeringOpen\(true\)\}>/,
-    'no Peering button off a hub: peerLinks() must not fire for spoke/standalone',
+    /\{persistedRole === 'hub' && \(\s*<button className="btn" onClick=\{\(\) => setPeeringOpen\(true\)\}>/,
+    'no Peering button off a persisted hub: peerLinks() must not fire for spoke/standalone/draft-hub',
   );
 });
 

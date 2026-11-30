@@ -121,6 +121,27 @@ export default function AdminFederationPage() {
     // back to what it already holds.
     curName.trim() !== cur?.fed_name;
 
+  // #90 review: the Peering drawer reads the SERVER's link list, so it
+  // follows the PERSISTED role, never the draft select. A box that is not a
+  // hub server-side has no peering to show — and if the role moves away from
+  // hub while the drawer is open (a save, or another admin's change landing
+  // on the reload), the drawer closes instead of keeping a live link list
+  // for a role that no longer owns it.
+  useEffect(() => {
+    if (persistedRole !== 'hub') setPeeringOpen(false);
+  }, [persistedRole]);
+
+  // #90 review: a hub saved BEFORE the required-name rule can load with an
+  // empty fed_name — the field is required, and the switch-to-hub prefill
+  // cannot help because the role already IS hub. Seed the same editable
+  // suggestion once, and only while the field is untouched (fedName still
+  // null): an operator who cleared it by hand stays cleared.
+  useEffect(() => {
+    if (persistedRole === 'hub' && cur && (cur.fed_name ?? '') === '' && fedName === null) {
+      setFedName(suggestFedName());
+    }
+  }, [persistedRole, cur, fedName]);
+
   // Hub connections (ticket #24): the spoke's LIST of hubs. Same poll
   // cadence as the channel status — the dialer reconnects on its own, the
   // page follows. The endpoint answers on any role (a standalone simply has
@@ -374,10 +395,11 @@ export default function AdminFederationPage() {
         <div className="page-head-actions">
           {curRole !== 'standalone' && <StatsWindowSelect value={win} onChange={setWin} />}
           {/* #90: Peering moved from an inline section to this head button +
-              drawer. Gated on hub: peering links require role=hub with a
-              federation name, so a spoke or standalone gets no button and the
-              drawer body (its peerLinks() fetch) never mounts for them. */}
-          {curRole === 'hub' && (
+              drawer. Gated on the PERSISTED role (not the draft select):
+              peering links require role=hub with a federation name on the
+              SERVER, so a box that only drafts "hub" gets no button and the
+              drawer body (its peerLinks() fetch) never mounts for it. */}
+          {persistedRole === 'hub' && (
             <button className="btn" onClick={() => setPeeringOpen(true)}>
               Peering
             </button>
@@ -929,8 +951,11 @@ export default function AdminFederationPage() {
 
       {/* Peering drawer (#90): the old #88 inline section, same panel and
           controls, behind the hub-only head button. Same wide drawer and
-          lazy-body contract as the performance one. */}
-      {peeringOpen && (
+          lazy-body contract as the performance one. Rendered on the
+          PERSISTED role as well as the open flag: the close effect runs after
+          commit, and one frame of the link list mounted on a box that is not
+          a hub is one frame too many. */}
+      {peeringOpen && persistedRole === 'hub' && (
         <Drawer title="Peering" onClose={() => setPeeringOpen(false)} wide>
           <Suspense fallback={<Loading label="Loading peering…" />}>
             <PeeringContent />

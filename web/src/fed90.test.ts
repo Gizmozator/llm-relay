@@ -64,6 +64,38 @@ test('#90 the spoke form saves the role alone — no add-a-hub-first demand', ()
   assert.match(fed, /saves on its own, before or after this one/);
 });
 
+// ---------- peering drawer: the PERSISTED role owns it, not the draft ----------
+
+test('#90 the Peering drawer follows the persisted role, not the draft select', () => {
+  const fed = src('./pages/AdminFederation.tsx');
+  // A draft "hub" on a box that is not one server-side must not open a
+  // server surface it does not have: the button gate reads persistedRole…
+  assert.match(fed, /\{persistedRole === 'hub' && \(\s*<button className="btn" onClick=\{\(\) => setPeeringOpen\(true\)\}>/);
+  assert.doesNotMatch(fed, /\{curRole === 'hub' && \(\s*<button[^>]*setPeeringOpen/, 'the draft select must not gate the peering mount');
+  // …and an open drawer does not outlive the role: the flag clears when the
+  // persisted role moves away from hub.
+  assert.match(
+    fed,
+    /useEffect\(\(\) => \{\s*if \(persistedRole !== 'hub'\) setPeeringOpen\(false\);\s*\}, \[persistedRole\]\)/,
+    'the drawer closes when the persisted role changes away from hub',
+  );
+});
+
+// ---------- legacy hub with an empty name gets the suggestion too ----------
+
+test('#90 a hub that LOADED with an empty name gets the seeded suggestion', () => {
+  const fed = src('./pages/AdminFederation.tsx');
+  // The switch-to-hub prefill cannot help a hub saved before the required-name
+  // rule: its role already IS hub, so the seed rides the settings load —
+  // guarded on the untouched field (fedName still null) so a hand-cleared
+  // input stays cleared.
+  assert.match(
+    fed,
+    /if \(persistedRole === 'hub' && cur && \(cur\.fed_name \?\? ''\) === '' && fedName === null\) \{\s*setFedName\(suggestFedName\(\)\);/,
+    'the seed fires only for a persisted hub with an empty stored name and an untouched field',
+  );
+});
+
 // ---------- peering: partner_url optional for a listener link ----------
 
 test('#90 the link Create enables without a URL for a listener, not for a dialer', () => {

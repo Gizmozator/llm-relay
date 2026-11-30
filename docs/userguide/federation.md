@@ -122,7 +122,8 @@ when it is saved and never echoed back; later reads only say a token is set.
 A hub admin names the federation there (**Federation name**, **required for
 role=hub**, ≤64 characters): it is the identity spokes and peers see, so a hub
 save without one is refused with a 400 (switching the role select to hub
-pre-fills an editable suggestion). While set, every
+pre-fills an editable suggestion — and a hub that predates the rule and loads
+without a name gets the same suggestion the moment the page opens). While set, every
 logged-in user sees a 🌐 name chip beside the role chip in the top bar, so
 everyone knows which federation they are on; leaving hub mode clears it.
 
