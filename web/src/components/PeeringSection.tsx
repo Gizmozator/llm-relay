@@ -5,9 +5,13 @@
 // federation name, and a publicly CA-valid TLS endpoint on the listening
 // side — pins are not supported here.
 //
-// #88: this used to be its own /admin/peering page; it is now a section of
-// the Federation page. The panel, its data fetch and every control are the
-// old page's, unchanged — only the page wrapper became a section panel.
+// #88 moved the old /admin/peering page into the Federation page as a
+// section; #90 moved it again — it is now the body of the Federation page's
+// Peering drawer (wide variant, lazy-loaded through lazyPage, like the Fed
+// performance drawer), which is why it lives in components/ next to
+// FairnessPanel rather than under pages/. The default export is what
+// lazyPage needs; the panel, its data fetch and every control are the old
+// page's, unchanged.
 import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, errMsg } from '../api';
@@ -16,10 +20,10 @@ import { fmtDateTime } from '../format';
 import { awaitsPartnerToken, linkStatus, toggleId } from '../peering';
 import { useLoad } from '../useLoad';
 import type { LoadState } from '../useLoad';
-import { useToast, staleRefresh } from '../components/Toast';
-import { Banner, ConfirmButton, CopyField, Empty, Field, Loading, Modal } from '../components/ui';
+import { useToast, staleRefresh } from './Toast';
+import { Banner, ConfirmButton, CopyField, Empty, Field, Loading, Modal } from './ui';
 
-export function PeeringSection() {
+export default function PeeringSection() {
   const toast = useToast();
   const links = useLoad(() => api.peerLinks(), []);
   const [editing, setEditing] = useState<PeerLink | 'new' | null>(null);
@@ -84,8 +88,7 @@ export function PeeringSection() {
         models with the partner — nothing is shared until it is listed — and shows the
         partner&apos;s shared models here as <code>partner/model</code>. The side with the publicly
         CA-valid HTTPS endpoint listens; the other side dials. Certificates are verified against
-        public CAs; pins are not supported. Requires role = hub with a federation name set on the
-        Instance role section above.
+        public CAs; pins are not supported. Requires role = hub with a federation name.
       </p>
 
       <LinkPanel
@@ -183,7 +186,9 @@ function LinkPanel({
               return (
                 <tr key={l.id}>
                   <td>{l.name}</td>
-                  <td className="dim">{l.partner_url}</td>
+                  <td className="dim">
+                    {l.partner_url || <span title="the partner has not shared their address yet — a listener link works without it">—</span>}
+                  </td>
                   <td>{l.direction}</td>
                   <td>
                     <span className={st.cls}>{st.label}</span>
@@ -323,6 +328,16 @@ function LinkModal({
             placeholder="https://relay.example.fi"
             onChange={(e) => setUrl(e.target.value)}
           />
+          {/* #90: a listener-side operator usually has no partner address yet
+              (the partner dials THIS box), so the URL is optional there and
+              the hint says what it is actually for. */}
+          {direction === 'listener' && (
+            <p className="dim">
+              Optional — needed only for probing the partner side. Leave it empty
+              until the partner shares their address; you hand them this box&apos;s
+              URL and link token.
+            </p>
+          )}
         </Field>
         <Field label="Direction (fixed at setup: the CA-valid endpoint listens)">
           <select
@@ -352,7 +367,14 @@ function LinkModal({
           <button className="btn" type="button" disabled={busy} onClick={onClose}>
             Cancel
           </button>
-          <button className="btn primary" type="submit" disabled={busy || !name.trim() || !url.trim()}>
+          {/* #90: the URL is required only for a dialer link (that is the side
+              that dials out); a listener can be created before the partner's
+              address exists. */}
+          <button
+            className="btn primary"
+            type="submit"
+            disabled={busy || !name.trim() || (direction === 'dialer' && !url.trim())}
+          >
             {busy ? 'Saving…' : initial ? 'Save' : 'Create'}
           </button>
         </div>

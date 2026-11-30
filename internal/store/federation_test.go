@@ -26,9 +26,17 @@ func TestFederationSettingsDefaults(t *testing.T) {
 func TestFederationSettingsPut(t *testing.T) {
 	d := migratedDB(t)
 
-	// Spoke needs a usable hub_url and a token.
-	if err := store.PutFederationSettings(d, store.FederationSettings{Role: "spoke"}); !errors.Is(err, store.ErrFedConfig) {
-		t.Errorf("spoke without config = %v, want ErrFedConfig", err)
+	// #90 standby spoke: role=spoke with NO hub_url and ZERO connections
+	// saves — the operator sets the role first and adds hubs afterwards.
+	// (The old "spoke requires a hub_url" rule is gone.)
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: "spoke"}); err != nil {
+		t.Errorf("standby spoke (no hub, no connections) = %v, want accepted", err)
+	}
+	if f, _ := store.GetFederationSettings(d); f.Role != "spoke" || f.HubURL != "" {
+		t.Errorf("standby spoke readback = %+v, want spoke with empty dial config", f)
+	}
+	if n, _ := store.HubConnectionCount(d); n != 0 {
+		t.Errorf("standby spoke created %d connections, want 0", n)
 	}
 	if err := store.PutFederationSettings(d, store.FederationSettings{
 		Role: "spoke", HubURL: "ftp://hub.example", HubToken: "fed-x",
@@ -106,7 +114,7 @@ func TestFederationSettingsPut(t *testing.T) {
 	}
 
 	// Leaving spoke mode clears the dial-in config.
-	if err := store.PutFederationSettings(d, store.FederationSettings{Role: "hub"}); err != nil {
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: "hub", FedName: "Test Federation"}); err != nil {
 		t.Fatal(err)
 	}
 	f, _ = store.GetFederationSettings(d)
@@ -115,13 +123,30 @@ func TestFederationSettingsPut(t *testing.T) {
 	}
 }
 
-// Ticket #22: the federation name is an optional hub-side label — trimmed,
-// bounded at 64 characters, and cleared whenever the role stops being hub
-// (the same stale-config rule the spoke dial-in fields follow).
+// Ticket #22 + #90: the federation name is a REQUIRED hub-side label —
+// trimmed, bounded at 64 characters, mandatory for role=hub (empty or
+// whitespace-only is ErrFedConfig), and cleared whenever the role stops
+// being hub (the same stale-config rule the spoke dial-in fields follow).
 func TestFederationName(t *testing.T) {
 	d := migratedDB(t)
 
-	// Optional and trimmed: surrounding space never survives a round-trip.
+	// #90: role=hub without a name is refused — empty and whitespace-only
+	// alike (the trim happens before the check, so "   " is empty).
+	for _, name := range []string{"", "   ", "\t\n "} {
+		if err := store.PutFederationSettings(d, store.FederationSettings{Role: "hub", FedName: name}); !errors.Is(err, store.ErrFedConfig) {
+			t.Errorf("hub with name %q = %v, want ErrFedConfig", name, err)
+		}
+	}
+	// The rejection is save-only: a role save that is not hub never pays
+	// for the name (standalone and spoke accept without one).
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: "standalone"}); err != nil {
+		t.Errorf("standalone without name = %v, want accepted", err)
+	}
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: "spoke"}); err != nil {
+		t.Errorf("spoke without name = %v, want accepted", err)
+	}
+
+	// Required AND trimmed: surrounding space never survives a round-trip.
 	if err := store.PutFederationSettings(d, store.FederationSettings{
 		Role: "hub", FedName: "  My Federation  ",
 	}); err != nil {
@@ -250,7 +275,11 @@ func TestHubFedNameSpokeState(t *testing.T) {
 	}
 	// Leaving spoke mode drops the whole dial-in list, names included.
 	for _, role := range []string{"standalone", "hub"} {
-		if err := store.PutFederationSettings(d, store.FederationSettings{Role: role}); err != nil {
+		in := store.FederationSettings{Role: role}
+		if role == "hub" {
+			in.FedName = "Test Federation" // #90: a hub save requires the name
+		}
+		if err := store.PutFederationSettings(d, in); err != nil {
 			t.Fatal(err)
 		}
 		if got := store.GetHubFedName(d); got != "" {

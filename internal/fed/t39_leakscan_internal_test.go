@@ -24,7 +24,7 @@ func TestT39LeakScan(t *testing.T) {
 		if err := db.Migrate(d); err != nil {
 			t.Fatal(err)
 		}
-		if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub}); err != nil {
+		if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub, FedName: "Test Federation"}); err != nil {
 			t.Fatal(err)
 		}
 		m := NewManager(d, &Options{Log: log.New(io.Discard, "", 0),

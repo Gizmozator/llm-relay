@@ -69,7 +69,11 @@ func TestPeerLinkValidation(t *testing.T) {
 	if _, _, err := store.CreatePeerLink(d, "x", "https://relay-b.example", "tok", store.PeerDirDialer); !errors.Is(err, store.ErrPeerLinkConfig) {
 		t.Fatalf("create on unnamed/roleless box err = %v, want ErrPeerLinkConfig", err)
 	}
-	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub}); err != nil {
+	// A hub with NO fed_name (a pre-#90 stored state — the settings PUT
+	// cannot produce one anymore, so the key is written directly): peering
+	// still refuses, the unnamed-slug guard is independent of the new
+	// save-time requirement.
+	if err := store.SetSetting(d, store.SettingFedRole, store.FedRoleHub); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := store.CreatePeerLink(d, "x", "https://relay-b.example", "tok", store.PeerDirDialer); err == nil || !strings.Contains(err.Error(), "fed_name") {

@@ -135,11 +135,17 @@ func (s *Server) AdminCreatePeerLink(w http.ResponseWriter, r *http.Request, c *
 	// the dialer's verification (see probePeerURL for the hard/soft split).
 	// A soft failure (DNS/refused/timeout) is NOT a refusal — the endpoint
 	// may be briefly down — but it is reported as a warning so a typo'd host
-	// does not look identical to a temporarily unreachable one.
-	hard, soft := probePeerURL(in.PartnerURL)
-	if hard != nil {
-		writeErr(w, http.StatusBadRequest, hard.Error())
-		return
+	// does not look identical to a temporarily unreachable one. An EMPTY
+	// url skips the probe entirely (#90): there is nothing to probe, and the
+	// store decides whether empty is legal for the direction (listener yes,
+	// dialer no) — probing "" would only add a bogus "not reachable" warning.
+	var hard, soft error
+	if strings.TrimSpace(in.PartnerURL) != "" {
+		hard, soft = probePeerURL(in.PartnerURL)
+		if hard != nil {
+			writeErr(w, http.StatusBadRequest, hard.Error())
+			return
+		}
 	}
 	tok := ""
 	if in.PeerToken != nil {
@@ -201,7 +207,9 @@ func (s *Server) AdminUpdatePeerLink(w http.ResponseWriter, r *http.Request, c *
 		return
 	}
 	var softErr error
-	if in.PartnerURL != nil {
+	// #90: an empty partner_url on a PATCH is the listener's "not known yet"
+	// state — nothing to probe; the store decides legality per direction.
+	if in.PartnerURL != nil && strings.TrimSpace(*in.PartnerURL) != "" {
 		hard, soft := probePeerURL(*in.PartnerURL)
 		if hard != nil {
 			writeErr(w, http.StatusBadRequest, hard.Error())

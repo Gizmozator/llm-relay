@@ -55,12 +55,17 @@ stays refused (proof matches no enabled link).
 ## Setup (both admins, out-of-band token swap)
 
 1. Both boxes: role=hub + `fed_name` set (Federation page) — required, the slug namespaces every
-   shared model.
-2. Side A (the CA-valid endpoint): Federation page → Peering section → New link, direction **listener**. Response shows
-   A's token once → hand it to B's admin.
-3. Side B: New link, direction **dialer**, partner URL = A's address, paste A's token. B's
+   shared model. (#90: the settings save now enforces the name for role=hub.)
+2. Side A (the CA-valid endpoint): Federation page → **Peering** button (page head, hub-only —
+   #90 moved the section into a drawer) → New link, direction **listener**. The partner URL is
+   **optional for a listener** (#90): A usually has no partner address yet — A dials nobody.
+   Response shows A's token once → hand it to B's admin.
+3. Side B: New link, direction **dialer**, partner URL = A's address (**required** for a dialer —
+   that is the side that dials out), paste A's token. B's
    response shows B's token → hand it to A's admin.
-4. A: Edit link → paste B's token. The channel comes up within the dialer's backoff window; both
+4. A: Edit link → paste B's token (and fill in B's URL whenever it arrives — the listener's empty
+   partner_url is a legitimate state until then; it is only used for probing the partner side).
+   The channel comes up within the dialer's backoff window; both
    rows read `connected`.
 5. Each side: Share → tick the models/groups the partner may see. The push is live (no reconnect).
 
@@ -69,8 +74,8 @@ stays refused (proof matches no enabled link).
 | route | meaning |
 |---|---|
 | `GET /links` | every link + live `connected` flag; tokens never echoed (`peer_token_set` only) |
-| `POST /links` `{name, partner_url, direction, peer_token?}` | create; response carries the minted `hp-` token ONCE; `400` on a CA-invalid endpoint (probe), on `pin`/`hub_pin`, on role≠hub or missing `fed_name`; transient probe failures save with a `warning` |
-| `PATCH /links/{id}` `{name?, partner_url?, direction?, peer_token?, enabled?}` | edit; kicks the live channel (the change alters handshake identity or the grant); empty `peer_token` keeps the stored one |
+| `POST /links` `{name, partner_url, direction, peer_token?}` | create; response carries the minted `hp-` token ONCE; `400` on a CA-invalid endpoint (probe), on `pin`/`hub_pin`, on role≠hub or missing `fed_name`; transient probe failures save with a `warning`. `partner_url` is **required for a dialer, optional for a listener** (#90 — an empty listener URL skips the probe and shows as an empty cell until the partner shares theirs) |
+| `PATCH /links/{id}` `{name?, partner_url?, direction?, peer_token?, enabled?}` | edit; kicks the live channel (the change alters handshake identity or the grant); empty `peer_token` keeps the stored one; an empty `partner_url` clears the listener's URL (a dialer keeps it required, also when a PATCH flips the direction) |
 | `POST /links/{id}/rotate` | fresh mint-once token; the old one stops verifying; kicks the channel |
 | `POST /links/{id}/kick` | drop the live channel now |
 | `DELETE /links/{id}` | delete + kick + purge materialized rows and the relay cache |

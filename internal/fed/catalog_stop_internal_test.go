@@ -19,7 +19,7 @@ func TestCatalogCtlStopCancelsArms(t *testing.T) {
 	d := scanDB(t)
 	mgr := NewManager(d, &Options{Log: log.New(io.Discard, "", 0),
 		PingInterval: time.Hour, PongTimeout: time.Hour, CatalogDebounce: time.Hour})
-	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub}); err != nil {
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub, FedName: "Test Federation"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := mgr.Reload(); err != nil {
@@ -68,7 +68,7 @@ func TestCatalogCtlStopWaitsInFlightPush(t *testing.T) {
 	mgr := NewManager(d, &Options{Log: log.New(io.Discard, "", 0),
 		PingInterval: time.Hour, PongTimeout: time.Hour, CatalogDebounce: time.Hour})
 	defer mgr.Close()
-	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub}); err != nil {
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub, FedName: "Test Federation"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := mgr.Reload(); err != nil {
@@ -122,7 +122,7 @@ func TestCatalogCtlCloseBoundedWithSlowPeer(t *testing.T) {
 	d := scanDB(t)
 	mgr := NewManager(d, &Options{Log: log.New(io.Discard, "", 0),
 		PingInterval: time.Hour, PongTimeout: time.Hour, CatalogDebounce: time.Hour})
-	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub}); err != nil {
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub, FedName: "Test Federation"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := mgr.Reload(); err != nil {

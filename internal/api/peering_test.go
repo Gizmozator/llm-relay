@@ -261,3 +261,69 @@ func TestPeerConnectLimitThrottles(t *testing.T) {
 		t.Fatal("no request was allowed through — the gate is not a limiter")
 	}
 }
+
+// Ticket #90: an empty partner_url is a legitimate LISTENER link state — the
+// partner dials THIS box, so the listener-side operator often has no partner
+// address yet. A dialer link without one has nothing to dial, so it stays
+// required there.
+func TestPeerLinkListenerEmptyPartnerURL(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	becomeNamedHub(t, e)
+	admin := login(t, e)
+
+	// Create a listener link with NO partner_url: 201, and the row honestly
+	// carries the empty URL (the list shows the empty state, not a lie).
+	resp := createLink(t, e, `{"name":"waiting","partner_url":"","direction":"listener"}`)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("listener create without partner_url = %d %s, want 201", resp.StatusCode, bodyString(t, resp))
+	}
+	var created struct {
+		Link store.PeerLink `json:"link"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if created.Link.PartnerURL != "" {
+		t.Errorf("listener link partner_url = %q, want empty", created.Link.PartnerURL)
+	}
+	resp = e.do(t, "GET", "/api/admin/peering/links", "", admin)
+	body := bodyString(t, resp)
+	if !strings.Contains(body, `"partner_url":""`) {
+		t.Errorf("link list = %s, want the empty partner_url shown honestly", body)
+	}
+
+	// A dialer link without a URL is still refused — with its own honest
+	// reason, not the generic https-shape phrase.
+	resp = createLink(t, e, `{"name":"nowhere","partner_url":"","direction":"dialer"}`)
+	if body := bodyString(t, resp); resp.StatusCode != http.StatusBadRequest ||
+		!strings.Contains(body, "dialer") {
+		t.Fatalf("dialer create without partner_url = %d %s, want 400 naming the dialer", resp.StatusCode, body)
+	}
+
+	// PATCH: the listener's URL can be filled in later (the partner shared
+	// theirs) and cleared again — both legal for a listener.
+	resp = e.do(t, "PATCH", "/api/admin/peering/links/1", `{"partner_url":"https://127.0.0.1:1"}`, admin)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("patch listener url = %d %s", resp.StatusCode, bodyString(t, resp))
+	}
+	resp.Body.Close()
+	resp = e.do(t, "PATCH", "/api/admin/peering/links/1", `{"partner_url":""}`, admin)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("clear listener url = %d %s, want 200", resp.StatusCode, bodyString(t, resp))
+	}
+	resp.Body.Close()
+
+	// A dialer link cannot have its URL cleared — same rule as create. The
+	// "nowhere" create above was refused, so this dialer is link 2.
+	resp = createLink(t, e, `{"name":"dial","partner_url":"https://127.0.0.1:1","direction":"dialer"}`)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("dialer create = %d %s", resp.StatusCode, bodyString(t, resp))
+	}
+	resp.Body.Close()
+	resp = e.do(t, "PATCH", "/api/admin/peering/links/2", `{"partner_url":""}`, admin)
+	if body := bodyString(t, resp); resp.StatusCode != http.StatusBadRequest ||
+		!strings.Contains(body, "dialer") {
+		t.Fatalf("clear dialer url = %d %s, want 400 naming the dialer", resp.StatusCode, body)
+	}
+}

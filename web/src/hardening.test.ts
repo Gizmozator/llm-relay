@@ -485,13 +485,14 @@ test('#50 ocr[30]/[31]/[32]/[35]/[36] route typing, empty-with-error, payload gu
   assert.match(hist, /this empty result may be stale/);
 });
 
-// #46 ocr M7: the Peering page's modal footers use the real stylesheet class.
+// #46 ocr M7: the Peering panel's modal footers use the real stylesheet class.
 // `form-actions` has no rule anywhere (AdminNotices.tsx predates the pin and
 // carries the same dead class — do NOT copy it); `.modal-actions` is the
 // right-aligned footer every other modal uses. A dead class here would render
-// the Cancel/Save buttons flush-left and glued together.
+// the Cancel/Save buttons flush-left and glued together. (#90 moved the panel
+// from pages/AdminPeering.tsx to components/PeeringSection.tsx.)
 test('AdminPeering modal footers use modal-actions, never the dead form-actions', () => {
-  const p = src('./pages/AdminPeering.tsx');
+  const p = src('./components/PeeringSection.tsx');
   assert.doesNotMatch(p, /className="form-actions"/);
   assert.ok((p.match(/className="modal-actions"/g) ?? []).length >= 3,
     'all three Peering modal footers (minted, link, share) must use modal-actions');

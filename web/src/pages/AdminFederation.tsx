@@ -14,8 +14,8 @@ import { fmtAgo, fmtDateTime, fmtInt, fmtMoney, inNewTokens } from '../format';
 import { FairnessPanel } from '../components/FairnessPanel';
 import { RedLimitPanel } from '../components/RedLimitPanel';
 import { Drawer } from '../components/Drawer';
-import { PeeringSection } from './AdminPeering';
 import { lazyPage } from '../lazyPage';
+import { suggestFedName } from '../fedNameSuggest';
 import { useFedRole } from '../fedrole';
 import { useLoad } from '../useLoad';
 import type { LoadState } from '../useLoad';
@@ -54,15 +54,17 @@ import type { StatsWindow } from '../components/ui';
  * switch only. The role is read from the shared {@link useFedRole} context (the
  * same state the sidebar keys on) so a saved change re-shapes the page at once.
  *
- * #88 merged the two sibling admin pages in: the Peering panel is a section
- * below the ledger (its own component, data fetch and controls unchanged), and
- * the Fed-performance view is a drawer opened from the page head — the same
- * drawer contract the fairness breakdown uses (components/Drawer). The perf
- * body pulls in the chart machinery, so it stays code-split: lazy-loaded when
- * the drawer first opens, through the shared one-retry lazyPage rule (the
- * same helper App wires every routed page through).
+ * #88 merged the two sibling admin pages in; #90 reshaped where they sit: the
+ * Peering panel is the body of a drawer opened from the page head (hub only —
+ * peering needs a named hub), and the Fed-performance view stays a drawer of
+ * its own. The Federation page reads: settings inline + two head buttons
+ * (Peering, Fed performance), each opening its drawer. Both bodies pull in
+ * their own machinery, so both stay code-split: lazy-loaded when the drawer
+ * first opens, through the shared one-retry lazyPage rule (the same helper
+ * App wires every routed page through).
  */
 const FedPerfContent = lazyPage(() => import('./AdminFedPerf'));
+const PeeringContent = lazyPage(() => import('../components/PeeringSection'));
 
 export default function AdminFederationPage() {
   const toast = useToast();
@@ -94,6 +96,10 @@ export default function AdminFederationPage() {
   // the drawer body owns its window select and its own data load, exactly as
   // the old page did, so opening it shows the same figures and actions.
   const [perfOpen, setPerfOpen] = useState(false);
+  // Peering drawer (#90, moved out of the inline #88 section): same contract —
+  // open state only, the body loads its own link list. It mounts only while
+  // open, so peerLinks() never fires for a box that cannot peer.
+  const [peeringOpen, setPeeringOpen] = useState(false);
 
   const cur = settings.data;
   // The persisted role drives which sections show. Read it from the shared
@@ -367,6 +373,15 @@ export default function AdminFederationPage() {
         <h2>Federation</h2>
         <div className="page-head-actions">
           {curRole !== 'standalone' && <StatsWindowSelect value={win} onChange={setWin} />}
+          {/* #90: Peering moved from an inline section to this head button +
+              drawer. Gated on hub: peering links require role=hub with a
+              federation name, so a spoke or standalone gets no button and the
+              drawer body (its peerLinks() fetch) never mounts for them. */}
+          {curRole === 'hub' && (
+            <button className="btn" onClick={() => setPeeringOpen(true)}>
+              Peering
+            </button>
+          )}
           {/* #88: the old Fed performance page lives in this drawer now —
               same data, same actions, one click away. Gated on the role like
               the window select: a standalone has no fed tunnels to measure,
@@ -403,7 +418,17 @@ export default function AdminFederationPage() {
                 <select
                   className="input"
                   value={curRole}
-                  onChange={(e) => setRole(e.target.value as FedRole)}
+                  onChange={(e) => {
+                    const next = e.target.value as FedRole;
+                    setRole(next);
+                    // #90: a hub save requires the federation name, and an
+                    // empty one is a dead end the operator should not walk
+                    // into. Switching to hub with no name pre-fills an
+                    // editable suggestion they can accept or overwrite.
+                    if (next === 'hub' && curName.trim() === '') {
+                      setFedName(suggestFedName());
+                    }
+                  }}
                 >
                   {FED_ROLES.map((r) => (
                     <option key={r} value={r}>
@@ -425,6 +450,7 @@ export default function AdminFederationPage() {
                     <input
                       className="input"
                       maxLength={FED_NAME_MAX_LEN}
+                      required
                       placeholder="My Federation"
                       value={curName}
                       onChange={(e) => setFedName(e.target.value)}
@@ -432,10 +458,11 @@ export default function AdminFederationPage() {
                   </Field>
                   <p className="dim">
                     A human-readable name for this federation (max{' '}
-                    {FED_NAME_MAX_LEN} characters).
-                    While set, every logged-in user sees it beside the role chip in
-                    the top bar. Clearing it hides the chip; leaving hub mode clears
-                    it automatically.
+                    {FED_NAME_MAX_LEN} characters, required while the role is hub).
+                    It is the identity spokes and peers see: every logged-in user
+                    gets it beside the role chip in the top bar, and it namespaces
+                    every model a hub shares. Clearing it hides the chip; leaving
+                    hub mode clears it automatically.
                   </p>
                 </>
               )}
@@ -443,10 +470,22 @@ export default function AdminFederationPage() {
               {curRole === 'spoke' && (
                 <p className="dim">
                   A spoke dials a <b>list</b> of hubs — manage them in the{' '}
-                  <b>Hub connections</b> section below (add at least one before
-                  saving the role). Each hub gets its own channel, its own
-                  namespace prefix for the models it shares with you, and its own
-                  on/off switch.
+                  <b>Hub connections</b> section below. Save the role on its own
+                  if you are not ready yet: a spoke with no connections just sits
+                  idle, and each hub you add afterwards gets its own channel, its
+                  own namespace prefix for the models it shares with you, and its
+                  own on/off switch.
+                </p>
+              )}
+
+              {/* #90 (owner follow-up): the trap was a role change sitting
+                  unsaved while the operator worked the connections card.
+                  The card now says out loud that the select is a draft —
+                  and that the other card saves on its own, in any order. */}
+              {dirty && (
+                <p className="dim" role="status">
+                  Unsaved role change — press Save to apply it. The Hub
+                  connections card saves on its own, before or after this one.
                 </p>
               )}
 
@@ -474,7 +513,7 @@ export default function AdminFederationPage() {
               ) : (
                 <>
                   {(conns.data ?? []).length === 0 ? (
-                    <Empty label="No hubs yet — a spoke needs at least one connection to share models over." />
+                    <Empty label="This spoke has no hub connections yet — add one below to start sharing models over federation." />
                   ) : (
                     <div className="table-scroll">
                       <table>
@@ -775,12 +814,6 @@ export default function AdminFederationPage() {
         </>
       )}
 
-      {/* ---- Section 4: Peering — the old /admin/peering page, merged (#88).
-          Rendered outside the settings ternary on purpose: the link list has
-          nothing to do with the role settings load, and a failed settings read
-          must not swallow it (the old page always rendered). ---- */}
-      <PeeringSection />
-
       {rotateToken && (
         <Modal title={`Token rotated — ${rotateToken.name}`} onClose={() => setRotateToken(null)}>
           <Banner kind="info">
@@ -890,6 +923,17 @@ export default function AdminFederationPage() {
         <Drawer title="Federation performance" onClose={() => setPerfOpen(false)} wide>
           <Suspense fallback={<Loading label="Loading performance…" />}>
             <FedPerfContent />
+          </Suspense>
+        </Drawer>
+      )}
+
+      {/* Peering drawer (#90): the old #88 inline section, same panel and
+          controls, behind the hub-only head button. Same wide drawer and
+          lazy-body contract as the performance one. */}
+      {peeringOpen && (
+        <Drawer title="Peering" onClose={() => setPeeringOpen(false)} wide>
+          <Suspense fallback={<Loading label="Loading peering…" />}>
+            <PeeringContent />
           </Suspense>
         </Drawer>
       )}

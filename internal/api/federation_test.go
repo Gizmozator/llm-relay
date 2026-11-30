@@ -730,6 +730,83 @@ func TestFedNameSetting(t *testing.T) {
 	}
 }
 
+// Ticket #90: a spoke is savable with ZERO hubs (standby spoke — the role
+// first, connections afterwards), and role=hub is not savable without a
+// federation name. The status endpoints must stay honest in the standby
+// state: role spoke, no live connection, empty connection list.
+func TestStandbySpokeAndRequiredFedName(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	admin := login(t, e)
+	alice := userToken(t, e, "alice")
+
+	put := func(body string) (int, string) {
+		resp := e.do(t, "PUT", "/api/admin/federation", body, admin)
+		return resp.StatusCode, bodyString(t, resp)
+	}
+
+	// Hub without a name — missing and whitespace-only — is a 400 with the
+	// store's honest phrase (no compatibility hedging, ticket #90).
+	for _, body := range []string{`{"role":"hub"}`, `{"role":"hub","fed_name":""}`, `{"role":"hub","fed_name":"   "}`} {
+		code, out := put(body)
+		if code != http.StatusBadRequest || !strings.Contains(out, "federation name") {
+			t.Errorf("PUT %s = %d %s, want 400 naming the federation name", body, code, out)
+		}
+	}
+
+	// Standby spoke: the role alone, no hub_url, no connections. 200.
+	if code, out := put(`{"role":"spoke"}`); code != http.StatusOK {
+		t.Fatalf("standby spoke PUT = %d %s, want 200", code, out)
+	}
+
+	// The settings read is honest: spoke, no live channel, and the legacy
+	// dial triple empty (nothing was ever dialed from).
+	code, body := put(`{"role":"spoke"}`)
+	if code != http.StatusOK {
+		t.Fatalf("re-PUT spoke = %d %s", code, body)
+	}
+	var st struct {
+		Role   string `json:"role"`
+		HubURL string `json:"hub_url"`
+		Spoke  *struct {
+			Connected bool `json:"connected"`
+		} `json:"spoke"`
+	}
+	if err := json.Unmarshal([]byte(body), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Role != "spoke" || st.HubURL != "" || st.Spoke == nil || st.Spoke.Connected {
+		t.Errorf("standby spoke status = %s, want spoke / no dial config / not connected", body)
+	}
+
+	// The connection list is honestly empty — the standby state, not an error.
+	resp := e.do(t, "GET", "/api/admin/federation/connections", "", admin)
+	body = bodyString(t, resp)
+	if resp.StatusCode != http.StatusOK || body != "[]\n" && body != "[]" {
+		t.Errorf("standby connections = %d %s, want 200 []", resp.StatusCode, body)
+	}
+
+	// The public role endpoint (the topbar chip's source) says spoke too.
+	resp = e.do(t, "GET", "/api/federation/role", "", alice)
+	body = bodyString(t, resp)
+	if !strings.Contains(body, `"role":"spoke"`) {
+		t.Errorf("role endpoint = %s, want spoke", body)
+	}
+
+	// Adding a connection afterwards works — the standby spoke is not a
+	// dead end; the list is the only path the UI uses.
+	resp = e.do(t, "POST", "/api/admin/federation/connections",
+		`{"label":"Later hub","hub_url":"https://hub.example.fi","fed_token":"fed-abc"}`, admin)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("connection after standby spoke = %d %s, want 201", resp.StatusCode, bodyString(t, resp))
+	}
+	resp.Body.Close()
+	resp = e.do(t, "GET", "/api/admin/federation/connections", "", admin)
+	body = bodyString(t, resp)
+	if !strings.Contains(body, "Later hub") {
+		t.Errorf("connections after add = %s", body)
+	}
+}
+
 // waitFor polls cond until it holds or the deadline passes.
 func waitFor(t *testing.T, desc string, cond func() bool) {
 	t.Helper()

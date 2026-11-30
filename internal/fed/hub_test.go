@@ -112,6 +112,10 @@ func (e *hubEnv) setRole(t *testing.T, role string) {
 		// Nothing listens on :1 — the dialer just retries quietly.
 		in.HubURL, in.HubToken = "https://127.0.0.1:1", "fed-x"
 	}
+	if role == store.FedRoleHub {
+		// #90: a hub save requires the federation name.
+		in.FedName = "Test Federation"
+	}
 	if err := store.PutFederationSettings(e.db, in); err != nil {
 		t.Fatal(err)
 	}
@@ -251,6 +255,13 @@ func TestHubHelloAckDefaultsToDev(t *testing.T) {
 func TestHubHelloAckCarriesFedName(t *testing.T) {
 	e := newHubEnv(t, nil)
 	e.setRole(t, store.FedRoleHub)
+	// #90 made the name required at the settings door, so the "hub with no
+	// name" state is written directly — it is still a state an upgraded box
+	// can hold (the validation is on save), and the wire shape an old hub
+	// sends must keep working.
+	if err := store.SetSetting(e.db, store.SettingFedName, ""); err != nil {
+		t.Fatal(err)
+	}
 	c, err := wsDial(t, wsURL(e.srv), e.token, e.srv.Client())
 	if err != nil {
 		t.Fatal(err)
