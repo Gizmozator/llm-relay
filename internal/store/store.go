@@ -135,6 +135,47 @@ func UserByID(db *sql.DB, id int64) (*User, error) {
 	return u, err
 }
 
+// MissingUserIDs is the batched form of UserByID for allowlist validation on
+// save (#73): one IN-list query for the whole list instead of one round-trip
+// per id. Returns the ids with no users row, deduped, in first-appearance
+// order (so a caller can name one), and nil when every id exists. The caller
+// bounds the list — SQLite's variable limit is 32766.
+func MissingUserIDs(db *sql.DB, ids []int64) ([]int64, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	ph := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	args := make([]any, 0, len(ids))
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	rows, err := db.Query(`SELECT id FROM users WHERE id IN (`+ph+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	present := make(map[int64]bool, len(ids))
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		present[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var missing []int64
+	seen := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		if !present[id] && !seen[id] {
+			seen[id] = true
+			missing = append(missing, id)
+		}
+	}
+	return missing, nil
+}
+
 // PasswordHashByUserID returns the stored bcrypt hash for password checks.
 func PasswordHashByUserID(db *sql.DB, id int64) (string, error) {
 	var hash string

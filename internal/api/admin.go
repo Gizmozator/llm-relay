@@ -751,6 +751,41 @@ func (s *Server) AdminListModels(w http.ResponseWriter, r *http.Request, c *auth
 	writeJSON(w, http.StatusOK, map[string]any{"models": models})
 }
 
+// maxUserListMembers bounds the fed_user_ids / fastpass_user_ids allowlists
+// (#73), mirroring the maxGroupMembers guard in AdminUpdateGroup. The 1 MiB
+// body cap still admits ~100k ids, and unlike a group list these are
+// re-parsed on EVERY read of the row (store.parseIDList) and linearly scanned
+// on every proxied request that consults the fast-pass allowlist — an
+// oversized list taxes that model's request path permanently, not just the
+// save. 256 is generous by orders of magnitude for both lists.
+const maxUserListMembers = 256
+
+// checkUserIDs validates a user-id allowlist before it is saved (#73): the
+// list is capped, then every id must exist — checked in ONE IN-list query
+// instead of one UserByID per id, so the save costs a single round-trip
+// whatever the list size. Writes the failure response and reports false when
+// the list must not be saved.
+func (s *Server) checkUserIDs(w http.ResponseWriter, field string, ids []int64) bool {
+	if len(ids) > maxUserListMembers {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf(
+			"%s lists too many users (max %d)", field, maxUserListMembers))
+		return false
+	}
+	missing, err := store.MissingUserIDs(s.DB, ids)
+	if err != nil {
+		log.Printf("api: %s user existence check failed: %v", field, err)
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return false
+	}
+	if len(missing) > 0 {
+		// Same message as before the batching: unknown ids are a client
+		// mistake, not a 404 about the model.
+		writeErr(w, http.StatusBadRequest, field+" contains an unknown user")
+		return false
+	}
+	return true
+}
+
 func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	id, err := pathID(r)
 	if err != nil {
@@ -958,17 +993,11 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 		return
 	}
 	// Unknown user ids are a client mistake, not a 404 about the model:
-	// check them here so the store's ErrNotFound stays model-only.
-	if in.FedUserIDs != nil {
-		for _, uid := range *in.FedUserIDs {
-			if _, uerr := store.UserByID(s.DB, uid); errors.Is(uerr, store.ErrNotFound) {
-				writeErr(w, http.StatusBadRequest, "fed_user_ids contains an unknown user")
-				return
-			} else if uerr != nil {
-				writeErr(w, http.StatusInternalServerError, "internal error")
-				return
-			}
-		}
+	// check them here so the store's ErrNotFound stays model-only. The list
+	// is capped first (#73) — the cap is what keeps this check (and every
+	// later read of the row) cheap.
+	if in.FedUserIDs != nil && !s.checkUserIDs(w, "fed_user_ids", *in.FedUserIDs) {
+		return
 	}
 	// Admission fast-pass fields (ticket #33) validate with every other
 	// field — validate-then-mutate — and the cross-field invariants are
@@ -998,14 +1027,8 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 			writeErr(w, http.StatusBadRequest, "fastpass_user_ids requires fastpass_mode=allowlist")
 			return
 		}
-		for _, uid := range *in.FastpassUserIDs {
-			if _, uerr := store.UserByID(s.DB, uid); errors.Is(uerr, store.ErrNotFound) {
-				writeErr(w, http.StatusBadRequest, "fastpass_user_ids contains an unknown user")
-				return
-			} else if uerr != nil {
-				writeErr(w, http.StatusInternalServerError, "internal error")
-				return
-			}
+		if !s.checkUserIDs(w, "fastpass_user_ids", *in.FastpassUserIDs) {
+			return
 		}
 	}
 	if in.FastpassMode != nil || in.FastpassLimit != nil || in.FastpassSlots != nil || in.ConcurrencyLimit != nil {

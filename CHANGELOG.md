@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Security hardening: `fed_user_ids` and `fastpass_user_ids` are capped at 256 entries per model (both admin and self-service model routes) and existence is checked in one batched query — an oversized list can no longer tax every later read of the row, only the save (#73)
 - Fedperf: the host headroom states are distinct and honest — availability is window-scoped (a ring outside the window no longer renders invisible charts), a typed `reason_kind` gates the cgroup-v2 remediation to machine-side causes only, and the no-fed-traffic view derives its time axis from the payload (#69)
 - Fedperf: host CPU/RAM headroom stays on screen through a transient sampler blip — availability now follows the samples actually present (and a usable bucket axis), with the sampler's reason shown as a warning beside the charts instead of hiding days of valid ring history (#69)
 - Fedperf: the bucket-label layout is now one constant exported by the store and parsed by the API, and an axis that layout cannot parse is logged instead of silently dropping both live-telemetry folds (#68)
