@@ -12,7 +12,10 @@ request that did not arrive over TLS. Two deployment shapes are supported:
   Each peer pins the fingerprint: a spoke pastes it into the Federation page's
   **Hub pin** field; a connector sets `RELAY_PIN` in its `.env`. Regenerating
   replaces the key pair (every peer must re-pin); deleting stops all handshakes
-  until a new cert exists.
+  until a new cert exists. The host-name box is prefilled with the certificate's
+  current SANs — and after a delete it keeps the set that was just there — so a
+  rotation edits the old list instead of retyping every name from memory; edit
+  it freely before re-issuing to add or drop a name.
 - **TLS-terminating reverse proxy (the reference shape).** The proxy holds a
   real CA cert and forwards to the relay over plain HTTP. Then set
   `TLS_PORT=0` (no TLS listener) and **`TRUST_PROXY_HEADERS=true`** — with

@@ -6,6 +6,7 @@ import { useLoad } from '../useLoad';
 import { retentionOptions } from '../retention';
 import { apiBaseUrl } from '../relayurl';
 import { buildSettingsPut } from '../settingsPut';
+import { seedHosts } from '../tlsSans';
 import { useUserBackends } from '../userbackends';
 import { useToast, staleRefresh } from '../components/Toast';
 import { Banner, CheckboxField, ConfirmButton, CopyField, Field, Loading } from '../components/ui';
@@ -254,30 +255,49 @@ function TlsPanel() {
   const [hosts, setHosts] = useState('');
   const [busy, setBusy] = useState(false);
   const [certPem, setCertPem] = useState('');
+  // #93: the box carries the certificate's names instead of starting empty.
+  // `edited` marks admin input — a seeded box follows the next load, their
+  // own text never gets overwritten by one. `keptSans` is the set the last
+  // DELETE removed: with no cert left the server has nothing to read, and an
+  // immediate re-generate should start from the old names, not from nothing.
+  const [edited, setEdited] = useState(false);
+  const [keptSans, setKeptSans] = useState<string[]>([]);
+  const [seed, setSeed] = useState<string | null>(null);
+  const view: TlsView | null = tls.data;
 
-  const generate = async (regenerate: boolean, fallbackHosts: string[] = []) => {
+  // Render-phase seed (the MyServers pattern): the box is adjusted before the
+  // paint, so it never shows one frame of an empty list.
+  const wanted = seedHosts(view, keptSans);
+  if (!edited && wanted !== seed) {
+    setSeed(wanted);
+    setHosts(wanted);
+  }
+
+  const generate = async (regenerate: boolean) => {
     const list = hosts
       .split(/[\n,]/)
       .map((h) => h.trim())
       .filter(Boolean);
-    // The configured view shows the SANs read-only, so there is nothing to
-    // type there: Regenerate re-issues for the names the certificate already
-    // has (#50 ocr — without this the two-step arm could only ever produce an
-    // "enter a host name" toast, i.e. a guard on an action that cannot run).
-    const names = list.length > 0 ? list : fallbackHosts.filter(Boolean);
-    if (names.length === 0) {
+    // The box is prefilled with the certificate's own names (#93), so an
+    // empty one here is the admin having cleared it — the honest answer is
+    // the refusal, never a silent fallback to a list nobody can see.
+    if (list.length === 0) {
       toast.push('error', 'Enter at least one host name or IP.');
       return;
     }
     setBusy(true);
     try {
-      const res = await api.tlsGenerate(names);
+      const res = await api.tlsGenerate(list);
       toast.push(
         'success',
         regenerate ? 'Certificate regenerated.' : 'Certificate generated.',
       );
       setCertPem(res.cert_pem);
-      setHosts('');
+      // Those names are the certificate's now, so hand the box back to the
+      // seed: it shows what the cert actually holds, not what was typed (#93).
+      setEdited(false);
+      setKeptSans([]);
+      setSeed(null);
       // Await the refresh (#41, the #6 pattern): a failed re-read would
       // leave the OLD fingerprint on screen beside the success toast —
       // exactly the value peers pin, so staleness must be loud.
@@ -296,9 +316,15 @@ function TlsPanel() {
   const remove = async () => {
     setBusy(true);
     try {
+      // Read the names BEFORE the delete: afterwards the server has no cert,
+      // and the box would empty itself mid-rotation (#93).
+      const deleted = view?.sans ?? [];
       await api.tlsDelete();
       toast.push('success', 'Certificate deleted.');
       setCertPem('');
+      setKeptSans(deleted);
+      setEdited(false);
+      setSeed(null);
       try {
         await tls.reloadAsync();
       } catch (err: unknown) {
@@ -313,8 +339,31 @@ function TlsPanel() {
 
   if (tls.loading && !tls.data) return <Loading />;
 
-  const view: TlsView | null = tls.data;
   const configured = !!view?.configured;
+
+  // One box for both states (#93): the certificate's names when there is a
+  // cert, the just-deleted set when there just was one, empty on a fresh box.
+  // Editable always — the seed is a starting point, never a locked field.
+  const hostsBox = (
+    <Field
+      label={
+        configured
+          ? 'Host names / IPs (one per line — a re-issue carries these)'
+          : 'Host names / IPs (one per line — the names peers dial)'
+      }
+    >
+      <textarea
+        className="input mono"
+        rows={3}
+        placeholder={'relay.example.fi\n192.0.2.10'}
+        value={hosts}
+        onChange={(e) => {
+          setEdited(true);
+          setHosts(e.target.value);
+        }}
+      />
+    </Field>
+  );
 
   return (
     <section className="panel">
@@ -336,10 +385,7 @@ function TlsPanel() {
             value={view.fingerprint ?? ''}
             hint="No fingerprint."
           />
-          <div className="field">
-            <span className="field-label">Host names (SANs)</span>
-            <span>{(view.sans ?? []).join(', ') || '—'}</span>
-          </div>
+          {hostsBox}
           <div className="field">
             <span className="field-label">Expires</span>
             <span>{view.not_after ?? '—'}</span>
@@ -363,28 +409,22 @@ function TlsPanel() {
               label={busy ? 'Working…' : 'Regenerate'}
               className="btn"
               disabled={busy}
-              title="Re-issues the certificate for its current host names; mints a new key pair, so every peer must re-pin the new fingerprint."
-              onConfirm={() => generate(true, view.sans ?? [])}
+              title="Re-issues the certificate for the host names in the box above; mints a new key pair, so every peer must re-pin the new fingerprint."
+              onConfirm={() => generate(true)}
             />
             <ConfirmButton label="Delete" onConfirm={remove} disabled={busy} />
           </div>
           <p className="dim">
             Regenerating replaces the key pair: existing connections are unaffected, but
             every peer must update its pin before it can reconnect. Deleting stops all
-            TLS handshakes until a new certificate is generated.
+            TLS handshakes until a new certificate is generated. The box above starts
+            from the certificate&apos;s current names (and from them again after a
+            delete), so a rotation edits the old set instead of retyping it.
           </p>
         </div>
       ) : (
         <div className="form-stack">
-          <Field label="Host names / IPs (one per line — the names peers dial)">
-            <textarea
-              className="input mono"
-              rows={3}
-              placeholder={'relay.example.fi\n192.0.2.10'}
-              value={hosts}
-              onChange={(e) => setHosts(e.target.value)}
-            />
-          </Field>
+          {hostsBox}
           <div>
             <button className="btn primary" type="button" disabled={busy} onClick={() => generate(false)}>
               {busy ? 'Generating…' : 'Generate certificate'}

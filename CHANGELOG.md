@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- TLS certificate panel: the host-name box now starts from the certificate's own SANs, and a delete keeps the set it just removed, so regenerating or re-issuing after a delete edits the old list instead of starting empty (the names stay editable) (#93)
 - Settings page: the panel now spans the page like the rest of the dashboard — the shared 320px form column made every explanation paragraph (retention, update check, user backends, the SSRF note) wrap into a tall stack of short lines; the controls keep a 340px measure so a currency box does not stretch (#92)
 - Terminology: the self-service surface is **My backends** wherever the product names it — the nav entry, the page title and its row wording, the Keys section and the Settings checkboxes now match the admin **Backends** page and the `user_backends` setting; the `/servers` route and the file names deliberately stay (no URL churn for a label) (#91)
 - Dashboard nav rework: Federation absorbs Peering (a section below the ledger) and Fed performance (a drawer opened from the page head — same data, same actions), Users absorbs Invites (a section below the users table), and the dropped routes `/admin/peering`, `/admin/fedperf`, `/admin/invites` redirect to their merged hosts; admin nav now runs Model catalog → Backends → Notices → Users → All usage → All history → Federation → Settings → Audit log, and the user nav keeps every `My *` entry contiguous with History below them (#88)

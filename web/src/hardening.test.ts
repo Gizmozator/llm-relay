@@ -475,9 +475,13 @@ test('#50 ocr[30]/[31]/[32]/[35]/[36] route typing, empty-with-error, payload gu
   // A 200 that was not JSON is a load failure, not a TypeError in apply().
   assert.match(src('./fedrole.tsx'), /if \(!r \|\| typeof r !== 'object'/);
   assert.match(src('./useInstanceValue.ts'), /try \{\n\s+cb\.current\.apply\(v\);/);
-  // Regenerate re-issues for the certificate's own SANs — the configured view
-  // has no host box, so an unguarded generate() could only ever toast.
-  assert.match(src('./pages/Settings.tsx'), /generate\(true, view\.sans \?\? \[\]\)/);
+  // #50 ocr asked that Regenerate never toast on an empty box; #93 answered it
+  // by giving the configured view a host box seeded from the certificate's own
+  // SANs, so Regenerate reads the box and an empty one is the admin having
+  // cleared it — a refusal, never a silent fallback to a list nobody can see.
+  const tlsPage = src('./pages/Settings.tsx');
+  assert.match(tlsPage, /onConfirm=\{\(\) => generate\(true\)\}/);
+  assert.doesNotMatch(tlsPage, /fallbackHosts/);
   // History resets paging in the same commit as the filter, like Usage.
   const hist = src('./pages/History.tsx');
   assert.match(hist, /const changeFilter = useCallback/);
