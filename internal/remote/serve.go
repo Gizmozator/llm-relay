@@ -212,7 +212,11 @@ func (r *Registry) serveEdgeReq(ctx context.Context, cancel context.CancelFunc, 
 	defer func() {
 		if rec := recover(); rec != nil {
 			log.Printf("remote: edge request %s panicked: %v", req.ID, rec)
-			_ = c.Send(&fed.ResEnd{T: fed.TResEnd, ID: req.ID, Error: fmt.Sprintf("internal error: %v", rec)})
+			// The panic value can embed local paths, URLs or struct dumps,
+			// and this frame crosses the tunnel to the connector box — the
+			// box gets a generic string; the full value stays in the log
+			// line above, server-side only (#84).
+			_ = c.Send(&fed.ResEnd{T: fed.TResEnd, ID: req.ID, Error: "internal error"})
 			return
 		}
 		// A handler that returns without ever writing a head gets net/http's
