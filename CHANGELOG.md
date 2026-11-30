@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Chat page: TTFT now stops at the first token of any kind — reasoning engines stream `delta.reasoning_content` before visible content, and timing only the answer made PP collapse and TG inflate several-fold; the streaming bubble shows a muted "thinking…" while only reasoning has arrived, and a free model's reply footer reads "free" instead of "≈ 0.0000 EUR" (#89)
+
 - Chat page: an ephemeral dashboard playground for testing backends — pick one of your own keys as the usage-attribution tag, any model visible to you (federated marked), optionally pin a backend; replies stream through the full proxy pipeline in-process (no token minting, no loopback) and meter to the selected key with `endpoint=chat`, each reply showing served-by / time-to-first-token / PP / TG. `CHAT_PAGE` env gates the surface (default on); conversations live in the browser only and nothing is stored server-side (#87)
 
 ## v0.3.7 — 2026-11-30

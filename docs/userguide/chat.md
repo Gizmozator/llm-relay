@@ -42,7 +42,13 @@ bob-box · 1.2s to first token · PP 1.6k t/s · TG 43 t/s · 312→188 tok · �
   exposes its members (a provider pool) this is the member's box the routing
   picked or your pin forced; for a pool with hidden membership it is the pool
   name — who is inside a hidden pool stays the operator's business.
-- **to first token** — client-measured time to first token.
+- **to first token** — client-measured time to the first token of any kind
+  (visible text *or* reasoning).
+
+PP and TG are measured in the browser and include queue and network time;
+while a reasoning model is still thinking (its thinking tokens stream before
+the answer), the reply shows a muted *thinking…* so a long wait is visibly
+explained rather than a frozen bubble.
 - **PP / TG** — benchmark-style speeds computed from the timings and the
   usage chunk: prompt tokens / TTFT and completion tokens / generation
   time. Approximations by design (TTFT includes queue and network) —

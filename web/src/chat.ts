@@ -4,6 +4,7 @@
  * estimate. The page (pages/Chat.tsx) wires them; nothing here touches
  * storage — conversations are browser-memory only by design.
  */
+import { fmtMoney } from './format.ts';
 
 export interface ChatUsage {
   prompt: number;
@@ -13,6 +14,12 @@ export interface ChatUsage {
 export interface SseChunkResult {
   /** Concatenated assistant text found in this push. */
   content: string;
+  /** Reasoning ("thinking") tokens arrived in this push. Reasoning-capable
+   *  engines stream `delta.reasoning_content` BEFORE any visible content;
+   *  the text itself is deliberately NOT appended to `content` (the reply
+   *  shows only the answer), but the flag lets the page time the first
+   *  token honestly and show a "thinking…" state (#89). */
+  reasoning: boolean;
   /** Usage from a final usage chunk, if one arrived in this push. */
   usage?: ChatUsage;
   /** The [DONE] sentinel arrived. */
@@ -40,6 +47,7 @@ export function createChatStreamParser(): ChatStreamParser {
   let buf = '';
   const drain = (): SseChunkResult => {
     let content = '';
+    let reasoning = false;
     let usage: ChatUsage | undefined;
     let done = false;
     let idx: number;
@@ -57,6 +65,27 @@ export function createChatStreamParser(): ChatStreamParser {
         const j = JSON.parse(payload);
         const delta = j?.choices?.[0]?.delta?.content;
         if (typeof delta === 'string') content += delta;
+        // Reasoning engines (#89): thinking deltas arrive as
+        // delta.reasoning_content before any content. Two shapes exist:
+        // a plain string, and — on compat upstreams — an ARRAY of content
+        // parts (the shape internal/proxy's flattenContent handles
+        // server-side): text parts carry `text`, Anthropic thinking
+        // blocks carry `thinking`. Presence is all the flag needs; the
+        // text is never appended to content. Engines echo the field as
+        // "" / an empty array on final chunks — not a token.
+        const rc = j?.choices?.[0]?.delta?.reasoning_content;
+        if (typeof rc === 'string') {
+          if (rc !== '') reasoning = true;
+        } else if (Array.isArray(rc)) {
+          for (const part of rc) {
+            const text = part?.text;
+            const think = part?.thinking;
+            if ((typeof text === 'string' && text !== '') || (typeof think === 'string' && think !== '')) {
+              reasoning = true;
+              break;
+            }
+          }
+        }
         const u = j?.usage;
         if (u && typeof u === 'object') {
           usage = {
@@ -68,7 +97,7 @@ export function createChatStreamParser(): ChatStreamParser {
         /* not JSON (or truncated): skip the line, keep the stream alive */
       }
     }
-    return { content, usage, done };
+    return { content, reasoning, usage, done };
   };
   return {
     push: (chunk: string) => {
@@ -91,6 +120,26 @@ export interface ReplyTimings {
   completion: number;
 }
 
+/**
+ * TTFT bookkeeping (#89): the clock stops at the first token of ANY kind.
+ * Reasoning engines stream thinking deltas long before the first visible
+ * character; stamping only on content made the whole reasoning phase count
+ * as prefill (PP collapsed) while TG divided reasoning-inclusive
+ * completion tokens by the visible-only window (inflated several-fold).
+ * Returns the arrival time to record, or null when there is nothing to
+ * record — no token in this chunk, or TTFT was already measured (the first
+ * arrival wins, later chunks must not re-stamp it).
+ */
+export function firstTokenMs(
+  ev: Pick<SseChunkResult, 'content' | 'reasoning'>,
+  ttftMs: number,
+  nowMs: number,
+): number | null {
+  if (ttftMs > 0) return null;
+  if (ev.content === '' && !ev.reasoning) return null;
+  return nowMs;
+}
+
 export interface ReplySpeeds {
   /** Generation speed: completion tokens / (total − TTFT), tokens/s. */
   tg: number | null;
@@ -107,7 +156,10 @@ export interface ReplySpeeds {
  * tokens answer null (never Infinity, never NaN). A zero/absent TTFT (no
  * content token was ever parsed) yields null TG too — without a measured
  * first-token time the "generation window" would silently include prefill,
- * flattering the number the comment promises.
+ * flattering the number the comment promises. With #89 the TTFT is stamped
+ * on the first token of any kind, so for reasoning models the generation
+ * window covers the reasoning phase too — which is honest, because
+ * completion_tokens include those reasoning tokens.
  */
 export function computeSpeeds(t: ReplyTimings): ReplySpeeds {
   const genMs = t.totalMs - t.ttftMs;
@@ -122,6 +174,7 @@ export interface ChatMsgLike {
   role: string;
   content?: string;
   truncated?: boolean;
+  thinking?: boolean;
 }
 
 /**
@@ -137,6 +190,20 @@ export function patchLastAssistant<T extends ChatMsgLike>(msgs: T[], make: (last
   const next = [...msgs];
   next[next.length - 1] = make(last);
   return next;
+}
+
+/**
+ * Raise the thinking… indicator on the trailing assistant message (#89 fix
+ * round): returns the SAME array when the flag is already up. A reasoning
+ * engine streams thinking deltas by the thousand; re-rendering the whole
+ * transcript (new array identity, scroll effect) for a state that cannot
+ * change is pure waste. The content-append path clears the flag, so a
+ * later turn still gets its first patch.
+ */
+export function markThinking<T extends ChatMsgLike>(msgs: T[]): T[] {
+  const last = msgs[msgs.length - 1];
+  if (!last || last.role !== 'assistant' || last.thinking === true) return msgs;
+  return patchLastAssistant(msgs, (m) => ({ ...m, thinking: true }));
 }
 
 /**
@@ -170,6 +237,23 @@ export function estimateCostMicro(
   const inCost = Math.round((prompt * priceIn) / 1e6);
   const outCost = Math.round((completion * priceOut) / 1e6);
   return inCost + outCost;
+}
+
+/** A model is free when the catalog price is zero on BOTH sides (#89 fix
+ *  round): "free" must come from the price, never from the rounded
+ *  estimate — a paid model with a short reply also rounds to 0 micro. */
+export function isFreeModel(priceIn: number, priceOut: number): boolean {
+  return priceIn === 0 && priceOut === 0;
+}
+
+/**
+ * Cost label for one reply (#89): a free model reads "free" instead of the
+ * meaningless "≈ 0.0000 EUR"; anything else keeps the money format used
+ * everywhere else in the dashboard — including a paid model whose tiny
+ * reply rounds to 0 micro (that one is cheap, not free).
+ */
+export function costLabel(costMicro: number, currency: string, free: boolean): string {
+  return free ? 'free' : `≈ ${fmtMoney(costMicro, currency)}`;
 }
 
 /** Compact one-line speed label: 1612 → "1.6k", 43 → "43". */
