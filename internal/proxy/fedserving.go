@@ -57,8 +57,13 @@ func (d *schemeDispatch) RoundTrip(req *http.Request) (*http.Response, error) {
 	return d.inner.RoundTrip(req)
 }
 
+// isFedScheme is the transport's dispatch test for the federation schemes.
+// It compares against the store's constants (#78): the materializer mints the
+// base_urls, so a scheme rename must fail to compile here rather than fall
+// through to the plain transport and die as an "unsupported protocol scheme"
+// 502 at request time.
 func isFedScheme(scheme string) bool {
-	return scheme == "peer" || scheme == "hub"
+	return scheme == store.FedSchemePeer || scheme == store.FedSchemeHub
 }
 
 // RemoteTransport is the remote.Registry's tunnel seam (implemented by
