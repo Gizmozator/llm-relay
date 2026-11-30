@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Remote edge: two pump-phase guards after the #62 head timeout — `PROXY_BODY_IDLE_TIMEOUT_SECONDS` (default 300 s) ends a stream that goes silent after its first body byte (arms only after that byte, so a legitimate long non-streaming generation is never cut), and `PROXY_MAX_RESPONSE_SECONDS` (default 3600 s) is a hard total cap on head+body that bounds a headers-then-freeze engine and a slow-drip that resets the idle timer; either frees the tunnel slot and cancels the stalled relay call (#79)
 - Federation: admin peer enable/disable reads the peer row before committing — a failing follow-up read (e.g. a concurrent delete) no longer answers 500 after the change already took effect and silently skipped its audit line; the landed change is now always audited (#66)
 - Live dashboard: an internal group member whose name a public standalone row also carries now credits its busy to the pool's utilization series (copy, like any public member) — before, both folds skipped it while the pool row's active and limit still counted it, so the pool util under-read its own row (#65)
 - Usage recorder: the final shutdown grace is derived as 2×insertTimeout and the writer re-checks the abandon signal between the insert and the key touch, so Close no longer expires its grace beside a healthy writer mid-touch and races db.Close with a misleading "stuck" log (#64)

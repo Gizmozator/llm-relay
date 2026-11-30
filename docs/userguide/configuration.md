@@ -29,5 +29,5 @@ Environment (or `.env`, see `.env.example`):
 | `QUEUE_MAX_WAIT_SECONDS` | `300` | how long a queued request waits before `429` ("queue wait expired") |
 | `QUEUE_RETRY_AFTER_SECONDS` | `10` | the `Retry-After` value stamped on admission `429`s |
 | `PUBLIC_RELAY_URL` / `PUBLIC_DASHBOARD_URL` | — | URLs shown in the dashboard copy buttons and interpolated into the agent guide; **include the scheme**, and a hostname or a plain IP:port both work (LAN hosting: `http://192.0.2.10:8080`); relay is the **root** (no `/v1` — the dashboard appends `/v1` for the OpenAI base) |
-| `HEADLESS` (+ `RELAY_URL`/`RELAY_TOKEN`/`ENGINE_URL`/`ENGINE_TOKEN`, opt `PROXY_LISTEN` + `PROXY_HEAD_TIMEOUT_SECONDS`) | `false` | remote-backend connector: dial in to a relay and expose a local engine — see [remote-backends.md](remote-backends.md) |
+| `HEADLESS` (+ `RELAY_URL`/`RELAY_TOKEN`/`ENGINE_URL`/`ENGINE_TOKEN`, opt `PROXY_LISTEN` + `PROXY_HEAD_TIMEOUT_SECONDS` + `PROXY_BODY_IDLE_TIMEOUT_SECONDS` + `PROXY_MAX_RESPONSE_SECONDS`) | `false` | remote-backend connector: dial in to a relay and expose a local engine — see [remote-backends.md](remote-backends.md) |
 | `TZ` | `Europe/Helsinki` | timezone |

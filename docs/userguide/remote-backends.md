@@ -25,6 +25,8 @@ on its own.
 | `ENGINE_TOKEN` | — | bearer token for the engine (optional) |
 | `PROXY_LISTEN` | — (off) | **edge proxy mode**: bind a local `/v1` listener on this box that forwards its clients' traffic over the channel to the relay (see below). Empty = the connector binds nothing |
 | `PROXY_HEAD_TIMEOUT_SECONDS` | `900` | edge proxy mode: how long a forwarded request waits for the relay's response **head** before the edge answers `504` and frees its tunnel slot. Generous by design — non-streaming generations legitimately run 10+ min, so only a wedged-but-connected upstream ever reaches the bound; `0` disables it (wait forever) |
+| `PROXY_BODY_IDLE_TIMEOUT_SECONDS` | `300` | edge proxy mode: max **silence between body bytes** once the first byte has been forwarded, before the edge ends the stream and frees its tunnel slot. Arms only after the first byte — pre-first-byte silence is a legitimate long generation and stays unbounded; after it, silence is never legitimate (SSE keepalives flow every 20 s at worst, non-streaming bodies arrive in one burst). `0` disables it |
+| `PROXY_MAX_RESPONSE_SECONDS` | `3600` | edge proxy mode: hard **total cap** on one forwarded response (head wait + body together). Bounds what the other two cannot: an engine that sends headers then freezes before the first body byte forever, and a slow-drip stream that keeps resetting the idle timer. `0` disables it |
 
 One connector = one engine; run one connector per engine. The connector
 serves only `/v1/*` and `/health` to the relay — the tunnel never becomes a
@@ -51,12 +53,24 @@ the box instead of the relay; no keys live on the box.
 Guards on the path: a per-channel rate limit (tier 5, keyed on the backend,
 `RATELIMIT_REMOTE_CHANNEL_*`), a local concurrency cap with immediate `503`
 shed (never a queue), a body-size cap, and a loop guard — traffic arriving
-over a backend's channel is never routed back to that same backend. A
-forwarded request that sees no response head within
-`PROXY_HEAD_TIMEOUT_SECONDS` (default 15 min, above any legitimate
-generation) gets an honest `504`: the edge cancels the stalled request on
-the relay and releases its tunnel slot, so a wedged upstream can never
-occupy the channel forever.
+over a backend's channel is never routed back to that same backend. Three
+response timers keep a stalled engine from pinning a tunnel slot forever,
+each with `0` to disable it:
+
+- **`PROXY_HEAD_TIMEOUT_SECONDS`** (default 15 min) — time to the response
+  **head**. A request that sees no headers in time gets an honest `504`; the
+  edge cancels the stalled request on the relay and frees its slot. Generous
+  because a late head is legitimate for long non-streaming generations.
+- **`PROXY_BODY_IDLE_TIMEOUT_SECONDS`** (default 5 min) — max **silence between
+  body bytes**, armed only once the first byte has been forwarded. Before the
+  first byte silence is a normal long generation and stays unbounded; after
+  it, silence is never legitimate (SSE keepalives flow every 20 s at worst,
+  non-streaming bodies arrive in one burst), so a stream that starts then
+  freezes is ended and its slot freed.
+- **`PROXY_MAX_RESPONSE_SECONDS`** (default 1 h) — a hard **total cap** on the
+  whole response (head + body). It bounds the two cases the idle timer cannot:
+  an engine that headers then freezes before the first body byte forever, and
+  a slow-drip stream that keeps resetting the idle timer.
 
 Ready-made copies live in `deploy/remote-backend/`. Bring-up steps, how to
 verify on the relay and common failures: `docs/workflows/remote-backend.md`.

@@ -742,7 +742,9 @@ func runHeadless(cfg *config.Config) {
 	if cfg.ProxyListen != "" {
 		var err error
 		edge, err = remote.NewEdge(cfg.ProxyListen,
-			time.Duration(cfg.ProxyHeadTimeoutSec)*time.Second, log.Printf)
+			time.Duration(cfg.ProxyHeadTimeoutSec)*time.Second,
+			time.Duration(cfg.ProxyBodyIdleTimeoutSec)*time.Second,
+			time.Duration(cfg.ProxyMaxResponseSec)*time.Second, log.Printf)
 		if err != nil {
 			log.Fatalf("startup: %v", err)
 		}

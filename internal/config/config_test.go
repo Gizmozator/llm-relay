@@ -354,3 +354,77 @@ func TestEdgeHeadTimeoutKnob(t *testing.T) {
 		t.Errorf("PROXY_HEAD_TIMEOUT_SECONDS=0 did not reach config: %d", c.ProxyHeadTimeoutSec)
 	}
 }
+
+// PROXY_BODY_IDLE_TIMEOUT_SECONDS (#79): the edge inter-chunk idle bound
+// must reach the value main hands to remote.NewEdge, and the shipped
+// envDefault must equal remote.DefaultEdgeBodyIdleTimeout — same
+// pairing-guard idiom as TestEdgeHeadTimeoutKnob.
+func TestEdgeBodyIdleTimeoutKnob(t *testing.T) {
+	if old, ok := os.LookupEnv("PROXY_BODY_IDLE_TIMEOUT_SECONDS"); ok {
+		t.Cleanup(func() { os.Setenv("PROXY_BODY_IDLE_TIMEOUT_SECONDS", old) })
+	}
+	os.Unsetenv("PROXY_BODY_IDLE_TIMEOUT_SECONDS")
+	headlessEnv(t)
+	c, err := Load()
+	if err != nil {
+		t.Fatalf("valid headless config rejected: %v", err)
+	}
+	if got := time.Duration(c.ProxyBodyIdleTimeoutSec) * time.Second; got != remote.DefaultEdgeBodyIdleTimeout {
+		t.Errorf("env default %v drifted from remote.DefaultEdgeBodyIdleTimeout %v",
+			got, remote.DefaultEdgeBodyIdleTimeout)
+	}
+	t.Setenv("PROXY_BODY_IDLE_TIMEOUT_SECONDS", "42")
+	c, err = Load()
+	if err != nil {
+		t.Fatalf("valid headless config rejected: %v", err)
+	}
+	if c.ProxyBodyIdleTimeoutSec != 42 {
+		t.Errorf("PROXY_BODY_IDLE_TIMEOUT_SECONDS=42 did not reach config: %d", c.ProxyBodyIdleTimeoutSec)
+	}
+	// 0 is the documented escape hatch (no idle bound) and must survive.
+	t.Setenv("PROXY_BODY_IDLE_TIMEOUT_SECONDS", "0")
+	c, err = Load()
+	if err != nil {
+		t.Fatalf("PROXY_BODY_IDLE_TIMEOUT_SECONDS=0 rejected: %v", err)
+	}
+	if c.ProxyBodyIdleTimeoutSec != 0 {
+		t.Errorf("PROXY_BODY_IDLE_TIMEOUT_SECONDS=0 did not reach config: %d", c.ProxyBodyIdleTimeoutSec)
+	}
+}
+
+// PROXY_MAX_RESPONSE_SECONDS (#79): the edge whole-response cap must
+// reach the value main hands to remote.NewEdge, and the shipped
+// envDefault must equal remote.DefaultEdgeMaxResponse — same
+// pairing-guard idiom.
+func TestEdgeMaxResponseKnob(t *testing.T) {
+	if old, ok := os.LookupEnv("PROXY_MAX_RESPONSE_SECONDS"); ok {
+		t.Cleanup(func() { os.Setenv("PROXY_MAX_RESPONSE_SECONDS", old) })
+	}
+	os.Unsetenv("PROXY_MAX_RESPONSE_SECONDS")
+	headlessEnv(t)
+	c, err := Load()
+	if err != nil {
+		t.Fatalf("valid headless config rejected: %v", err)
+	}
+	if got := time.Duration(c.ProxyMaxResponseSec) * time.Second; got != remote.DefaultEdgeMaxResponse {
+		t.Errorf("env default %v drifted from remote.DefaultEdgeMaxResponse %v",
+			got, remote.DefaultEdgeMaxResponse)
+	}
+	t.Setenv("PROXY_MAX_RESPONSE_SECONDS", "42")
+	c, err = Load()
+	if err != nil {
+		t.Fatalf("valid headless config rejected: %v", err)
+	}
+	if c.ProxyMaxResponseSec != 42 {
+		t.Errorf("PROXY_MAX_RESPONSE_SECONDS=42 did not reach config: %d", c.ProxyMaxResponseSec)
+	}
+	// 0 is the documented escape hatch (no total cap) and must survive.
+	t.Setenv("PROXY_MAX_RESPONSE_SECONDS", "0")
+	c, err = Load()
+	if err != nil {
+		t.Fatalf("PROXY_MAX_RESPONSE_SECONDS=0 rejected: %v", err)
+	}
+	if c.ProxyMaxResponseSec != 0 {
+		t.Errorf("PROXY_MAX_RESPONSE_SECONDS=0 did not reach config: %d", c.ProxyMaxResponseSec)
+	}
+}

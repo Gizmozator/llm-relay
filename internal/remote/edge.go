@@ -64,6 +64,26 @@ const (
 	// sends headers — ever reaches it. The PROXY_HEAD_TIMEOUT_SECONDS
 	// envDefault must match; a config test guards the pairing.
 	DefaultEdgeHeadTimeout = 15 * time.Minute
+	// DefaultEdgeBodyIdleTimeout is the shipped default for the
+	// inter-chunk idle bound (#79). It arms only AFTER the first body
+	// byte has been forwarded: silence before that is a legitimate long
+	// non-streaming generation (headers arrive, the engine computes for
+	// minutes, then the body), silence after it never is — SSE streams
+	// send chunks or keepalives (the relay itself keepalives every 20 s)
+	// and non-streaming bodies arrive in one burst. The 5 min default
+	// stays generous for reasoning engines that gap between chunks. The
+	// PROXY_BODY_IDLE_TIMEOUT_SECONDS envDefault must match; a config
+	// test guards the pairing.
+	DefaultEdgeBodyIdleTimeout = 5 * time.Minute
+	// DefaultEdgeMaxResponse is the shipped default for the hard TOTAL
+	// cap on one forwarded response (#79): head wait + pump together.
+	// It bounds the two cases the idle timeout cannot reach — an engine
+	// that sends headers then freezes before the first body byte
+	// forever, and a slow-drip stream that keeps resetting the idle
+	// timer. One hour sits above any honest generation. The
+	// PROXY_MAX_RESPONSE_SECONDS envDefault must match; a config test
+	// guards the pairing.
+	DefaultEdgeMaxResponse = time.Hour
 )
 
 // Edge is the connector's local proxy listener. One Edge survives
@@ -77,6 +97,14 @@ type Edge struct {
 	// headTimeout bounds how long a forwarded request waits for the
 	// relay's response head (#62); <= 0 disables the bound.
 	headTimeout time.Duration
+	// bodyIdleTimeout bounds silence between body bytes once the first
+	// byte has been forwarded (#79); <= 0 disables the bound. It never
+	// arms before the first byte — pre-first-byte silence is a
+	// legitimate long generation.
+	bodyIdleTimeout time.Duration
+	// maxResponse caps the whole forwarded response — head wait plus
+	// pump together (#79); <= 0 disables the cap.
+	maxResponse time.Duration
 
 	slots chan struct{} // pre-auth concurrency cap
 
@@ -89,9 +117,13 @@ type Edge struct {
 // asked); here it is an error so a misconfigured call cannot silently
 // create a listener-less Edge. headTimeout bounds how long a forwarded
 // request waits for the relay's response head (#62, PROXY_HEAD_TIMEOUT_
-// SECONDS); <= 0 disables the bound and waits forever, the pre-#62
-// behavior.
-func NewEdge(listen string, headTimeout time.Duration, logf func(string, ...any)) (*Edge, error) {
+// SECONDS); bodyIdleTimeout bounds inter-chunk silence once the first body
+// byte has been forwarded (#79, PROXY_BODY_IDLE_TIMEOUT_SECONDS);
+// maxResponse caps the whole response, head wait plus pump (#79,
+// PROXY_MAX_RESPONSE_SECONDS). Each <= 0 disables its bound and waits
+// forever, the pre-#62/#79 behavior.
+func NewEdge(listen string, headTimeout, bodyIdleTimeout, maxResponse time.Duration,
+	logf func(string, ...any)) (*Edge, error) {
 	addr, err := normalizeEdgeAddr(listen)
 	if err != nil {
 		return nil, err
@@ -100,6 +132,7 @@ func NewEdge(listen string, headTimeout time.Duration, logf func(string, ...any)
 		logf = log.Printf
 	}
 	return &Edge{Addr: addr, logf: logf, headTimeout: headTimeout,
+		bodyIdleTimeout: bodyIdleTimeout, maxResponse: maxResponse,
 		slots: make(chan struct{}, edgeMaxConcurrent)}, nil
 }
 
@@ -280,8 +313,8 @@ func (e *Edge) forward(w http.ResponseWriter, r *http.Request) {
 	// the channel for ALL relay-side routing, not just this request. The
 	// bound is generous by design (default 15 min): a late head is
 	// legitimate for long non-streaming generations, only a true stall
-	// reaches it. The pump below stays unbounded — long SSE streams must
-	// survive their head timer.
+	// reaches it. The pump below has its own bounds (#79) — long SSE
+	// streams must survive the head timer.
 	var headTimer *time.Timer
 	if e.headTimeout > 0 {
 		headTimer = time.NewTimer(e.headTimeout)
@@ -291,6 +324,21 @@ func (e *Edge) forward(w http.ResponseWriter, r *http.Request) {
 	if headTimer != nil {
 		headC = headTimer.C
 	}
+	// The hard TOTAL cap (#79) spans the head wait AND the pump: it
+	// starts here and is never stopped at head arrival — the pump keeps
+	// selecting on the same timer. It catches what the pump's idle bound
+	// cannot: an engine that headers then freezes before the first body
+	// byte forever, and a slow-drip stream that keeps resetting the
+	// idle timer.
+	var totalTimer *time.Timer
+	if e.maxResponse > 0 {
+		totalTimer = time.NewTimer(e.maxResponse)
+		defer totalTimer.Stop()
+	}
+	var totalC <-chan time.Time // nil when the cap is disabled: never fires
+	if totalTimer != nil {
+		totalC = totalTimer.C
+	}
 	for {
 		select {
 		case f := <-ch:
@@ -299,7 +347,7 @@ func (e *Edge) forward(w http.ResponseWriter, r *http.Request) {
 				if headTimer != nil {
 					headTimer.Stop()
 				}
-				pumpEdgeResponse(w, e, conn, id, ch, release, t, r.Context())
+				pumpEdgeResponse(w, e, conn, id, ch, release, t, r.Context(), totalTimer)
 				return
 			case *fed.ResEnd:
 				release()
@@ -328,6 +376,18 @@ func (e *Edge) forward(w http.ResponseWriter, r *http.Request) {
 				e.Addr, id, e.headTimeout)
 			writeEdgeError(w, http.StatusGatewayTimeout, "relay did not send response headers within the head timeout")
 			return
+		case <-totalC:
+			// The whole-response cap expired before the head arrived
+			// (#79): same release-first-then-Cancel ordering as the
+			// head-timeout arm, same honest 504 envelope — the head
+			// wait is part of the response, and with the head bound
+			// disabled (0) this is the only thing bounding it.
+			release()
+			_ = conn.Send(&fed.Cancel{T: fed.TCancel, ID: id})
+			e.logf("remote: edge: backend channel %s: request %s exceeded the %s max response time before the head — answering 504",
+				e.Addr, id, e.maxResponse)
+			writeEdgeError(w, http.StatusGatewayTimeout, "relay did not complete the response within the max response time")
+			return
 		case <-conn.Done():
 			release()
 			writeEdgeError(w, http.StatusBadGateway, "relay channel lost")
@@ -345,8 +405,33 @@ func (e *Edge) forward(w http.ResponseWriter, r *http.Request) {
 // chunk goes to the local client and flushes (SSE must flow live), and
 // either side dying sends a Cancel so the relay stops generating into a
 // dead stream.
-func pumpEdgeResponse(w http.ResponseWriter, e *Edge, conn *fed.Conn, id string, ch <-chan fed.Frame, release func(), head *fed.Res, ctx context.Context) {
+//
+// The pump is bounded twice (#79). The inter-chunk idle timer arms only
+// after the first body byte has been forwarded — pre-first-byte silence
+// is a legitimate long non-streaming generation and stays unbounded —
+// and fires when a stream that had started then goes silent past
+// bodyIdleTimeout. The totalTimer (nil = no cap) is forward's whole-
+// response deadline, still running here. Either expiry ends the stream
+// the way a mid-stream ResEnd does — the status line is already out, so
+// the honest maximum is a closed stream the client's parser sees die
+// rather than hang — after Cancelling the relay off its stalled engine.
+func pumpEdgeResponse(w http.ResponseWriter, e *Edge, conn *fed.Conn, id string, ch <-chan fed.Frame, release func(), head *fed.Res, ctx context.Context, totalTimer *time.Timer) {
 	defer release()
+	var totalC <-chan time.Time // nil when the cap is disabled: never fires
+	if totalTimer != nil {
+		totalC = totalTimer.C
+	}
+	// The idle timer does not exist until the first byte goes out: the
+	// option-(b) rule is that silence BEFORE the first body byte is
+	// legitimate (headers arrive, the engine computes for minutes),
+	// silence AFTER it never is.
+	var idleTimer *time.Timer
+	var idleC <-chan time.Time
+	defer func() {
+		if idleTimer != nil {
+			idleTimer.Stop()
+		}
+	}()
 	for k, vs := range fed.WireResponseHeader(head.Headers) {
 		for _, v := range vs {
 			w.Header().Add(k, v)
@@ -382,12 +467,47 @@ func pumpEdgeResponse(w http.ResponseWriter, e *Edge, conn *fed.Conn, id string,
 				if fl != nil {
 					fl.Flush()
 				}
+				// A byte went out: the stream is alive, so the idle
+				// bound arms now (first chunk) or restarts (later
+				// chunks). Only non-empty chunks count — an empty
+				// ResBody forwards nothing the client could observe.
+				if e.bodyIdleTimeout > 0 {
+					if idleTimer == nil {
+						idleTimer = time.NewTimer(e.bodyIdleTimeout)
+						idleC = idleTimer.C
+					} else {
+						idleTimer.Reset(e.bodyIdleTimeout)
+					}
+				}
 			case *fed.ResEnd:
 				// t.Error mid-stream leaves the body truncated; the
 				// client's parser sees a closed stream — the honest
 				// maximum after the status line already went out.
 				return
 			}
+		case <-idleC:
+			// The stream had started, then went silent past the bound:
+			// never legitimate (SSE keepalives flow every 20 s at worst,
+			// non-streaming bodies arrive in one burst). Release the
+			// tunnel slot FIRST — same rule as the head-timeout arm:
+			// freeing the slot must never queue behind the Cancel — then
+			// Cancel so the relay unwinds its stalled engine call, and
+			// close the stream (the honest mid-stream truncation).
+			release()
+			_ = conn.Send(&fed.Cancel{T: fed.TCancel, ID: id})
+			e.logf("remote: edge: backend channel %s: request %s went silent for %s after the first body byte — ending the stream",
+				e.Addr, id, e.bodyIdleTimeout)
+			return
+		case <-totalC:
+			// The whole-response cap expired mid-stream (#79): bounds
+			// the slow-drip that keeps resetting the idle timer. Same
+			// release-first ordering and honest truncation as the idle
+			// arm above.
+			release()
+			_ = conn.Send(&fed.Cancel{T: fed.TCancel, ID: id})
+			e.logf("remote: edge: backend channel %s: request %s exceeded the %s max response time — ending the stream",
+				e.Addr, id, e.maxResponse)
+			return
 		case <-conn.Done():
 			return
 		case <-ctx.Done():

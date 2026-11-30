@@ -9,7 +9,7 @@ One binary (`cmd/llm-relay`): full server (standalone/hub/spoke role) or headles
 | `HEADLESS` | false (default) | true |
 | binds | relay + admin + TLS listeners | nothing (unless `PROXY_LISTEN`) |
 | state | SQLite `DB_PATH` (default `/data/llm-relay.db`), migrations | none — stateless pipe |
-| needs | `JWT_SECRET` ≥32 chars (HS256 floor; `openssl rand -hex 32`) | `RELAY_URL` (https-only), `RELAY_TOKEN` (rb-), `ENGINE_URL`; opt `ENGINE_TOKEN`, `RELAY_PIN`, `PROXY_LISTEN` (+ `PROXY_HEAD_TIMEOUT_SECONDS`) |
+| needs | `JWT_SECRET` ≥32 chars (HS256 floor; `openssl rand -hex 32`) | `RELAY_URL` (https-only), `RELAY_TOKEN` (rb-), `ENGINE_URL`; opt `ENGINE_TOKEN`, `RELAY_PIN`, `PROXY_LISTEN` (+ `PROXY_HEAD_TIMEOUT_SECONDS`, `PROXY_BODY_IDLE_TIMEOUT_SECONDS`, `PROXY_MAX_RESPONSE_SECONDS`) |
 | job | proxy + API + dashboard + federation | dial `RELAY_URL/remote/v1/connect`, expose engine, redial forever |
 
 Headless fail-fast at `config.Load`: missing/empty required vars, non-`https` `RELAY_URL` (no opt-out), malformed `RELAY_PIN`, bad `PROXY_LISTEN` → refuse boot (no dashboard to fix typos). Values trimmed at boot. `PROXY_LISTEN` bare port/`:port` → binds 127.0.0.1.

@@ -102,6 +102,19 @@ them as to any other traffic.
   Without the bound, `fed.MaxInflight` (16) stalled requests wedge the
   whole channel for all relay-side routing (#62). Generations legitimately
   run 10+ min, hence the generous default; `0` disables the bound.
+- **Body-idle bound** (`PROXY_BODY_IDLE_TIMEOUT_SECONDS`, default `300`): once
+  the first body byte has been forwarded, silence between body bytes past this
+  bound ends the stream (the client's parser sees it close) and releases the
+  tunnel slot, with a `Cancel` so the relay unwinds its stalled engine call.
+  It arms only after the first byte — pre-first-byte silence is a legitimate
+  long generation and stays unbounded — but a stream that starts then freezes
+  would otherwise pin its slot forever (#79); `0` disables the bound.
+- **Total-response cap** (`PROXY_MAX_RESPONSE_SECONDS`, default `3600`): a hard
+  cap on the whole response (head wait + pump). It bounds what the idle timer
+  cannot — an engine that headers then freezes before the first body byte
+  forever, and a slow-drip stream that keeps resetting the idle timer. On
+  expiry mid-stream the stream is ended and the slot released; on expiry before
+  the head the request answers `504` (#79); `0` disables the cap.
 - **Loop guard**: a request that arrived over backend X's channel is
   never routed back to X — a group falls over to its other members, a
   single-model request hosted on X is refused. Ordinary (non-edge)
