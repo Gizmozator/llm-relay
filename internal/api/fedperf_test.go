@@ -41,11 +41,12 @@ type fedPerfJSON struct {
 	} `json:"peers"`
 	LocalLatency []*fedPerfLatJSON `json:"local_latency"`
 	Host         struct {
-		Available bool       `json:"available"`
-		Reason    *string    `json:"reason"`
-		MemLimit  *int64     `json:"mem_limit_bytes"`
-		CPUPct    []*float64 `json:"cpu_pct"`
-		MemBytes  []*int64   `json:"mem_bytes"`
+		Available  bool       `json:"available"`
+		Reason     *string    `json:"reason"`
+		ReasonKind *string    `json:"reason_kind"`
+		MemLimit   *int64     `json:"mem_limit_bytes"`
+		CPUPct     []*float64 `json:"cpu_pct"`
+		MemBytes   []*int64   `json:"mem_bytes"`
 	} `json:"host"`
 }
 
@@ -161,6 +162,9 @@ func TestFedPerfEndpoint(t *testing.T) {
 	// reason (the page captions instead of charting) — never absent.
 	if none.Host.Reason == nil || *none.Host.Reason == "" || none.Host.Available {
 		t.Errorf("unwired host payload = %+v, want available=false + reason", none.Host)
+	}
+	if none.Host.ReasonKind == nil || *none.Host.ReasonKind != "unwired" {
+		t.Errorf("unwired host reason_kind = %v, want the unwired kind", none.Host.ReasonKind)
 	}
 }
 
@@ -363,6 +367,9 @@ func TestFedPerfHostBlipKeepsHistory(t *testing.T) {
 	}
 	if perf.Host.Reason == nil || !strings.Contains(*perf.Host.Reason, "cpu.stat unreadable") {
 		t.Errorf("blip reason = %v, want the sampler's warning beside the data", perf.Host.Reason)
+	}
+	if perf.Host.ReasonKind == nil || *perf.Host.ReasonKind != "sampler" {
+		t.Errorf("blip reason_kind = %v, want the sampler kind", perf.Host.ReasonKind)
 	}
 	var nCPU int
 	for _, v := range perf.Host.CPUPct {

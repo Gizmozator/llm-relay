@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Fedperf: the host headroom states are distinct and honest — availability is window-scoped (a ring outside the window no longer renders invisible charts), a typed `reason_kind` gates the cgroup-v2 remediation to machine-side causes only, and the no-fed-traffic view derives its time axis from the payload (#69)
 - Fedperf: host CPU/RAM headroom stays on screen through a transient sampler blip — availability now follows the samples actually present (and a usable bucket axis), with the sampler's reason shown as a warning beside the charts instead of hiding days of valid ring history (#69)
 - Fedperf: the bucket-label layout is now one constant exported by the store and parsed by the API, and an axis that layout cannot parse is logged instead of silently dropping both live-telemetry folds (#68)
 - Fedperf: the pong-ring copy-out (`PeerRTTSamples`) now index-walks the ring with a binary-searched window boundary — one allocation per peer per page load instead of two full ring materializations (~60 MB transient at the full 30 240 × 32-peer ring) (#67)

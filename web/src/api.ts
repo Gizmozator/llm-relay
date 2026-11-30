@@ -766,15 +766,22 @@ export interface FedPerfPeer {
 
 /** This relay's own cgroup CPU/RAM folded onto the perf bucket axis
  *  (ticket #54, #45 phase 2): peak CPU % (of one core) and peak RAM bytes
- *  per bucket. `available` means there is something to draw (#69): a bucket
- *  axis AND at least one sample. `reason` is a warning that can accompany
- *  an available payload — a transient sampler failure shows beside the
- *  charts, whose history stays rendered; only a payload with nothing to
- *  draw replaces the charts with the caption. Optional for API drift: an
- *  older server simply omits it. */
+ *  per bucket. `available` means there is something to draw (#69): at
+ *  least one sample landed INSIDE this window's axis — not merely that a
+ *  ring exists. `reason` is a warning that can accompany an available
+ *  payload — a transient sampler failure shows beside the charts, whose
+ *  history stays rendered; only a payload with nothing to draw replaces
+ *  the charts with the caption. `reason_kind` is the machine-readable
+ *  cause class (ocr round): 'unwired' (sampler not enabled), 'sampler'
+ *  (cgroup read failing), 'axis' (no parseable bucket axis), 'window'
+ *  (ring holds samples but none inside this window), 'startup' (first
+ *  sample pending) — null/absent when healthy; the page shows the cgroup
+ *  remediation only for the machine-side kinds. Optional for API drift:
+ *  an older server simply omits it. */
 export interface FedPerfHost {
   available: boolean;
   reason?: string | null;
+  reason_kind?: string | null;
   mem_limit_bytes?: number | null;
   cpu_pct: (number | null)[];
   mem_bytes: (number | null)[];

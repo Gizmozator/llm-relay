@@ -75,21 +75,37 @@ func TestFedPerfHostAvailability(t *testing.T) {
 	s := &Server{HostStats: smp}
 	axis := time.Date(2026, 11, 28, 13, 0, 0, 0, time.UTC)
 
-	// Healthy: axis + samples → available, no reason.
-	out := s.fedPerfHost(axis, true, time.Minute, 120)
-	if out["available"] != true || out["reason"] != nil {
-		t.Errorf("healthy host = %v, want available with no reason", out)
+	// Unwired sampler: a machine-side cause with its own kind.
+	out := (&Server{}).fedPerfHost(axis, true, time.Minute, 120)
+	if out["available"] != false || out["reason_kind"] != "unwired" {
+		t.Errorf("unwired host = %v, want unavailable with the unwired kind", out)
+	}
+	// Healthy: axis + samples inside it → available, no reason, no kind.
+	out = s.fedPerfHost(axis, true, time.Minute, 120)
+	if out["available"] != true || out["reason"] != nil || out["reason_kind"] != nil {
+		t.Errorf("healthy host = %v, want available with no reason/kind", out)
 	}
 	// #69a: unparseable axis (store/API drift) — the fold is skipped, so
 	// "available" would promise an empty chart with no explanation.
 	out = s.fedPerfHost(time.Time{}, false, time.Minute, 120)
-	if out["available"] != false || out["reason"] == nil {
-		t.Errorf("axis-fail host = %v, want unavailable with a reason", out)
+	if out["available"] != false || out["reason"] == nil || out["reason_kind"] != "axis" {
+		t.Errorf("axis-fail host = %v, want unavailable with an axis-kind reason", out)
 	}
 	// Empty axis (no rows in the window): same — nothing to plot.
 	out = s.fedPerfHost(time.Time{}, false, time.Minute, 0)
-	if out["available"] != false || out["reason"] == nil {
-		t.Errorf("empty-axis host = %v, want unavailable with a reason", out)
+	if out["available"] != false || out["reason"] == nil || out["reason_kind"] != "axis" {
+		t.Errorf("empty-axis host = %v, want unavailable with an axis-kind reason", out)
+	}
+	// ocr round: the ring holds samples but NONE inside this window (a
+	// past calendar window beyond the ring's reach) — availability is
+	// window-scoped, so this is unavailable with its own kind, not the
+	// misleading "history exists" pass.
+	out = s.fedPerfHost(axis.Add(-5*time.Hour), true, time.Minute, 120)
+	if out["available"] != false {
+		t.Errorf("out-of-window ring = %v, want unavailable", out)
+	}
+	if r, _ := out["reason"].(string); !strings.Contains(r, "no host samples fall inside this window") || out["reason_kind"] != "window" {
+		t.Errorf("out-of-window reason/kind = %v/%v, want the window explanation", out["reason"], out["reason_kind"])
 	}
 
 	// #69b: transient sampler failure with history — the ring keeps its
@@ -103,8 +119,8 @@ func TestFedPerfHostAvailability(t *testing.T) {
 	if out["available"] != true {
 		t.Errorf("sampler blip dropped the history: %v, want available", out)
 	}
-	if r, _ := out["reason"].(string); !strings.Contains(r, "cpu.stat unreadable") {
-		t.Errorf("blip reason = %v, want the sampler's warning", out["reason"])
+	if r, _ := out["reason"].(string); !strings.Contains(r, "cpu.stat unreadable") || out["reason_kind"] != "sampler" {
+		t.Errorf("blip reason/kind = %v/%v, want the sampler's warning as a sampler-kind", out["reason"], out["reason_kind"])
 	}
 	cpu, _ := out["cpu_pct"].([]*float64)
 	var n int
