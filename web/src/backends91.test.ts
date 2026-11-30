@@ -51,12 +51,17 @@ test('#91 the page calls its rows backends, like the admin Backends page', () =>
   assert.ok(admin.includes('title="Add backend"'), 'the shared modal title matches the admin page');
 });
 
-test('#91 the Keys page section and the Settings wording follow the new name', () => {
-  assert.match(src('./pages/Keys.tsx'), /<h3>My backends<\/h3>/);
+test('#91 the Settings wording follows the new name; the Keys token section does not', () => {
   const settings = src('./pages/Settings.tsx');
   assert.match(settings, /label="Let users register their own backends"/);
   assert.match(settings, /label="Allow private targets for user backends"/);
   assert.match(settings, /Users get a “My backends” page/);
+  // #91 review: the ticket pointed at the Keys section in error. That section
+  // lists the caller's federation tokens (api.myPeers(), minted as type
+  // "Server token") — connected spokes, not the user's own backends — so its
+  // heading keeps the server wording and belongs to the token vocabulary.
+  // Pinned so a future sweep does not "finish" the rename here.
+  assert.match(src('./pages/Keys.tsx'), new RegExp(`<h3>${OLD_LABEL}</h3>`));
 });
 
 test('#91 the rename is label-only: the route path and the file names stay', () => {
@@ -65,20 +70,28 @@ test('#91 the rename is label-only: the route path and the file names stay', () 
   assert.ok(readFileSync(new URL('./pages/MyServers.tsx', import.meta.url), 'utf8'));
 });
 
-test('#91 the old label survives nowhere in the dashboard or the docs', () => {
+// The one place the old wording is CORRECT: the Keys section that lists the
+// caller's federation tokens (minted as type "Server token") is about servers,
+// not the renamed page (#91 review). The sweep below allows exactly this many
+// occurrences in this one file — a second one, or one anywhere else, is the
+// old label back.
+const ALLOWED_HITS: Record<string, number> = { 'pages/Keys.tsx': 1 };
+
+test('#91 the old label survives nowhere except the federation-token section', () => {
   // The ticket's grep-clean target: the dashboard sources and the user guide.
   // docs/plans/ is history and is deliberately not swept.
   const roots: [URL, string[]][] = [
     [new URL('./', import.meta.url), ['.ts', '.tsx', '.css']],
     [new URL('../../docs/userguide/', import.meta.url), ['.md']],
   ];
-  const hits: string[] = [];
+  const needle = new RegExp(OLD_LABEL, 'gi');
+  const hits: Record<string, number> = {};
   for (const [root, exts] of roots) {
     for (const rel of readdirSync(root, { recursive: true, encoding: 'utf8' })) {
       if (!exts.some((e) => rel.endsWith(e))) continue;
-      const text = readFileSync(new URL(rel, root), 'utf8');
-      if (text.toLowerCase().includes(OLD_LABEL.toLowerCase())) hits.push(rel);
+      const n = (readFileSync(new URL(rel, root), 'utf8').match(needle) ?? []).length;
+      if (n > 0) hits[rel] = n;
     }
   }
-  assert.deepEqual(hits, [], 'the label is renamed everywhere it is user-visible');
+  assert.deepEqual(hits, ALLOWED_HITS, 'the label is renamed everywhere it names the page');
 });
