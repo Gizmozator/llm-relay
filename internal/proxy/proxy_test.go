@@ -4,7 +4,9 @@ package proxy_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -162,6 +164,72 @@ func TestProxySessionHeaderAndDerive(t *testing.T) {
 	row := h.usageRow(t)
 	if row.SessionID == nil || *row.SessionID != "explicit-sess" {
 		t.Errorf("session = %v, want explicit-sess", row.SessionID)
+	}
+}
+
+// #72: X-Session-Id is client-controlled and uncapped (Go's 1 MiB header
+// default is the only bound) and lands in usage_log.session_id — retention
+// defaults to forever, so a megabyte id is a megabyte row per request. The
+// persisted id must be the sessions tracker's bounded sessionKey() form:
+// ids ≤128 B verbatim (dashboards group on them), longer ones collapsed to
+// the same stable SHA-256 digest the tracker uses.
+func TestProxyOversizedSessionIdBounded(t *testing.T) {
+	h := newHarness(t, chatUpstream(t))
+	huge := strings.Repeat("x", 200_000)
+	sum := sha256.Sum256([]byte(huge))
+	wantHuge := "h:" + hex.EncodeToString(sum[:])
+	boundary := strings.Repeat("b", 128) // exactly sessionKeyMax: stays verbatim
+
+	for i := 0; i < 2; i++ {
+		resp := h.post(t, "/v1/chat/completions", `{"model":"pub-model","messages":[{"role":"user","content":"x"}]}`,
+			map[string]string{"X-Session-Id": huge})
+		resp.Body.Close()
+	}
+	resp := h.post(t, "/v1/chat/completions", `{"model":"pub-model","messages":[{"role":"user","content":"x"}]}`,
+		map[string]string{"X-Session-Id": boundary})
+	resp.Body.Close()
+
+	// Wait for the recorder to flush all three rows.
+	var rows []store.UsageRow
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		var err error
+		_, rows, err = store.UsageDetail(context.Background(), h.db, &store.UsageFilter{AllUsers: true}, 1, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) == 3 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("usage rows = %d, want 3", len(rows))
+	}
+
+	var hugeSeen, boundarySeen int
+	for _, r := range rows {
+		if r.SessionID == nil {
+			t.Fatalf("row %d has no session_id", r.ID)
+		}
+		switch *r.SessionID {
+		case wantHuge:
+			hugeSeen++
+		case boundary:
+			boundarySeen++
+		default:
+			t.Errorf("row %d session_id = %d bytes, want the collapsed digest or the 128-byte id verbatim",
+				r.ID, len(*r.SessionID))
+		}
+	}
+	// Both oversized requests collapsed to the SAME digest: bounded and
+	// stable across requests (reverting the normalization lands the raw
+	// 200 KB header here and fails both counts).
+	if hugeSeen != 2 {
+		t.Errorf("rows with the collapsed digest = %d, want 2 (oversized id not normalized, or unstable)", hugeSeen)
+	}
+	if boundarySeen != 1 {
+		t.Errorf("rows with the 128-byte id verbatim = %d, want 1", boundarySeen)
 	}
 }
 

@@ -363,6 +363,20 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	session := r.Header.Get("X-Session-Id")
 	if session == "" {
 		session = DeriveSession(endpoint, body, key.ID, peek.Model)
+	} else {
+		// #72: the header is client-controlled and uncapped (Go's 1 MiB
+		// header default is the only bound) and this value is persisted
+		// verbatim into usage_log.session_id — retention defaults to
+		// forever, so a megabyte id is a megabyte row, forever. Normalize
+		// with the sessions tracker's own sessionKey(): ids ≤ sessionKeyMax
+		// stay verbatim (dashboards group on them), longer ones collapse to
+		// the same stable SHA-256 digest the tracker uses, so the metered
+		// id, the affinity key, the drain SessionRecent bind and the
+		// in-memory tracker all agree. This is the single seam for every
+		// usage row: direct clients, fed-served requests (fed/serve.go
+		// rebuilds the http.Request and re-enters this handler) and edge
+		// tunnels all stamp their session here.
+		session = sessionKey(session)
 	}
 
 	// Group requests fan out over the group's members: hard exclusions
