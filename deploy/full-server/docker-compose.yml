@@ -4,7 +4,7 @@
 # Docs: README.md
 services:
   llm-relay:
-    image: gitea.example.fi/you/llm-relay:latest
+    image: ghcr.io/gizmozator/llm-relay:latest
     restart: unless-stopped
     ports:
       - "8080:8080"   # relay API (/v1/*) — apps point here

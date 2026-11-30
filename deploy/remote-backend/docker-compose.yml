@@ -5,7 +5,7 @@
 # Docs: docs/workflows/remote-backend.md
 services:
   llm-relay:
-    image: gitea.example.fi/you/llm-relay:latest
+    image: ghcr.io/gizmozator/llm-relay:latest
     restart: unless-stopped
     env_file: .env
     # The connector dials out only — it binds no ports (unless PROXY_LISTEN

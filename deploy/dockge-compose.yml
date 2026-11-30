@@ -10,7 +10,7 @@
 
 services:
   llm-relay:
-    image: gitea.example.fi/you/llm-relay:latest
+    image: ghcr.io/gizmozator/llm-relay:latest
     container_name: llm-relay
     restart: unless-stopped
     ports:

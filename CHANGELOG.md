@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Deploy examples now pull `ghcr.io/gizmozator/llm-relay` (root and all `deploy/` compose files, `.env.example`) instead of the maintainer's Gitea registry — public users get releases from the GitHub mirror with no homelab dependency; `make docker-release` still publishes the Gitea-registry mirror for homelab pulls
+
 ## v0.3.6 — 2026-11-30
 
 - Live view: a finished stream's end time is now sampled under the tracker's mutex, so concurrent finishes can no longer append the recent-streams list out of End order and trip pruneRecent's window scan (#85)

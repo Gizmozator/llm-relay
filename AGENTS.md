@@ -23,7 +23,9 @@ This repo is published to GitHub (`github` remote, `github.com/Gizmozator/llm-re
 **public**). Nothing homelab-specific or personal may enter it: no home hostnames,
 domains or IPs (`*.rantaeskola.fi`, `10.0.1.x`, …), usernames, emails, tokens or
 real deployment URLs — in code, docs, screenshots or commit messages. The one
-allowed exception is `gitea.example.fi` (public style repo + image registry)
+allowed exception is `gitea.example.fi` (public style repo + maintainer
+image registry — user-facing examples and compose files pull
+`ghcr.io/gizmozator/llm-relay` instead)
 and its `you` org paths. Use generic examples (`relay.example.fi`) in docs and
 overridable placeholders in config. Plan docs use `**Owner:** maintainer`, never
 a personal name. Before pushing, scan the diff's added lines (AGENTS.md is
