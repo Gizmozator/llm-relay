@@ -1,0 +1,69 @@
+# Chat page
+
+An ephemeral playground for **testing backends** and chatting with served
+models straight from the dashboard — no API key to mint or paste. It is a
+debug tool first: "does bob's box actually answer", "is that federated
+model alive", "how fast is this pool" — casual chatting second.
+
+Switch: `CHAT_PAGE` (default on). Off, the endpoints answer 404 like they
+never existed and the nav entry hides.
+
+## How it works
+
+Pick three things and type:
+
+- **Usage counted to:** one of your own API keys. This is an *attribution
+  tag*, not access control — keys are your usage-tracking labels, and every
+  model you can see works with any of your keys. Metering runs like normal
+  traffic (fairness ledger, red limits and the key's own rate limits all
+  apply). Usage rows carry `endpoint=chat` — the same tag ordinary
+  `/v1/chat/completions` API traffic uses, so the endpoint alone does not
+  isolate playground rows in History. A dedicated key named `test` does:
+  picking it here keeps chat usage out of your apps' numbers entirely.
+- **Model:** every model this relay shows you (the same list as the Models
+  page — public models, groups, and federated ones marked `(fed)`).
+- **Pin backend** (optional, when the model has backends you may pin):
+  forces the reply to a specific machine — your own servers for users,
+  any server for admins. For a group it restricts the pool to that box;
+  the reply line then proves which box actually served.
+
+Each turn streams token by token, and the browser resends the whole
+conversation every turn — the server keeps no conversation state.
+
+## The diagnostics line
+
+Under every reply:
+
+```
+bob-box · 1.2s to first token · PP 1.6k t/s · TG 43 t/s · 312→188 tok · ≈ 0.004 €
+```
+
+- **served-by** — the backend that actually answered. For a pool that
+  exposes its members (a provider pool) this is the member's box the routing
+  picked or your pin forced; for a pool with hidden membership it is the pool
+  name — who is inside a hidden pool stays the operator's business.
+- **to first token** — client-measured time to first token.
+- **PP / TG** — benchmark-style speeds computed from the timings and the
+  usage chunk: prompt tokens / TTFT and completion tokens / generation
+  time. Approximations by design (TTFT includes queue and network) —
+  enough to compare boxes, not to certify them.
+- **tokens and ≈ cost** — per reply, plus a running session total in the
+  footer. The cost is the catalog-price estimate (the Models page prices);
+  group models bill by the member that served, so their cost shows only
+  when the model is a plain row.
+
+## Privacy
+
+Conversations are **not saved anywhere**: they live in the browser tab and
+a reload (or Clear) erases them. The relay records what it always records —
+meters (tokens, cost, model, status, latency) — never message content.
+This is the same stance as the rest of the relay → [privacy](privacy.md).
+
+## Notes
+
+- The chat dispatch runs through the full proxy pipeline in-process:
+  selection, admission queue, fairness, streaming and metering behave
+  exactly as for API-key traffic. Chat traffic is real traffic.
+- Long conversations resend their whole context every turn, so prompt
+  tokens grow quadratically — the footer totals are there so you notice.
+- Revoked keys are not offered; a key revoked mid-session is refused.

@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Chat page: an ephemeral dashboard playground for testing backends — pick one of your own keys as the usage-attribution tag, any model visible to you (federated marked), optionally pin a backend; replies stream through the full proxy pipeline in-process (no token minting, no loopback) and meter to the selected key with `endpoint=chat`, each reply showing served-by / time-to-first-token / PP / TG. `CHAT_PAGE` env gates the surface (default on); conversations live in the browser only and nothing is stored server-side (#87)
+
 ## v0.3.7 — 2026-11-30
 
 - Update check: the relay now polls GitHub's latest-release endpoint on a timer (`UPDATE_CHECK`, default on; `UPDATE_CHECK_INTERVAL`, default 12h) and shows a dismissible "A new version is available: vX.Y.Z" banner to every user when a newer release exists; the anonymous request carries no instance data, a dev/describe build skips the check entirely, and the mirror's release workflow now publishes a GitHub Release per tag so releases are discoverable (#86)

@@ -414,6 +414,9 @@ export interface PublicModel {
   bench_tok_per_s: number;
   bench_pp_tok_per_s: number;
   bench_at: string;
+  /** True for a federated entry (#87): a materialized row (or a group with
+   *  a federated member). Additive — absent means local. */
+  fed?: boolean;
 }
 
 export interface Settings {
@@ -939,6 +942,9 @@ export interface Info {
    *  is admin-only). Absent = off, so an off deployment's payload is exactly
    *  the pre-feature one. */
   user_backends?: boolean;
+  /** Present only when the dashboard chat page is ON (ticket #87, the
+   *  CHAT_PAGE env): the flag the Chat nav entry gates on. Absent = off. */
+  chat_page?: boolean;
 }
 
 export class ApiError extends Error {
@@ -1254,6 +1260,12 @@ export const api = {
 
   // public model catalog (any user)
   getModels: () => request<{ models: PublicModel[] }>('GET', '/api/models'),
+  /** Backend pin options for the chat page (#87): the backends serving one
+   *  model that the caller may pin (own for users, all for admins). */
+  chatBackends: (model: string) =>
+    request<{ backends: { id: number; name: string }[] }>('GET', '/api/chat/backends', {
+      query: { model },
+    }),
 
   // usage
   usageSummary: (admin: boolean, q: UsageQuery & { group_by: GroupBy }) =>

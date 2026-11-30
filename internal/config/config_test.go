@@ -473,3 +473,33 @@ func TestUpdateCheckKnobs(t *testing.T) {
 		t.Errorf("UPDATE_CHECK_INTERVAL=6h did not reach config: %v", c.UpdateCheckInterval)
 	}
 }
+
+// CHAT_PAGE (#87): the dashboard chat page ships ON — the documented default
+// in configuration.md is "true", and this test is the pairing guard for that
+// number. Explicit off (0/false) must reach the config so the chat endpoints
+// answer 404 and the page hides.
+func TestChatPageKnob(t *testing.T) {
+	if old, ok := os.LookupEnv("CHAT_PAGE"); ok {
+		t.Cleanup(func() { os.Setenv("CHAT_PAGE", old) })
+	}
+	os.Unsetenv("CHAT_PAGE")
+	t.Setenv("JWT_SECRET", "0123456789abcdef0123456789abcdef")
+	t.Setenv("PORT", "8080")
+	t.Setenv("ADMIN_PORT", "8081")
+
+	c, err := Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if !c.ChatPage {
+		t.Error("CHAT_PAGE default must be true (the documented shipped default)")
+	}
+	t.Setenv("CHAT_PAGE", "0")
+	c, err = Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if c.ChatPage {
+		t.Error("CHAT_PAGE=0 did not reach config (chat page still enabled)")
+	}
+}

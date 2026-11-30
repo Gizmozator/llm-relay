@@ -4,6 +4,7 @@ import { Navigate, Route, Routes } from 'react-router-dom';
 import { AuthProvider } from './auth';
 import { FedRoleProvider } from './fedrole';
 import { UserBackendsProvider } from './userbackends';
+import { ChatPageProvider } from './chatpage';
 import { ToastProvider } from './components/Toast';
 import Layout, { RequireAdmin, RequireAuth } from './Layout';
 import { Loading } from './components/ui';
@@ -31,6 +32,7 @@ const UsagePage = lazyPage(() => import('./pages/Usage'));
 const HistoryPage = lazyPage(() => import('./pages/History'));
 const FairnessPage = lazyPage(() => import('./pages/Fairness'));
 const KeysPage = lazyPage(() => import('./pages/Keys'));
+const ChatPage = lazyPage(() => import('./pages/Chat'));
 const MyServersPage = lazyPage(() => import('./pages/MyServers'));
 const AgentGuidePage = lazyPage(() => import('./pages/AgentGuide'));
 const SetupGuidePage = lazyPage(() => import('./pages/SetupGuide'));
@@ -75,44 +77,47 @@ export default function App() {
       <AuthProvider>
         <FedRoleProvider>
           <UserBackendsProvider>
-            <Suspense fallback={<Loading label="Loading…" />}>
-              <Routes>
-                <Route path={ROUTES.login} element={<LoginPage />} />
-                <Route
-                  element={
-                    <RequireAuth>
-                      <Layout />
-                    </RequireAuth>
-                  }
-                >
-                  <Route index element={<DashboardPage />} />
-                  <Route path={childPath(ROUTES.usage)} element={<UsagePage admin={false} />} />
-                  <Route path={childPath(ROUTES.history)} element={<HistoryPage admin={false} />} />
-                  <Route path={childPath(ROUTES.fairness)} element={<FairnessPage />} />
-                  <Route path={childPath(ROUTES.keys)} element={<KeysPage />} />
-                  <Route path={childPath(ROUTES.servers)} element={<MyServersPage />} />
-                  <Route path={childPath(ROUTES.agents)} element={<AgentGuidePage />} />
-                  <Route path={childPath(ROUTES.setup)} element={<SetupGuidePage />} />
-                  <Route path={childPath(ROUTES.models)} element={<ModelsPage />} />
-                  {ADMIN_ROUTES.map((r) => (
-                    <Route
-                      key={r.path}
-                      path={childPath(r.path)}
-                      element={<RequireAdmin>{ADMIN_ELEMENTS[r.path]}</RequireAdmin>}
-                    />
-                  ))}
-                  {/* The Servers page merged into Federation (#7). The route stays
-                      as a redirect so old bookmarks and links keep working; replace
-                      keeps it out of the back-stack so the browser does not ping-pong
-                      between the dead URL and the merged page. */}
+            <ChatPageProvider>
+              <Suspense fallback={<Loading label="Loading…" />}>
+                <Routes>
+                  <Route path={ROUTES.login} element={<LoginPage />} />
                   <Route
-                    path={childPath(ROUTES.adminServersLegacy)}
-                    element={<Navigate to={ROUTES.adminFederation} replace />}
-                  />
-                </Route>
-                <Route path="*" element={<Navigate to={ROUTES.dashboard} replace />} />
-              </Routes>
-            </Suspense>
+                    element={
+                      <RequireAuth>
+                        <Layout />
+                      </RequireAuth>
+                    }
+                  >
+                    <Route index element={<DashboardPage />} />
+                    <Route path={childPath(ROUTES.usage)} element={<UsagePage admin={false} />} />
+                    <Route path={childPath(ROUTES.history)} element={<HistoryPage admin={false} />} />
+                    <Route path={childPath(ROUTES.fairness)} element={<FairnessPage />} />
+                    <Route path={childPath(ROUTES.keys)} element={<KeysPage />} />
+                    <Route path={childPath(ROUTES.chat)} element={<ChatPage />} />
+                    <Route path={childPath(ROUTES.servers)} element={<MyServersPage />} />
+                    <Route path={childPath(ROUTES.agents)} element={<AgentGuidePage />} />
+                    <Route path={childPath(ROUTES.setup)} element={<SetupGuidePage />} />
+                    <Route path={childPath(ROUTES.models)} element={<ModelsPage />} />
+                    {ADMIN_ROUTES.map((r) => (
+                      <Route
+                        key={r.path}
+                        path={childPath(r.path)}
+                        element={<RequireAdmin>{ADMIN_ELEMENTS[r.path]}</RequireAdmin>}
+                      />
+                    ))}
+                    {/* The Servers page merged into Federation (#7). The route stays
+                        as a redirect so old bookmarks and links keep working; replace
+                        keeps it out of the back-stack so the browser does not ping-pong
+                        between the dead URL and the merged page. */}
+                    <Route
+                      path={childPath(ROUTES.adminServersLegacy)}
+                      element={<Navigate to={ROUTES.adminFederation} replace />}
+                    />
+                  </Route>
+                  <Route path="*" element={<Navigate to={ROUTES.dashboard} replace />} />
+                </Routes>
+              </Suspense>
+            </ChatPageProvider>
           </UserBackendsProvider>
         </FedRoleProvider>
       </AuthProvider>

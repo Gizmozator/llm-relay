@@ -12,6 +12,9 @@ export const ROUTES = {
   history: '/history',
   fairness: '/fairness',
   keys: '/keys',
+  // Dashboard chat playground (#87): any user; the page and its nav entry
+  // only surface when CHAT_PAGE is on, and the API 404s when it is off.
+  chat: '/chat',
   // Self-service backends (ticket #35): any user; the page and its nav entry
   // only surface when the admin toggle is on, and the API 404s when it is off.
   servers: '/servers',

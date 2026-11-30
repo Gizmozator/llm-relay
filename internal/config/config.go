@@ -167,6 +167,13 @@ type Config struct {
 	// internal/updatecheck); a dev/describe build skips it regardless.
 	UpdateCheck         bool          `env:"UPDATE_CHECK" envDefault:"true"`
 	UpdateCheckInterval time.Duration `env:"UPDATE_CHECK_INTERVAL" envDefault:"12h"`
+
+	// Dashboard chat page (ticket #87): the ephemeral backend-testing
+	// playground. CHAT_PAGE=0/false turns the whole surface off: the chat
+	// endpoints answer 404 like they do not exist and the dashboard hides
+	// the page. Conversations are browser-only either way — the switch
+	// exists for deployments that want no chat surface at all.
+	ChatPage bool `env:"CHAT_PAGE" envDefault:"true"`
 }
 
 // AdmissionKnobs assembles the resolved queue sizing (ticket #33).

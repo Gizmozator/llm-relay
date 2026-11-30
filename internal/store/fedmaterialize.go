@@ -55,6 +55,30 @@ func SyntheticBaseURL(baseURL string) (kind string, peerID int64, ok bool) {
 	return ref.Kind, ref.PeerID, ok
 }
 
+// SyntheticBackendIDs returns the id set of backends whose base_url names a
+// federation location (peer://… / hub://…) — the hosts of materialized rows.
+// One cheap full-table read so a caller can mark federated catalog entries
+// without a per-row lookup (the chat page marks fed models, #87).
+func SyntheticBackendIDs(db *sql.DB) (map[int64]bool, error) {
+	rows, err := db.Query(`SELECT id, base_url FROM backends`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]bool{}
+	for rows.Next() {
+		var id int64
+		var base string
+		if err := rows.Scan(&id, &base); err != nil {
+			return nil, err
+		}
+		if _, _, ok := SyntheticBaseURL(base); ok {
+			out[id] = true
+		}
+	}
+	return out, rows.Err()
+}
+
 // ParseSynthetic is SyntheticBaseURL with the connection id: the spoke's
 // tunnel needs it to pick the channel, the hub's callers never do.
 //

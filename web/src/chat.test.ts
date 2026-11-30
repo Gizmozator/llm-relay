@@ -1,0 +1,259 @@
+// Chat page pins (#87): the pure stream/speed/cost math, and source-level
+// pins for the page wiring (nav entry gated on the flag, pickers present,
+// attribution wording, and — load-bearing — NO conversation persistence:
+// the ephemeral promise is the feature's privacy stance).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import {
+  createChatStreamParser,
+  computeSpeeds,
+  estimateCostMicro,
+  fmtSpeed,
+  fmtMs,
+  patchLastAssistant,
+  rollbackTurn,
+} from './chat.ts';
+
+const src = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
+
+// ---- SSE parser ----------------------------------------------------------
+
+test('parser extracts content deltas across split chunks', () => {
+  const p = createChatStreamParser();
+  let out = p.push('data: {"choices":[{"delta":{"content":"Hel');
+  assert.equal(out.content, ''); // line not terminated yet
+  out = p.push('lo"}}]}\n\ndata: {"choices":[{"delta":{"content":" world"}}]}\n\n');
+  assert.equal(out.content, 'Hello world');
+});
+
+test('parser reads the final usage chunk and [DONE]', () => {
+  const p = createChatStreamParser();
+  const out = p.push(
+    'data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}\n\n' +
+      'data: [DONE]\n\n',
+  );
+  assert.deepEqual(out.usage, { prompt: 7, completion: 3 });
+  assert.equal(out.done, true);
+});
+
+test('parser ignores keepalive comments and unparseable payloads', () => {
+  const p = createChatStreamParser();
+  const out = p.push(': keepalive\n\ndata: {broken json\n\ndata: {"choices":[{"delta":{"content":"x"}}]}\n\n');
+  assert.equal(out.content, 'x');
+  assert.equal(out.done, false);
+  assert.equal(out.usage, undefined);
+});
+
+test('parser handles CRLF lines', () => {
+  const p = createChatStreamParser();
+  const out = p.push('data: {"choices":[{"delta":{"content":"crlf"}}]}\r\n\r\n');
+  assert.equal(out.content, 'crlf');
+});
+
+test('flush parses a final line the upstream never terminated', () => {
+  // An engine that closes the socket right after the usage line (no trailing
+  // \n) must not silently lose it: without the flush the reply would read as
+  // truncated AND the token counts would vanish from the diagnostics line.
+  const p = createChatStreamParser();
+  const mid = p.push('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n');
+  assert.equal(mid.content, 'hi');
+  const tail = p.push('data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":4}}');
+  assert.equal(tail.usage, undefined); // still buffered, no newline yet
+  const flushed = p.flush();
+  assert.deepEqual(flushed.usage, { prompt: 9, completion: 4 });
+});
+
+test('flush also recovers an unterminated [DONE] and is idempotent', () => {
+  const p = createChatStreamParser();
+  p.push('data: {"choices":[{"delta":{"content":"x"}}]}\n\ndata: [DONE]');
+  const flushed = p.flush();
+  assert.equal(flushed.done, true);
+  // Nothing left in the buffer: a second flush is a clean no-op.
+  const again = p.flush();
+  assert.deepEqual({ ...again, usage: again.usage ?? null }, { content: '', usage: null, done: false });
+});
+
+// ---- speed math ----------------------------------------------------------
+
+test('computeSpeeds matches the benchmark formulas', () => {
+  // 100 completion tokens in 2000ms of generation → 50 t/s;
+  // 1600 prompt tokens in 1000ms TTFT → 1600 t/s.
+  const s = computeSpeeds({ ttftMs: 1000, totalMs: 3000, prompt: 1600, completion: 100 });
+  assert.equal(s.tg, 50);
+  assert.equal(s.pp, 1600);
+});
+
+test('computeSpeeds guards every divide by zero', () => {
+  assert.deepEqual(computeSpeeds({ ttftMs: 0, totalMs: 0, prompt: 0, completion: 0 }), {
+    tg: null,
+    pp: null,
+  });
+  // total == ttft (no measured generation window) must not divide by 0.
+  const s = computeSpeeds({ ttftMs: 500, totalMs: 500, prompt: 10, completion: 10 });
+  assert.equal(s.tg, null);
+  assert.equal(s.pp, 20);
+  // Missing usage must not invent speeds.
+  const u = computeSpeeds({ ttftMs: 100, totalMs: 1000, prompt: 0, completion: 0 });
+  assert.equal(u.tg, null);
+  assert.equal(u.pp, null);
+});
+
+test('computeSpeeds refuses TG when no first token was ever measured', () => {
+  // ttftMs == 0 means the parser never saw a content token (engine errored
+  // mid-stream, usage arrived alone). genMs would silently equal totalMs —
+  // a TG that includes prefill, contradicting the documented formula.
+  const s = computeSpeeds({ ttftMs: 0, totalMs: 5000, prompt: 100, completion: 50 });
+  assert.equal(s.tg, null);
+  assert.equal(s.pp, null);
+});
+
+test('computeSpeeds never returns NaN or Infinity', () => {
+  for (const t of [
+    { ttftMs: 0, totalMs: 10, prompt: 5, completion: 5 },
+    { ttftMs: 10, totalMs: 0, prompt: 5, completion: 5 },
+    { ttftMs: -1, totalMs: -2, prompt: 3, completion: 3 },
+  ]) {
+    const s = computeSpeeds(t);
+    for (const v of [s.tg, s.pp]) {
+      assert.ok(v === null || (isFinite(v) && !Number.isNaN(v)));
+    }
+  }
+});
+
+// ---- cost estimate -------------------------------------------------------
+
+test('estimateCostMicro mirrors the relay per-1M billing', () => {
+  // 1M prompt tokens at 100 micro/1M → 100 micro; 2M out at 200 → 400.
+  assert.equal(estimateCostMicro(100, 200, 1_000_000, 2_000_000), 500);
+  // Half-up rounding per component (matches pricing.mulDiv).
+  assert.equal(estimateCostMicro(1, 0, 500_000, 0), 1); // 0.5 → 1
+  assert.equal(estimateCostMicro(0, 0, 123, 456), 0);
+});
+
+test('speed and ms formatters stay compact', () => {
+  assert.equal(fmtSpeed(1612), '1.6k');
+  assert.equal(fmtSpeed(43), '43');
+  assert.equal(fmtSpeed(null), '–');
+  assert.equal(fmtMs(1234), '1.2s');
+  assert.equal(fmtMs(87), '87ms');
+});
+
+// ---- list lifecycle helpers (stream outliving its conversation) -----------
+
+test('patchLastAssistant no-ops on an empty or non-assistant-terminated list', () => {
+  const empty: { role: string; content: string }[] = [];
+  // The exact crash the guards exist for: a stream still delivering after
+  // Clear emptied the transcript. Old code wrote index -1 silently.
+  assert.equal(patchLastAssistant(empty, (m) => ({ ...m, content: m.content + 'x' })), empty);
+  const userLast = [
+    { role: 'user', content: 'hi' },
+    { role: 'user', content: 'again' },
+  ];
+  const out = patchLastAssistant(userLast, (m) => ({ ...m, content: m.content + 'x' }));
+  assert.equal(out, userLast); // same reference: untouched
+  const assistantLast = [
+    { role: 'user', content: 'hi' },
+    { role: 'assistant', content: 'hel' },
+  ];
+  const patched = patchLastAssistant(assistantLast, (m) => ({ ...m, content: m.content + 'lo' }));
+  assert.equal(patched[1].content, 'hello');
+  assert.equal(assistantLast[1].content, 'hel'); // input not mutated
+});
+
+test('rollbackTurn drops an empty turn but keeps a streamed partial', () => {
+  // Nothing streamed: the whole (user + empty assistant) turn disappears.
+  const clean = [
+    { role: 'user', content: 'a' },
+    { role: 'assistant', content: 'A' },
+    { role: 'user', content: 'b' },
+    { role: 'assistant', content: '' },
+  ];
+  assert.deepEqual(rollbackTurn(clean), [
+    { role: 'user', content: 'a' },
+    { role: 'assistant', content: 'A' },
+  ]);
+  // Content streamed before the failure: the partial answer was really
+  // generated AND metered — it stays, marked truncated, not silently lost.
+  const partial = [
+    { role: 'user', content: 'b' },
+    { role: 'assistant', content: 'half an ans' },
+  ];
+  const kept = rollbackTurn(partial);
+  assert.equal(kept.length, 2);
+  assert.equal(kept[1].content, 'half an ans');
+  assert.equal(kept[1].truncated, true);
+  // Degenerate shapes must not slice into nothing.
+  assert.deepEqual(rollbackTurn([{ role: 'user', content: 'solo' }]), [{ role: 'user', content: 'solo' }]);
+  assert.deepEqual(rollbackTurn([]), []);
+});
+
+// ---- page wiring (source-level pins, no DOM harness) ----------------------
+
+const page = src('./pages/Chat.tsx');
+const layout = src('./Layout.tsx');
+const app = src('./App.tsx');
+const routes = src('./routes.ts');
+const api = src('./api.ts');
+
+test('route + nav entry exist and the nav gates on the CHAT_PAGE flag', () => {
+  assert.ok(routes.includes("chat: '/chat'"), 'ROUTES.chat missing');
+  assert.ok(app.includes('childPath(ROUTES.chat)'), 'App does not wire the chat route');
+  assert.ok(layout.includes('useChatPage'), 'Layout does not read the chat flag');
+  assert.ok(/chatOn && \(\s*<NavLink to=\{ROUTES.chat\}/.test(layout), 'nav entry not gated on the flag');
+});
+
+test('page carries the pickers and the debug framing', () => {
+  assert.ok(page.includes('Usage counted to:'), 'key picker must be labelled as attribution');
+  assert.ok(page.includes('api.keys'), 'key picker source missing');
+  assert.ok(page.includes('api.getModels'), 'model picker source missing');
+  assert.ok(page.includes('api.chatBackends'), 'backend pin picker source missing');
+  assert.ok(page.includes('(fed)'), 'fed models must be marked in the picker');
+  assert.ok(page.includes('Pin backend'), 'pin dropdown label missing');
+  assert.ok(page.includes('Clear'), 'clear button missing');
+  assert.ok(page.includes('not saved'), 'ephemeral promise must be visible');
+});
+
+test('no conversation persistence: the page never touches web storage', () => {
+  // The privacy stance: conversations are browser-MEMORY only. The JWT
+  // lives in api.ts (session auth) — the chat page itself must never read
+  // or write localStorage/sessionStorage, so a reload cannot restore text.
+  assert.ok(!/localStorage|sessionStorage/.test(page), 'Chat.tsx touches web storage');
+  assert.ok(!/localStorage|sessionStorage/.test(src('./chat.ts')), 'chat.ts touches web storage');
+});
+
+test('streaming goes through fetch + ReadableStream, not EventSource', () => {
+  assert.ok(page.includes("fetch('/api/chat/completions'"), 'chat must POST through fetch');
+  assert.ok(page.includes('getReader()'), 'stream must be consumed via ReadableStream');
+  assert.ok(!page.includes('EventSource'), 'EventSource cannot carry a POST body');
+});
+
+test('stream lifecycle: abort on Clear and on unmount, guarded list writes', () => {
+  assert.ok(page.includes('AbortController'), 'no AbortController');
+  assert.ok(page.includes('signal: ctrl.signal'), 'fetch must carry the abort signal');
+  assert.ok(/return \(\) => abortRef\.current\?\.abort\(\)/.test(page), 'unmount must abort the stream');
+  assert.ok(/const clearChat = \(\) => \{\s*abortRef\.current\?\.abort\(\)/.test(page), 'Clear must abort first');
+  assert.ok(page.includes('onClick={clearChat}'), 'Clear button must route through clearChat');
+  assert.ok(page.includes('ctrl.signal.aborted'), 'intentional aborts must not surface as errors');
+  // The list writes go through the guarded helpers (no raw slice(0,-2) or
+  // index -1 patching left in the page).
+  assert.ok(page.includes('patchLastAssistant'), 'streaming must patch via patchLastAssistant');
+  assert.ok(page.includes('setMessages(rollbackTurn)'), 'failure rollback must use rollbackTurn');
+  assert.ok(!page.includes('slice(0, -2)'), 'raw turn rollback must be gone');
+  assert.ok(page.includes('parse.flush()'), 'reader end must flush the parser buffer');
+});
+
+test('load failures surface as errors with retry, not as empty lists', () => {
+  // A down API must not tell the user to go create keys.
+  assert.ok(page.includes('!keys.error'), 'empty-keys state must be gated on load success');
+  assert.ok(page.includes('!models.error'), 'empty-models state must be gated on load success');
+  assert.ok(page.includes('keys.reload()'), 'error banner must offer a keys retry');
+  assert.ok(page.includes('models.reload()'), 'error banner must offer a models retry');
+  assert.ok(page.includes('Retry'), 'retry affordance label missing');
+});
+
+test('api surface: flag, fed marker, pin list endpoint', () => {
+  assert.ok(api.includes('chat_page?: boolean'), 'Info.chat_page flag missing');
+  assert.ok(api.includes('fed?: boolean'), 'PublicModel.fed marker missing');
+  assert.ok(api.includes("'/api/chat/backends'"), 'pin list endpoint missing');
+});
