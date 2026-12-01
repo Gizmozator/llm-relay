@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Chat page: backend-pin validation now applies the same eligibility rule to plain models as to group members (model enabled, backend enabled, not price-gated), so a pin can never name a row that passes validation and then fails downstream (#94)
 - Chat page: every turn of a conversation now carries one stable session id per (key, model) — previously the session was derived from the first message, so it churned when the seed changed and group member affinity (and upstream KV-cache reuse across turns) flipped with it (#94)
 - Federation: deleting a hub connection now also removes the federated groups it had materialized (the `<hub-slug>/…` namespaced group rows); previously only catalog frames pruned them, so a deleted connection's groups — and the names they reserved — survived until a restart (#94)
 
