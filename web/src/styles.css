@@ -1293,12 +1293,6 @@ tr.row-click {
   }
 }
 
-/* #88 fix round: the /admin/invites → /admin/users#invites anchor lands the
-   section just below the top bar, not flush under it. */
-#invites {
-  scroll-margin-top: 16px;
-}
-
 /* Window select at the top of the fed-performance drawer body. */
 .perf-window {
   display: flex;

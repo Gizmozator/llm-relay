@@ -54,9 +54,9 @@ export const ROUTES = {
 export const ADMIN_ROUTES = [
   // Order is the owner's (#88): catalog first (what exists), then the engines
   // that serve it, then Notices (3rd), the people pages (Users carries the
-  // merged Invites section), the two admin-wide reports, Federation (which
-  // carries the merged Peering section + Fed-performance drawer), then the
-  // box's own Settings and the Audit log last.
+  // merged Invites as a head-button drawer, #100), the two admin-wide
+  // reports, Federation (which carries the merged Peering + Fed-performance
+  // drawers), then the box's own Settings and the Audit log last.
   { path: ROUTES.adminModels, label: 'Model catalog' },
   { path: ROUTES.adminBackends, label: 'Backends' },
   { path: ROUTES.adminNotices, label: 'Notices' },

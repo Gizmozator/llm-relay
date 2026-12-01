@@ -1,8 +1,9 @@
 # Invite-only signup
 
 Registration is closed by default — there is no open signup. An admin mints
-a **one-time invite code** in the **Invites** section of the **Users** page
-(the old `/admin/invites` link redirects and lands right on that section;
+a **one-time invite code** in the **Invites** drawer of the **Users** page —
+the button sits in the page head beside the title (the old `/admin/invites`
+link redirects to the Users page and opens the drawer;
 optionally labelled and
 with an expiry), and hands it over out of band. The friend opens the
 dashboard, switches the login card to **Sign up**, and enters username +

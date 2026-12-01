@@ -64,9 +64,9 @@ const ADMIN_ELEMENTS: Record<AdminPath, ReactNode> = {
  *  only. The route stays as a redirect so old bookmarks and links keep
  *  working; replace keeps it out of the back-stack so the browser does not
  *  ping-pong between the dead URL and the merged page. Servers merged into
- *  Federation (#7); #88 merged Invites into Users — with the #invites anchor
- *  so the bookmark lands on the section, not at the top of a long users
- *  table — and Fed performance + Peering into Federation. */
+ *  Federation (#7); #88 merged Invites into Users — the #invites anchor now
+ *  opens the page's Invites drawer (#100), so the bookmark still lands on
+ *  the invite list — and Fed performance + Peering into Federation. */
 const LEGACY_REDIRECTS: { from: string; to: string }[] = [
   { from: ROUTES.adminServersLegacy, to: ROUTES.adminFederation },
   { from: ROUTES.adminInvitesLegacy, to: `${ROUTES.adminUsers}#invites` },

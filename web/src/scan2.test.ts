@@ -78,7 +78,7 @@ test('#41 AdminModels fails closed on unknown backends and revalidates them', ()
 });
 
 test('#53 the one-time invite code modal cannot be dismissed by accident', () => {
-  const inv = src('./pages/Invites.tsx');
+  const inv = src('./components/InvitesSection.tsx');
   const shown = inv.slice(inv.indexOf('function ShownCodeModal'));
   assert.match(shown, /<Modal[^>]*dismissable=\{false\}/);
   // The invite label shares the byte cap: a CJK label must not die on POST.
