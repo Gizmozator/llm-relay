@@ -490,6 +490,10 @@ export interface VersionInfo {
    *  omits them, and the banner treats "missing" as "no update". */
   update_available?: boolean;
   latest_version?: string | null;
+  /** Human releases page the banner links to (#97) — derived once in
+   *  internal/updatecheck so the bundle carries no repo path. Optional for
+   *  drift: an older server omits it and the version renders without a link. */
+  releases_url?: string | null;
 }
 
 /** Active-notice cap the server enforces — mirrors store.NoticeCap (the

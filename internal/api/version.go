@@ -71,9 +71,14 @@ func (s *Server) versionWarnings() []version.Warn {
 // CheckedAt is when the last successful check landed (zero = never) — the
 // dashboard/operator use it to tell "checked, no update" from "never
 // checked" (night scan: State.CheckedAt was written but never read).
+// ReleasesURL is the human releases page of the source being checked —
+// served on /api/version so the dashboard links without a second hardcoded
+// repo path in the bundle (#97); the checker derives it from the same
+// constant it polls.
 type UpdateSource interface {
 	Verdict() (available bool, latest string)
 	CheckedAt() time.Time
+	ReleasesURL() string
 }
 
 // ServeVersion serves GET /api/version (session auth, ANY user): this
@@ -83,6 +88,9 @@ type UpdateSource interface {
 // can hide the banner without a second round-trip. update_available /
 // latest_version carry the GitHub release check (#86): a newer published
 // release the dashboard can offer to update to, or null when none is known.
+// releases_url carries the human releases page of the checked source (#97)
+// so the banner link follows the server's configured repo path — the bundle
+// holds no second copy of it.
 func (s *Server) ServeVersion(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	warns := s.versionWarnings()
 	newer := []version.Warn{}
@@ -94,6 +102,7 @@ func (s *Server) ServeVersion(w http.ResponseWriter, r *http.Request, c *auth.Cl
 	updateAvailable := false
 	var latestVersion any // nil → JSON null until a fetch lands
 	var checkedAt any     // nil → JSON null until a check lands
+	var releasesURL any   // nil → JSON null when update checking is unwired
 	if s.Update != nil {
 		avail, latest := s.Update.Verdict()
 		updateAvailable = avail
@@ -103,6 +112,7 @@ func (s *Server) ServeVersion(w http.ResponseWriter, r *http.Request, c *auth.Cl
 		if at := s.Update.CheckedAt(); !at.IsZero() {
 			checkedAt = at.UTC().Format(time.RFC3339)
 		}
+		releasesURL = s.Update.ReleasesURL()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":          s.Version,
@@ -112,5 +122,6 @@ func (s *Server) ServeVersion(w http.ResponseWriter, r *http.Request, c *auth.Cl
 		"update_available": updateAvailable,
 		"latest_version":   latestVersion,
 		"checked_at":       checkedAt,
+		"releases_url":     releasesURL,
 	})
 }

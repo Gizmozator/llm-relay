@@ -37,10 +37,23 @@ const (
 
 // Fixed shape of the check — not env-tunable, this is protocol, not sizing.
 const (
+	// repoPath is the GitHub owner/repo this software is published to, and
+	// the ONE place the path is written (#97). Every GitHub address the
+	// software knows derives from it: the checker's API endpoint below and
+	// the human ReleasesPage that /api/version hands to the dashboard. A repo
+	// move or fork is a one-line change here; the Go pin (api version_test)
+	// and the web source pin (updatecheck.test.ts) turn red together so the
+	// two surfaces cannot drift apart silently.
+	repoPath = "Gizmozator/llm-relay"
 	// releasesURL is the public, unauthenticated "latest release" endpoint
 	// for the public mirror. The check needs a GitHub Release object to
 	// exist; the release workflow creates one per tag.
-	releasesURL = "https://api.github.com/repos/Gizmozator/llm-relay/releases/latest"
+	releasesURL = "https://api.github.com/repos/" + repoPath + "/releases/latest"
+	// ReleasesPage is the human releases page for repoPath — served on
+	// /api/version as releases_url so the dashboard's "new version" link
+	// follows this build's configured source instead of a second hardcoded
+	// copy of the path in the bundle (#97).
+	ReleasesPage = "https://github.com/" + repoPath + "/releases"
 	// userAgent is generic on purpose: no version, no instance data. The
 	// endpoint requires a UA header; anything honest and non-identifying
 	// works, and this one says only which software is asking.
@@ -222,3 +235,11 @@ func (c *Checker) CheckedAt() time.Time {
 	defer c.mu.Unlock()
 	return c.state.CheckedAt
 }
+
+// ReleasesURL is the human releases page for the repo this checker polls
+// (ReleasesPage — derived from the same repoPath as the API endpoint, so the
+// polled source and the linked page can never name different repos). Static:
+// no fetch needed, no state read, safe on a nil checker. Served on
+// /api/version as releases_url so the web bundle carries no second copy of
+// the repo path (#97).
+func (c *Checker) ReleasesURL() string { return ReleasesPage }

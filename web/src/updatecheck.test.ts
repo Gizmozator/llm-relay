@@ -2,17 +2,23 @@
 // updatecheck.ts and are unit-tested here; the JSX wiring and the localStorage
 // dismissal the node runner cannot execute are source-pinned (same pattern as
 // fedperf61.test.ts / notices.test.ts).
+// Ticket #97 pins: the repo path lives once — in internal/updatecheck — and
+// rides to the UI on /api/version; the web sources must not hardcode it.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { shouldShowUpdateBanner, RELEASES_URL, DISMISS_STORAGE_KEY } from './updatecheck.ts';
+import { shouldShowUpdateBanner, DISMISS_STORAGE_KEY } from './updatecheck.ts';
 
 // ---- pure policy (updatecheck.ts) ----
 
-test('#86 the releases URL is the single frontend source, literal-pinned', () => {
-  // Layout must import this constant; if the path ever changes, this pin and
-  // the constant move together (the server keeps its own endpoint constant).
-  assert.equal(RELEASES_URL, 'https://github.com/Gizmozator/llm-relay/releases');
+test('#97 UpdateInfo carries the server-derived link; no local constant', () => {
+  // The releases URL is served on /api/version (derived once in Go), so the
+  // frontend type reads it as an optional field and the module exports no
+  // RELEASES_URL of its own — an older server omitting it renders the
+  // version without a link, never a dead '#'.
+  const updatecheckSrc = readFileSync(new URL('./updatecheck.ts', import.meta.url), 'utf8');
+  assert.match(updatecheckSrc, /releases_url\?: string \| null/);
+  assert.doesNotMatch(updatecheckSrc, /RELEASES_URL/);
 });
 
 test('#86 the dismiss key carries the app prefix, one key holding the version', () => {
@@ -54,8 +60,9 @@ const api = readFileSync(new URL('./api.ts', import.meta.url), 'utf8');
 test('#86 Layout wires the policy and the releases link', () => {
   assert.match(layout, /from '\.\/updatecheck'/);
   assert.match(layout, /shouldShowUpdateBanner\(ver,/);
-  // The link comes from the constant — the URL must not be retyped in JSX.
-  assert.match(layout, /href=\{RELEASES_URL\}/);
+  // The link comes from the server's response (#97) — the URL must not be
+  // retyped in JSX, and no local constant stands behind it.
+  assert.match(layout, /href=\{ver\.releases_url\}/);
   assert.doesNotMatch(layout, /github\.com\/Gizmozator\/llm-relay\/releases/);
   // The version string is what is shown and linked.
   assert.match(layout, /\{ver\.latest_version\}/);
@@ -80,4 +87,33 @@ test('#86 dismissal is read LAZILY so the first paint is already correct', () =>
 test('#86 the API type carries the update fields (optional for drift)', () => {
   assert.match(api, /update_available\?: boolean/);
   assert.match(api, /latest_version\?: string \| null/);
+  assert.match(api, /releases_url\?: string \| null/);
+});
+
+// ---- single source of truth for the repo path (#97) ----
+
+const checkerGo = readFileSync(new URL('../../internal/updatecheck/checker.go', import.meta.url), 'utf8');
+
+test('#97 the repo path lives once — in the Go checker source', () => {
+  // repoPath is defined exactly once in checker.go, and the checker's API
+  // endpoint and the releases page both derive from it (the Go pin
+  // TestReleasesURLsShareRepoPath guards the derivation). The literal value
+  // is pinned here and in the Go api pin (TestVersionReleasesURLSingleSource):
+  // moving the repo turns both red together — they cannot drift apart.
+  const defs = checkerGo.match(/repoPath\s*=\s*"[^"]*"/g) ?? [];
+  assert.equal(defs.length, 1, 'repoPath must be defined exactly once in checker.go');
+  assert.match(checkerGo, /repoPath\s*=\s*"Gizmozator\/llm-relay"/);
+});
+
+test('#97 the web sources carry no hardcoded repo path', () => {
+  // Source sweep (same idiom as the #86 pins above): the link target rides
+  // /api/version releases_url, so no web source may name the repo — a fork
+  // changes one Go constant and the rebuilt bundle follows.
+  for (const [name, src] of [
+    ['updatecheck.ts', readFileSync(new URL('./updatecheck.ts', import.meta.url), 'utf8')],
+    ['Layout.tsx', layout],
+    ['api.ts', api],
+  ] as const) {
+    assert.ok(!src.includes('Gizmozator'), `${name} must not hardcode the repo path — it comes from /api/version releases_url (#97)`);
+  }
 });
