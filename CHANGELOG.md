@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Release workflow (GitHub mirror) hardening: the tag is no longer interpolated into shell scripts (passed via `env` and shape-validated against `vMAJOR.MINOR.PATCH[-prerelease]`, so a hostile dispatch input or ref name can inject nothing), prerelease tags (`v0.3.9-rc1` style) now publish only the versioned image plus a **prerelease** GitHub Release and never move `:latest`, the `workflow_dispatch` tag input is required with no stale pre-filled default, every action (first- and third-party) is SHA-pinned, the build job gets a 90-minute timeout, the layer cache is shared across releases (`scope=global`), and `contents: write` is split into a separate publish job so the image job never holds it.
+
 ## v0.3.8 — 2026-12-01
 
 - Federation setup UX: a spoke now saves the role with **zero hub connections** (standby spoke — the old "spoke requires a hub_url" rule is gone, the dialer idles clean and the status endpoints say so), role=hub **requires a federation name** at the save (400 without one; switching the role select to hub pre-fills an editable `adjective-animal-nn` suggestion and the field is marked required), a peering **listener** link may be created with an **empty partner_url** (required only for a dialer; the UI enables Create accordingly and hints what the URL is for), and the Peering panel moved from an inline Federation-page section into a hub-only **Peering** button in the page head opening a wide lazy drawer — the same shape as Fed performance — so a spoke or standalone never mounts the link list (#90)
