@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+## v0.3.9 — 2026-12-01
+
 - Peering: deleting a peering link now also prunes the partner's `<slug>/` federated groups (members get their recorded visibility back) — they were materialized from the partner's share frames but only ever pruned by later frames, so a deleted link left them, and the namespace their names reserve, behind forever (#94)
 
 - Logging: a persistent `version_warn` settings-read failure no longer logs on every dashboard version poll — the failure is reported once per process (the warning stays enabled on read failure, as before) (#94)
