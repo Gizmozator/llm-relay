@@ -641,6 +641,18 @@ tr.sub-row > td {
   border-bottom: 1px solid var(--border);
 }
 
+/* #107: the expanded Servers / connections rows carry two labeled groups
+   (outbound + inbound chips) — one line each, label set apart from the chips
+   and any honest empty text. */
+.share-group {
+  margin-top: 6px;
+}
+
+.share-group-label {
+  font-weight: 600;
+  color: var(--muted);
+}
+
 /* #60: each fairness ledger entry is ONE compact row — the #56 two-row pair
    put row 2's Own/Local/Net numbers under row 1's Served/Consumed headers,
    so the pair is gone. The row-click + name-link affordances are the shared

@@ -1,5 +1,5 @@
 import { Fragment, Suspense, useEffect, useMemo, useRef, useState } from 'react';
-import type { FormEvent } from 'react';
+import type { FormEvent, ReactNode } from 'react';
 import { api, errMsg, isSyntheticBackendUrl, FED_ROLES, FED_NAME_MAX_LEN } from '../api';
 import type {
   Backend,
@@ -11,6 +11,7 @@ import type {
   HubConnection,
 } from '../api';
 import { fmtAgo, fmtDateTime, fmtInt, fmtMoney, inNewTokens } from '../format';
+import { fedInboundIndex } from '../fedinbound';
 import { FairnessPanel } from '../components/FairnessPanel';
 import { RedLimitPanel } from '../components/RedLimitPanel';
 import { Drawer } from '../components/Drawer';
@@ -92,6 +93,9 @@ export default function AdminFederationPage() {
   // Peer-registry UI state (moved from the old Servers page).
   const [rotateToken, setRotateToken] = useState<{ name: string; token: string } | null>(null);
   const [expanded, setExpanded] = useState<number | null>(null);
+  // #107: the spoke's hub-connections table expands the same way the hub's
+  // Servers table does — one open row, keyed by the connection id.
+  const [expandedConn, setExpandedConn] = useState<number | null>(null);
   // Fed-performance drawer (#88, old /admin/fedperf page): open state only —
   // the drawer body owns its window select and its own data load, exactly as
   // the old page did, so opening it shows the same figures and actions.
@@ -160,14 +164,19 @@ export default function AdminFederationPage() {
   // Peer registry (hub only): the registry itself, plus the catalog + backends
   // that drive the expandable shared-model list (the wire carries only the
   // count; names derive from fed_visibility + allowlists, filtered by the same
-  // servability rule the server counts with). Standalone/spoke never render the
-  // registry, so these loads stay idle off a hub.
+  // servability rule the server counts with). #107: the backends list is also
+  // the inbound join on BOTH roles — a spoke attributes its materialized
+  // hub://c<conn> rows to the connection they arrived on — so it loads for a
+  // spoke too. Only the peer registry stays hub-idle.
   const peers = useLoad(
     () => (curRole === 'hub' ? api.adminPeers().then((r) => r.peers) : Promise.resolve([])),
     [curRole],
   );
   const backends = useLoad(
-    () => (curRole === 'hub' ? api.backends().then((r) => r.backends) : Promise.resolve([])),
+    () =>
+      curRole === 'standalone'
+        ? Promise.resolve([])
+        : api.backends().then((r) => r.backends),
     [curRole],
   );
   // The model catalog serves two sections: the spoke's shared list and the
@@ -350,6 +359,15 @@ export default function AdminFederationPage() {
   const backendById = useMemo(
     () => new Map<number, Backend>((backends.data ?? []).map((b) => [b.id, b])),
     [backends.data],
+  );
+
+  // #107 (ocr round): the inbound join, indexed in ONE pass per catalog/
+  // backends change. The page re-renders on every keystroke in the role form
+  // and on every status poll, so the per-row lookups below must be map reads
+  // on this memoized index, not a full scan per row per render.
+  const inboundIndex = useMemo(
+    () => fedInboundIndex(models.data ?? [], backends.data ?? []),
+    [models.data, backends.data],
   );
 
   // Mirror the server's SharedModels SQL (store.sharedModelsExpr): servable
@@ -555,9 +573,35 @@ export default function AdminFederationPage() {
                           </tr>
                         </thead>
                         <tbody>
-                          {(conns.data ?? []).map((c) => (
-                            <tr key={c.id}>
-                              <td>{connLabel(c)}</td>
+                          {(conns.data ?? []).map((c) => {
+                            // #107: the spoke's mirror of the hub's Servers expand —
+                            // what THIS connection brought us (map reads on the
+                            // memoized index). The hub's own catalog rides
+                            // hub://c<conn>; catalogs the hub relays onward (other
+                            // spokes, peering partners) ride peer://c<conn>.* and are
+                            // labeled apart — they arrive on this channel but are not
+                            // the hub's own capacity. Outbound is deliberately not
+                            // repeated here: the spoke's publish set is spoke-global
+                            // (every connection receives the same list), so it lives
+                            // in the Publish badge and the Shared models section, not
+                            // per row.
+                            const own = inboundIndex.fromHub(c.id);
+                            const relayed = inboundIndex.relayedVia(c.id);
+                            return (
+                            <Fragment key={c.id}>
+                            <tr>
+                              <td>
+                                <button
+                                  className="btn small"
+                                  title="Show which models this hub shares with you and what it relays onward"
+                                  aria-expanded={expandedConn === c.id}
+                                  aria-label={`Show models shared by ${connLabel(c)}`}
+                                  onClick={() => setExpandedConn(expandedConn === c.id ? null : c.id)}
+                                >
+                                  {expandedConn === c.id ? '▾' : '▸'}
+                                </button>{' '}
+                                {connLabel(c)}
+                              </td>
                               <td className="mono">{c.hub_url}</td>
                               <td className="mono" title="models from this hub appear as <namespace>/<owner>/<model>">
                                 {c.slug}/
@@ -613,7 +657,33 @@ export default function AdminFederationPage() {
                                 <ConfirmButton label="Delete" onConfirm={() => removeConn(c)} />
                               </td>
                             </tr>
-                          ))}
+                            {expandedConn === c.id && (
+                              <tr className="sub-row">
+                                <td colSpan={9}>
+                                  {catalogPlaceholder(models, backends) ?? (
+                                    <>
+                                      <div className="share-group">
+                                        <span className="share-group-label">Shared by this hub:</span>{' '}
+                                        {own.length === 0 ? (
+                                          <span className="dim">Nothing shared by this hub yet.</span>
+                                        ) : (
+                                          own.map((m) => <ShareChip key={m.id} m={m} inbound />)
+                                        )}
+                                      </div>
+                                      {relayed.length > 0 && (
+                                        <div className="share-group">
+                                          <span className="share-group-label">Relayed through this hub:</span>{' '}
+                                          {relayed.map((m) => <ShareChip key={m.id} m={m} inbound />)}
+                                        </div>
+                                      )}
+                                    </>
+                                  )}
+                                </td>
+                              </tr>
+                            )}
+                            </Fragment>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
@@ -735,7 +805,12 @@ export default function AdminFederationPage() {
                         <th>Status</th>
                         <th>Last seen</th>
                         <th>Version</th>
-                        <th className="num">Shared</th>
+                        <th
+                          className="num"
+                          title="→ models this hub shares with the peer · ← models the peer shares with this hub. Expand a row for the names."
+                        >
+                          Shared
+                        </th>
                         <th>Enabled</th>
                         <th></th>
                       </tr>
@@ -743,13 +818,22 @@ export default function AdminFederationPage() {
                     <tbody>
                       {peers.data.map((p) => {
                         const names = sharedNames(p, models.data ?? []);
+                        // #107: inbound = the rows this spoke pushed to us, materialized
+                        // on its peer://<id> backend (fedinbound.ts index — a map read
+                        // per row). The join needs both loads; until they are in, the
+                        // count column stays outbound-only rather than claiming a false
+                        // zero.
+                        const inboundKnown = !!models.data && !!backends.data;
+                        const inbound = inboundIndex.fromPeer(p.id);
                         return (
                           <Fragment key={p.id}>
                             <tr>
                               <td>
                                 <button
                                   className="btn small"
-                                  title="Show which models this peer may see"
+                                  title="Show which models this peer may see and which it shares with you"
+                                  aria-expanded={expanded === p.id}
+                                  aria-label={`Show shared models for ${p.name}`}
                                   onClick={() => setExpanded(expanded === p.id ? null : p.id)}
                                 >
                                   {expanded === p.id ? '▾' : '▸'}
@@ -779,7 +863,11 @@ export default function AdminFederationPage() {
                                   </span>
                                 )}
                               </td>
-                              <td className="num">{p.shared_models}</td>
+                              <td className="num">
+                                {inboundKnown
+                                  ? `${p.shared_models} → / ${inbound.length} ←`
+                                  : p.shared_models}
+                              </td>
                               <td>
                                 <Toggle
                                   checked={p.enabled}
@@ -799,21 +887,30 @@ export default function AdminFederationPage() {
                               <tr className="sub-row">
                                 <td colSpan={8}>
                                   {/* A failed catalog/backend load must never read
-                                      as “nothing shared” — the list needs both. */}
-                                  {!models.data || !backends.data ? (
-                                    models.error || backends.error ? (
-                                      <Banner>Could not load the model catalog — shared list unavailable.</Banner>
-                                    ) : (
-                                      <Loading label="Loading catalog…" />
-                                    )
-                                  ) : names.length === 0 ? (
-                                    <span className="dim">No models shared with this peer.</span>
-                                  ) : (
-                                    names.map((m) => (
-                                      <span className="tag" key={m.id} title={`federation: ${m.fed_visibility}`}>
-                                        {m.name}
-                                      </span>
-                                    ))
+                                      as “nothing shared” — both lists need both. */}
+                                  {catalogPlaceholder(models, backends) ?? (
+                                    <>
+                                      <div className="share-group">
+                                        <span className="share-group-label">Shared to them:</span>{' '}
+                                        {names.length === 0 ? (
+                                          <span className="dim">Nothing shared to this peer.</span>
+                                        ) : (
+                                          names.map((m) => (
+                                            <ShareChip key={m.id} m={m} inbound={false} />
+                                          ))
+                                        )}
+                                      </div>
+                                      <div className="share-group">
+                                        <span className="share-group-label">Shared by them:</span>{' '}
+                                        {inbound.length === 0 ? (
+                                          <span className="dim">Nothing shared by this peer.</span>
+                                        ) : (
+                                          inbound.map((m) => (
+                                            <ShareChip key={m.id} m={m} inbound />
+                                          ))
+                                        )}
+                                      </div>
+                                    </>
                                   )}
                                 </td>
                               </tr>
@@ -970,6 +1067,48 @@ export default function AdminFederationPage() {
  *  to the server-derived slug when the label was left empty. */
 function connLabel(c: { label: string; slug: string }): string {
   return c.label.trim() !== '' ? c.label : c.slug;
+}
+
+/**
+ * One model chip in an expanded share row (#107). The outbound side names the
+ * sharing mode (the same tooltip the list always carried); the inbound side
+ * names what the provider calls the model at home — a materialized row's
+ * alias is its wire name upstream, and on a hub the canonical name is the
+ * namespaced one, so the alias is what the peer's own catalog shows.
+ */
+function ShareChip({ m, inbound }: { m: CatalogModel; inbound: boolean }) {
+  // Truthiness first, not `!== ''`: a row whose alias is missing on the wire
+  // (older payload) must fall back to no tooltip, never "their name: undefined".
+  const title = inbound
+    ? m.alias && m.alias !== m.name
+      ? `their name: ${m.alias}`
+      : undefined
+    : `federation: ${m.fed_visibility}`;
+  return (
+    <span className="tag" title={title}>
+      {m.name}
+    </span>
+  );
+}
+
+/**
+ * The shared placeholder for both expandable share rows (#107, ocr round):
+ * while either load is in flight the row shows Loading, and a failed load
+ * shows the honest Banner — a catalog read that died must never read as
+ * “nothing shared”. null = both lists are in and the caller renders the
+ * groups. One definition keeps the hub and spoke rows in sync (the old
+ * copy-pasted nested ternary blamed the model catalog for a backends
+ * failure too; the message stays shared-list-generic on purpose).
+ */
+function catalogPlaceholder(
+  models: LoadState<CatalogModel[]>,
+  backends: LoadState<Backend[]>,
+): ReactNode {
+  if (models.data && backends.data) return null;
+  if (models.error || backends.error) {
+    return <Banner>Could not load the model catalog — shared list unavailable.</Banner>;
+  }
+  return <Loading label="Loading catalog…" />;
 }
 
 /**

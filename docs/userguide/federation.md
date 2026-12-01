@@ -169,6 +169,24 @@ you opt a model in. Quickstart: hub → *My keys →
 Server token* → spoke → *Admin → Federation → spoke + hub URL + token* → spoke
 *Models* → set the models to share to `all`.
 
+## Who shares what with whom
+
+The admin **Federation** page shows **both directions** of every channel
+(**#107**). On a hub, the **Servers** table's **Shared** column reads
+`2 → / 1 ←` — models this hub shares **to** the peer and models the peer
+shares **back** — and expanding a row lists the names in two labeled groups:
+**Shared to them** (this hub's own catalog as that peer may see it, per each
+model's Share switch) and **Shared by them** (the rows the spoke pushed and
+this hub materialized — hovering a chip names what the provider calls the
+model at home). An offline peer keeps its last-known inbound list: the
+materialized rows survive the disconnect so model ids and this view stay
+stable until the next catalog frame. On a spoke, expanding a hub connection
+shows **Shared by this hub** (its own catalog) and, when the hub forwards
+other spokes' or peering partners' catalogs on that channel, a **Relayed
+through this hub** group; what the spoke shares **out** is spoke-global —
+every connection receives the same publish set — so it lives in the
+**Shared models** card and the per-channel Publish badge, not per row.
+
 ## Price changes need your approval
 
 (**#59**) A borrowed row mirrors its
