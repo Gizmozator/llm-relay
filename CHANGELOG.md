@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Chat: when every candidate fails to dial, the dashboard chat 502 now names the failure class per attempt (connection refused / i/o timeout / DNS / TLS) and the backend names where the requester could already see them — a plain model's box or an `expose_members` pool's members; a hidden-membership pool gets classes only ("tried 2 backends: connection refused, i/o timeout"). Ordinary `/v1` traffic keeps the exact generic "upstream unavailable" phrase (#101)
+
 ## v0.3.10 — 2026-12-01
 
 - Licensing: the project is now released under the Apache License, Version 2.0 (`LICENSE`); the maintainer's private registry/style host moved to a gitignored `local.mk` so no homelab host is committed
