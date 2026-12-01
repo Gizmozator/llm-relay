@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Federation: a peer request served on a peering-link backend (a `peer://p…` partner row) no longer stamps a dangling `fed_peer_id=0` on the usage row or chases a mirror to the nonexistent "peer 0" — the link is the identity, so the consumed row keeps its direction without a peer stamp (#94)
 - Chat page: the proxy-side backend-pin backstop now re-applies the store's member eligibility rule (ResolveTarget returns the FULL membership, disabled rows included), so a pin that went stale between validation and dispatch fails the honest 400 instead of a downstream "no available member" 503 (#94)
 - Chat page: backend-pin validation now applies the same eligibility rule to plain models as to group members (model enabled, backend enabled, not price-gated), so a pin can never name a row that passes validation and then fails downstream (#94)
 - Chat page: every turn of a conversation now carries one stable session id per (key, model) — previously the session was derived from the first message, so it churned when the seed changed and group member affinity (and upstream KV-cache reuse across turns) flipped with it (#94)

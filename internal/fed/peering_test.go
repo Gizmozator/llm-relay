@@ -461,17 +461,24 @@ func TestPeerSpokeRelayTransit(t *testing.T) {
 	vid := store.PeerLinkVirtualID(linkB.ID)
 	var consUser, servUser int64
 	var consLink, servLink *int64
+	var consPeer int64
 	waitUntil(t, "B transit pair", func() bool {
-		return b.db.QueryRow(`SELECT user_id, COALESCE(fed_link_id,-1) FROM usage_log
-			WHERE fed_direction='consumed'`).Scan(&consUser, &consLink) == nil &&
+		return b.db.QueryRow(`SELECT user_id, COALESCE(fed_link_id,-1), COALESCE(fed_peer_id,-1) FROM usage_log
+			WHERE fed_direction='consumed'`).Scan(&consUser, &consLink, &consPeer) == nil &&
 			b.db.QueryRow(`SELECT user_id, COALESCE(fed_link_id,-1) FROM usage_log
 			WHERE fed_direction='served'`).Scan(&servUser, &servLink) == nil
 	})
 	// The consumed row charges the spoke's hub-side OWNER (b.uid — the
 	// identity b.enroll registered), and carries NO fed_link_id: the
-	// spoke's spend is not the partner org's consumption.
+	// spoke's spend is not the partner org's consumption. It carries NO
+	// fed_peer_id either (night scan): the serving hardware is the PARTNER
+	// hub behind peer://p<link>, not a local peer row — stamping the
+	// parsed peer id (0 for link rows) would write a dangling fed_peer_id=0.
 	if consUser != b.uid || consLink == nil || *consLink != -1 {
 		t.Fatalf("B consumed row = %d/%v, want spoke owner %d unstamped-by-link", consUser, consLink, b.uid)
+	}
+	if consPeer != -1 {
+		t.Fatalf("B consumed row fed_peer_id = %d, want NULL (a peering link is not a local peer)", consPeer)
 	}
 	if servUser != vid || servLink == nil || *servLink != linkB.ID {
 		t.Fatalf("B served row = %d/%v, want peer(%d) stamped %d", servUser, servLink, vid, linkB.ID)

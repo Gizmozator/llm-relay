@@ -50,6 +50,13 @@ type SyntheticRef struct {
 
 // SyntheticBaseURL parses a synthetic base_url back into its scheme and peer
 // id (hub:// carries no id → 0). ok=false for every http(s) backend.
+//
+// CONTRACT (night scan): peerID is the NUMERIC peer id only. Peering-link
+// rows (peer://p<link>, peer://c<conn>.p<link>) report peerID 0 — the link
+// id is a DISJOINT id space and must never be compared against a peer id.
+// Callers that must tell a link row from a plain peer row (or that stamp
+// peer ids) must use ParseSynthetic and read ref.LinkID instead: kind=peer
+// with peerID=0 means "link row", never "peer zero".
 func SyntheticBaseURL(baseURL string) (kind string, peerID int64, ok bool) {
 	ref, ok := ParseSynthetic(baseURL)
 	return ref.Kind, ref.PeerID, ok

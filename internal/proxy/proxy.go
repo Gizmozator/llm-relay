@@ -920,8 +920,16 @@ func (h *Handler) copyStream(w http.ResponseWriter, body io.Reader, acc *sseAccu
 // local user for the hub-side mirror of a hub-direct request). nil = plain
 // local traffic (fed columns stay at their empty defaults).
 func (h *Handler) fedAttribFor(backend *store.Backend, fs *FedServe, consumer string) *fedAttrib {
-	kind, hostPeer, syn := store.SyntheticBaseURL(backend.BaseURL)
+	ref, syn := store.ParseSynthetic(backend.BaseURL)
+	kind, hostPeer := ref.Kind, ref.PeerID
 	syn = syn && kind == store.FedSchemePeer
+	// linkRow: a peering-link backend (hub-side peer://p<link>, spoke-side
+	// relayed peer://c<conn>.p<link>). Its identity is the LINK, not a peer:
+	// ref.PeerID is 0 for these rows (the link id lives in ref.LinkID, a
+	// DISJOINT id space), so no peer-id stamp and no peer-owner mirror may
+	// key on hostPeer for them — that would write a dangling fed_peer_id=0
+	// and chase a mirror crediting peer 0's nonexistent owner.
+	linkRow := syn && ref.LinkID != 0
 	if fs != nil {
 		if fs.FedDirection == "" {
 			return nil
@@ -944,12 +952,16 @@ func (h *Handler) fedAttribFor(backend *store.Backend, fs *FedServe, consumer st
 			return nil
 		}
 		a := &fedAttrib{direction: fs.FedDirection, user: fs.FedUser, connID: fs.FedConnID, linkID: fs.LinkID}
-		if fs.FedDirection == FedConsumed && syn {
+		if fs.FedDirection == FedConsumed && syn && !linkRow {
 			// Uniform convention: a consumed row names the peer whose
 			// hardware SERVED (the resolved member's host); hub
 			// hardware has no peer row, so a spoke→hub-local serve
 			// leaves fed_peer_id NULL — the spender is already the
-			// row's user.
+			// row's user. A partner-hub serve (linkRow) leaves it NULL
+			// too: the partner has no peers row here — the link is the
+			// identity, and the partner's side of the pair is its own
+			// served row on its own box (the meterTransitLink
+			// convention, applied to the served-in-place shape).
 			p := hostPeer
 			a.peerID = &p
 			a.mirror = &fedMirror{hostPeer: hostPeer, originPeer: fs.OriginPeer}
@@ -962,7 +974,7 @@ func (h *Handler) fedAttribFor(backend *store.Backend, fs *FedServe, consumer st
 		// the org cap (FedPeerRedCheck's served fold reads these unstamped
 		// rows), not a spoke-style consumed flow — there is no local peer
 		// row to mirror and the spend belongs to no local account.
-		if ref, ok := store.ParseSynthetic(backend.BaseURL); ok && ref.LinkID != 0 {
+		if linkRow {
 			return nil
 		}
 		p := hostPeer
