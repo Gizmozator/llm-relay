@@ -145,9 +145,11 @@ type FedController interface {
 	// PeerLinkShareChanged re-pushes a link's share list to its partner
 	// immediately (the debounced catalog push only covers spokes).
 	PeerLinkShareChanged(linkID int64)
-	// PeerLinkRemoved drops a deleted link's materialized rows and stops
+	// PeerLinkRemoved drops a deleted link's materialized rows and its
+	// partner-namespace federated groups (slug = PeerLinkSlug of the
+	// partner name read BEFORE the link row was deleted) and stops
 	// relaying its catalog to this hub's own spokes.
-	PeerLinkRemoved(linkID int64)
+	PeerLinkRemoved(linkID int64, slug string)
 	// PeerRTTSamples copies the hub's in-memory pong-RTT ring (ticket #54
 	// link latency): samples at or after since, per peer id, oldest→newest.
 	// Peers with no samples in the window are absent — a chart gap, never

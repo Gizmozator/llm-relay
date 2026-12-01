@@ -314,9 +314,12 @@ func (s *Server) AdminDeletePeerLink(w http.ResponseWriter, r *http.Request, c *
 	}
 	reloadErr := s.reloadFedErr()
 	// Purge materialized rows + relay cache even when the reconcile failed:
-	// the rows are orphaned either way (the link row is gone).
+	// the rows are orphaned either way (the link row is gone). The partner
+	// slug must be computed from the row read above — the groups were
+	// materialized under <partnerSlug>/ and the row is already deleted
+	// here (same pre-read-slug pattern as the conn teardown).
 	if s.Fed != nil {
-		s.Fed.PeerLinkRemoved(id)
+		s.Fed.PeerLinkRemoved(id, store.PeerLinkSlug(link.PartnerName))
 	}
 	if reloadErr != nil {
 		writeErr(w, http.StatusInternalServerError, "deleted but live reload failed")

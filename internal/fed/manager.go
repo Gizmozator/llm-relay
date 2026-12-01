@@ -592,11 +592,13 @@ func (m *Manager) CatalogChanged() { m.cats.changed() }
 func (m *Manager) PeerLinkShareChanged(linkID int64) { m.cats.peerLinkChanged(linkID) }
 
 // PeerLinkRemoved tears down everything a deleted peering link owned:
-// the materialized rows (nothing will re-materialize them) and the relay
-// cache (our spokes stop seeing the partner's catalog on the next push).
-// The live channel is the API layer's kick to drop.
-func (m *Manager) PeerLinkRemoved(linkID int64) {
-	m.mat.linkRemoved(linkID)
+// the materialized rows (nothing will re-materialize them), the partner's
+// <slug>/ federated groups (the slug must come from the caller — the link
+// row is already gone), and the relay cache (our spokes stop seeing the
+// partner's catalog on the next push). The live channel is the API layer's
+// kick to drop.
+func (m *Manager) PeerLinkRemoved(linkID int64, slug string) {
+	m.mat.linkRemoved(linkID, slug)
 	m.cats.linkDied(linkID)
 	m.cats.changed()
 }

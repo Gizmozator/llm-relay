@@ -488,11 +488,26 @@ func (m *materializer) linkOffline(linkID int64) {
 // linkRemoved deletes everything learned over one link (the link row was
 // deleted: nothing will re-materialize it). Under the materializer mutex
 // for the same orphan-window reason as removePeer.
-func (m *materializer) linkRemoved(linkID int64) {
+//
+// The slug is the PARTNER's namespace (PeerLinkSlug(partner fed name) —
+// the same value linkFrame materialized under), passed in by the caller
+// because the link row is already deleted at this point. The federated
+// groups named <slug>/… ride the link too, but DeleteLinkSynthetic cannot
+// see them (they are keyed by name, not backend): their ONLY prune runs
+// during this link's frame materialization, and a deleted link sends no
+// more frames — so the groups (and the namespace their names reserve)
+// would survive forever, the exact hole connRemoved closes for hub
+// connections. An empty keep set drops the whole namespace; members get
+// their recorded prev_visibility back. slug "" is a deliberate no-op
+// inside the store helper (no namespace to scope to).
+func (m *materializer) linkRemoved(linkID int64, slug string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := store.DeleteLinkSynthetic(m.db, linkID); err != nil {
 		m.logf("fed peering: remove link %d synthetic rows: %v", linkID, err)
+	}
+	if err := store.DeleteFederatedGroupsNotIn(m.db, nil, slug); err != nil {
+		m.logf("fed peering: remove link %d federated groups (slug %q): %v", linkID, slug, err)
 	}
 }
 
