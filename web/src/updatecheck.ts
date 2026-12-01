@@ -22,8 +22,19 @@ export interface UpdateInfo {
   latest_version?: string | null;
   /** Human releases page, derived once in internal/updatecheck (#97).
    *  Optional for drift: an older server omits it, and the banner then shows
-   *  the version without a link — no dead '#' href, no fallback constant. */
+   *  the version without a link — no dead '#' href, no fallback constant.
+   *  Runtime data, so it passes to an href only through safeReleasesHref. */
   releases_url?: string | null;
+}
+
+/** The banner's link target, hardened (#97 review round): releases_url is
+ *  runtime data from /api/version, so a misconfigured or hostile upstream
+ *  must never land a `javascript:` (or any non-https) value in an href. The
+ *  URL passes only as an absolute https one; anything else — missing, null,
+ *  relative, another protocol — reads as "no link", and the banner renders
+ *  the version as plain text (the same fallback as a missing field). */
+export function safeReleasesHref(url: string | null | undefined): string | null {
+  return typeof url === 'string' && /^https:\/\//.test(url) ? url : null;
 }
 
 /** localStorage key holding the dismissed version. The `llm-relay.` prefix

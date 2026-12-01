@@ -7,7 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
-- Update check: the banner's releases link now rides `/api/version` as the new `releases_url` field (derived once from the same Go constant the checker polls) instead of a second hardcoded repo path in the web bundle — a fork or repo move is now a one-line change in `internal/updatecheck` and the dashboard link follows it (#97)
+- Update check: the banner's releases link now rides `/api/version` as the new `releases_url` field (derived once from the same Go constant the checker polls) instead of a second hardcoded repo path in the web bundle — a fork or repo move is now a one-line change in `internal/updatecheck` and the dashboard link follows it; the link renders only for absolute `https://` targets, since the field is runtime data (#97)
 
 ## v0.3.9 — 2026-12-01
 

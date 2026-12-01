@@ -7,7 +7,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { shouldShowUpdateBanner, DISMISS_STORAGE_KEY } from './updatecheck.ts';
+import { shouldShowUpdateBanner, safeReleasesHref, DISMISS_STORAGE_KEY } from './updatecheck.ts';
 
 // ---- pure policy (updatecheck.ts) ----
 
@@ -25,6 +25,26 @@ test('#86 the dismiss key carries the app prefix, one key holding the version', 
   // Same prefix family as notices.ts ('llm-relay.notices.dismissed') so a
   // same-origin neighbour cannot collide with a generic key.
   assert.equal(DISMISS_STORAGE_KEY, 'llm-relay.update.dismissed');
+});
+
+test('#97 the link accepts only an absolute https URL (href hardening)', () => {
+  // releases_url is runtime data from /api/version: a misconfigured or
+  // hostile upstream must never plant a javascript: (or any non-https)
+  // value in an href. Anything that is not an absolute https URL reads as
+  // "no link" — the banner then renders the version as plain text.
+  assert.equal(
+    safeReleasesHref('https://github.com/acme/llm-relay/releases'),
+    'https://github.com/acme/llm-relay/releases',
+  );
+  assert.equal(safeReleasesHref('javascript:alert(1)'), null);
+  assert.equal(safeReleasesHref('JavaScript:alert(1)'), null);
+  assert.equal(safeReleasesHref('http://example.invalid/releases'), null);
+  assert.equal(safeReleasesHref(' https://example.invalid/x'), null); // leading space: not absolute
+  assert.equal(safeReleasesHref('github.com/x/y'), null);
+  assert.equal(safeReleasesHref('//github.com/x/y'), null);
+  assert.equal(safeReleasesHref(''), null);
+  assert.equal(safeReleasesHref(null), null);
+  assert.equal(safeReleasesHref(undefined), null);
 });
 
 test('#86 banner shows only for a definite newer release', () => {
@@ -61,8 +81,11 @@ test('#86 Layout wires the policy and the releases link', () => {
   assert.match(layout, /from '\.\/updatecheck'/);
   assert.match(layout, /shouldShowUpdateBanner\(ver,/);
   // The link comes from the server's response (#97) — the URL must not be
-  // retyped in JSX, and no local constant stands behind it.
-  assert.match(layout, /href=\{ver\.releases_url\}/);
+  // retyped in JSX, and no local constant stands behind it. The raw field
+  // never reaches an href directly: only the https-guarded value does.
+  assert.match(layout, /href=\{releasesHref\}/);
+  assert.match(layout, /safeReleasesHref\(ver\?\.releases_url\)/);
+  assert.doesNotMatch(layout, /href=\{ver\.releases_url\}/);
   assert.doesNotMatch(layout, /github\.com\/Gizmozator\/llm-relay\/releases/);
   // The version string is what is shown and linked.
   assert.match(layout, /\{ver\.latest_version\}/);
