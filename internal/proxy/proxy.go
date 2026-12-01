@@ -376,6 +376,18 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	// backend between validation and dispatch) honestly instead of silently
 	// routing to a machine the user did not pick. Ordinary traffic never
 	// carries a pin and skips this entirely.
+	//
+	// Night-scan verification (case "full membership" held): ResolveTarget
+	// returns the group's FULL membership — disabled and price-gated members
+	// included (see Target.Members) — so the backstop re-applies the store's
+	// eligibility predicate (memberEligible) alongside the pin match: a pin
+	// that names a backend whose only member cannot serve fails the honest
+	// 400 HERE, not a downstream 503 from eligibleMembers after every
+	// candidate was excluded. Freshness also verified: ResolveTarget builds
+	// the Target and its member slice from fresh queries on EVERY call (no
+	// cache anywhere on the path), so the tgt.Members reassignment below is
+	// request-local and cannot leak into later requests — pinned by
+	// TestResolveTargetFreshPerCall in the store package.
 	if pin := chatBackendPin(r.Context()); pin != 0 {
 		switch tgt.Kind {
 		case store.TargetGroup:
@@ -386,7 +398,8 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 				return
 			}
 		case store.TargetModel:
-			if tgt.Backend == nil || tgt.Backend.ID != pin {
+			if tgt.Backend == nil || tgt.Backend.ID != pin ||
+				!memberEligible(store.GroupMember{Model: tgt.Model, Backend: tgt.Backend}) {
 				writeError(w, http.StatusBadRequest,
 					fmt.Sprintf("pinned backend does not serve model %q", peek.Model))
 				return
