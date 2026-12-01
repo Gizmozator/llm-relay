@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Federation Servers: the Servers section is now bidirectional — the **Shared** column reads `2 → / 1 ←` (models shared **to** the peer / shared **by** it, the bare count until the catalog join data loads) and the expandable row shows two labeled groups, **Shared to them** (the existing outbound list) and **Shared by them** (the rows that spoke materialized on its `peer://<id>` backend, each chip's tooltip naming the provider's own name); the spoke's hub-connections table gained the same expand — **Shared by this hub** (`hub://c<conn>` rows) plus a **Relayed through this hub** group when the hub forwards other spokes' or peering partners' catalogs on that channel (#107)
+
 - Setup guide: "No relay on that machine yet?" is now a section header with "Option A — full relay server" and "Option B — bare engine box (remote backend, no dashboard)" as option headings beneath it — before, Option A was fused into the section heading while Option B sat in a panel of its own (#102)
 
 - Chat: when every candidate fails to dial, the dashboard chat 502 now names the failure class per attempt (connection refused / i/o timeout / DNS / TLS) and the backend names where the requester could already see them — a plain model's box or an `expose_members` pool's members; a hidden-membership pool gets classes only ("tried 2 candidates: connection refused, i/o timeout"). Ordinary `/v1` traffic keeps the exact generic "upstream unavailable" phrase (#101)
