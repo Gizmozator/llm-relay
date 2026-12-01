@@ -5,6 +5,10 @@
 # homelab path and is untouched by this file. This workflow fires ONLY on
 # `v*` tag pushes (and manual dispatch) — ordinary pushes to main do nothing
 # here. Public repo: standard runners and public ghcr packages are free.
+#
+# Prerelease tags (v0.3.9-rc1 style) publish only the versioned image tag and
+# a GitHub *prerelease* — they never move :latest, which every compose
+# manifest pins.
 name: Release image
 
 on:
@@ -13,13 +17,17 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to (re)publish, e.g. v0.3.6"
+        description: "Existing tag to (re)publish, e.g. v0.3.8"
         required: true
-        default: "v0.3.6"
+        # No default on purpose: a pre-filled old version would silently
+        # re-push a stale image over :latest. An empty input fails fast in the
+        # Resolve tag step; the shape is validated there too.
 
+# Least privilege: read-only by default; each job below grants only what its
+# steps actually need (the image job never sees contents: write, the release
+# job never sees packages: write).
 permissions:
-  contents: write # create/update the GitHub Release for the tag (#86)
-  packages: write
+  contents: read
 
 concurrency:
   group: release-image
@@ -27,26 +35,51 @@ concurrency:
 
 jobs:
   image:
+    name: Build and push image
     runs-on: ubuntu-latest
+    # A hung QEMU/buildx must not hold a runner for 6 h while later tags queue.
+    timeout-minutes: 90
+    permissions:
+      contents: read # checkout of the release tag
+      packages: write # ghcr push
+    outputs:
+      tag: ${{ steps.tag.outputs.name }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
       - name: Resolve tag
         id: tag
         # On tag pushes GITHUB_REF_NAME is the tag; on dispatch it is the
-        # branch, so the input wins when present.
-        run: |
-          if [ -n "${TAG:-}" ]; then echo "name=$TAG" >> "$GITHUB_OUTPUT"
-          else echo "name=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"; fi
+        # branch, so the input wins when present. The value is untrusted text
+        # (dispatch input is free-form; git ref names may even contain
+        # apostrophes), so it travels via env and is only ever referenced as
+        # "$TAG_NAME" — never interpolated into the script body.
         env:
           TAG: ${{ github.event.inputs.tag }}
+        run: |
+          name="${TAG:-$GITHUB_REF_NAME}"
+          if [ -z "$name" ]; then
+            echo "::error::No tag: workflow_dispatch requires the 'tag' input (or push a v* tag)."
+            exit 1
+          fi
+          if ! printf '%s' "$name" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::'$name' is not a valid release tag (expected vMAJOR.MINOR.PATCH, optionally with -prerelease)."
+            exit 1
+          fi
+          echo "name=$name" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v5
+      # All actions below are SHA-pinned (supply chain): a mutable @vN tag
+      # reference would let a moved upstream tag silently run arbitrary code
+      # with this job's token. Each SHA is the commit its @vN tag pointed at
+      # when pinned. Bump = re-audit the release, update SHA + version comment
+      # together.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ steps.tag.outputs.name }}
 
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -54,21 +87,33 @@ jobs:
 
       - name: Derive image tags
         id: meta
-        # Same tag set as `make docker-release`: :<version> and :latest.
-        # ghcr requires the FULL image path lowercase (the account is
-        # "Gizmozator" upstream), and the version stamp baked into the
-        # binary is the tag itself (Dockerfile ARG VERSION), matching
-        # git-describe output on a release tag.
+        # Same tag set as `make docker-release`: :<version> and :latest —
+        # except prerelease tags (contain '-'), which publish only :<version>
+        # so :latest keeps pointing at the newest real release. ghcr requires
+        # the FULL image path lowercase (the account is "Gizmozator"
+        # upstream), and the version stamp baked into the binary is the tag
+        # itself (Dockerfile ARG VERSION), matching git-describe output on a
+        # release tag.
+        env:
+          TAG_NAME: ${{ steps.tag.outputs.name }}
         run: |
-          lower="$(echo '${{ steps.tag.outputs.name }}' | tr '[:upper:]' '[:lower:]')"
-          repo_lc="$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          lower="$(printf '%s' "$TAG_NAME" | tr '[:upper:]' '[:lower:]')"
+          repo_lc="$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          case "$lower" in
+            *-*) prerelease=true ;;
+            *) prerelease=false ;;
+          esac
+          tags="ghcr.io/$repo_lc:$lower"
+          if [ "$prerelease" = "false" ]; then
+            tags="$tags,ghcr.io/$repo_lc:latest"
+          fi
           {
-            echo "image=ghcr.io/$repo_lc"
-            echo "tags=ghcr.io/$repo_lc:${lower},ghcr.io/$repo_lc:latest"
-            echo "version=${lower}"
+            echo "tags=$tags"
+            echo "version=$lower"
+            echo "prerelease=$prerelease"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -76,23 +121,40 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           build-args: |
             VERSION=${{ steps.meta.outputs.version }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # scope=global: tag builds run on fresh refs with no inherited
+          # cache, so share the layer cache across releases instead of
+          # cold-building every tag from scratch.
+          cache-from: type=gha,scope=global
+          cache-to: type=gha,mode=max,scope=global
 
+  publish-release:
+    name: Publish GitHub Release
+    # Only after the image pushed cleanly (a release should never point at a
+    # missing image). Runs in its own job so contents: write is granted to
+    # exactly this step and nowhere else. Upserts, so a re-dispatch on the
+    # same tag is safe.
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # create/update the GitHub Release for the tag (#86)
+    steps:
       # Create (or update) the GitHub Release for the tag (#86). The relay's
-      # update check reads /releases/latest, so a Release object must exist for
-      # a tag to be discoverable — publishing the image alone is not enough.
-      # Runs only after the image pushed cleanly (a release should never point
-      # at a missing image). Upserts, so a re-dispatch on the same tag is safe.
+      # update check reads /releases/latest, so a Release object must exist
+      # for a tag to be discoverable — publishing the image alone is not
+      # enough. Prerelease tags get a prerelease object, matching the image
+      # build that did not move :latest. No checkout needed: the action works
+      # purely through the API.
       - name: Publish GitHub Release
-        # SHA-pinned (supply chain): this job's token holds contents: write +
-        # packages: write, so a mutable @v2 tag reference would let a moved
-        # upstream tag silently run arbitrary code with repo write access.
+        # SHA-pinned (supply chain): this job's token holds contents: write,
+        # so a mutable @v2 tag reference would let a moved upstream tag
+        # silently run arbitrary code with repo write access.
         # 3bb1273 = the commit the v2 tag pointed at when pinned (= v2.6.2).
         # Bump = re-audit the new release, update SHA + version here together.
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
-          tag_name: ${{ steps.tag.outputs.name }}
+          tag_name: ${{ needs.image.outputs.tag }}
+          prerelease: ${{ needs.image.outputs.prerelease }}
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
