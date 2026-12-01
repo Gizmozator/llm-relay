@@ -85,8 +85,8 @@ func upstreamUnavailableMessage(tgt *store.Target, attempts []attemptFailure, ch
 	}
 	// Same visibility test as the X-Relay-Backend echo in handle: names the
 	// requester already sees may be repeated here; hidden membership stays
-	// class-only.
-	named := tgt.Kind != store.TargetGroup || (tgt.Group != nil && tgt.Group.ExposeMembers)
+	// class-only. All three consumers share memberNamesVisible.
+	named := memberNamesVisible(tgt)
 	parts := make([]string, 0, len(attempts))
 	for _, a := range attempts {
 		if named {
