@@ -215,6 +215,34 @@ test('#53 final owner round: read-only visibility + share indicators on each mod
   );
 });
 
+test('#105 synthetic rows never print the inert share value', () => {
+  const am = src('./pages/AdminModels.tsx');
+  // Table: the share tag renders only for non-synthetic rows — materialization
+  // never writes a borrowed row's fed_visibility (stays 'off' → 'local') while
+  // the relay in fact forwards the row to every peer but its origin, so the
+  // stored label was a lie. The federation badge marks the row instead.
+  const table = am.slice(
+    am.indexOf('table-scroll table-wrap'),
+    am.indexOf('<h3>Model groups</h3>'),
+  );
+  const accessCell = table.match(/<td className="col-access">([\s\S]*?)<\/td>/);
+  assert.ok(accessCell, 'access column cell not found');
+  const guard = accessCell[1].indexOf('{!isSynthetic(m) && (');
+  assert.ok(guard > 0, 'share tag must sit behind an isSynthetic guard');
+  assert.match(accessCell[1].slice(guard), /FED_VISIBILITY_LABELS\[m\.fed_visibility\]/);
+  assert.ok(
+    accessCell[1].indexOf('{m.visibility}') < guard,
+    'visibility tag stays unconditional — only the share tag is gated',
+  );
+  // Drawer: a synthetic row shows the neutral copy (composing with the lock
+  // banner and the Federation row); an own locked row still prints its real
+  // share label, and the editable select path is untouched.
+  const drawer = am.slice(am.indexOf('function ModelDrawer'), am.indexOf('function GroupDrawer'));
+  assert.match(drawer, /synthetic \? \(\s*\n\s*<span className="dim">managed by the peer<\/span>/);
+  assert.match(drawer, /<span>\{FED_VISIBILITY_LABELS\[m\.fed_visibility\]\}<\/span>/);
+  assert.match(drawer, /decided by the peer that provides this row/);
+});
+
 test('#53 review: drawer keyboard trap yields to stacked modals', () => {
   const d = src('./components/Drawer.tsx');
   const onKey = d.slice(d.indexOf('const onKey'));

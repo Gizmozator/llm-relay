@@ -434,9 +434,17 @@ export default function AdminModelsPage() {
                       <span className="tag" title="Visibility — who can see it on this relay (edit in the drawer)">
                         {m.visibility}
                       </span>
-                      <span className="tag" title="Federation sharing — who can use it (edit in the drawer)">
-                        {FED_VISIBILITY_LABELS[m.fed_visibility]}
-                      </span>
+                      {/* #105: a materialized row's fed_visibility is inert —
+                          materialization never writes it (stays 'off' → 'local')
+                          while the relay in fact forwards the row to every peer
+                          but its origin. Printing the stored value lied, so
+                          borrowed rows carry no share tag: the federation badge
+                          already marks the row and the drawer names the manager. */}
+                      {!isSynthetic(m) && (
+                        <span className="tag" title="Federation sharing — who can use it (edit in the drawer)">
+                          {FED_VISIBILITY_LABELS[m.fed_visibility]}
+                        </span>
+                      )}
                     </td>
                     <td className="col-metrics">
                       {/* Read-only summary (one constant-height line);
@@ -926,11 +934,25 @@ function ModelDrawer({
       {/* Share lives here now (owner round): the table dropped its Share
           column, so even locked rows show the state read-only — the
           editable select keeps the exact safePatch/409-revert path the
-          old table cell had. */}
+          old table cell had. #105: on synthetic rows the stored value is
+          inert (materialization never writes it), so the read-only span
+          prints who actually decides sharing — echoing the lock banner and
+          the Federation row below — instead of a misleading 'local'. */}
       {fedRole !== undefined && (
-        <DrawerRow label="Share" help={fedShareTitle(fedRole)}>
+        <DrawerRow
+          label="Share"
+          help={
+            synthetic
+              ? 'Who can use it in the federation — decided by the peer that provides this row; the local value is not used.'
+              : fedShareTitle(fedRole)
+          }
+        >
           {locked ? (
-            <span>{FED_VISIBILITY_LABELS[m.fed_visibility]}</span>
+            synthetic ? (
+              <span className="dim">managed by the peer</span>
+            ) : (
+              <span>{FED_VISIBILITY_LABELS[m.fed_visibility]}</span>
+            )
           ) : (
             <select
               className="input input-inline"
