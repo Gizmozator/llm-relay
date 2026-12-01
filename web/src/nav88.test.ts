@@ -197,8 +197,8 @@ test('#100 the Users page opens Invites from a head button, as a drawer', () => 
   assert.match(users, /onClick=\{\(\) => setInvitesOpen\(true\)\}/);
   assert.match(
     users,
-    /\{invitesOpen && \(\s*<Drawer title="Invites" onClose=\{\(\) => setInvitesOpen\(false\)\} wide>/,
-    'the drawer renders only while open (conditional mount, not hidden); onClose clears the flag',
+    /\{invitesOpen && \(\s*<Drawer title="Invites" onClose=\{closeInvites\} wide>/,
+    'the drawer renders only while open (conditional mount, not hidden); closeInvites clears the flag',
   );
   assert.match(
     users,
@@ -227,10 +227,59 @@ test('#100 the Invites panel is drawer content now, with its CRUD intact', () =>
   const inv = src('./components/InvitesSection.tsx');
   assert.match(inv, /export default function InvitesSection/, 'default export: lazyPage needs it');
   assert.doesNotMatch(inv, /InvitesPage/, 'the page export is gone — it is drawer content');
-  assert.match(inv, /<h3>Invites<\/h3>/);
+  // ocr #100 fix round: the Drawer head renders the "Invites" title and
+  // labels the dialog with it — a second heading in the body is a duplicated
+  // title (visually, and twice for AT inside one dialog).
+  assert.doesNotMatch(inv, /<h3>Invites<\/h3>/, 'no duplicate heading under the drawer title');
   assert.match(inv, /api\.invites\(\)/, 'the list still loads itself');
   assert.match(inv, /api\.createInvite/, 'minting still works');
   assert.match(inv, /api\.revokeInvite/, 'revoking still works');
+});
+
+test('#100 the #invites hash opens the drawer on warm navigations too', () => {
+  const users = src('./pages/Users.tsx');
+  // ocr #100 fix round: reading the hash only at mount covers a cold load;
+  // back/forward into /admin/users#invites while the page is mounted changes
+  // the hash WITHOUT a remount, so a hash-watching effect must open it. The
+  // router location is the source (the repo idiom: Layout/useInstanceValue),
+  // so the effect sees exactly what the router sees.
+  assert.match(users, /const location = useLocation\(\)/);
+  assert.match(
+    users,
+    /useEffect\(\(\) => \{\s*if \(location\.hash === '#invites'\) setInvitesOpen\(true\);\s*\}, \[location\.hash\]\);/,
+    'the hash is watched, not just read at mount',
+  );
+  // Cold load still opens straight from the initial state (no closed-frame flash).
+  assert.match(users, /useState\(\(\) => location\.hash === '#invites'\)/);
+});
+
+test('#100 closing the drawer consumes the #invites hash', () => {
+  const users = src('./pages/Users.tsx');
+  // ocr #100 fix round: dismissal must stick — the URL stops claiming
+  // #invites, through the router (replace: the cleared URL replaces the
+  // anchored entry, so back/forward and a reload see the honest address).
+  assert.match(
+    users,
+    /const closeInvites = \(\) => \{\s*setInvitesOpen\(false\);\s*if \(location\.hash === '#invites'\) \{\s*navigate\(`\$\{location\.pathname\}\$\{location\.search\}`, \{ replace: true \}\);\s*\}\s*\};/,
+  );
+  assert.match(
+    users,
+    /\{invitesOpen && \(\s*<Drawer title="Invites" onClose=\{closeInvites\} wide>/,
+    'every close path (×, Escape, scrim) runs the consuming close',
+  );
+});
+
+test('#100 the lazy drawer body sits behind an error boundary', () => {
+  const users = src('./pages/Users.tsx');
+  // ocr #100 fix round: lazyPage retries once, then the rejection throws at
+  // render and Suspense does not catch throws — without a boundary a missing
+  // chunk takes the whole Users page (table, in-progress edits) down. The
+  // repo's own boundary component guards the drawer body instead.
+  assert.match(users, /import \{ ErrorBoundary \} from '\.\.\/components\/ErrorBoundary'/);
+  assert.match(
+    users,
+    /<ErrorBoundary label="the Invites drawer">\s*<Suspense fallback=\{<Loading label="Loading invites…" \/>\}\s*>\s*<InvitesContent \/>\s*<\/Suspense>\s*<\/ErrorBoundary>/,
+  );
 });
 
 // ---------- the wide drawer the perf charts need ----------
@@ -281,7 +330,7 @@ test('#100 the invites redirect opens the drawer: the hash opens it, the scroll 
   // pin above holds the target). The hash now seeds the drawer open instead of
   // scrolling to a section that is not mounted until the drawer is.
   const users = src('./pages/Users.tsx');
-  assert.match(users, /window\.location\.hash === '#invites'/);
+  assert.match(users, /location\.hash === '#invites'/);
   assert.doesNotMatch(users, /scrollIntoView/, 'nothing scrolls — the body mounts on open');
   assert.doesNotMatch(users, /getElementById\('invites'\)/, 'the dead anchor lookup is gone');
   // The dead anchor CSS went with the scroll.

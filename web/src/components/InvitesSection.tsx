@@ -26,7 +26,8 @@ const STATUS_CLASS: Record<Invite['status'], string> = {
  * than under pages/: it is drawer content now, not a routed page, and the
  * default export is what lazyPage needs. Signup is invite-only, so minting a
  * code belongs beside the accounts it creates: the panel, its fetch, table
- * and create/revoke flows are the old page's, unchanged.
+ * and create/revoke flows are the old page's — only its own heading is gone,
+ * the drawer head titles the body now.
  */
 export default function InvitesSection() {
   const toast = useToast();
@@ -57,8 +58,11 @@ export default function InvitesSection() {
 
   return (
     <section className="panel">
+      {/* No heading here on purpose: the Drawer head already renders the
+          "Invites" title (and labels the dialog with it) — a second one in
+          the body would be a duplicated title, twice for AT inside one
+          dialog. The panel-head stays for the mint button's layout. */}
       <div className="panel-head">
-        <h3>Invites</h3>
         <button className="btn primary" onClick={() => setCreating(true)}>
           New invite code
         </button>

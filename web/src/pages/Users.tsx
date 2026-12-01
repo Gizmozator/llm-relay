@@ -1,5 +1,6 @@
 import { Suspense, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { api, errMsg, MIN_PASSWORD_LEN, passwordTooShort } from '../api';
 import type { AdminUser, Role, User } from '../api';
 import { fmtDateTime } from '../format';
@@ -8,6 +9,7 @@ import { useToast } from '../components/Toast';
 import { Banner, ConfirmButton, EditableNumber, EditableText, Empty, Field, Loading, Modal } from '../components/ui';
 import { useAuth } from '../auth';
 import { Drawer } from '../components/Drawer';
+import { ErrorBoundary } from '../components/ErrorBoundary';
 import { lazyPage } from '../lazyPage';
 
 /**
@@ -37,12 +39,30 @@ export default function UsersPage() {
   const [pending, setPending] = useState<Record<string, boolean>>({});
 
   // Invites drawer (#100): open state only — the body loads its own invite
-  // list and mounts only while open. The #88 anchor contract survives in one
-  // place: /admin/invites still redirects to /admin/users#invites, and the
-  // hash now OPENS the drawer instead of scrolling to the section — the old
-  // scroll-on-mount could only find the section while it was inline, and the
-  // lazy body is not mounted when the page lands.
-  const [invitesOpen, setInvitesOpen] = useState(() => window.location.hash === '#invites');
+  // list and mounts only while open. The #88 anchor contract: /admin/invites
+  // redirects to /admin/users#invites and the hash OPENS the drawer — on a
+  // cold load (initial state) AND on warm navigations (back/forward into the
+  // anchored URL while this page is mounted: the route match is unchanged,
+  // so nothing remounts and only a hash-watching effect fires). The router
+  // location is the source, not window.location, so the effect and the
+  // close-path hash cleanup below see exactly what the router sees.
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [invitesOpen, setInvitesOpen] = useState(() => location.hash === '#invites');
+  useEffect(() => {
+    if (location.hash === '#invites') setInvitesOpen(true);
+  }, [location.hash]);
+
+  // Closing CONSUMES the anchor: the drawer is gone, so the URL must stop
+  // claiming #invites — otherwise a reload pops open the drawer the admin
+  // just dismissed. replace, not push: the cleared URL replaces the anchored
+  // entry instead of stacking a second history record for one dismissal.
+  const closeInvites = () => {
+    setInvitesOpen(false);
+    if (location.hash === '#invites') {
+      navigate(`${location.pathname}${location.search}`, { replace: true });
+    }
+  };
 
   const create = async (e: FormEvent) => {
     e.preventDefault();
@@ -351,17 +371,28 @@ export default function UsersPage() {
 
       {/* Invites drawer (#100): the old inline section, same panel and
           controls, behind the head button. Rendered only while open —
-          Escape / the × / onClose clears the flag and unmounts the body
-          (Drawer's contract), so the invite list never loads for a page view
-          that does not show it. The create + shown-once-code modals live
-          inside it; while one is up the Drawer stands down (its trap goes
-          inert under a .modal-overlay), so the mint-once code keeps its
+          Escape / the × / onClose runs closeInvites (clears the flag and
+          consumes the #invites anchor) and unmounts the body (Drawer's
+          contract), so the invite list never loads for a page view that does
+          not show it. The create + shown-once-code modals live inside it;
+          while one is up the Drawer stands down (its trap goes inert under a
+          .modal-overlay), so the mint-once code keeps its
           no-accidental-dismiss guarantee. */}
       {invitesOpen && (
-        <Drawer title="Invites" onClose={() => setInvitesOpen(false)} wide>
-          <Suspense fallback={<Loading label="Loading invites…" />}>
-            <InvitesContent />
-          </Suspense>
+        <Drawer title="Invites" onClose={closeInvites} wide>
+          {/* lazyPage retries once, then the rejection stands: a chunk that
+              stays missing (tab left open across a redeploy) throws at
+              render, and Suspense does not catch throws. The same boundary
+              Layout puts around routes keeps that crash inside the drawer —
+              the users table and any half-finished edit survive. Honest
+              escape: Reload page (React.lazy caches the rejection, so the
+              fallback's in-place retry cannot re-fetch a gone chunk; a
+              reload picks up the new index.html and its real hashes). */}
+          <ErrorBoundary label="the Invites drawer">
+            <Suspense fallback={<Loading label="Loading invites…" />}>
+              <InvitesContent />
+            </Suspense>
+          </ErrorBoundary>
         </Drawer>
       )}
     </div>
