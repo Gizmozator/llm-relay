@@ -380,7 +380,7 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	// Night-scan verification (case "full membership" held): ResolveTarget
 	// returns the group's FULL membership — disabled and price-gated members
 	// included (see Target.Members) — so the backstop re-applies the store's
-	// eligibility predicate (memberEligible) alongside the pin match: a pin
+	// eligibility predicate (store.MemberEligible) alongside the pin match: a pin
 	// that names a backend whose only member cannot serve fails the honest
 	// 400 HERE, not a downstream 503 from eligibleMembers after every
 	// candidate was excluded. Freshness also verified: ResolveTarget builds
@@ -399,7 +399,7 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 			}
 		case store.TargetModel:
 			if tgt.Backend == nil || tgt.Backend.ID != pin ||
-				!memberEligible(store.GroupMember{Model: tgt.Model, Backend: tgt.Backend}) {
+				!store.MemberEligible(tgt.Model, tgt.Backend) {
 				writeError(w, http.StatusBadRequest,
 					fmt.Sprintf("pinned backend does not serve model %q", peek.Model))
 				return

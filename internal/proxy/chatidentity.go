@@ -117,34 +117,28 @@ func chatBackendPin(ctx context.Context) int64 {
 	return 0
 }
 
-// memberEligible is the store's member eligibility rule (hasEligibleMember /
-// eligibleMemberSQL): member model enabled, its backend enabled, not
-// price-gated (#59). Draining and health are the proxy's LATER exclusions
-// (eligibleMembers) — this is the store predicate alone, so the pin backstop
-// refuses exactly the rows that can never serve, matching what the chat
-// layer's validation offered.
-func memberEligible(mem store.GroupMember) bool {
-	return mem.Model != nil && mem.Backend != nil && mem.Model.Enabled &&
-		!mem.Model.PricePending && mem.Backend.Enabled
-}
-
 // pinMembersToBackend keeps only the members running on the pinned backend
 // that could actually serve: ResolveTarget hands out the FULL membership
 // (disabled and price-gated rows included), so the pin filter applies the
-// store eligibility predicate too — a stale pin naming a backend whose only
-// member just went disabled fails the honest 400 at the backstop instead of
-// surviving to a "no available member" 503. pin 0 is the documented no-pin
-// sentinel (ChatIdentity.BackendPin): the caller is unrestricted, so the
-// helper returns the members unchanged rather than filtering everything out
-// — an empty candidate list would silently turn "no pin" into "nothing may
-// serve" for any future caller that forgets the guard.
+// store eligibility predicate (store.MemberEligible — the Go form of
+// hasEligibleMember / eligibleMemberSQL) too — a stale pin naming a backend
+// whose only member just went disabled fails the honest 400 at the backstop
+// instead of surviving to a "no available member" 503. Draining and health
+// are the proxy's LATER exclusions (eligibleMembers): this is the store
+// predicate alone, so the backstop refuses exactly the rows that can never
+// serve, matching what the chat layer's validation offered. pin 0 is the
+// documented no-pin sentinel (ChatIdentity.BackendPin): the caller is
+// unrestricted, so the helper returns the members unchanged rather than
+// filtering everything out — an empty candidate list would silently turn
+// "no pin" into "nothing may serve" for any future caller that forgets the
+// guard.
 func pinMembersToBackend(members []store.GroupMember, pin int64) []store.GroupMember {
 	if pin == 0 {
 		return members
 	}
 	keep := make([]store.GroupMember, 0, len(members))
 	for _, mem := range members {
-		if memberEligible(mem) && mem.Backend.ID == pin {
+		if store.MemberEligible(mem.Model, mem.Backend) && mem.Backend.ID == pin {
 			keep = append(keep, mem)
 		}
 	}

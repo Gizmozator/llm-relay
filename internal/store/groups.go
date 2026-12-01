@@ -814,14 +814,31 @@ func ResolveTarget(db *sql.DB, name string) (*Target, error) {
 	return &Target{Kind: TargetModel, Name: name, Model: m, Backend: b}, nil
 }
 
+// MemberEligible is the canonical Go predicate for one member's
+// (model, backend) pair: member model enabled AND its backend enabled AND
+// not price-gated (#59). Exported so every caller shares ONE rule —
+// ResolveTarget's fold (hasEligibleMember), the chat pin list/validation
+// (api) and the proxy pin backstop all route through it; a future
+// eligibility condition belongs here and in eligibleMemberSQL, nowhere
+// else. The nil guards are part of the rule: a pair whose model or backend
+// row cannot be joined is not eligible.
+//
+// SQL twin: eligibleMemberSQL below. The two copies live in different
+// languages and the compiler cannot compare them —
+// TestMemberEligibilitySQLGoDrift (eligibility_drift_internal_test.go)
+// evaluates both over the full backend × model × price-pending matrix and
+// fails on any divergence.
+func MemberEligible(model *Model, backend *Backend) bool {
+	return model != nil && backend != nil && model.Enabled &&
+		!model.PricePending && backend.Enabled
+}
+
 // hasEligibleMember reports whether any member could serve a request right
-// now: member model enabled AND its backend enabled AND not price-gated
-// (#59). Go-side form of eligibleMemberSQL — both must express the same
-// rule (ResolveTarget serves exactly what ListPublicCatalog advertises).
+// now — MemberEligible folded over a membership list (ResolveTarget serves
+// exactly what ListPublicCatalog advertises).
 func hasEligibleMember(members []GroupMember) bool {
 	for _, mem := range members {
-		if mem.Model != nil && mem.Backend != nil && mem.Model.Enabled &&
-			!mem.Model.PricePending && mem.Backend.Enabled {
+		if MemberEligible(mem.Model, mem.Backend) {
 			return true
 		}
 	}
@@ -832,7 +849,11 @@ func hasEligibleMember(members []GroupMember) bool {
 // member model enabled AND its backend enabled AND not price-gated (#59) —
 // as a correlated EXISTS over a model_groups row aliased g. Shared by
 // UpdateGroup's prevEligible and ListPublicCatalog's advertising filter so
-// "advertised" ⇔ "resolvable" cannot drift apart.
+// "advertised" ⇔ "resolvable" cannot drift apart. Go twin: MemberEligible
+// above (the callers' form); the drift guard
+// TestMemberEligibilitySQLGoDrift (eligibility_drift_internal_test.go)
+// pins both copies to identical verdicts over the full flag matrix — edit
+// one without the other and the guard goes red.
 const eligibleMemberSQL = `EXISTS (
 	SELECT 1 FROM model_group_members gm
 	JOIN models m ON m.id=gm.model_id
