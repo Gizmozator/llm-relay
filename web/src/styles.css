@@ -1297,6 +1297,18 @@ tr.row-click {
   animation: drawer-slide 160ms ease-out;
 }
 
+/* #104: while the body is focus-empty (lazy chunk in flight, control-less
+   ledger) focus rests on the panel itself — AT announces the title, and a
+   sighted keyboard user needs a cue too. The browser suppresses the default
+   ring for programmatic focus after a POINTER interaction, but the keyboard
+   path (Enter on a row trigger) inherits focus-visible, so the waiting drawer
+   shows where Tab continues from. Negative offset: the panel is flush with
+   the viewport edge, the ring must sit inside it. */
+.drawer:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 /* #88: the fed-performance drawer carries charts — the row-editor width
    would squash every plot into a column. Same slide, wider panel. */
 .drawer-wide {
