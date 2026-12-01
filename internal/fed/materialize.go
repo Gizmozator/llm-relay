@@ -565,11 +565,26 @@ func (m *materializer) connOnline(connID int64) {
 // EnsureSyntheticBackend(HubBackendURL(connID)) and its upserts can re-create
 // the hub://c<conn> backend right after this delete — an orphan with no
 // hub_connections row left to ever prune it, reserving the namespace.
-func (m *materializer) connRemoved(connID int64) {
+//
+// The slug is the connection's namespace (hub_connections.slug — the same
+// value the dialer handed every hubFrame), passed in by the caller because
+// the connection row is already deleted at this point. The federated groups
+// named <slug>/… ride the connection too, but DeleteConnSynthetic cannot see
+// them (they are keyed by name, not backend): their ONLY prune runs during
+// this connection's catalog-frame materialization, and a deleted connection
+// sends no more frames — so the groups (and the namespace their names
+// reserve) would survive forever. An empty keep set drops the whole
+// namespace; members get their recorded prev_visibility back. slug "" (a
+// half-initialised connection) is a deliberate no-op inside the store
+// helper: there is no namespace to scope to.
+func (m *materializer) connRemoved(connID int64, slug string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := store.DeleteConnSynthetic(m.db, connID); err != nil {
 		m.logf("fed: remove conn %d synthetic rows: %v", connID, err)
+	}
+	if err := store.DeleteFederatedGroupsNotIn(m.db, nil, slug); err != nil {
+		m.logf("fed: remove conn %d federated groups (slug %q): %v", connID, slug, err)
 	}
 }
 

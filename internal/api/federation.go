@@ -112,9 +112,11 @@ type FedController interface {
 	// ConnStatus reports ONE hub connection's spoke-side channel (ticket
 	// #24: a spoke dials N hubs, each with its own live state).
 	ConnStatus(connID int64) (connected bool, hubName, hubVersion string)
-	// ConnRemoved drops a deleted hub connection's materialized rows (the
-	// dialer is gone, so nothing will re-materialize them).
-	ConnRemoved(connID int64)
+	// ConnRemoved drops a deleted hub connection's materialized rows and
+	// its <slug>/-namespaced federated groups (the dialer is gone, so
+	// nothing will re-materialize or re-prune them). The slug comes from
+	// the caller because the connection row is already deleted.
+	ConnRemoved(connID int64, slug string)
 	// ConnStop stops one connection's live dialer now (the delete path
 	// runs it before the reconcile so the purge cannot race a live re-push
 	// even when the reconcile fails).
@@ -785,7 +787,7 @@ func (s *Server) AdminDeleteHubConnection(w http.ResponseWriter, r *http.Request
 	// worse failure. The dialer stop above holds on both paths, so the purge
 	// never races a live re-push even when the reconcile failed.
 	if s.Fed != nil {
-		s.Fed.ConnRemoved(id)
+		s.Fed.ConnRemoved(id, conn.Slug)
 	}
 	// The delete is committed and the purge has run: audit regardless of
 	// the reconcile outcome (a committed change must never sit unaudited).

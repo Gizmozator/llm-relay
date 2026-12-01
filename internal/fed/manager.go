@@ -419,14 +419,17 @@ func (m *Manager) ConnStop(connID int64) {
 }
 
 // ConnRemoved tears down a deleted hub connection's materialized rows (its
-// dialer is gone, so nothing will re-materialize them). Spoke-role only, for
+// dialer is gone, so nothing will re-materialize them) and its federated
+// groups in the <slug>/ namespace (the frame-time prune can never run again).
+// The slug must come from the caller: the hub_connections row is already
+// deleted here, so the store can no longer answer it. Spoke-role only, for
 // the same reason PeerRemoved is hub-role only: the synthetic rows a spoke
 // materializes are the only ones keyed by a connection id.
-func (m *Manager) ConnRemoved(connID int64) {
+func (m *Manager) ConnRemoved(connID int64, slug string) {
 	if m.currentRole() != store.FedRoleSpoke {
 		return
 	}
-	m.mat.connRemoved(connID)
+	m.mat.connRemoved(connID, slug)
 	// The notice cache rides the same teardown: the dialer is gone, so no
 	// future frame will ever clear those rows (#51).
 	if err := store.DeleteHubNoticesForConn(m.db, connID); err != nil {

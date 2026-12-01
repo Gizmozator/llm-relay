@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Federation: deleting a hub connection now also removes the federated groups it had materialized (the `<hub-slug>/…` namespaced group rows); previously only catalog frames pruned them, so a deleted connection's groups — and the names they reserved — survived until a restart (#94)
+
 ## v0.3.8 — 2026-12-01
 
 - Federation setup UX: a spoke now saves the role with **zero hub connections** (standby spoke — the old "spoke requires a hub_url" rule is gone, the dialer idles clean and the status endpoints say so), role=hub **requires a federation name** at the save (400 without one; switching the role select to hub pre-fills an editable `adjective-animal-nn` suggestion and the field is marked required), a peering **listener** link may be created with an **empty partner_url** (required only for a dialer; the UI enables Create accordingly and hints what the URL is for), and the Peering panel moved from an inline Federation-page section into a hub-only **Peering** button in the page head opening a wide lazy drawer — the same shape as Fed performance — so a spoke or standalone never mounts the link list (#90)

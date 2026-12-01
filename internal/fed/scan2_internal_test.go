@@ -315,7 +315,7 @@ func TestScan2ConnRemovedSerializesWithMaterialization(t *testing.T) {
 	m.mu.Lock()
 	done := make(chan struct{})
 	go func() {
-		m.connRemoved(7)
+		m.connRemoved(7, "")
 		close(done)
 	}()
 	select {

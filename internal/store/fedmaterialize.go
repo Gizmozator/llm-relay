@@ -301,9 +301,11 @@ func SetConnSyntheticBackendsEnabled(db *sql.DB, connID int64, enabled bool) err
 // DeleteConnSynthetic removes every materialized artifact (synthetic backends
 // + model rows + federated-group memberships) that rides ONE hub connection
 // (ticket #24: the connection was deleted, so nothing will re-materialize it).
-// Federated groups are hub-wide and not per-connection, so they are left for
-// the next frame to prune; only this connection's model rows and their
-// memberships go.
+// Federated GROUPS are not touched here: they are namespaced by the hub's
+// slug, not keyed by the connection id, so the fed layer prunes them in the
+// same teardown via DeleteFederatedGroupsNotIn(nil, slug) — a deleted
+// connection sends no more frames, and the frame-time prune would never run
+// for its <slug>/ groups again.
 func DeleteConnSynthetic(db *sql.DB, connID int64) error {
 	tx, err := db.Begin()
 	if err != nil {
@@ -1338,7 +1340,10 @@ func UpsertFederatedGroup(db *sql.DB, name string, memberIDs []int64, weights []
 // unscoped sweep let one hub's re-push delete every OTHER hub's federated
 // groups. An empty slug means "no namespace to scope to" (a half-initialised
 // connection): sweeping everything would be the cross-hub bug again, so the
-// prune is skipped and the next framed push corrects.
+// prune is skipped and the next framed push corrects. An empty keep set
+// drops EVERY group in the namespace — the connection-deleted teardown uses
+// exactly that (connRemoved): the connection sends no more frames, so the
+// frame-time prune would never clean its groups.
 func DeleteFederatedGroupsNotIn(db *sql.DB, keep []string, slug string) error {
 	if slug == "" {
 		return nil
