@@ -4,7 +4,7 @@
 
 | what | value |
 |---|---|
-| Gitea owner/repo | `you/llm-relay` |
+| Gitea owner/repo | `you/llm-relay` (last two path segments of `REGISTRY` in `local.mk`) |
 | GitHub (public mirror) | `https://github.com/Gizmozator/llm-relay` |
 
 The git remote points at the owner's Gitea instance (host varies per network);

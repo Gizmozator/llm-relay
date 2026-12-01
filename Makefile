@@ -1,12 +1,18 @@
 # llm-relay — every build/run/test entry point lives here.
 # Recipe lines below use real tab characters; keep them that way.
 
-IMAGE    ?= gitea.example.fi/you/llm-relay:latest
+# --- local, machine-specific overrides (gitignored) --------------------
+# Create local.mk to point builds at a private registry / style host without
+# committing the host (see local.mk.example). Committed defaults below are the
+# public ghcr image; local.mk uses ?= so an explicit env var still wins.
+-include local.mk
+
+IMAGE    ?= ghcr.io/gizmozator/llm-relay:latest
 NAME     ?= llm-relay
 PORT     ?= 8080
 ADMIN_PORT ?= 8081
 BIN      ?= llm-relay
-REGISTRY ?= gitea.example.fi/you/llm-relay
+REGISTRY ?= ghcr.io/gizmozator/llm-relay
 VERSION  ?= $(GIT_DESC)
 
 # Build stamp for the binary (main.version, shown to federation peers on the
@@ -37,21 +43,24 @@ build: ## build the static binary -> $(BIN)
 # committed; refresh with `make css`. The Docker web stage copies it from the
 # build context, so no network access to Gitea is needed there.
 BASE_STYLES_TAG ?= v1.0.0
-BASE_STYLES_HOST ?= gitea.example.fi
-BASE_STYLES_URL := http://$(BASE_STYLES_HOST)/you/base-styles/raw/tag/$(BASE_STYLES_TAG)
+BASE_STYLES_REPO ?= styles.example.com/base-styles
+BASE_STYLES_URL := http://$(BASE_STYLES_REPO)/raw/tag/$(BASE_STYLES_TAG)
+# Bare home host (first path segment of the repo, minus a leading "gitea.") —
+# used only by the css scrub gate below, so the real domain is never spelled here.
+BASE_STYLES_HOME := $(word 1,$(subst /, ,$(BASE_STYLES_REPO:gitea.%=%)))
 
 # Public-repo rule (AGENTS.md): the upstream header names the bare home domain;
 # re-apply the scrubbed provenance line after every fetch so a refresh never
 # reintroduces it (matches the scrub in 3afb222). Fetch+scrub+validate run on a
 # temp file so a failed gate leaves the committed copy untouched. Two gates:
 # the scrub must have matched, and the fetched file must not name the bare
-# home host (derived from BASE_STYLES_HOST — the bare form is never spelled
+# home host (derived from BASE_STYLES_REPO — the bare form is never spelled
 # in this file).
 css: ## Fetch shared base.css from base-styles
 	curl -fsSL $(BASE_STYLES_URL)/base.css -o web/src/base.css.tmp
 	sed 's|^   Shared design-system core.*$$|   Shared design-system core, vendored from the base-styles repo.|' web/src/base.css.tmp > web/src/base.css.new
 	@grep -q 'vendored from the base-styles repo' web/src/base.css.new || { rm -f web/src/base.css.tmp web/src/base.css.new; echo 'css: provenance scrub did not match the fetched header — update the sed rule'; exit 1; }
-	@! grep -q '$(BASE_STYLES_HOST:gitea.%=%)' web/src/base.css.new || { rm -f web/src/base.css.tmp web/src/base.css.new; echo 'css: fetched file still names the home host — scrub missed'; exit 1; }
+	@! grep -q '$(BASE_STYLES_HOME)' web/src/base.css.new || { rm -f web/src/base.css.tmp web/src/base.css.new; echo 'css: fetched file still names the home host — scrub missed'; exit 1; }
 	@mv web/src/base.css.new web/src/base.css && rm -f web/src/base.css.tmp
 
 web: css ## build the web dashboard -> web/dist (Docker build does this automatically)

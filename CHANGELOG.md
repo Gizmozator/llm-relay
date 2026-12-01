@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Licensing: the project is now released under the Apache License, Version 2.0 (`LICENSE`); the maintainer's private registry/style host moved to a gitignored `local.mk` so no homelab host is committed
 - Federation/Peering: hub-connection slugs and peering-link namespaces are now cross-checked at the admin doors — creating or renaming a connection into a `<slug>/` namespace a partner already claims, or creating a link into one a connection claims (the unnamed fallbacks `hub`/`partner` included), is refused with an honest 400 naming the slug and the row that holds it; before, either teardown (conn delete / link delete) swept the whole `<slug>/` prefix and could delete the other side's federated groups until its next catalog frame re-materialized them (#96)
 - Update check: the banner's releases link now rides `/api/version` as the new `releases_url` field (derived once from the same Go constant the checker polls) instead of a second hardcoded repo path in the web bundle — a fork or repo move is now a one-line change in `internal/updatecheck` and the dashboard link follows it; the link renders only for absolute `https://` targets, since the field is runtime data (#97)
 

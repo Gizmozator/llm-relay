@@ -21,19 +21,20 @@ A change that leaves the docs describing the old behaviour is not finished.
 
 This repo is published to GitHub (`github` remote, `github.com/Gizmozator/llm-relay`,
 **public**). Nothing homelab-specific or personal may enter it: no home hostnames,
-domains or IPs (`*.rantaeskola.fi`, `10.0.1.x`, …), usernames, emails, tokens or
-real deployment URLs — in code, docs, screenshots or commit messages. The one
-allowed exception is `gitea.example.fi` (public style repo + maintainer
-image registry — user-facing examples and compose files pull
-`ghcr.io/gizmozator/llm-relay` instead)
-and its `you` org paths. Use generic examples (`relay.example.fi`) in docs and
-overridable placeholders in config. Plan docs use `**Owner:** maintainer`, never
-a personal name. Before pushing, scan the diff's added lines (AGENTS.md is
-excluded — it names the patterns):
+domains or IPs (`*.rantaeskola.fi` — `gitea.` included — or `10.0.1.x`), usernames,
+emails, tokens or real deployment URLs — in code, docs, screenshots or commit
+messages. There are **no exceptions**: the maintainer's private registry and style
+host are never committed. Use generic examples (`relay.example.fi`) in docs and
+overridable placeholders in config. The maintainer's own registry/style host lives
+in the gitignored `local.mk` (and `.env`), so `make docker-release` and `make css`
+work locally without the host ever entering the repo. The maintainer's name in the
+`LICENSE` and `NOTICE` files is the one intentional personal-name exception. Plan docs use
+`**Owner:** maintainer`, never a personal name. Before pushing, scan the diff's
+added lines (AGENTS.md is excluded — it names the patterns):
 
 ```bash
 git fetch github && git diff github/main -- ':!AGENTS.md' \
-  | grep -iP '^\+.*((?<!gitea\.)rantaeskola|10\.0\.1\.|\bantti\b)'
+  | grep -iP '^\+.*(\brantaeskola\.fi|10\.0\.1\.)'
 ```
 
 ## Read on demand

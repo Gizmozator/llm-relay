@@ -1,0 +1,6 @@
+# Copy to local.mk and set your own private registry / style host. local.mk is
+# gitignored, so the host never enters the repo. Every var is optional and uses
+# ?=, so an explicit `make VAR=...` or an env var still wins.
+IMAGE            ?= registry.example.com/you/llm-relay:latest
+REGISTRY         ?= registry.example.com/you/llm-relay
+BASE_STYLES_REPO ?= registry.example.com/you/base-styles

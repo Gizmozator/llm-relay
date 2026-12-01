@@ -13,6 +13,8 @@
 .env
 .env.*
 !.env.example
+# local build overrides (private registry / style host) — see local.mk.example
+local.mk
 *.pem
 *.key
 credentials*
