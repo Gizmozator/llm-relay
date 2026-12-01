@@ -67,10 +67,13 @@ test('#53 quick toggles stay one-click in the table (Enabled only)', () => {
   assert.doesNotMatch(table, /<select/);
   assert.doesNotMatch(table, /fed_visibility: e\.target/);
   // …and the drawer Share row carries the full editable path (same
-  // safePatch/optimistic-merge/409-revert the old table cell had).
+  // safePatch/optimistic-merge/409-revert the old table cell had). The
+  // select lives in the flat shareValue helper the drawer row calls —
+  // the drawer pin proves the row exists; the helper pins prove the path.
   const drawer = am.slice(am.indexOf('function ModelDrawer'), am.indexOf('function GroupDrawer'));
-  assert.match(drawer, /aria-label=\{`Federation sharing of \$\{m\.name\}`\}/);
-  assert.match(drawer, /safePatch\(patch, m\.id, \{ fed_visibility: e\.target\.value as FedVisibility \}\)/);
+  assert.match(drawer, /shareValue\(m, locked, synthetic, patch\)/);
+  assert.match(am, /aria-label=\{`Federation sharing of \$\{m\.name\}`\}/);
+  assert.match(am, /safePatch\(patch, m\.id, \{ fed_visibility: e\.target\.value as FedVisibility \}\)/);
 });
 
 test('#53 every editable setting is a drawer row with visible helper text', () => {
@@ -99,6 +102,9 @@ test('#53 every editable setting is a drawer row with visible helper text', () =
   assert.ok((drawer.match(/<DrawerRow/g) ?? []).length >= 12, 'drawer rows collapsed');
   // Helper text is VISIBLE copy (drawer-help via DrawerRow's help prop),
   // not tooltip-only: the phrases that used to hide behind title= attributes.
+  // Most of the copy is computed by module-level helpers the drawer renders
+  // (shareHelp / speedHelp), so the strings assert against the whole file —
+  // the label pins above prove the row exists; these prove the copy is present.
   for (const help of [
     'listed on /v1/models and the dashboard',
     '0 = free',
@@ -107,7 +113,7 @@ test('#53 every editable setting is a drawer row with visible helper text', () =
     'jump',
     'Benchmarked',
   ]) {
-    assert.ok(drawer.includes(help), `helper text missing: ${help}`);
+    assert.ok(am.includes(help), `helper text missing: ${help}`);
   }
   // Locked/synthetic rows explain the lock instead of silently disabling.
   assert.match(drawer, /\{locked && <Banner kind="info">\{lockReason\}<\/Banner>\}/);
@@ -216,11 +222,12 @@ test('#53 final owner round: read-only visibility + share indicators on each mod
 });
 
 test('#105 synthetic rows never print the inert share value', () => {
+  // Shares two surfaces: the table Access cell hides the share tag entirely,
+  // the drawer's Share row shows the manager's copy. Both come from the
+  // flat shareValue/shareHelp helpers (no nested ternaries).
   const am = src('./pages/AdminModels.tsx');
-  // Table: the share tag renders only for non-synthetic rows — materialization
-  // never writes a borrowed row's fed_visibility (stays 'off' → 'local') while
-  // the relay in fact forwards the row to every peer but its origin, so the
-  // stored label was a lie. The federation badge marks the row instead.
+  // Table: share tag behind an isSynthetic guard; visibility stays
+  // unconditional (it is a real local fact on borrowed rows).
   const table = am.slice(
     am.indexOf('table-scroll table-wrap'),
     am.indexOf('<h3>Model groups</h3>'),
@@ -234,43 +241,51 @@ test('#105 synthetic rows never print the inert share value', () => {
     accessCell[1].indexOf('{m.visibility}') < guard,
     'visibility tag stays unconditional — only the share tag is gated',
   );
-  // Drawer: a synthetic row shows the neutral copy (composing with the lock
-  // banner and the Federation row); an own locked row still prints its real
-  // share label, and the editable select path is untouched.
+  // Drawer: the value renders via the flat helper; synthetic → manager's
+  // copy; own locked row → stored label (still pinned for own rows).
+  const helper = (re) => assert.match(am, re);
+  helper(/function shareValue\(m: CatalogModel, locked: boolean, synthetic: boolean, patch: ModelPatchFn\)/);
+  helper(/synthetic\s*\n\s*\? <span className="dim">managed by the peer<\/span>/);
+  helper(/<span>\{FED_VISIBILITY_LABELS\[m\.fed_visibility\]\}<\/span>/);
+  // Role-aware copy: a spoke only consumes borrowed rows locally; a hub
+  // re-advertises and serves them (the merged pool). Own rows keep the
+  // role-neutral fedShareTitle.
+  helper(/role === 'spoke'/); // helper param, called with fedRole
+  helper(/A spoke never re-advertises a borrowed row and never serves it onward/);
+  helper(/this hub re-advertises it to its other spokes and serves their requests/);
+  helper(/decided by the peer that provides this row/);
   const drawer = am.slice(am.indexOf('function ModelDrawer'), am.indexOf('function GroupDrawer'));
-  assert.match(drawer, /synthetic \? \(\s*\n\s*<span className="dim">managed by the peer<\/span>/);
-  assert.match(drawer, /<span>\{FED_VISIBILITY_LABELS\[m\.fed_visibility\]\}<\/span>/);
-  assert.match(drawer, /decided by the peer that provides this row/);
-  // #105 push-vs-serve verdict (owner check): borrowed rows ARE re-shared —
-  // the hub relays the provider's catalog to its other spokes (catalog.go
-  // pushHubCatalog relay frames) and serves them (fedShareVisible merged
-  // pool) — so the copy must say so, not hint at local-only.
-  assert.match(drawer, /re-advertises and serves it to its other peers/);
+  assert.match(drawer, /shareHelp\(synthetic, fedRole\)/);
+  assert.match(drawer, /shareValue\(m, locked, synthetic, patch\)/);
 });
 
-test('#105 audit: borrowed rows print pp as not-shared, not a measured 0', () => {
-  // bench_pp_tok_per_s and bench_at never cross the catalog wire
-  // (catalogModelCols / CatalogModel carry neither) — a borrowed row's pp is
-  // always 0 = "not shared", and its tg is the provider's benchmark, not a
-  // local manual value. Printing 0 + "speeds set manually" was the #105
-  // inert-value lie on the speed cells.
+test('#105 audit: borrowed rows print pp and tg as not-shared, not a measured 0', () => {
+  // bench_pp_tok_per_s NEVER crosses the catalog wire (catalogModelCols /
+  // CatalogModel carry neither, nor bench_at) and bench_tok_per_s is
+  // omitempty — a provider that never measured a speed publishes nothing,
+  // landing 0 on the borrowed row. 0 is "not published", not a measured
+  // zero: both surfaces print the em-dash. Own rows keep 0-means-unset.
   const am = src('./pages/AdminModels.tsx');
-  // Table summary: em-dash behind the synthetic guard; the tooltip names the
-  // provider instead of claiming manual speeds.
+  // ONE formatter shared by the table summary and the drawer — they must
+  // not drift apart.
+  assert.match(am, /function speedLabel\(m: CatalogModel, synthetic: boolean\)/);
   const table = am.slice(
     am.indexOf('table-scroll table-wrap'),
     am.indexOf('<h3>Model groups</h3>'),
   );
-  assert.match(table, /isSynthetic\(m\) \? '—' : m\.bench_pp_tok_per_s/);
-  assert.match(table, /tg mirrored from the provider · pp not shared/);
-  // Drawer: same dash, guarded on synthetic — an own locked row keeps its
-  // real pp — and the help names the source instead of "Manual values".
+  assert.match(table, /\{speedLabel\(m, isSynthetic\(m\)\)\}/);
+  assert.match(table, /speedTooltip\(m, isSynthetic\(m\)\)/);
   const drawer = am.slice(am.indexOf('function ModelDrawer'), am.indexOf('function GroupDrawer'));
-  assert.match(drawer, /synthetic \? '—' : m\.bench_pp_tok_per_s/);
-  assert.match(drawer, /is mirrored from the provider’s catalog/);
-  // Own-row copy untouched: benchmark help and the real-pp render stay.
-  assert.match(drawer, /run a benchmark to measure/);
-  assert.match(drawer, /m\.bench_pp_tok_per_s \? m\.bench_pp_tok_per_s\.toFixed\(0\) : '0'/);
+  assert.match(drawer, /speedHelp\(m, synthetic\)/);
+  assert.match(drawer, /<span className="mono">\{speedLabel\(m, synthetic\)\}<\/span>/);
+  // Helper internals: both pp/tg paths, both tooltip cases.
+  assert.match(am, /const tg = m\.bench_tok_per_s \? m\.bench_tok_per_s\.toFixed\(1\) : '—';/);
+  assert.match(am, /tg \$\{tg\} · pp — tok\/s/); // synthetic: both dashed
+  assert.match(am, /tg not published · pp not shared/); // unset tg tooltip
+  assert.match(am, /tg mirrored from the provider · pp not shared/); // set tg tooltip
+  assert.match(am, /tg mirrors the provider’s published speed \(— = not published\)/);
+  assert.match(am, /m\.bench_pp_tok_per_s \? m\.bench_pp_tok_per_s\.toFixed\(0\) : '0'/); // own rows
+  assert.match(am, /run a benchmark to measure/); // own-row copy untouched
 });
 
 test('#53 review: drawer keyboard trap yields to stacked modals', () => {

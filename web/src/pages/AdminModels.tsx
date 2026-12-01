@@ -436,12 +436,13 @@ export default function AdminModelsPage() {
                       </span>
                       {/* #105: a materialized row's fed_visibility is inert —
                           materialization never writes it (stays 'off' → 'local')
-                          while the relay in fact re-advertises and forwards the
-                          row to every peer but its origin (catalog.go relay
-                          frames + fedShareVisible merged-pool gate). Printing
-                          the stored value lied, so borrowed rows carry no share
-                          tag: the federation badge already marks the row and
-                          the drawer names the manager. */}
+                          while the hub in fact re-advertises and serves it to
+                          its other peers (catalog.go relay frames +
+                          fedShareVisible merged-pool gate) — a spoke only
+                          consumes it locally. Printing the stored value lied,
+                          so borrowed rows carry no share tag: the federation
+                          badge already marks the row and the drawer names the
+                          manager. */}
                       {!isSynthetic(m) && (
                         <span className="tag" title="Federation sharing — who can use it (edit in the drawer)">
                           {FED_VISIBILITY_LABELS[m.fed_visibility]}
@@ -454,18 +455,13 @@ export default function AdminModelsPage() {
                       <button
                         type="button"
                         className="model-summary"
-                        title={`${currency ? `${currency}/1M` : 'Prices per 1M'} · context in tokens · speeds in tok/s · streams = max parallel · busy = threshold % · ${m.bench_at ? `benchmarked ${fmtDateTime(m.bench_at)}` : isSynthetic(m) ? 'tg mirrored from the provider · pp not shared' : 'speeds set manually'}`}
+                        title={`${currency ? `${currency}/1M` : 'Prices per 1M'} · context in tokens · speeds in tok/s · streams = max parallel · busy = threshold % · ${speedTooltip(m, isSynthetic(m))}`}
                         aria-label={`Summary of ${m.name} — open details`}
                         onClick={() => setDrawerModelId(m.id)}
                       >
                         in {microToPerM(m.price_in)} · out {microToPerM(m.price_out)} · cache{' '}
                         {microToPerM(m.price_cache_read)}/{microToPerM(m.price_cache_write)} · ctx{' '}
-                        {m.context_length} · tg{' '}
-                        {m.bench_tok_per_s ? m.bench_tok_per_s.toFixed(1) : '0'} · pp{' '}
-                        {/* #105 audit: pp never crosses the catalog wire — a
-                            borrowed row's 0 is "not shared", not a measured
-                            zero, so it prints as an em-dash. */}
-                        {isSynthetic(m) ? '—' : m.bench_pp_tok_per_s ? m.bench_pp_tok_per_s.toFixed(0) : '0'} tok/s ·{' '}
+                        {m.context_length} · {speedLabel(m, isSynthetic(m))} ·{' '}
                         streams {m.concurrency_limit} · busy {m.busy_threshold_pct}%
                       </button>
                     </td>
@@ -810,6 +806,84 @@ function PriceGateSection({
   );
 }
 
+// #105 audit helpers — one flat formatter per speed concern, shared by the
+// table summary and the drawer so the two renders cannot drift. A borrowed
+// row's speeds are mirrored from the provider: bench_tok_per_s is omitempty
+// on the wire (a provider without a benchmark publishes nothing → 0) and
+// bench_pp_tok_per_s never crosses at all — a 0 on a synthetic row means
+// "not published", never a measured zero, so it prints as an em-dash. Own
+// rows keep today's 0-means-unset presentation.
+function speedLabel(m: CatalogModel, synthetic: boolean): string {
+  if (synthetic) {
+    const tg = m.bench_tok_per_s ? m.bench_tok_per_s.toFixed(1) : '—';
+    return `tg ${tg} · pp — tok/s`;
+  }
+  const tg = m.bench_tok_per_s ? m.bench_tok_per_s.toFixed(1) : '0';
+  const pp = m.bench_pp_tok_per_s ? m.bench_pp_tok_per_s.toFixed(0) : '0';
+  return `tg ${tg} · pp ${pp} tok/s`;
+}
+
+// #105 audit: the speed-summary tooltip — bench_at never crosses the wire, so
+// no borrowed row ever benchmarks locally; the copy names the source.
+function speedTooltip(m: CatalogModel, synthetic: boolean): string {
+  if (synthetic) {
+    return m.bench_tok_per_s
+      ? 'tg mirrored from the provider · pp not shared'
+      : 'tg not published · pp not shared';
+  }
+  return m.bench_at ? `benchmarked ${fmtDateTime(m.bench_at)}` : 'speeds set manually';
+}
+
+// #105 audit: the drawer's Speeds help — same split, same source naming.
+function speedHelp(m: CatalogModel, synthetic: boolean): string {
+  if (synthetic) {
+    return 'tg mirrors the provider’s published speed (— = not published); pp (prompt-processing speed) is not shared across the federation.';
+  }
+  return m.bench_at
+    ? `Benchmarked ${fmtDateTime(m.bench_at)} — editing a value overrides it manually.`
+    : 'Manual values — run a benchmark to measure timed generation (TG) and prompt-processing (PP) speed.';
+}
+
+// #105 — the Share row's help, role-aware: the hub re-advertises borrowed
+// rows to its other spokes and serves them onward (the merged pool,
+// catalog.go relay frames + fedShareVisible merged-pool gate); a spoke only
+// consumes them locally (SpokePublishSet excludes synthetic rows;
+// fedShareVisible refuses synthetic members on the spoke path). Own rows
+// keep the role-neutral fedShareTitle.
+function shareHelp(synthetic: boolean, role: string | undefined): string {
+  if (synthetic) {
+    return role === 'spoke'
+      ? 'Who can use it in the federation — decided by the peer that provides this row. A spoke never re-advertises a borrowed row and never serves it onward: this relay only consumes it locally.'
+      : 'Who can use it in the federation — decided by the peer that provides this row: while the provider shares it, this hub re-advertises it to its other spokes and serves their requests (the merged pool); the local value is not used.';
+  }
+  return fedShareTitle(role);
+}
+
+// #105 — the Share value: locked rows print read-only (locked already includes
+// synthetic — synthetic → manager's copy, own → stored label); anything else
+// prints the editable select. Flat helper keeps the JSX un-nested.
+function shareValue(m: CatalogModel, locked: boolean, synthetic: boolean, patch: ModelPatchFn) {
+  if (locked) {
+    return synthetic
+      ? <span className="dim">managed by the peer</span>
+      : <span>{FED_VISIBILITY_LABELS[m.fed_visibility]}</span>;
+  }
+  return (
+    <select
+      className="input input-inline"
+      value={m.fed_visibility}
+      aria-label={`Federation sharing of ${m.name}`}
+      onChange={(e) => safePatch(patch, m.id, { fed_visibility: e.target.value as FedVisibility })}
+    >
+      {FED_VISIBILITIES.map((v) => (
+        <option key={v} value={v}>
+          {FED_VISIBILITY_LABELS[v]}
+        </option>
+      ))}
+    </select>
+  );
+}
+
 // ---------- model details drawer ----------
 
 /**
@@ -946,32 +1020,9 @@ function ModelDrawer({
       {fedRole !== undefined && (
         <DrawerRow
           label="Share"
-          help={
-            synthetic
-              ? 'Who can use it in the federation — decided by the peer that provides this row: while the provider shares it, this relay re-advertises and serves it to its other peers; the local value is not used.'
-              : fedShareTitle(fedRole)
-          }
+          help={shareHelp(synthetic, fedRole)}
         >
-          {locked ? (
-            synthetic ? (
-              <span className="dim">managed by the peer</span>
-            ) : (
-              <span>{FED_VISIBILITY_LABELS[m.fed_visibility]}</span>
-            )
-          ) : (
-            <select
-              className="input input-inline"
-              value={m.fed_visibility}
-              aria-label={`Federation sharing of ${m.name}`}
-              onChange={(e) => safePatch(patch, m.id, { fed_visibility: e.target.value as FedVisibility })}
-            >
-              {FED_VISIBILITIES.map((v) => (
-                <option key={v} value={v}>
-                  {FED_VISIBILITY_LABELS[v]}
-                </option>
-              ))}
-            </select>
-          )}
+          {shareValue(m, locked, synthetic, patch)}
         </DrawerRow>
       )}
 
@@ -1083,21 +1134,10 @@ function ModelDrawer({
 
       <DrawerRow
         label="Speeds (tok/s)"
-        help={
-          synthetic
-            ? 'tg is mirrored from the provider’s catalog; pp (prompt-processing speed) is not shared across the federation.'
-            : m.bench_at
-              ? `Benchmarked ${fmtDateTime(m.bench_at)} — editing a value overrides it manually.`
-              : 'Manual values — run a benchmark to measure timed generation (TG) and prompt-processing (PP) speed.'
-        }
+        help={speedHelp(m, synthetic)}
       >
         {locked ? (
-          <span className="mono">
-            tg {m.bench_tok_per_s ? m.bench_tok_per_s.toFixed(1) : '0'} · pp{' '}
-            {/* #105 audit: pp never crosses the catalog wire — on a borrowed
-                row 0 means "not shared", so it prints as an em-dash. */}
-            {synthetic ? '—' : m.bench_pp_tok_per_s ? m.bench_pp_tok_per_s.toFixed(0) : '0'} tok/s
-          </span>
+          <span className="mono">{speedLabel(m, synthetic)}</span>
         ) : (
           <>
             <div className="drawer-grid">
