@@ -836,14 +836,22 @@ export const FASTPASS_MODES = ['off', 'owner', 'allowlist'] as const;
 export type FastpassMode = (typeof FASTPASS_MODES)[number];
 
 /** Canonical synthetic-backend predicate: mirrors the store's SQL rule
- *  (`syntheticWhereB` in internal/store/fedmaterialize.go) EXACTLY —
- *  `base_url LIKE 'peer://%' OR base_url LIKE 'hub://%'`, i.e. a bare
- *  scheme prefix, no shape checks. That covers every form the store writes:
- *  hub-side borrowed `peer://<id>` and peering `peer://p<link>`; spoke-side
- *  hub catalog `hub://c<conn>` and relayed `peer://c<conn>.<peer>` /
- *  `peer://c<conn>.p<link>`; and the pre-#24 `hub://federation`. Case
- *  follows the canonical Go parser (`ParseSynthetic`, strings.CutPrefix):
- *  lowercase only. Scheme-only is the whole contract: segment-level parsing
+ *  (`syntheticWhereB` in internal/store/fedmaterialize.go) —
+ *  `base_url LIKE 'peer://%' OR base_url LIKE 'hub://%'` — over every
+ *  canonical form the store writes: hub-side borrowed `peer://<id>` and
+ *  peering `peer://p<link>`; spoke-side hub catalog `hub://c<conn>` and
+ *  relayed `peer://c<conn>.<peer>` / `peer://c<conn>.p<link>`; and the
+ *  pre-#24 `hub://federation`. One documented divergence: SQLite LIKE
+ *  folds ASCII case (the SQL would match `Peer://7`), this predicate does
+ *  not — case follows the routing authority `ParseSynthetic`
+ *  (strings.CutPrefix), so do NOT "fix" the mismatch by lowercasing the
+ *  input. The divergence is unreachable, and so is the prefix rule's one
+ *  hazard (a hand-made local backend locked as a mirror with no UI escape,
+ *  #108 ocr triage): every base_url write path requires `^https?://`
+ *  (urlRe — internal/api/admin.go:351, enforced at admin.go:401/492 and
+ *  api/userbackends.go:230/326) and federation writes only the lowercase
+ *  forms above, so no write path can mint a non-synthetic base_url on
+ *  these schemes. Scheme-only is the whole contract: segment-level parsing
  *  (connection ids, the relay trailing-dot rule) is a separate concern —
  *  the #107 relayConn parser owns it — and must not be re-derived here.
  *  Keep the two in lockstep. */

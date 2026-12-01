@@ -3,9 +3,10 @@
 // hub-side borrowed form peer://<id> plus two literal hub:// strings, so
 // spoke-side hub://c<conn> rows — and the relayed/peering peer:// forms —
 // missed the synthetic treatment (#105) that the server already applies to
-// them. The contract is now an EXACT mirror of syntheticWhereB in
+// them. The contract is now the canonical-form mirror of syntheticWhereB in
 // internal/store/fedmaterialize.go: `base_url LIKE 'peer://%' OR
-// base_url LIKE 'hub://%'` — a bare scheme prefix, no shape checks. Segment
+// base_url LIKE 'hub://%'` — a bare scheme prefix, no shape checks (the one
+// case-folding divergence is documented at the predicate in api.ts). Segment
 // parsing (connection ids, the relay trailing-dot rule) is the #107
 // relayConn parser's job and must not leak in here.
 import test from 'node:test';
@@ -49,10 +50,13 @@ test('#108 negatives: real and near-miss URLs stay local', () => {
     ['xpeer://7', 'the prefix must be anchored'],
     ['peer', 'bare scheme word is not the scheme'],
     ['hub', 'bare scheme word is not the scheme'],
-    // Case follows the canonical Go parser (ParseSynthetic uses
-    // strings.CutPrefix): the store only ever writes lowercase.
-    ['Peer://7', 'uppercase scheme — ParseSynthetic is case-sensitive'],
-    ['HUB://c3', 'uppercase scheme — ParseSynthetic is case-sensitive'],
+    // SQLite LIKE would fold case and match these server-side, but the
+    // routing authority ParseSynthetic (strings.CutPrefix) is
+    // case-sensitive and no write path can mint such a row (urlRe demands
+    // ^https?:// on every base_url write; federation writes lowercase only)
+    // — the divergence is documented at the predicate in api.ts.
+    ['Peer://7', 'uppercase scheme — client follows ParseSynthetic, not LIKE folding'],
+    ['HUB://c3', 'uppercase scheme — client follows ParseSynthetic, not LIKE folding'],
   ];
   for (const [url, why] of LOCAL) {
     assert.ok(!isSyntheticBackendUrl(url), `${url || '(empty)'} must NOT be synthetic: ${why}`);
