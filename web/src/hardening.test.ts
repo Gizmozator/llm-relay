@@ -260,8 +260,13 @@ test('#50[4]/[5] one route table; admin routes are guarded by construction', () 
 test('#50[6]/[7] RequireAdmin waits for the session; the version banner needs a list', () => {
   const layout = src('./Layout.tsx');
   assert.match(layout, /export function RequireAdmin[\s\S]{0,500}if \(!ready\) return <Loading/);
-  assert.match(layout, /const newerThan = ver\?\.newer_than \?\? \[\];/);
-  assert.match(layout, /ver\.warn_enabled && newerThan\.length > 0/);
+  // #99 moved the red banner's guard out of Layout into the pure decision
+  // (updatecheck.ts decideVersionBanner) — the rule itself is unchanged:
+  // red needs the warning unmuted AND a non-empty newer-than list, and a
+  // missing list falls back to [] rather than crashing the banner.
+  const uc = src('./updatecheck.ts');
+  assert.match(uc, /newer_than \?\? \[\]/);
+  assert.match(uc, /warn_enabled && newerThan\.length > 0/);
 });
 
 test('#50[10]/[12]/[13]/[20]/[21] modal and cell backstops', () => {
