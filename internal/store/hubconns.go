@@ -204,7 +204,10 @@ func CreateHubConnection(db *sql.DB, label, hubURL, token, pin string, enabled b
 // insertHubConnection is CreateHubConnection's body on an open executor, so
 // the legacy settings path (upsertPrimaryConnection → PutFederationSettings)
 // can create the primary row inside its own tx instead of committing beside
-// it.
+// it. CONTRACT: q is the caller's executor — both callers run it inside a tx
+// (CreateHubConnection's own, PutFederationSettings' settings block), and
+// the #96 cross-check runs BEFORE the row is inserted, so a refusal leaves
+// no row behind even if a future caller ran this autocommit.
 func insertHubConnection(q dbExec, label, hubURL, token, pin string, enabled bool) (*HubConnection, error) {
 	label = strings.TrimSpace(label)
 	if label == "" {
@@ -217,26 +220,25 @@ func insertHubConnection(q dbExec, label, hubURL, token, pin string, enabled boo
 	if err != nil {
 		return nil, err
 	}
+	// Mint the slug and run the #96 cross-check BEFORE the row exists (the
+	// create-time allocator takes no exclude id, so nothing here needs the
+	// insert): minting a slug a peering link already namespaces under is a
+	// teardown cross-sweep waiting to happen, and the refusal now leaves
+	// nothing to roll back instead of relying on the caller's tx.
+	slug, err := uniqueSlug(q, 0, slugSource(hubURL, label, ""))
+	if err != nil {
+		return nil, err
+	}
+	if err := checkConnSlugFree(q, slug); err != nil {
+		return nil, err
+	}
 	res, err := q.Exec(`INSERT INTO hub_connections(label,hub_url,fed_token,hub_pin,enabled,slug,hub_name,created_at)
-		VALUES(?,?,?,?,?,'','',?)`, label, hubURL, token, pin, b2i(enabled), now())
+		VALUES(?,?,?,?,?,?,?,?)`, label, hubURL, token, pin, b2i(enabled), slug, "", now())
 	if err != nil {
 		return nil, err
 	}
 	id, err := res.LastInsertId()
 	if err != nil {
-		return nil, err
-	}
-	slug, err := uniqueSlug(q, 0, slugSource(hubURL, label, ""))
-	if err != nil {
-		return nil, err
-	}
-	// #96: minting a slug a peering link already namespaces under is a
-	// teardown cross-sweep waiting to happen — refuse the create (the tx
-	// rolls back, no row survives).
-	if err := checkConnSlugFree(q, slug); err != nil {
-		return nil, err
-	}
-	if _, err := q.Exec(`UPDATE hub_connections SET slug=? WHERE id=?`, slug, id); err != nil {
 		return nil, err
 	}
 	return scanHubConn(q.QueryRow(`SELECT `+hubConnCols+` FROM hub_connections WHERE id=?`, id))

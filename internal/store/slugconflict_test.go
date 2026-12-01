@@ -185,3 +185,55 @@ func TestSlugConflictLegacyPrimaryUpsert(t *testing.T) {
 		t.Fatalf("refused settings PUT left %d hub_connections rows, want 0", n)
 	}
 }
+
+// The fourth mint door (#96 review): the legacy spoke PUT re-deriving an
+// EXISTING primary row's slug — here after the hub reported a new name via
+// hello_ack (SetHubConnectionName), so the row's own base moved onto the
+// namespace a handshaked link already owns. Before the fix this landed the
+// primary onto "primary-hub" with err==nil. Refused now, row untouched,
+// settings tx rolled back whole.
+func TestSlugConflictLegacyPrimaryReDeriveExistingRow(t *testing.T) {
+	d := migratedDB(t)
+	t96NamedHub(t, d)
+	link, _, err := store.CreatePeerLink(d, "to-b", "https://relay-b.example", "tok", store.PeerDirListener)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t96Handshake(t, d, link.ID, "Primary hub") // link namespaces under primary-hub
+
+	conn, err := store.CreateHubConnection(d, "Zeta", "https://z.example.fi", "fed-x", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The hub reports a federation name (hello_ack path): the row's base
+	// moves to primary-hub, so the next legacy PUT re-derives its slug.
+	if err := store.SetHubConnectionName(d, conn.ID, "Primary hub"); err != nil {
+		t.Fatal(err)
+	}
+
+	err = store.PutFederationSettings(d, store.FederationSettings{
+		Role: store.FedRoleSpoke, HubURL: "https://z.example.fi", HubToken: "fed-y",
+	})
+	if !errors.Is(err, store.ErrFedConfig) {
+		t.Fatalf("legacy PUT re-derivation into the link namespace err = %v, want ErrFedConfig", err)
+	}
+	if !strings.Contains(err.Error(), `"primary-hub"`) {
+		t.Errorf("error %q must name the colliding slug", err)
+	}
+	// Row unchanged: the refused re-derivation wrote neither the slug nor
+	// the dial triple, and the settings tx rolled back whole (role hub).
+	live, err := store.HubConnectionByID(d, conn.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live.Slug != "zeta" || live.HubURL != "https://z.example.fi" {
+		t.Fatalf("refused legacy PUT mutated the row: slug=%q hub_url=%q", live.Slug, live.HubURL)
+	}
+	role, err := store.GetSetting(d, store.SettingFedRole)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if role != store.FedRoleHub {
+		t.Fatalf("role after refused legacy PUT = %q, want hub (tx must roll back)", role)
+	}
+}

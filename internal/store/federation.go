@@ -276,6 +276,13 @@ func upsertPrimaryConnection(q dbExec, hubURL, token, pin string) error {
 	if err != nil {
 		return err
 	}
+	// #96: the fourth mint door — the legacy PUT re-deriving an EXISTING
+	// primary's slug (identity moved or slug never set) must hit the same
+	// cross-namespace check as every other mint, on the same executor/tx
+	// (the settings block rolls back whole when this refuses).
+	if err := checkConnSlugFree(q, slug); err != nil {
+		return err
+	}
 	_, err = q.Exec(`UPDATE hub_connections SET slug=? WHERE id=?`, slug, id)
 	return err
 }
