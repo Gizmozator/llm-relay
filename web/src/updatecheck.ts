@@ -13,19 +13,22 @@
  * once in internal/updatecheck from the same repo path its checker polls and
  * serves it as releases_url, so a repo move or fork is a one-line Go change
  * and the bundle never carries a second copy of the path.
+ *
+ * The update fields are declared ONCE (#98): VersionInfo in api.ts is the
+ * source of truth for the /api/version shape and UpdateInfo is derived from
+ * it with Pick, so the banner's view of the payload cannot drift from the
+ * API type — renaming or retyping a field there either keeps working here
+ * or fails the build, never silently. The import is `import type`: erased
+ * at compile time, so this module still carries no runtime dependency and
+ * `node --test` keeps loading it directly (api.ts is never executed).
  */
+import type { VersionInfo } from './api.ts';
 
-/** The subset of the /api/version payload the banner reads. Fields are optional
- *  for drift: an older server omits them, which reads as "no update". */
-export interface UpdateInfo {
-  update_available?: boolean;
-  latest_version?: string | null;
-  /** Human releases page, derived once in internal/updatecheck (#97).
-   *  Optional for drift: an older server omits it, and the banner then shows
-   *  the version without a link — no dead '#' href, no fallback constant.
-   *  Runtime data, so it passes to an href only through safeReleasesHref. */
-  releases_url?: string | null;
-}
+/** The subset of the /api/version payload the banner reads — derived from the
+ *  full API shape (#98), optional fields and all: an older server omits
+ *  them, which reads as "no update". releases_url is runtime data, so it
+ *  reaches an href only through safeReleasesHref below. */
+export type UpdateInfo = Pick<VersionInfo, 'update_available' | 'latest_version' | 'releases_url'>;
 
 /** The banner's link target, hardened (#97 review round): releases_url is
  *  runtime data from /api/version, so a misconfigured or hostile upstream

@@ -4,6 +4,8 @@
 // fedperf61.test.ts / notices.test.ts).
 // Ticket #97 pins: the repo path lives once — in internal/updatecheck — and
 // rides to the UI on /api/version; the web sources must not hardcode it.
+// Ticket #98 pins: the update fields are declared once (api.ts) and the
+// banner's UpdateInfo is Pick-derived from VersionInfo — no hand mirror.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -11,13 +13,30 @@ import { shouldShowUpdateBanner, safeReleasesHref, DISMISS_STORAGE_KEY } from '.
 
 // ---- pure policy (updatecheck.ts) ----
 
-test('#97 UpdateInfo carries the server-derived link; no local constant', () => {
-  // The releases URL is served on /api/version (derived once in Go), so the
-  // frontend type reads it as an optional field and the module exports no
-  // RELEASES_URL of its own — an older server omitting it renders the
-  // version without a link, never a dead '#'.
+test('#97/#98 the update fields are declared once (api.ts); updatecheck derives them', () => {
+  // #98: UpdateInfo is Pick<VersionInfo, …>, not a hand mirror — the three
+  // fields live exactly once, in api.ts's VersionInfo (pinned by the API-type
+  // test below), so the banner's view of the payload cannot drift from the
+  // API shape: a rename or retype there fails the build here, never silently.
   const updatecheckSrc = readFileSync(new URL('./updatecheck.ts', import.meta.url), 'utf8');
-  assert.match(updatecheckSrc, /releases_url\?: string \| null/);
+  assert.match(
+    updatecheckSrc,
+    /export type UpdateInfo = Pick<VersionInfo, 'update_available' \| 'latest_version' \| 'releases_url'>/,
+  );
+  // No hand-declared mirror of any of the three fields may survive alongside.
+  for (const field of ['update_available', 'latest_version', 'releases_url']) {
+    assert.ok(
+      !new RegExp(`^[ \\t]*${field}\\??:`, 'm').test(updatecheckSrc),
+      `updatecheck.ts must not hand-declare ${field} (#98) — it is Pick-derived`,
+    );
+  }
+  // The derivation is type-only: nothing from api.ts reaches runtime, so the
+  // module stays import-free for `node --test` (this very file proves it).
+  assert.match(updatecheckSrc, /^import type \{ VersionInfo \} from '\.\/api\.ts';$/m);
+  assert.doesNotMatch(updatecheckSrc, /^import \{/m);
+  // The releases URL is served on /api/version (derived once in Go), so the
+  // module exports no RELEASES_URL of its own — an older server omitting the
+  // field renders the version without a link, never a dead '#'.
   assert.doesNotMatch(updatecheckSrc, /RELEASES_URL/);
 });
 
