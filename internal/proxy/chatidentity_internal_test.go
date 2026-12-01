@@ -5,8 +5,11 @@
 package proxy
 
 import (
+	"bytes"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"llm-relay/internal/store"
@@ -37,10 +40,15 @@ func TestPinMembersNoPinSentinel(t *testing.T) {
 func TestServeDashboardChatNilIdentity(t *testing.T) {
 	h := &Handler{}
 	body := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
 	for name, args := range map[string][2]any{
 		"nil key":  {nil, &store.User{ID: 1}},
 		"nil user": {&store.APIKey{ID: 1}, nil},
 	} {
+		buf.Reset()
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 		a := args
@@ -49,6 +57,11 @@ func TestServeDashboardChatNilIdentity(t *testing.T) {
 		h.ServeDashboardChat(rec, req, key, user, 0, body)
 		if rec.Code != http.StatusInternalServerError {
 			t.Errorf("%s: status = %d, want 500 (nil identity answered honestly, no panic)", name, rec.Code)
+		}
+		// The 500 alone would be invisible in the log — a wiring bug must
+		// name itself there (which half was nil is enough to find the site).
+		if !strings.Contains(buf.String(), "ServeDashboardChat called with nil identity half") {
+			t.Errorf("%s: nil-identity call logged nothing: %q", name, buf.String())
 		}
 	}
 }

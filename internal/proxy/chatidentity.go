@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"log"
 	"net/http"
 	"strconv"
 
@@ -70,6 +71,9 @@ func (h *Handler) ServeDashboardChat(w http.ResponseWriter, r *http.Request, key
 	// Answer honestly instead — the api layer always resolves both, so
 	// reaching here with a nil means a programming error, not client input.
 	if key == nil || user == nil {
+		// Loud on purpose: this is a wiring bug, not client input, and a
+		// silent 500 would make it invisible in the log.
+		log.Printf("relay: chat: ServeDashboardChat called with nil identity half (key==nil: %v, user==nil: %v) — caller must resolve both before dispatch", key == nil, user == nil)
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
