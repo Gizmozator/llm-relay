@@ -21,7 +21,7 @@ A change that leaves the docs describing the old behaviour is not finished.
 
 This repo is published to GitHub (`github` remote, `github.com/Gizmozator/llm-relay`,
 **public**). Nothing homelab-specific or personal may enter it: no home hostnames,
-domains or IPs (`*.rantaeskola.fi` — `gitea.` included — or `10.0.1.x`), usernames,
+domains or IPs (`*.rantaeskola.fi` subdomains, `10.0.1.x`, …), usernames,
 emails, tokens or real deployment URLs — in code, docs, screenshots or commit
 messages. There are **no exceptions**: the maintainer's private registry and style
 host are never committed. Use generic examples (`relay.example.fi`) in docs and
