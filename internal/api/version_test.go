@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"llm-relay/internal/store"
+	"llm-relay/internal/updatecheck"
 )
 
 // fakeUpdate is a fixed UpdateSource for the /api/version update fields.
@@ -17,29 +18,34 @@ type fakeUpdate struct {
 	avail     bool
 	latest    string
 	checkedAt time.Time
+	releases  string
 }
 
 func (f fakeUpdate) Verdict() (bool, string) { return f.avail, f.latest }
 func (f fakeUpdate) CheckedAt() time.Time    { return f.checkedAt }
+func (f fakeUpdate) ReleasesURL() string     { return f.releases }
 
 // The /api/version update fields (#86): absent checker → false + null; a
 // newer release → true + the tag; an equal/older known tag → false but the
 // tag is still reported (honest about what it saw, no false alarm).
 // checked_at (night scan) carries the last successful check so "checked,
 // no update" is distinguishable from "never checked": null until one lands.
+// releases_url (#97) is static once a checker is wired — it names the source,
+// not a fetch result — and null only when checking is unwired.
 func TestVersionUpdateFields(t *testing.T) {
 	checked := time.Date(2026, 12, 1, 10, 30, 0, 0, time.UTC)
 	for _, tc := range []struct {
-		name          string
-		update        *fakeUpdate // nil = leave Server.Update unwired
-		wantAvail     bool
-		wantLatest    any // string, or nil for JSON null
-		wantCheckedAt any // string, or nil for JSON null
+		name           string
+		update         *fakeUpdate // nil = leave Server.Update unwired
+		wantAvail      bool
+		wantLatest     any // string, or nil for JSON null
+		wantCheckedAt  any // string, or nil for JSON null
+		wantReleasesAt any // string, or nil for JSON null
 	}{
-		{"unwired", nil, false, nil, nil},
-		{"newer release", &fakeUpdate{true, "v9.9.10", checked}, true, "v9.9.10", "2026-12-01T10:30:00Z"},
-		{"known but not newer", &fakeUpdate{false, "v9.9.9", checked}, false, "v9.9.9", "2026-12-01T10:30:00Z"},
-		{"wired, nothing fetched", &fakeUpdate{false, "", time.Time{}}, false, nil, nil},
+		{"unwired", nil, false, nil, nil, nil},
+		{"newer release", &fakeUpdate{true, "v9.9.10", checked, "https://example.invalid/releases"}, true, "v9.9.10", "2026-12-01T10:30:00Z", "https://example.invalid/releases"},
+		{"known but not newer", &fakeUpdate{false, "v9.9.9", checked, "https://example.invalid/releases"}, false, "v9.9.9", "2026-12-01T10:30:00Z", "https://example.invalid/releases"},
+		{"wired, nothing fetched", &fakeUpdate{false, "", time.Time{}, "https://example.invalid/releases"}, false, nil, nil, "https://example.invalid/releases"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newTestEnv(t, nil)
@@ -78,7 +84,40 @@ func TestVersionUpdateFields(t *testing.T) {
 					t.Errorf("checked_at = %v, want %q", raw["checked_at"], want)
 				}
 			}
+			switch want := tc.wantReleasesAt.(type) {
+			case nil:
+				if v, ok := raw["releases_url"]; !ok || v != nil {
+					t.Errorf("releases_url = %v, want JSON null (checker unwired)", raw["releases_url"])
+				}
+			case string:
+				if raw["releases_url"] != want {
+					t.Errorf("releases_url = %v, want %q", raw["releases_url"], want)
+				}
+			}
 		})
+	}
+}
+
+// #97 drift guard: the releases link the dashboard follows is the checker's
+// own source constant, not a second copy. The REAL checker is wired here (not
+// the fake) so the pin binds the response field to the constant the update
+// machinery itself polls. Literal-pinned on purpose, same spirit as the web
+// source pin in updatecheck.test.ts: moving the repo means changing
+// updatecheck.repoPath and turning both pins red in the same change — they
+// cannot drift apart silently.
+func TestVersionReleasesURLSingleSource(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.api.Update = updatecheck.New("v9.9.9", time.Hour)
+	tok := loginAs(t, e, "admin", "adminpass1")
+	resp := e.do(t, "GET", "/api/version", "", tok)
+	defer resp.Body.Close()
+	var raw map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		t.Fatal(err)
+	}
+	const want = "https://github.com/Gizmozator/llm-relay/releases"
+	if raw["releases_url"] != want {
+		t.Errorf("releases_url = %v, want %q — updatecheck.repoPath moved; update this pin and the web pin in the same change", raw["releases_url"], want)
 	}
 }
 

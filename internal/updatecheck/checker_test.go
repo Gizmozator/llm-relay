@@ -44,6 +44,22 @@ func newTestChecker(stamp, url string) *Checker {
 	return c
 }
 
+// #97: both GitHub addresses derive from the one repoPath constant — the
+// endpoint the checker polls and the page the dashboard links to can never
+// name different repos. The literal value is pinned where it is consumed
+// (api version_test, web updatecheck.test.ts); this pin guards the shape.
+func TestReleasesURLsShareRepoPath(t *testing.T) {
+	if !strings.Contains(releasesURL, repoPath) {
+		t.Errorf("releasesURL %q does not carry repoPath %q", releasesURL, repoPath)
+	}
+	if !strings.Contains(ReleasesPage, repoPath) {
+		t.Errorf("ReleasesPage %q does not carry repoPath %q", ReleasesPage, repoPath)
+	}
+	if got := New("v0.1.0", time.Hour).ReleasesURL(); got != ReleasesPage {
+		t.Errorf("ReleasesURL() = %q, want the package constant %q", got, ReleasesPage)
+	}
+}
+
 // A newer tag than this build sets update_available; equal and older do not.
 func TestVerdictAgainstReleases(t *testing.T) {
 	for _, tc := range []struct {

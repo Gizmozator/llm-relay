@@ -3,7 +3,7 @@ import { NavLink, Navigate, Outlet, useLocation } from 'react-router-dom';
 import { useAuth } from './auth';
 import { api, errMsg } from './api';
 import type { VersionInfo } from './api';
-import { shouldShowUpdateBanner, DISMISS_STORAGE_KEY, RELEASES_URL } from './updatecheck';
+import { shouldShowUpdateBanner, safeReleasesHref, DISMISS_STORAGE_KEY } from './updatecheck';
 import { brandName } from './brand';
 import { useFedRole } from './fedrole';
 import { useUserBackends } from './userbackends';
@@ -92,6 +92,9 @@ export default function Layout() {
     }
   });
   const showUpdate = shouldShowUpdateBanner(ver, (v) => v === dismissedUpdate);
+  // The link target is runtime data (#97), so it passes the https-only guard
+  // before it can become an href — anything else renders the version as text.
+  const releasesHref = safeReleasesHref(ver?.releases_url);
   const dismissUpdate = () => {
     const v = ver?.latest_version;
     if (!v) return;
@@ -254,9 +257,19 @@ export default function Layout() {
             <div className="banner banner-info version-banner update-banner" role="status">
               <span>
                 A new version is available:{' '}
-                <a href={RELEASES_URL} target="_blank" rel="noreferrer">
-                  {ver.latest_version}
-                </a>
+                {/* The link target rides the same /api/version response that
+                    raised the banner (#97) — the bundle holds no repo path.
+                    It is runtime data, so only an absolute https URL becomes
+                    an href (safeReleasesHref); an older server without the
+                    field, or any other value, shows the version as plain
+                    text: no dead '#' link, no javascript: target. */}
+                {releasesHref ? (
+                  <a href={releasesHref} target="_blank" rel="noreferrer">
+                    {ver.latest_version}
+                  </a>
+                ) : (
+                  ver.latest_version
+                )}
               </span>
               <button className="btn small" onClick={dismissUpdate}>
                 Dismiss

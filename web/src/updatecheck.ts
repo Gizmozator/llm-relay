@@ -8,6 +8,11 @@
  *
  * The localStorage read/write lives in the caller (Layout.tsx, wrapped in
  * try/catch like NoticeStack), so this module stays import-free and testable.
+ *
+ * The releases link is NOT a frontend constant (#97): the server derives it
+ * once in internal/updatecheck from the same repo path its checker polls and
+ * serves it as releases_url, so a repo move or fork is a one-line Go change
+ * and the bundle never carries a second copy of the path.
  */
 
 /** The subset of the /api/version payload the banner reads. Fields are optional
@@ -15,12 +20,22 @@
 export interface UpdateInfo {
   update_available?: boolean;
   latest_version?: string | null;
+  /** Human releases page, derived once in internal/updatecheck (#97).
+   *  Optional for drift: an older server omits it, and the banner then shows
+   *  the version without a link — no dead '#' href, no fallback constant.
+   *  Runtime data, so it passes to an href only through safeReleasesHref. */
+  releases_url?: string | null;
 }
 
-/** Releases page of the public mirror — the banner's link target. The single
- *  frontend source for the path (the server owns its own endpoint constant in
- *  internal/updatecheck); Layout must reference this, never retype the URL. */
-export const RELEASES_URL = 'https://github.com/Gizmozator/llm-relay/releases';
+/** The banner's link target, hardened (#97 review round): releases_url is
+ *  runtime data from /api/version, so a misconfigured or hostile upstream
+ *  must never land a `javascript:` (or any non-https) value in an href. The
+ *  URL passes only as an absolute https one; anything else — missing, null,
+ *  relative, another protocol — reads as "no link", and the banner renders
+ *  the version as plain text (the same fallback as a missing field). */
+export function safeReleasesHref(url: string | null | undefined): string | null {
+  return typeof url === 'string' && /^https:\/\//.test(url) ? url : null;
+}
 
 /** localStorage key holding the dismissed version. The `llm-relay.` prefix
  *  matches the app's sibling dismissal store (notices.ts:
