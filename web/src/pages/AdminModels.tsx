@@ -452,7 +452,7 @@ export default function AdminModelsPage() {
                       <button
                         type="button"
                         className="model-summary"
-                        title={`${currency ? `${currency}/1M` : 'Prices per 1M'} · context in tokens · speeds in tok/s · streams = max parallel · busy = threshold % · ${m.bench_at ? `benchmarked ${fmtDateTime(m.bench_at)}` : 'speeds set manually'}`}
+                        title={`${currency ? `${currency}/1M` : 'Prices per 1M'} · context in tokens · speeds in tok/s · streams = max parallel · busy = threshold % · ${m.bench_at ? `benchmarked ${fmtDateTime(m.bench_at)}` : isSynthetic(m) ? 'tg mirrored from the provider · pp not shared' : 'speeds set manually'}`}
                         aria-label={`Summary of ${m.name} — open details`}
                         onClick={() => setDrawerModelId(m.id)}
                       >
@@ -460,7 +460,10 @@ export default function AdminModelsPage() {
                         {microToPerM(m.price_cache_read)}/{microToPerM(m.price_cache_write)} · ctx{' '}
                         {m.context_length} · tg{' '}
                         {m.bench_tok_per_s ? m.bench_tok_per_s.toFixed(1) : '0'} · pp{' '}
-                        {m.bench_pp_tok_per_s ? m.bench_pp_tok_per_s.toFixed(0) : '0'} tok/s ·{' '}
+                        {/* #105 audit: pp never crosses the catalog wire — a
+                            borrowed row's 0 is "not shared", not a measured
+                            zero, so it prints as an em-dash. */}
+                        {isSynthetic(m) ? '—' : m.bench_pp_tok_per_s ? m.bench_pp_tok_per_s.toFixed(0) : '0'} tok/s ·{' '}
                         streams {m.concurrency_limit} · busy {m.busy_threshold_pct}%
                       </button>
                     </td>
@@ -1079,15 +1082,19 @@ function ModelDrawer({
       <DrawerRow
         label="Speeds (tok/s)"
         help={
-          m.bench_at
-            ? `Benchmarked ${fmtDateTime(m.bench_at)} — editing a value overrides it manually.`
-            : 'Manual values — run a benchmark to measure timed generation (TG) and prompt-processing (PP) speed.'
+          synthetic
+            ? 'tg is mirrored from the provider’s catalog; pp (prompt-processing speed) is not shared across the federation.'
+            : m.bench_at
+              ? `Benchmarked ${fmtDateTime(m.bench_at)} — editing a value overrides it manually.`
+              : 'Manual values — run a benchmark to measure timed generation (TG) and prompt-processing (PP) speed.'
         }
       >
         {locked ? (
           <span className="mono">
             tg {m.bench_tok_per_s ? m.bench_tok_per_s.toFixed(1) : '0'} · pp{' '}
-            {m.bench_pp_tok_per_s ? m.bench_pp_tok_per_s.toFixed(0) : '0'} tok/s
+            {/* #105 audit: pp never crosses the catalog wire — on a borrowed
+                row 0 means "not shared", so it prints as an em-dash. */}
+            {synthetic ? '—' : m.bench_pp_tok_per_s ? m.bench_pp_tok_per_s.toFixed(0) : '0'} tok/s
           </span>
         ) : (
           <>

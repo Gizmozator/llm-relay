@@ -243,6 +243,31 @@ test('#105 synthetic rows never print the inert share value', () => {
   assert.match(drawer, /decided by the peer that provides this row/);
 });
 
+test('#105 audit: borrowed rows print pp as not-shared, not a measured 0', () => {
+  // bench_pp_tok_per_s and bench_at never cross the catalog wire
+  // (catalogModelCols / CatalogModel carry neither) — a borrowed row's pp is
+  // always 0 = "not shared", and its tg is the provider's benchmark, not a
+  // local manual value. Printing 0 + "speeds set manually" was the #105
+  // inert-value lie on the speed cells.
+  const am = src('./pages/AdminModels.tsx');
+  // Table summary: em-dash behind the synthetic guard; the tooltip names the
+  // provider instead of claiming manual speeds.
+  const table = am.slice(
+    am.indexOf('table-scroll table-wrap'),
+    am.indexOf('<h3>Model groups</h3>'),
+  );
+  assert.match(table, /isSynthetic\(m\) \? '—' : m\.bench_pp_tok_per_s/);
+  assert.match(table, /tg mirrored from the provider · pp not shared/);
+  // Drawer: same dash, guarded on synthetic — an own locked row keeps its
+  // real pp — and the help names the source instead of "Manual values".
+  const drawer = am.slice(am.indexOf('function ModelDrawer'), am.indexOf('function GroupDrawer'));
+  assert.match(drawer, /synthetic \? '—' : m\.bench_pp_tok_per_s/);
+  assert.match(drawer, /is mirrored from the provider’s catalog/);
+  // Own-row copy untouched: benchmark help and the real-pp render stay.
+  assert.match(drawer, /run a benchmark to measure/);
+  assert.match(drawer, /m\.bench_pp_tok_per_s \? m\.bench_pp_tok_per_s\.toFixed\(0\) : '0'/);
+});
+
 test('#53 review: drawer keyboard trap yields to stacked modals', () => {
   const d = src('./components/Drawer.tsx');
   const onKey = d.slice(d.indexOf('const onKey'));
