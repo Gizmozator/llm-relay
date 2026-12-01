@@ -1,5 +1,5 @@
 import { Fragment, Suspense, useEffect, useMemo, useRef, useState } from 'react';
-import type { FormEvent } from 'react';
+import type { FormEvent, ReactNode } from 'react';
 import { api, errMsg, isSyntheticBackendUrl, FED_ROLES, FED_NAME_MAX_LEN } from '../api';
 import type {
   Backend,
@@ -11,7 +11,7 @@ import type {
   HubConnection,
 } from '../api';
 import { fmtAgo, fmtDateTime, fmtInt, fmtMoney, inNewTokens } from '../format';
-import { inboundFromHub, inboundFromPeer, relayedViaConn } from '../fedinbound';
+import { fedInboundIndex } from '../fedinbound';
 import { FairnessPanel } from '../components/FairnessPanel';
 import { RedLimitPanel } from '../components/RedLimitPanel';
 import { Drawer } from '../components/Drawer';
@@ -361,6 +361,15 @@ export default function AdminFederationPage() {
     [backends.data],
   );
 
+  // #107 (ocr round): the inbound join, indexed in ONE pass per catalog/
+  // backends change. The page re-renders on every keystroke in the role form
+  // and on every status poll, so the per-row lookups below must be map reads
+  // on this memoized index, not a full scan per row per render.
+  const inboundIndex = useMemo(
+    () => fedInboundIndex(models.data ?? [], backends.data ?? []),
+    [models.data, backends.data],
+  );
+
   // Mirror the server's SharedModels SQL (store.sharedModelsExpr): servable
   // (model AND backend enabled) and never a synthetic backend — the hub does
   // not re-share materialized peer rows. The allowlist names users and the
@@ -566,24 +575,27 @@ export default function AdminFederationPage() {
                         <tbody>
                           {(conns.data ?? []).map((c) => {
                             // #107: the spoke's mirror of the hub's Servers expand —
-                            // what THIS connection brought us. The hub's own catalog
-                            // rides hub://c<conn>; catalogs the hub relays onward
-                            // (other spokes, peering partners) ride peer://c<conn>.*
-                            // and are labeled apart — they arrive on this channel but
-                            // are not the hub's own capacity. Outbound is deliberately
-                            // not repeated here: the spoke's publish set is
-                            // spoke-global (every connection receives the same list),
-                            // so it lives in the Publish badge and the Shared models
-                            // section, not per row.
-                            const own = inboundFromHub(c.id, models.data ?? [], backends.data ?? []);
-                            const relayed = relayedViaConn(c.id, models.data ?? [], backends.data ?? []);
+                            // what THIS connection brought us (map reads on the
+                            // memoized index). The hub's own catalog rides
+                            // hub://c<conn>; catalogs the hub relays onward (other
+                            // spokes, peering partners) ride peer://c<conn>.* and are
+                            // labeled apart — they arrive on this channel but are not
+                            // the hub's own capacity. Outbound is deliberately not
+                            // repeated here: the spoke's publish set is spoke-global
+                            // (every connection receives the same list), so it lives
+                            // in the Publish badge and the Shared models section, not
+                            // per row.
+                            const own = inboundIndex.fromHub(c.id);
+                            const relayed = inboundIndex.relayedVia(c.id);
                             return (
                             <Fragment key={c.id}>
                             <tr>
                               <td>
                                 <button
                                   className="btn small"
-                                  title="Show which models this hub shares with you"
+                                  title="Show which models this hub shares with you and what it relays onward"
+                                  aria-expanded={expandedConn === c.id}
+                                  aria-label={`Show models shared by ${connLabel(c)}`}
                                   onClick={() => setExpandedConn(expandedConn === c.id ? null : c.id)}
                                 >
                                   {expandedConn === c.id ? '▾' : '▸'}
@@ -648,13 +660,7 @@ export default function AdminFederationPage() {
                             {expandedConn === c.id && (
                               <tr className="sub-row">
                                 <td colSpan={9}>
-                                  {!models.data || !backends.data ? (
-                                    models.error || backends.error ? (
-                                      <Banner>Could not load the model catalog — shared list unavailable.</Banner>
-                                    ) : (
-                                      <Loading label="Loading catalog…" />
-                                    )
-                                  ) : (
+                                  {catalogPlaceholder(models, backends) ?? (
                                     <>
                                       <div className="share-group">
                                         <span className="share-group-label">Shared by this hub:</span>{' '}
@@ -813,15 +819,12 @@ export default function AdminFederationPage() {
                       {peers.data.map((p) => {
                         const names = sharedNames(p, models.data ?? []);
                         // #107: inbound = the rows this spoke pushed to us, materialized
-                        // on its peer://<id> backend (fedinbound.ts). The join needs both
-                        // loads; until they are in, the count column stays outbound-only
-                        // rather than claiming a false zero.
+                        // on its peer://<id> backend (fedinbound.ts index — a map read
+                        // per row). The join needs both loads; until they are in, the
+                        // count column stays outbound-only rather than claiming a false
+                        // zero.
                         const inboundKnown = !!models.data && !!backends.data;
-                        const inbound = inboundFromPeer(
-                          p.id,
-                          models.data ?? [],
-                          backends.data ?? [],
-                        );
+                        const inbound = inboundIndex.fromPeer(p.id);
                         return (
                           <Fragment key={p.id}>
                             <tr>
@@ -829,6 +832,8 @@ export default function AdminFederationPage() {
                                 <button
                                   className="btn small"
                                   title="Show which models this peer may see and which it shares with you"
+                                  aria-expanded={expanded === p.id}
+                                  aria-label={`Show shared models for ${p.name}`}
                                   onClick={() => setExpanded(expanded === p.id ? null : p.id)}
                                 >
                                   {expanded === p.id ? '▾' : '▸'}
@@ -883,13 +888,7 @@ export default function AdminFederationPage() {
                                 <td colSpan={8}>
                                   {/* A failed catalog/backend load must never read
                                       as “nothing shared” — both lists need both. */}
-                                  {!models.data || !backends.data ? (
-                                    models.error || backends.error ? (
-                                      <Banner>Could not load the model catalog — shared list unavailable.</Banner>
-                                    ) : (
-                                      <Loading label="Loading catalog…" />
-                                    )
-                                  ) : (
+                                  {catalogPlaceholder(models, backends) ?? (
                                     <>
                                       <div className="share-group">
                                         <span className="share-group-label">Shared to them:</span>{' '}
@@ -1078,8 +1077,10 @@ function connLabel(c: { label: string; slug: string }): string {
  * namespaced one, so the alias is what the peer's own catalog shows.
  */
 function ShareChip({ m, inbound }: { m: CatalogModel; inbound: boolean }) {
+  // Truthiness first, not `!== ''`: a row whose alias is missing on the wire
+  // (older payload) must fall back to no tooltip, never "their name: undefined".
   const title = inbound
-    ? m.alias !== '' && m.alias !== m.name
+    ? m.alias && m.alias !== m.name
       ? `their name: ${m.alias}`
       : undefined
     : `federation: ${m.fed_visibility}`;
@@ -1088,6 +1089,26 @@ function ShareChip({ m, inbound }: { m: CatalogModel; inbound: boolean }) {
       {m.name}
     </span>
   );
+}
+
+/**
+ * The shared placeholder for both expandable share rows (#107, ocr round):
+ * while either load is in flight the row shows Loading, and a failed load
+ * shows the honest Banner — a catalog read that died must never read as
+ * “nothing shared”. null = both lists are in and the caller renders the
+ * groups. One definition keeps the hub and spoke rows in sync (the old
+ * copy-pasted nested ternary blamed the model catalog for a backends
+ * failure too; the message stays shared-list-generic on purpose).
+ */
+function catalogPlaceholder(
+  models: LoadState<CatalogModel[]>,
+  backends: LoadState<Backend[]>,
+): ReactNode {
+  if (models.data && backends.data) return null;
+  if (models.error || backends.error) {
+    return <Banner>Could not load the model catalog — shared list unavailable.</Banner>;
+  }
+  return <Loading label="Loading catalog…" />;
 }
 
 /**

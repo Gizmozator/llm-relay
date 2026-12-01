@@ -10,53 +10,112 @@
 // hub relays onward lands on peer://c<conn>.<origin>, keyed by the
 // hub_connections id the connections API reports as HubConnection.id
 // (fed.materializer.hubFrame).
+//
+// The component must NOT call the per-lookup wrappers per row: the page
+// re-renders on every keystroke and every status poll, and each wrapper scan
+// costs O(backends + models). Build ONE index with fedInboundIndex (memoized
+// on the two loads) and read buckets per row; the wrappers stay as the thin
+// tested API and delegate to the same index, so the "which backends, then
+// which models" step exists in exactly one place.
 import type { Backend, CatalogModel } from './api';
 
-/** Hub side: the rows ONE spoke shares with this hub — every model on the
- *  backend whose base_url is exactly peer://<peer-id>. Exact equality is the
- *  contract: peer://p<link> (a peering link's partner catalog) is a DISJOINT
- *  id space and must never attribute to the numerically-equal spoke peer,
- *  and peer://c<conn>.<id> is the spoke-side relay form, never stored on a
- *  hub. */
+/** One-pass attribution index over the catalog + backends lists. Every
+ *  lookup is a map read; build it once per data change (useMemo), not per
+ *  table row. */
+export interface FedInboundIndex {
+  /** Hub side: the rows ONE spoke shares with this hub — every model on the
+   *  backend whose base_url is exactly peer://<peer-id>. Exact equality is
+   *  the contract: peer://p<link> (a peering link's partner catalog) is a
+   *  DISJOINT id space and must never attribute to the numerically-equal
+   *  spoke peer, and peer://c<conn>.<id> is the spoke-side relay form,
+   *  never stored on a hub. */
+  fromPeer(peerId: number): CatalogModel[];
+  /** Spoke side: the hub's OWN catalog as materialized on this connection —
+   *  every model on the backend whose base_url is exactly hub://c<conn-id>.
+   *  The pre-#24 hub://federation row carries no connection segment and
+   *  attributes to no connection (it is never written to a fresh DB). */
+  fromHub(connId: number): CatalogModel[];
+  /** Spoke side: what this connection RELAYS onward rather than what the hub
+   *  shares itself — another spoke's catalog (peer://c<conn>.<peer>) or a
+   *  partner hub's catalog learned over a peering link (peer://c<conn>.p<link>).
+   *  The dot after the connection segment is load-bearing: without it c1
+   *  would swallow c12. */
+  relayedVia(connId: number): CatalogModel[];
+}
+
+const EMPTY: CatalogModel[] = [];
+
+/** Group every model by the synthetic identity of its backend in ONE pass:
+ *  exact base_url buckets (peer://<id>, hub://c<conn>) plus relay buckets
+ *  keyed by the connection segment of peer://c<conn>.<origin>. */
+export function fedInboundIndex(
+  models: CatalogModel[],
+  backends: Backend[],
+): FedInboundIndex {
+  const urlById = new Map<number, string>();
+  for (const b of backends) urlById.set(b.id, b.base_url);
+  const byUrl = new Map<string, CatalogModel[]>();
+  // Relay rows keyed by the bare connection id (the "c<conn>" segment minus
+  // the c), so relayedVia is a map read like the others.
+  const relayed = new Map<number, CatalogModel[]>();
+  for (const m of models) {
+    const url = urlById.get(m.backend_id);
+    if (url === undefined) continue;
+    const bucket = byUrl.get(url);
+    if (bucket) bucket.push(m);
+    else byUrl.set(url, [m]);
+    const conn = relayConn(url);
+    if (conn !== undefined) {
+      const rb = relayed.get(conn);
+      if (rb) rb.push(m);
+      else relayed.set(conn, [m]);
+    }
+  }
+  return {
+    fromPeer: (peerId) => byUrl.get(`peer://${peerId}`) ?? EMPTY,
+    fromHub: (connId) => byUrl.get(`hub://c${connId}`) ?? EMPTY,
+    relayedVia: (connId) => relayed.get(connId) ?? EMPTY,
+  };
+}
+
+/** The connection id a RELAY base_url rides: peer://c<conn>.<origin> (an
+ *  origin is a plain peer id or a p<link> — either way the row arrived on
+ *  that hub connection). undefined for every other shape: the trailing dot
+ *  is required, so peer://c1 never reads as a relay row of connection 1. */
+function relayConn(baseUrl: string): number | undefined {
+  if (!baseUrl.startsWith('peer://c')) return undefined;
+  const rest = baseUrl.slice('peer://c'.length);
+  const dot = rest.indexOf('.');
+  if (dot <= 0) return undefined;
+  const conn = Number(rest.slice(0, dot));
+  return Number.isInteger(conn) && conn > 0 ? conn : undefined;
+}
+
+/** Hub-side single lookup (see FedInboundIndex.fromPeer). Builds the index
+ *  per call — fine for one-off reads and tests; a table of rows uses the
+ *  memoized index instead. */
 export function inboundFromPeer(
   peerId: number,
   models: CatalogModel[],
   backends: Backend[],
 ): CatalogModel[] {
-  return modelsOnBackend(`peer://${peerId}`, models, backends);
+  return fedInboundIndex(models, backends).fromPeer(peerId);
 }
 
-/** Spoke side: the hub's OWN catalog as materialized on this connection —
- *  every model on the backend whose base_url is exactly hub://c<conn-id>.
- *  The pre-#24 hub://federation row carries no connection segment and
- *  attributes to no connection (it is never written to a fresh DB). */
+/** Spoke-side single lookup (see FedInboundIndex.fromHub). */
 export function inboundFromHub(
   connId: number,
   models: CatalogModel[],
   backends: Backend[],
 ): CatalogModel[] {
-  return modelsOnBackend(`hub://c${connId}`, models, backends);
+  return fedInboundIndex(models, backends).fromHub(connId);
 }
 
-/** Spoke side: what this connection RELAYS onward rather than what the hub
- *  shares itself — another spoke's catalog (peer://c<conn>.<peer>) or a
- *  partner hub's catalog learned over a peering link (peer://c<conn>.p<link>).
- *  The trailing dot is load-bearing: without it c1 would swallow c12. */
+/** Spoke-side single lookup (see FedInboundIndex.relayedVia). */
 export function relayedViaConn(
   connId: number,
   models: CatalogModel[],
   backends: Backend[],
 ): CatalogModel[] {
-  const prefix = `peer://c${connId}.`;
-  const ids = new Set(backends.filter((b) => b.base_url.startsWith(prefix)).map((b) => b.id));
-  return models.filter((m) => ids.has(m.backend_id));
-}
-
-function modelsOnBackend(
-  baseUrl: string,
-  models: CatalogModel[],
-  backends: Backend[],
-): CatalogModel[] {
-  const ids = new Set(backends.filter((b) => b.base_url === baseUrl).map((b) => b.id));
-  return models.filter((m) => ids.has(m.backend_id));
+  return fedInboundIndex(models, backends).relayedVia(connId);
 }

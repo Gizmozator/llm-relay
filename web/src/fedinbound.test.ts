@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { inboundFromHub, inboundFromPeer, relayedViaConn } from './fedinbound.ts';
+import { fedInboundIndex, inboundFromHub, inboundFromPeer, relayedViaConn } from './fedinbound.ts';
 import type { Backend, CatalogModel } from './api.ts';
 
 const src = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
@@ -87,12 +87,55 @@ test('#107 joins are empty-safe (no catalog, no backends)', () => {
   assert.deepEqual(relayedViaConn(1, [], []), []);
 });
 
+// ---------- the one-pass index (ocr round: per-row lookups must be map
+// reads on a memoized index, not a full scan per row per render) ----------
+
+test('#107 fedInboundIndex agrees with the per-lookup wrappers on every accessor', () => {
+  const backends = [
+    backend(10, 'peer://7'),
+    backend(11, 'peer://p7'),
+    backend(20, 'hub://c1'),
+    backend(21, 'hub://c12'),
+    backend(30, 'peer://c1.5'),
+    backend(31, 'peer://c1.p7'),
+    backend(32, 'peer://c12.5'),
+    backend(33, 'peer://c1'), // no dot: never a relay row of conn 1
+    backend(34, 'hub://federation'),
+    backend(35, 'http://local:1/v1'),
+    backend(36, 'peer://70'), // peer 70: a prefix join would bleed into peer 7
+  ];
+  const models = backends.map((b, i) => model(100 + i, b.id));
+  const idx = fedInboundIndex(models, backends);
+  for (const peerId of [7, 8, 99]) {
+    assert.deepEqual(idx.fromPeer(peerId), inboundFromPeer(peerId, models, backends));
+  }
+  for (const connId of [1, 12, 99]) {
+    assert.deepEqual(idx.fromHub(connId), inboundFromHub(connId, models, backends));
+    assert.deepEqual(idx.relayedVia(connId), relayedViaConn(connId, models, backends));
+  }
+  // Spot-check the shapes the equivalence would hide if BOTH sides drifted:
+  assert.deepEqual(
+    idx.fromPeer(7).map((m) => m.id),
+    [100],
+  );
+  assert.deepEqual(
+    idx.relayedVia(1).map((m) => m.id),
+    [104, 105],
+  );
+  assert.deepEqual(idx.relayedVia(99), []);
+  // A model whose backend is not in the list attributes to nothing.
+  assert.deepEqual(fedInboundIndex([model(999, 42)], backends).fromPeer(42), []);
+});
+
 // ---------- the Servers / connections UI wiring (source pins) ----------
 
 test('#107 the hub expand shows both directions with honest empty states', () => {
   const fed = src('./pages/AdminFederation.tsx');
-  // The join is the tested helper, keyed by the admin peer id.
-  assert.match(fed, /inboundFromPeer\(\s*p\.id,/, 'hub rows join on FedPeer.id');
+  // The join is the memoized index, keyed per admin peer id (ocr round: one
+  // index build per catalog/backends change, map reads per row).
+  assert.match(fed, /useMemo\(\s*\(\) => fedInboundIndex\(/, 'the index is built once per data change');
+  assert.match(fed, /\[models\.data, backends\.data\],/, 'keyed on the two loads only');
+  assert.match(fed, /inboundIndex\.fromPeer\(p\.id\)/, 'hub rows join on FedPeer.id');
   // Two labeled groups, outbound first (the pre-existing list keeps its role).
   assert.match(fed, />Shared to them:<\/span>/);
   assert.match(fed, />Shared by them:<\/span>/);
@@ -114,8 +157,8 @@ test('#107 the Shared column shows both counts once the join data is in', () => 
 
 test('#107 the spoke connections table expands with the hub’s own + relayed rows', () => {
   const fed = src('./pages/AdminFederation.tsx');
-  assert.match(fed, /inboundFromHub\(c\.id,/, 'spoke rows join on HubConnection.id');
-  assert.match(fed, /relayedViaConn\(c\.id,/, 'relayed rows join on the same connection');
+  assert.match(fed, /inboundIndex\.fromHub\(c\.id\)/, 'spoke rows join on HubConnection.id');
+  assert.match(fed, /inboundIndex\.relayedVia\(c\.id\)/, 'relayed rows join on the same connection');
   assert.match(fed, />Shared by this hub:<\/span>/);
   assert.match(fed, /Nothing shared by this hub yet\./);
   assert.match(fed, />Relayed through this hub:<\/span>/);
@@ -124,10 +167,39 @@ test('#107 the spoke connections table expands with the hub’s own + relayed ro
   assert.match(backendsLoad.slice(0, 240), /curRole === 'standalone'/);
 });
 
+test('#107 ocr: the loading/error guard exists once, no nested ternary', () => {
+  const fed = src('./pages/AdminFederation.tsx');
+  // One shared placeholder helper, used by both expandable rows via `?? (` —
+  // the duplicated nested ternary is gone from both spots.
+  assert.match(fed, /function catalogPlaceholder\(/);
+  const uses = fed.match(/catalogPlaceholder\(models, backends\) \?\? \(/g) ?? [];
+  assert.equal(uses.length, 2, 'both the peer-registry and the connections sub-row use it');
+  const banners = fed.match(/Could not load the model catalog — shared list unavailable/g) ?? [];
+  assert.equal(banners.length, 1, 'the failure copy lives in exactly one place');
+  assert.equal(
+    (fed.match(/!models\.data \|\| !backends\.data \?\(/g) ?? []).length,
+    0,
+    'no in-place nested-ternary guard remains',
+  );
+});
+
+test('#107 ocr: expand controls are announced, not bare glyphs', () => {
+  const fed = src('./pages/AdminFederation.tsx');
+  assert.match(fed, /aria-expanded=\{expanded === p\.id\}/);
+  assert.match(fed, /aria-expanded=\{expandedConn === c\.id\}/);
+  assert.match(fed, /aria-label=\{`Show shared models for \$\{p\.name\}`\}/);
+  assert.match(fed, /aria-label=\{`Show models shared by \$\{connLabel\(c\)\}`\}/);
+  // The spoke hint names both groups the panel renders (shared + relayed).
+  assert.match(fed, /title="Show which models this hub shares with you and what it relays onward"/);
+});
+
 test('#107 chips: outbound names the sharing mode, inbound names the wire name', () => {
   const fed = src('./pages/AdminFederation.tsx');
   // The shared chip renderer: outbound keeps the fed_visibility tooltip,
-  // inbound shows the alias (the name the provider serves at home).
+  // inbound shows the alias (the name the provider serves at home) — and
+  // only when the alias is truthy, so a missing alias never renders
+  // "their name: undefined".
   assert.match(fed, /`federation: \$\{m\.fed_visibility\}`/);
+  assert.match(fed, /m\.alias && m\.alias !== m\.name/);
   assert.match(fed, /`their name: \$\{m\.alias\}`/);
 });
