@@ -15,8 +15,9 @@ const src = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8')
 
 test('#104 a focus-empty body at mount holds focus on the dialog container', () => {
   const d = src('./components/Drawer.tsx');
-  // The body region is ref'd so the mount logic can tell "still loading"
-  // (only the head × is focusable) from a body that already has controls.
+  // The body region is ref'd so the mount logic can tell a focus-empty body
+  // (only the head × is focusable — lazy chunk in flight, or a control-less
+  // readout) from one that already has its controls.
   assert.match(d, /const bodyRef = useRef<HTMLDivElement \| null>\(null\)/);
   assert.match(d, /<div className="drawer-body" ref=\{bodyRef\}>/);
   // Empty body at mount → focus the container (aria-labelledby announces the
@@ -76,8 +77,8 @@ test('#104 a body that already has controls keeps the exact pre-#104 mount focus
   // The non-empty path is byte-identical to the old single line: first
   // focusable in the box (the head ×), container as the last resort.
   assert.match(d, /\(focusables\(\)\[0\] \?\? box\)\.focus\(\);/);
-  // The observer lives ONLY on the empty-body branch: a drawer whose body
-  // renders synchronously never watches its DOM at all.
+  // The observer lives ONLY on the focus-empty branch: a drawer whose body
+  // has its controls at mount never watches its DOM at all.
   const mount = d.slice(d.indexOf('if (box && !box.contains'), d.indexOf('const onKey'));
   const emptyBranch = mount.slice(mount.indexOf('focusablesIn(body).length === 0'), mount.indexOf('} else {'));
   assert.match(emptyBranch, /new MutationObserver/, 'observer must be on the empty-body branch');
@@ -87,10 +88,17 @@ test('#104 a body that already has controls keeps the exact pre-#104 mount focus
   );
 });
 
-test('#104 the non-lazy consumers render inline bodies — their mount path is untouched', () => {
-  // AdminModels (model + group drawers), Backends, FairnessPanel: no lazy
-  // body anywhere, so the body always has its controls at mount and the
-  // pre-#104 branch runs verbatim.
+test('#104 the non-lazy consumers render inline bodies — no lazy branch there', () => {
+  // No <Suspense> in any of these files, so none of their drawer bodies is
+  // lazy. The honest branch trigger is "body focus-empty at mount", NOT
+  // "lazy": editable bodies (Backends, AdminModels unlocked rows and groups)
+  // have their controls at mount and run the pre-#104 line verbatim, while
+  // control-less readouts take the container-parking branch too — the
+  // FairnessPanel ledger is <p> + BreakdownSections (dl/dt/dd only) and a
+  // fully locked ModelDrawer prints every row as a <span>. That is the
+  // #104 improvement applied to them as well (the title announcement beats
+  // a bare "Close"); no control ever arrives, so the observer never moves
+  // focus and cleanup disconnects it.
   for (const f of ['./pages/AdminModels.tsx', './pages/Backends.tsx', './components/FairnessPanel.tsx']) {
     assert.doesNotMatch(src(f), /<Suspense/, `${f} has no lazy drawer body`);
   }

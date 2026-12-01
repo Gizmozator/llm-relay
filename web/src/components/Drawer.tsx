@@ -5,9 +5,11 @@
 // Modal (#41): focus moves in on open and back to the opener on close, Tab
 // cycles inside, Escape closes when dismissable — one row per setting lives
 // inside via DrawerRow, each with VISIBLE helper text (no tooltip-only
-// explanations). A body that is still loading at mount (#104: Peering, Fed
-// performance, Invites) holds focus on the dialog container until its first
-// control lands, then moves it into the body — never on the head's bare ×.
+// explanations). A body that is FOCUS-EMPTY at mount (#104) — a lazy chunk
+// still in flight (Peering, Fed performance, Invites) or a control-less
+// readout (the fairness ledger, a fully locked model row) — holds focus on
+// the dialog container until its first control lands, then moves it into the
+// body — never on the head's bare ×.
 import { useEffect, useId, useRef } from 'react';
 import type { ReactNode } from 'react';
 
@@ -34,7 +36,7 @@ export function Drawer({
 }) {
   const titleId = useId();
   const boxRef = useRef<HTMLDivElement | null>(null);
-  // The body region, watched while a lazy chunk is still in flight (#104).
+  // The body region, watched while it is focus-empty (#104).
   const bodyRef = useRef<HTMLDivElement | null>(null);
   // The opener is captured DURING RENDER — the Modal's #41 lesson: autoFocus
   // fires in the commit phase, so a passive effect would capture the
@@ -70,13 +72,18 @@ export function Drawer({
     let lazyObs: MutationObserver | undefined;
     if (box && !box.contains(document.activeElement)) {
       if (body && focusablesIn(body).length === 0) {
-        // The body is still loading (#104 — the lazy chunks render only the
-        // Loading fallback here): the only focusable element in the box is
-        // the head's ×, and parking on it makes a screen reader announce
-        // "Close" with no context and starts the Tab order from the wrong
-        // place. Hold focus on the dialog container — its aria-labelledby
-        // announces the drawer title — and let the observer below move it
-        // into the body when the content lands.
+        // The body has no focusable control at mount (#104): either the lazy
+        // chunk has not landed (the Loading fallback renders nothing
+        // focusable) or the inline body is a pure readout — the fairness
+        // ledger is <p> + dl/dt/dd only, and a fully locked model row prints
+        // every value as a <span>. Either way the only focusable element in
+        // the box is the head's ×, and parking on it makes a screen reader
+        // announce "Close" with no context and starts the Tab order from the
+        // wrong place. Hold focus on the dialog container — its
+        // aria-labelledby announces the drawer title — and let the observer
+        // below move it into the body when a control lands. For a control-less
+        // readout nothing ever lands and focus honestly stays on the container:
+        // the title announcement still beats a bare "Close".
         box.focus();
         lazyObs = new MutationObserver(() => {
           // Never a thief: the move happens only while the container still
@@ -98,9 +105,9 @@ export function Drawer({
         });
         lazyObs.observe(body, { childList: true, subtree: true });
       } else {
-        // Body already has its controls (every inline consumer): unchanged
-        // pre-#104 behavior — first focusable in the box, container as the
-        // last resort.
+        // Body has its controls at mount (the editable inline consumers):
+        // unchanged pre-#104 behavior — first focusable in the box,
+        // container as the last resort.
         (focusables()[0] ?? box).focus();
       }
     }
@@ -127,9 +134,9 @@ export function Drawer({
       const lastEl = items[items.length - 1];
       const active = document.activeElement;
       const inside = box.contains(active);
-      // The container counts as a boundary (#104): while a lazy body loads,
-      // focus rests on the box itself, and Shift+Tab from there would
-      // otherwise walk out of the dialog into the page behind it.
+      // The container counts as a boundary (#104): while the body is
+      // focus-empty focus rests on the box itself, and Shift+Tab from there
+      // would otherwise walk out of the dialog into the page behind it.
       if (e.shiftKey && (active === firstEl || active === box || !inside)) {
         e.preventDefault();
         lastEl.focus();
