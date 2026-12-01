@@ -5,7 +5,9 @@
 // Modal (#41): focus moves in on open and back to the opener on close, Tab
 // cycles inside, Escape closes when dismissable — one row per setting lives
 // inside via DrawerRow, each with VISIBLE helper text (no tooltip-only
-// explanations).
+// explanations). A body that is still loading at mount (#104: Peering, Fed
+// performance, Invites) holds focus on the dialog container until its first
+// control lands, then moves it into the body — never on the head's bare ×.
 import { useEffect, useId, useRef } from 'react';
 import type { ReactNode } from 'react';
 
@@ -32,6 +34,8 @@ export function Drawer({
 }) {
   const titleId = useId();
   const boxRef = useRef<HTMLDivElement | null>(null);
+  // The body region, watched while a lazy chunk is still in flight (#104).
+  const bodyRef = useRef<HTMLDivElement | null>(null);
   // The opener is captured DURING RENDER — the Modal's #41 lesson: autoFocus
   // fires in the commit phase, so a passive effect would capture the
   // auto-focused inner input instead of the button that opened the drawer,
@@ -49,22 +53,56 @@ export function Drawer({
 
   useEffect(() => {
     const box = boxRef.current;
-    const focusables = () =>
-      box
-        ? Array.from(
-            box.querySelectorAll<HTMLElement>(
-              // Same focus set as Modal (#41/#50): controls that cannot take
-              // focus (disabled, hidden subtree) must not trap the Tab cycle.
-              'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-            ),
-          )
-            .filter((el) => !el.closest('fieldset:disabled'))
-            .filter((el) => !el.closest('[hidden]'))
-        : [];
+    const body = bodyRef.current;
+    // Same focus set as Modal (#41/#50): controls that cannot take focus
+    // (disabled, hidden subtree) must not trap the Tab cycle.
+    const focusablesIn = (root: HTMLElement) =>
+      Array.from(
+        root.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      )
+        .filter((el) => !el.closest('fieldset:disabled'))
+        .filter((el) => !el.closest('[hidden]'));
+    const focusables = () => (box ? focusablesIn(box) : []);
     // Only move focus when the drawer body has not already taken it (an
     // autoFocus field wins — don't dump the caret on the header ×).
+    let lazyObs: MutationObserver | undefined;
     if (box && !box.contains(document.activeElement)) {
-      (focusables()[0] ?? box).focus();
+      if (body && focusablesIn(body).length === 0) {
+        // The body is still loading (#104 — the lazy chunks render only the
+        // Loading fallback here): the only focusable element in the box is
+        // the head's ×, and parking on it makes a screen reader announce
+        // "Close" with no context and starts the Tab order from the wrong
+        // place. Hold focus on the dialog container — its aria-labelledby
+        // announces the drawer title — and let the observer below move it
+        // into the body when the content lands.
+        box.focus();
+        lazyObs = new MutationObserver(() => {
+          // Never a thief: the move happens only while the container still
+          // holds the focus (the user has not clicked a table row or tabbed
+          // elsewhere — then the next mutation just retires the observer),
+          // and only once the body actually has a control (a chunk may
+          // commit text before its buttons). One-shot: after the move or a
+          // give-up it disconnects, so later body re-renders — data tables
+          // filling in, rows re-rendering — can never yank focus around.
+          if (document.activeElement !== box) {
+            lazyObs?.disconnect();
+            return;
+          }
+          const first = focusablesIn(body)[0];
+          if (first) {
+            lazyObs?.disconnect();
+            first.focus();
+          }
+        });
+        lazyObs.observe(body, { childList: true, subtree: true });
+      } else {
+        // Body already has its controls (every inline consumer): unchanged
+        // pre-#104 behavior — first focusable in the box, container as the
+        // last resort.
+        (focusables()[0] ?? box).focus();
+      }
     }
 
     const onKey = (e: globalThis.KeyboardEvent) => {
@@ -89,10 +127,13 @@ export function Drawer({
       const lastEl = items[items.length - 1];
       const active = document.activeElement;
       const inside = box.contains(active);
-      if (e.shiftKey && (active === firstEl || !inside)) {
+      // The container counts as a boundary (#104): while a lazy body loads,
+      // focus rests on the box itself, and Shift+Tab from there would
+      // otherwise walk out of the dialog into the page behind it.
+      if (e.shiftKey && (active === firstEl || active === box || !inside)) {
         e.preventDefault();
         lastEl.focus();
-      } else if (!e.shiftKey && (active === lastEl || !inside)) {
+      } else if (!e.shiftKey && (active === lastEl || active === box || !inside)) {
         e.preventDefault();
         firstEl.focus();
       }
@@ -100,6 +141,8 @@ export function Drawer({
     document.addEventListener('keydown', onKey);
     return () => {
       document.removeEventListener('keydown', onKey);
+      // No observer outlives the drawer it was watching.
+      lazyObs?.disconnect();
       // Restore focus to whatever opened the drawer; if it is gone (row
       // deleted mid-flight) focus simply does not move.
       openerRef.current?.focus?.();
@@ -149,7 +192,7 @@ export function Drawer({
             ×
           </button>
         </div>
-        <div className="drawer-body">{children}</div>
+        <div className="drawer-body" ref={bodyRef}>{children}</div>
       </div>
     </div>
   );
