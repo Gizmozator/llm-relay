@@ -12,6 +12,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"llm-relay/internal/auth"
@@ -25,6 +26,14 @@ import (
 // explicit mute, so it keeps the warning ON: failing open to "disabled"
 // would render the setting OFF in AdminGetSettings, and the next form
 // save would persist "0" — a DB hiccup silently becoming a permanent mute.
+//
+// Night scan: this runs on EVERY /api/version request (the dashboard polls
+// it), so a persistent settings-read failure used to log once per request —
+// unbounded log spam for a persistent condition. The value semantics stay
+// (read failure keeps the warning enabled); the failure is logged once per
+// process, which is enough to tell the operator the store is sick.
+var versionWarnReadFailureLogged atomic.Bool
+
 func versionWarnEnabled(db *sql.DB) bool {
 	v, err := store.GetSetting(db, "version_warn")
 	switch {
@@ -33,7 +42,9 @@ func versionWarnEnabled(db *sql.DB) bool {
 	case errors.Is(err, store.ErrNotFound):
 		return true
 	default:
-		log.Printf("relay: version_warn setting read failed: %v (keeping warning enabled)", err)
+		if versionWarnReadFailureLogged.CompareAndSwap(false, true) {
+			log.Printf("relay: version_warn setting read failed: %v (keeping warning enabled; further failures are not logged)", err)
+		}
 		return true
 	}
 }

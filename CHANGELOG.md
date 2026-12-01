@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Logging: a persistent `version_warn` settings-read failure no longer logs on every dashboard version poll — the failure is reported once per process (the warning stays enabled on read failure, as before) (#94)
 - Update check: `/api/version` now carries `checked_at` (when the last successful release check landed, null until then) so "checked, no update" is distinguishable from "never checked", and a release JSON that fails to decode (e.g. truncated at the 64 KiB cap) logs one operator line per check instead of vanishing into the debug sink (#94)
 - Federation: a peer request served on a peering-link backend (a `peer://p…` partner row) no longer stamps a dangling `fed_peer_id=0` on the usage row or chases a mirror to the nonexistent "peer 0" — the link is the identity, so the consumed row keeps its direction without a peer stamp (#94)
 - Chat page: the proxy-side backend-pin backstop now re-applies the store's member eligibility rule (ResolveTarget returns the FULL membership, disabled rows included), so a pin that went stale between validation and dispatch fails the honest 400 instead of a downstream "no available member" 503 (#94)
