@@ -149,7 +149,7 @@ func TestChatUpstreamErrorHiddenPoolStaysClassOnly(t *testing.T) {
 		t.Fatalf("status = %d, want 502 (%s)", rec.Code, rec.Body.String())
 	}
 	msg := errMessage(t, rec.Body.String())
-	if !strings.Contains(msg, "tried 2 backends") || !strings.Contains(msg, "connection refused") {
+	if !strings.Contains(msg, "tried 2 candidates") || !strings.Contains(msg, "connection refused") {
 		t.Errorf("hidden-pool 502 = %q, want the class-only two-backend shape", msg)
 	}
 	for _, leak := range []string{"node-a", "node-b", "m-a", "m-b"} {

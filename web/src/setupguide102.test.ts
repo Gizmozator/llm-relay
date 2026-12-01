@@ -37,3 +37,13 @@ test('#102 both options sit in the section opened by the header, in order', () =
   // nothing may close the panel between the header and the last option.
   assert.ok(!src.slice(h3, h4b).includes('</section>'), 'both options stay inside the section opened by the header');
 });
+
+test('#102 the option headings are styled to read as headings', () => {
+  // The global heading rule sets no font-size, so an unscoped h4 falls back
+  // to body size (14px) and stops reading as a heading — the panel needs
+  // its own rule (ocr round).
+  const css = readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
+  const rule = css.match(/\.panel h4\s*\{[^}]*\}/);
+  assert.ok(rule, 'styles.css must carry a .panel h4 rule');
+  assert.match(rule[0], /font-size:/, 'the .panel h4 rule must set a font-size');
+});

@@ -76,7 +76,7 @@ This is the same stance as the rest of the relay → [privacy](privacy.md).
   names: a plain model's box, or the members of a pool that exposes them
   (`upstream unavailable — halogen: connection refused (is the engine
   running?)`). A pool with hidden membership lists the classes only
-  (`tried 2 backends: connection refused, i/o timeout`) — who is inside a
+  (`tried 2 candidates: connection refused, i/o timeout`) — who is inside a
   hidden pool stays the operator's business. Ordinary API traffic always
   gets the generic phrase (#101).
 - Long conversations resend their whole context every turn, so prompt

@@ -14,7 +14,7 @@
 //     that the member names are not secret.
 //
 // A hidden-membership group keeps its members internal wiring: the answer
-// lists the classes only ("tried 2 backends: connection refused, i/o
+// lists the classes only ("tried 2 candidates: connection refused, i/o
 // timeout") — the requester learns WHY the pool is down without learning WHO
 // is inside it. The full dial errors (addresses, internals) stay in the log.
 package proxy
@@ -37,6 +37,11 @@ type attemptFailure struct {
 	class   string
 }
 
+// classConnRefused is the failure class a refused dial gets. Single-sourced
+// so the engine hint in upstreamUnavailableMessage cannot drift from what
+// dialFailureClass actually emits (a reword moves both together).
+const classConnRefused = "connection refused"
+
 // dialFailureClass maps a dial/round-trip failure to a short, caller-safe
 // class name. Matching is deliberately coarse: the class is a diagnosis hint
 // for the chat page, never a leak of the wrapped internals (those go to the
@@ -48,7 +53,7 @@ func dialFailureClass(err error) string {
 		return "DNS lookup failed"
 	}
 	if errors.Is(err, syscall.ECONNREFUSED) {
-		return "connection refused"
+		return classConnRefused
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
@@ -60,7 +65,7 @@ func dialFailureClass(err error) string {
 	msg := err.Error()
 	switch {
 	case strings.Contains(msg, "connection refused"):
-		return "connection refused"
+		return classConnRefused
 	case strings.Contains(msg, "no such host"):
 		return "DNS lookup failed"
 	case strings.Contains(msg, "tls:") || strings.Contains(msg, "x509:"):
@@ -91,10 +96,13 @@ func upstreamUnavailableMessage(tgt *store.Target, attempts []attemptFailure, ch
 		}
 	}
 	if !named && len(parts) > 1 {
-		return fmt.Sprintf("%s — tried %d backends: %s", generic, len(parts), strings.Join(parts, ", "))
+		// "candidates", not "backends": the count is walk attempts (model
+		// rows), and several members can share one box — the number must
+		// not overstate how many machines were dialed.
+		return fmt.Sprintf("%s — tried %d candidates: %s", generic, len(parts), strings.Join(parts, ", "))
 	}
 	msg := generic + " — " + strings.Join(parts, ", ")
-	if len(attempts) == 1 && attempts[0].class == "connection refused" {
+	if len(attempts) == 1 && attempts[0].class == classConnRefused {
 		msg += " (is the engine running?)"
 	}
 	return msg
