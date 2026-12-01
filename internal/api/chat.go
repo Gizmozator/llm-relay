@@ -94,31 +94,20 @@ func (s *Server) chatModelTarget(name string) (*store.Target, error) {
 	return nil, errChatModelNotVisible
 }
 
-// eligiblePair is the serving-eligibility predicate for one (model, backend)
-// pair — the store's member rule (hasEligibleMember / eligibleMemberSQL):
-// model enabled, backend enabled, not price-gated (#59). backendServes and
-// ChatBackends run EVERY candidate through it — group members and plain
-// targets alike — so a pin can never name a row that passes validation and
-// then dies downstream with a confusing 503. ResolveTarget already refuses
-// disabled or price-gated plain rows (ModelByName), so today's plain arms are
-// defence-in-depth, but the rule lives here once and does not depend on the
-// caller trusting what the resolver gated.
-func eligiblePair(model *store.Model, backend *store.Backend) bool {
-	return model != nil && backend != nil && model.Enabled &&
-		!model.PricePending && backend.Enabled
-}
-
 // backendServes reports whether backendID is one of the backends the
 // resolved target can route to: the model's own backend, or any group
-// member's backend.
+// member's backend. backendServes and ChatBackends run EVERY candidate
+// through the store's eligibility rule (store.MemberEligible — the Go form
+// of hasEligibleMember / eligibleMemberSQL), so a pin can never name a row
+// that passes validation and then dies downstream with a confusing 503.
 func backendServes(tgt *store.Target, backendID int64) bool {
 	if tgt.Kind == store.TargetGroup {
 		for _, mem := range tgt.Members {
-			// Same eligibility rule as the pin-list endpoint (eligiblePair):
-			// a disabled or price-pending member cannot serve, so pinning it
-			// must fail validation with the honest "does not serve" instead
-			// of a later 503.
-			if !eligiblePair(mem.Model, mem.Backend) {
+			// Same eligibility rule as the pin-list endpoint
+			// (store.MemberEligible): a disabled or price-pending member
+			// cannot serve, so pinning it must fail validation with the
+			// honest "does not serve" instead of a later 503.
+			if !store.MemberEligible(mem.Model, mem.Backend) {
 				continue
 			}
 			if mem.Backend.ID == backendID {
@@ -127,7 +116,12 @@ func backendServes(tgt *store.Target, backendID int64) bool {
 		}
 		return false
 	}
-	return eligiblePair(tgt.Model, tgt.Backend) && tgt.Backend.ID == backendID
+	// The plain arm runs the SAME predicate as the group arm. It is
+	// defence-in-depth — ResolveTarget already refuses disabled or
+	// price-gated plain rows (ModelByName) — but the rule lives in
+	// store.MemberEligible once and the check does not depend on the caller
+	// trusting what the resolver gated.
+	return store.MemberEligible(tgt.Model, tgt.Backend) && tgt.Backend.ID == backendID
 }
 
 // backendVisibleTo is the pin dropdown's rule, one source for both the
@@ -300,18 +294,18 @@ func (s *Server) ChatBackends(w http.ResponseWriter, r *http.Request, c *auth.Cl
 	}
 	if tgt.Kind == store.TargetGroup {
 		for _, mem := range tgt.Members {
-			// Only members that could actually serve: eligiblePair is the
-			// store's eligibility rule (hasEligibleMember /
+			// Only members that could actually serve: store.MemberEligible is
+			// the store's eligibility rule (hasEligibleMember /
 			// eligibleMemberSQL) — member model enabled, backend enabled,
 			// not price-gated. Offering a price-pending member as a pin
 			// would promise a box that then dies with a confusing "no
 			// available member" 503.
-			if !eligiblePair(mem.Model, mem.Backend) {
+			if !store.MemberEligible(mem.Model, mem.Backend) {
 				continue
 			}
 			add(mem.Backend)
 		}
-	} else if eligiblePair(tgt.Model, tgt.Backend) {
+	} else if store.MemberEligible(tgt.Model, tgt.Backend) {
 		// The plain arm runs the SAME predicate as the group arm: a target
 		// whose model or backend cannot serve offers no pin option (and
 		// backendServes refuses it just as honestly).
