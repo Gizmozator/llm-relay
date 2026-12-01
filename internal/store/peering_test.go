@@ -327,6 +327,15 @@ func TestParseSyntheticLinkForms(t *testing.T) {
 			t.Errorf("ParseSynthetic(%q) = %+v, want kind=%s conn=%d peer=%d link=%d",
 				tc.url, ref, tc.kind, tc.conn, tc.peer, tc.link)
 		}
+		// The lossy wrapper's contract (night scan): link rows report
+		// peerID 0 — kind=peer + peerID=0 means "link row", never
+		// "peer zero". Callers that must distinguish read ref.LinkID
+		// from ParseSynthetic above.
+		kind2, peerID2, ok2 := store.SyntheticBaseURL(tc.url)
+		if !ok2 || kind2 != tc.kind || peerID2 != tc.peer {
+			t.Errorf("SyntheticBaseURL(%q) = (%s,%d,%v), want (%s,%d,true)",
+				tc.url, kind2, peerID2, ok2, tc.kind, tc.peer)
+		}
 	}
 }
 

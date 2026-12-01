@@ -35,8 +35,12 @@ the topbar until an admin mutes it (Settings → *Warn when this relay is out
 of date*). Instances whose versions don't parse as semver (`dev`, bare
 shas from untagged builds) are never compared or flagged. To cut a release:
 `git tag v0.2.0 && git push origin v0.2.0 && make docker-release` — the
-image lands as `:v0.2.0` and `:latest`, and every connected relay learns
-the new stamp from the next handshake.
+Gitea-registry image lands as `:v0.2.0` and `:latest`, and every connected
+relay learns the new stamp from the next handshake. Pushing the same tag to
+the GitHub mirror fires `.github/workflows/release.yml`: it publishes the
+multi-arch image to `ghcr.io/gizmozator/llm-relay` and creates the GitHub
+Release the update check (below) discovers. The workflow fires on `v*` tags
+and manual dispatch only — ordinary branch pushes never trigger it.
 
 **Update check.** Independently of the federation comparison above, the relay
 can tell you when a *newer release of llm-relay itself* is published. Every
@@ -84,5 +88,7 @@ in full, just without instrumentation. That
 plus a test-only bcrypt cost (production hashing is unchanged) cut a cold
 run from ~8 min to a fraction of it. The complete sweep — every package
 under `-race` — is `make ci-full-race`: run it nightly and before releases.
-This repo has no CI workflow file, so the nightly is an operator habit (a
-cron or systemd timer running `make ci-full-race`), not automation.
+The only workflow file in the repo (`.github/workflows/release.yml`) publishes
+release images on `v*` tags — it runs no tests — so the nightly full-race
+sweep stays an operator habit (a cron or systemd timer running
+`make ci-full-race`), not automation.

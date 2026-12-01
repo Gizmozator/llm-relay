@@ -321,6 +321,10 @@ func fedMemberFilter(fs *FedServe) func(mem store.GroupMember) bool {
 		}
 		// Hub side serving a peer request: a member on the ORIGIN's own
 		// backend would route the request straight back where it came from.
+		// Peering-link rows (peer://p<link>) report peerID 0 (see the
+		// SyntheticBaseURL contract): 0 never equals a real origin peer,
+		// and a link id must never be compared to one — forwarding onward
+		// to a partner is not a loop back to the requesting spoke.
 		if kind == store.FedSchemePeer && peerID == origin {
 			return false
 		}
@@ -354,6 +358,12 @@ func fedShareVisible(db *sql.DB, mem store.GroupMember, fs *FedServe) (bool, err
 		// #24 isolation point 2). On the hub, a materialized member is
 		// shareable to everyone except its own origin — but never onward on
 		// a peering link, whose share list can name no synthetic row (#77).
+		// Peering-link rows (peer://p<link>, peerID 0 per the
+		// SyntheticBaseURL contract) land on the SHAREABLE side for spoke
+		// traffic by design: the hub relays a partner's catalog down to its
+		// own spokes (negative-Origin frames, #46), so a spoke consuming a
+		// partner member — relayed onward over the link — is the intended
+		// flow, and the partner is never the spoke's origin anyway.
 		if fs.LocalOnly || fs.LinkID > 0 {
 			return false, nil
 		}

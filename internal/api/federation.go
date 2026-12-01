@@ -112,9 +112,11 @@ type FedController interface {
 	// ConnStatus reports ONE hub connection's spoke-side channel (ticket
 	// #24: a spoke dials N hubs, each with its own live state).
 	ConnStatus(connID int64) (connected bool, hubName, hubVersion string)
-	// ConnRemoved drops a deleted hub connection's materialized rows (the
-	// dialer is gone, so nothing will re-materialize them).
-	ConnRemoved(connID int64)
+	// ConnRemoved drops a deleted hub connection's materialized rows and
+	// its <slug>/-namespaced federated groups (the dialer is gone, so
+	// nothing will re-materialize or re-prune them). The slug comes from
+	// the caller because the connection row is already deleted.
+	ConnRemoved(connID int64, slug string)
 	// ConnStop stops one connection's live dialer now (the delete path
 	// runs it before the reconcile so the purge cannot race a live re-push
 	// even when the reconcile fails).
@@ -143,9 +145,11 @@ type FedController interface {
 	// PeerLinkShareChanged re-pushes a link's share list to its partner
 	// immediately (the debounced catalog push only covers spokes).
 	PeerLinkShareChanged(linkID int64)
-	// PeerLinkRemoved drops a deleted link's materialized rows and stops
+	// PeerLinkRemoved drops a deleted link's materialized rows and its
+	// partner-namespace federated groups (slug = PeerLinkSlug of the
+	// partner name read BEFORE the link row was deleted) and stops
 	// relaying its catalog to this hub's own spokes.
-	PeerLinkRemoved(linkID int64)
+	PeerLinkRemoved(linkID int64, slug string)
 	// PeerRTTSamples copies the hub's in-memory pong-RTT ring (ticket #54
 	// link latency): samples at or after since, per peer id, oldest→newest.
 	// Peers with no samples in the window are absent — a chart gap, never
@@ -785,7 +789,7 @@ func (s *Server) AdminDeleteHubConnection(w http.ResponseWriter, r *http.Request
 	// worse failure. The dialer stop above holds on both paths, so the purge
 	// never races a live re-push even when the reconcile failed.
 	if s.Fed != nil {
-		s.Fed.ConnRemoved(id)
+		s.Fed.ConnRemoved(id, conn.Slug)
 	}
 	// The delete is committed and the purge has run: audit regardless of
 	// the reconcile outcome (a committed change must never sit unaudited).

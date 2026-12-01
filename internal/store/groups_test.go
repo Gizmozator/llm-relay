@@ -1360,3 +1360,69 @@ func TestEnablePastReexposedMemberName(t *testing.T) {
 		t.Errorf("re-enable over external public row: err = %v, want ErrExists", err)
 	}
 }
+
+// The proxy's chat-pin backstop REASSIGNS Target.Members (pin filter) on the
+// object ResolveTarget returned. That is only safe if every call builds a
+// fresh Target and member slice from live queries — no cache may hand a
+// later request the mutated one. This pins that freshness assumption (the
+// backstop comment names this test): mutate the returned Target, re-resolve,
+// assert the second resolve is untouched and complete.
+func TestResolveTargetFreshPerCall(t *testing.T) {
+	d := migratedDB(t)
+	b1, err := store.CreateBackend(d, "node-a", "http://127.0.0.1:1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := store.CreateBackend(d, "node-b", "http://127.0.0.1:2", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := store.CreateGroup(d, "fresh-g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m1, err := store.CreateModel(d, b1.ID, "up1", "fresh-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2, err := store.CreateModel(d, b2.ID, "up2", "fresh-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateGroup(d, g.ID, nil, nil, []store.GroupMemberInput{
+		{ModelID: m1.ID, Weight: 1, Position: 0},
+		{ModelID: m2.ID, Weight: 1, Position: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateGroup(d, g.ID, nil, ptr(true), nil); err != nil {
+		t.Fatal(err)
+	}
+
+	tgt, err := store.ResolveTarget(d, "fresh-g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tgt.Members) != 2 {
+		t.Fatalf("members = %d, want 2", len(tgt.Members))
+	}
+	// Mutate the returned object the way the pin backstop does (drop a
+	// member, flip a flag on a joined row).
+	tgt.Members = tgt.Members[:1]
+	tgt.Members[0].Model.Enabled = false
+	tgt.Members[0].Backend.Enabled = false
+
+	again, err := store.ResolveTarget(d, "fresh-g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(again.Members) != 2 {
+		t.Fatalf("re-resolve members = %d, want 2 (mutation leaked — ResolveTarget is not fresh)",
+			len(again.Members))
+	}
+	for _, mem := range again.Members {
+		if !mem.Model.Enabled || !mem.Backend.Enabled {
+			t.Errorf("re-resolve carried mutated flags: %+v", mem)
+		}
+	}
+}

@@ -376,6 +376,18 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	// backend between validation and dispatch) honestly instead of silently
 	// routing to a machine the user did not pick. Ordinary traffic never
 	// carries a pin and skips this entirely.
+	//
+	// Night-scan verification (case "full membership" held): ResolveTarget
+	// returns the group's FULL membership — disabled and price-gated members
+	// included (see Target.Members) — so the backstop re-applies the store's
+	// eligibility predicate (memberEligible) alongside the pin match: a pin
+	// that names a backend whose only member cannot serve fails the honest
+	// 400 HERE, not a downstream 503 from eligibleMembers after every
+	// candidate was excluded. Freshness also verified: ResolveTarget builds
+	// the Target and its member slice from fresh queries on EVERY call (no
+	// cache anywhere on the path), so the tgt.Members reassignment below is
+	// request-local and cannot leak into later requests — pinned by
+	// TestResolveTargetFreshPerCall in the store package.
 	if pin := chatBackendPin(r.Context()); pin != 0 {
 		switch tgt.Kind {
 		case store.TargetGroup:
@@ -386,7 +398,8 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 				return
 			}
 		case store.TargetModel:
-			if tgt.Backend == nil || tgt.Backend.ID != pin {
+			if tgt.Backend == nil || tgt.Backend.ID != pin ||
+				!memberEligible(store.GroupMember{Model: tgt.Model, Backend: tgt.Backend}) {
 				writeError(w, http.StatusBadRequest,
 					fmt.Sprintf("pinned backend does not serve model %q", peek.Model))
 				return
@@ -397,7 +410,19 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	// name, so affinity (and metering) stays stable across membership edits.
 	session := r.Header.Get("X-Session-Id")
 	if session == "" {
-		session = DeriveSession(endpoint, body, key.ID, peek.Model)
+		if ci != nil {
+			// Dashboard chat (#87, night scan): the browser resends the whole
+			// conversation every turn, and DeriveSession keys on the FIRST
+			// user message — which churns whenever the seed turn changes and
+			// is absent entirely for image-only or empty seeds. A flipping
+			// session id breaks group member affinity turn to turn AND kills
+			// upstream KV-cache reuse (resending the full context only pays
+			// off when every turn lands on the same engine). Chat therefore
+			// gets a session STABLE per (key, model) — see chatSession.
+			session = chatSession(key.ID, peek.Model)
+		} else {
+			session = DeriveSession(endpoint, body, key.ID, peek.Model)
+		}
 	} else {
 		// #72: the header is client-controlled and uncapped (Go's 1 MiB
 		// header default is the only bound) and this value is persisted
@@ -895,8 +920,16 @@ func (h *Handler) copyStream(w http.ResponseWriter, body io.Reader, acc *sseAccu
 // local user for the hub-side mirror of a hub-direct request). nil = plain
 // local traffic (fed columns stay at their empty defaults).
 func (h *Handler) fedAttribFor(backend *store.Backend, fs *FedServe, consumer string) *fedAttrib {
-	kind, hostPeer, syn := store.SyntheticBaseURL(backend.BaseURL)
+	ref, syn := store.ParseSynthetic(backend.BaseURL)
+	kind, hostPeer := ref.Kind, ref.PeerID
 	syn = syn && kind == store.FedSchemePeer
+	// linkRow: a peering-link backend (hub-side peer://p<link>, spoke-side
+	// relayed peer://c<conn>.p<link>). Its identity is the LINK, not a peer:
+	// ref.PeerID is 0 for these rows (the link id lives in ref.LinkID, a
+	// DISJOINT id space), so no peer-id stamp and no peer-owner mirror may
+	// key on hostPeer for them — that would write a dangling fed_peer_id=0
+	// and chase a mirror crediting peer 0's nonexistent owner.
+	linkRow := syn && ref.LinkID != 0
 	if fs != nil {
 		if fs.FedDirection == "" {
 			return nil
@@ -919,12 +952,16 @@ func (h *Handler) fedAttribFor(backend *store.Backend, fs *FedServe, consumer st
 			return nil
 		}
 		a := &fedAttrib{direction: fs.FedDirection, user: fs.FedUser, connID: fs.FedConnID, linkID: fs.LinkID}
-		if fs.FedDirection == FedConsumed && syn {
+		if fs.FedDirection == FedConsumed && syn && !linkRow {
 			// Uniform convention: a consumed row names the peer whose
 			// hardware SERVED (the resolved member's host); hub
 			// hardware has no peer row, so a spoke→hub-local serve
 			// leaves fed_peer_id NULL — the spender is already the
-			// row's user.
+			// row's user. A partner-hub serve (linkRow) leaves it NULL
+			// too: the partner has no peers row here — the link is the
+			// identity, and the partner's side of the pair is its own
+			// served row on its own box (the meterTransitLink
+			// convention, applied to the served-in-place shape).
 			p := hostPeer
 			a.peerID = &p
 			a.mirror = &fedMirror{hostPeer: hostPeer, originPeer: fs.OriginPeer}
@@ -937,7 +974,7 @@ func (h *Handler) fedAttribFor(backend *store.Backend, fs *FedServe, consumer st
 		// the org cap (FedPeerRedCheck's served fold reads these unstamped
 		// rows), not a spoke-style consumed flow — there is no local peer
 		// row to mirror and the spend belongs to no local account.
-		if ref, ok := store.ParseSynthetic(backend.BaseURL); ok && ref.LinkID != 0 {
+		if linkRow {
 			return nil
 		}
 		p := hostPeer

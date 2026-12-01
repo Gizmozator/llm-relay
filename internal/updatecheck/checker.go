@@ -161,8 +161,22 @@ func (c *Checker) check(ctx context.Context) {
 	var payload struct {
 		TagName string `json:"tag_name"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBody)).Decode(&payload); err != nil {
-		debugf("updatecheck: decode failed: %v", err)
+	// Read then decode (night scan): with a streaming decoder over the
+	// LimitReader, a payload over maxBody truncates SILENTLY and Decode
+	// fails with a bare "unexpected EOF" that used to land only in the
+	// no-op debugf — an operator would never learn the check is broken.
+	// A decode failure after a 200 answer is not the firewalled-box case
+	// the silent-by-design rule covers (that is transport/status): the
+	// endpoint answered, and its answer is unusable. One line per check
+	// — the check runs once per interval, so this is inherently deduped.
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	if err != nil {
+		debugf("updatecheck: read failed: %v", err)
+		return
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		log.Printf("updatecheck: release JSON decode failed (%d bytes read, cap %d): %v",
+			len(data), maxBody, err)
 		return
 	}
 	tag := strings.TrimSpace(payload.TagName)
@@ -193,4 +207,18 @@ func (c *Checker) Verdict() (available bool, latest string) {
 		return false, ""
 	}
 	return version.State(c.stamp, latest) == version.Newer, latest
+}
+
+// CheckedAt is when the last successful fetch landed (zero time = never).
+// Surfaced on GET /api/version as checked_at (night scan: the field was
+// written but never read, so "checked, no update" was indistinguishable
+// from "never checked" — a silently broken checker looked identical to a
+// quiet network).
+func (c *Checker) CheckedAt() time.Time {
+	if c == nil {
+		return time.Time{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.state.CheckedAt
 }

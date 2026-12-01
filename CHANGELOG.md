@@ -7,6 +7,15 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Peering: deleting a peering link now also prunes the partner's `<slug>/` federated groups (members get their recorded visibility back) — they were materialized from the partner's share frames but only ever pruned by later frames, so a deleted link left them, and the namespace their names reserve, behind forever (#94)
+
+- Logging: a persistent `version_warn` settings-read failure no longer logs on every dashboard version poll — the failure is reported once per process (the warning stays enabled on read failure, as before) (#94)
+- Update check: `/api/version` now carries `checked_at` (when the last successful release check landed, null until then) so "checked, no update" is distinguishable from "never checked", and a release JSON that fails to decode (e.g. truncated at the 64 KiB cap) logs one operator line per check instead of vanishing into the debug sink (#94)
+- Federation: a peer request served on a peering-link backend (a `peer://p…` partner row) no longer stamps a dangling `fed_peer_id=0` on the usage row or chases a mirror to the nonexistent "peer 0" — the link is the identity, so the consumed row keeps its direction without a peer stamp (#94)
+- Chat page: the proxy-side backend-pin backstop now re-applies the store's member eligibility rule (ResolveTarget returns the FULL membership, disabled rows included), so a pin that went stale between validation and dispatch fails the honest 400 instead of a downstream "no available member" 503 (#94)
+- Chat page: backend-pin validation now applies the same eligibility rule to plain models as to group members (model enabled, backend enabled, not price-gated), so a pin can never name a row that passes validation and then fails downstream (#94)
+- Chat page: every turn of a conversation now carries one stable session id per (key, model) — previously the session was derived from the first message, so it churned when the seed changed and group member affinity (and upstream KV-cache reuse across turns) flipped with it (#94)
+- Federation: deleting a hub connection now also removes the federated groups it had materialized (the `<hub-slug>/…` namespaced group rows); previously only catalog frames pruned them, so a deleted connection's groups — and the names they reserved — survived until a restart (#94)
 - Release workflow (GitHub mirror) hardening: the tag is no longer interpolated into shell scripts (passed via `env` and shape-validated against `vMAJOR.MINOR.PATCH[-prerelease]`, so a hostile dispatch input or ref name can inject nothing), prerelease tags (`v0.3.9-rc1` style) now publish only the versioned image plus a **prerelease** GitHub Release and never move `:latest`, the `workflow_dispatch` tag input is required with no stale pre-filled default, every action (first- and third-party) is SHA-pinned, the build job gets a 90-minute timeout, the layer cache is shared across releases (`scope=global`), and `contents: write` is split into a separate publish job so the image job never holds it.
 
 ## v0.3.8 — 2026-12-01
