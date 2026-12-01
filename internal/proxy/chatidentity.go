@@ -17,7 +17,10 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
+	"strconv"
 
 	"llm-relay/internal/store"
 )
@@ -75,6 +78,19 @@ func (h *Handler) ServeDashboardChat(w http.ResponseWriter, r *http.Request, key
 		inner.Header.Add("X-Forwarded-For", xff)
 	}
 	h.handle(w, inner, EpChat, true)
+}
+
+// chatSession is the stable session id for dashboard chat traffic: one id
+// per (key, model) pair, independent of the conversation content. The chat
+// page resends the whole context every turn, so every turn of a (key, model)
+// pair must carry the SAME session id or group member affinity flips turn to
+// turn and the upstream KV cache never sees a repeated prefix. Hashed (like
+// DeriveSession's output) rather than a readable "chat:<keyID>:<model>":
+// stable but not guessable, and it leaks nothing beyond what the usage row
+// already stores (the row carries the key id and the model id anyway).
+func chatSession(keyID int64, model string) string {
+	sum := sha256.Sum256([]byte("chat\x00" + strconv.FormatInt(keyID, 10) + "\x00" + model))
+	return "chat:" + hex.EncodeToString(sum[:])[:16]
 }
 
 // chatBackendPin returns the pinned backend id for this request (0 = none).

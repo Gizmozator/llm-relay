@@ -779,3 +779,95 @@ func TestChatFedMarkerIgnoresInternalMembers(t *testing.T) {
 		t.Error("m-hp2 fed = false, want true (public materialized row)")
 	}
 }
+
+// ---- stable chat session (night scan): group affinity + KV reuse ---------
+
+// chatSessions reads the chat usage rows' session ids in insertion order.
+func chatSessions(t *testing.T, d *sql.DB) []string {
+	t.Helper()
+	rows, err := d.Query(`SELECT COALESCE(session_id,'') FROM usage_log
+		WHERE endpoint='chat' ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, s)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// The chat page resends the whole conversation every turn, so every turn must
+// carry ONE stable session id per (key, model): a flipping id breaks group
+// member affinity turn to turn and kills upstream KV-cache reuse. The id is
+// stable per (key, model) — even across conversations and seed changes — and
+// differs when either half changes.
+func TestChatSessionStablePerKeyModel(t *testing.T) {
+	e := newChatEnv(t)
+	tok := e.token(t, e.alice)
+	send := func(keyID int64, model string, msgs ...string) {
+		t.Helper()
+		var wire []map[string]string
+		for i, m := range msgs {
+			role := "user"
+			if i%2 == 1 {
+				role = "assistant"
+			}
+			wire = append(wire, map[string]string{"role": role, "content": m})
+		}
+		resp := e.chat(t, tok, map[string]any{
+			"key_id": keyID, "model": model, "messages": wire,
+		})
+		if resp.StatusCode != 200 {
+			t.Fatalf("chat %s: status = %d, want 200 (%s)", model, resp.StatusCode, errBody(t, resp))
+		}
+		readSSE(t, resp)
+	}
+	// Two turns of ONE conversation (full context resent), then a NEW
+	// conversation with a different seed on the same key+model: all three
+	// carry the same session id.
+	send(e.keyA1.ID, "m-alice", "hi")
+	send(e.keyA1.ID, "m-alice", "hi", "hello from engine-a", "again")
+	send(e.keyA1.ID, "m-alice", "totally different seed")
+	// Different model (same key) and different key (same model): each gets
+	// its own session.
+	send(e.keyA1.ID, "m-c", "hi")
+	tokM := e.token(t, e.mallory)
+	resp := e.do(t, tokM, http.MethodPost, "/api/chat/completions", map[string]any{
+		"key_id":   e.keyM.ID,
+		"model":    "m-alice",
+		"messages": []map[string]string{{"role": "user", "content": "hi"}},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("mallory chat: status = %d, want 200 (%s)", resp.StatusCode, errBody(t, resp))
+	}
+	readSSE(t, resp)
+
+	e.waitForRows(t, 5)
+	s := chatSessions(t, e.db)
+	if len(s) != 5 {
+		t.Fatalf("chat usage rows = %d, want 5", len(s))
+	}
+	for i, v := range s {
+		if v == "" {
+			t.Fatalf("row %d has no session id; chat traffic must always carry one", i)
+		}
+	}
+	if s[0] != s[1] || s[1] != s[2] {
+		t.Errorf("session churns within one (key, model): %q / %q / %q, want all equal", s[0], s[1], s[2])
+	}
+	if s[3] == s[0] {
+		t.Errorf("different model shares the session %q, want a distinct one", s[3])
+	}
+	if s[4] == s[0] {
+		t.Errorf("different key shares the session %q, want a distinct one", s[4])
+	}
+}

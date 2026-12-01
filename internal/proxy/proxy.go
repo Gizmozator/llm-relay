@@ -397,7 +397,19 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	// name, so affinity (and metering) stays stable across membership edits.
 	session := r.Header.Get("X-Session-Id")
 	if session == "" {
-		session = DeriveSession(endpoint, body, key.ID, peek.Model)
+		if ci != nil {
+			// Dashboard chat (#87, night scan): the browser resends the whole
+			// conversation every turn, and DeriveSession keys on the FIRST
+			// user message — which churns whenever the seed turn changes and
+			// is absent entirely for image-only or empty seeds. A flipping
+			// session id breaks group member affinity turn to turn AND kills
+			// upstream KV-cache reuse (resending the full context only pays
+			// off when every turn lands on the same engine). Chat therefore
+			// gets a session STABLE per (key, model) — see chatSession.
+			session = chatSession(key.ID, peek.Model)
+		} else {
+			session = DeriveSession(endpoint, body, key.ID, peek.Model)
+		}
 	} else {
 		// #72: the header is client-controlled and uncapped (Go's 1 MiB
 		// header default is the only bound) and this value is persisted
