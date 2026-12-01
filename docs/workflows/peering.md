@@ -40,6 +40,17 @@ ledger: [fairness.md](fairness.md); tunnel frames: [tunnels.md](tunnels.md).
 - **Usernames never cross the link.** Frames carry the hub's own `fed_name` slug; the serve side
   derives the metered identity from the local link row. Partner consumption charges the per-link
   virtual account `Peer: <partner>` (id `-1_000_000_000 - linkID`, the #23 pattern).
+- **Namespace uniqueness spans both federation tables (#96).** A link's namespace `<partner-slug>/`
+  (the partner's handshake-reported federation name, sanitized — the literal `partner` until the
+  handshake lands) must not equal any hub connection's slug on this box, and vice versa: link create
+  and connection create/PATCH refuse with a 400 naming the colliding slug and the row holding it.
+  Both tables mint `<slug>/…` federated rows into ONE flat namespace and each teardown prune
+  (`connRemoved` / `linkRemoved`) sweeps a whole `<slug>/` prefix — two owners of one namespace
+  would delete each other's groups the moment either side is torn down, until the survivor's next
+  frame. Residual (honest): the partner slug is the PARTNER's choice and arrives at the handshake —
+  a partner renaming its federation into a local connection's slug cannot be pre-empted by any
+  local create door; repair by renaming or deleting one side (colliding rows stay PATCH-able, the
+  guard only refuses writes that would MOVE a namespace into another's).
 
 ## Link lifecycle
 

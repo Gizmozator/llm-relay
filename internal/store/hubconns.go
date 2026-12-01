@@ -230,6 +230,12 @@ func insertHubConnection(q dbExec, label, hubURL, token, pin string, enabled boo
 	if err != nil {
 		return nil, err
 	}
+	// #96: minting a slug a peering link already namespaces under is a
+	// teardown cross-sweep waiting to happen — refuse the create (the tx
+	// rolls back, no row survives).
+	if err := checkConnSlugFree(q, slug); err != nil {
+		return nil, err
+	}
 	if _, err := q.Exec(`UPDATE hub_connections SET slug=? WHERE id=?`, slug, id); err != nil {
 		return nil, err
 	}
@@ -345,6 +351,14 @@ func UpdateHubConnection(db *sql.DB, id int64, p HubConnectionPatch) (*HubConnec
 	if slug == "" || !slugIsOwnVariant(slug, slugSource(hubURL, label, hubName)) {
 		slug, err = uniqueSlug(tx, id, slugSource(hubURL, label, hubName))
 		if err != nil {
+			return nil, err
+		}
+		// #96: the re-derived namespace must not be one a peering link
+		// already owns. Only this branch mints a new slug — a PATCH that
+		// leaves the slug alone moves no namespace and is not re-checked
+		// (a pre-existing collision must stay PATCH-able so the operator
+		// can rename the row OUT of it).
+		if err := checkConnSlugFree(tx, slug); err != nil {
 			return nil, err
 		}
 		if _, err := tx.Exec(`UPDATE hub_connections SET slug=? WHERE id=?`, slug, id); err != nil {
@@ -518,10 +532,14 @@ type rowQuerier interface {
 // dbExec is the read+write shape *sql.DB and *sql.Tx both satisfy: the
 // connection helpers run either standalone or inside a caller's transaction
 // (PutFederationSettings folds its connection changes into the settings tx,
-// so role and dial-in list commit as one logical block).
+// so role and dial-in list commit as one logical block). Query is here so
+// the #96 cross-table slug check runs on the SAME executor as the write it
+// guards (an uncommitted settings tx must be judged against the link rows
+// the tx itself can still roll back, and never against a stale snapshot).
 type dbExec interface {
 	rowQuerier
 	Exec(query string, args ...any) (sql.Result, error)
+	Query(query string, args ...any) (*sql.Rows, error)
 }
 
 // uniqueSlug reserves a slug for one connection (excludeID 0 = none),
@@ -550,6 +568,39 @@ func uniqueSlug(q rowQuerier, excludeID int64, base string) (string, error) {
 			return "", fmt.Errorf("%w: no free slug for %q", ErrFedConfig, base)
 		}
 	}
+}
+
+// checkConnSlugFree is the #96 cross-namespace rule on the hub-connection
+// side: federated rows from BOTH federated tables — hub connections here on
+// a spoke, peering links on a hub — mint <slug>/… names into ONE flat
+// namespace (models.name, model_groups.name), and each teardown prune
+// (connRemoved / linkRemoved → DeleteFederatedGroupsNotIn) sweeps a whole
+// <slug>/ prefix. Two owners of one namespace therefore delete each other's
+// groups the moment either side is torn down, until the survivor's next
+// catalog frame re-materializes them. The unique index on hub_connections
+// never saw across the tables, so the check lives here at the write doors:
+// a slug this mint would land on a peering link's namespace (PeerLinkSlug
+// of the partner's handshake-reported federation name — the literal
+// "partner" while no handshake has landed, exactly what linkRemoved sweeps)
+// is refused with an honest error naming the slug and the link holding it.
+func checkConnSlugFree(q dbExec, slug string) error {
+	rows, err := q.Query(`SELECT id, name, COALESCE(partner_name,'') FROM peering_links`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var name, pname string
+		if err := rows.Scan(&id, &name, &pname); err != nil {
+			return err
+		}
+		if PeerLinkSlug(pname) == slug {
+			return fmt.Errorf("%w: slug %q is already the namespace of peering link %d (%s) — hub connections and peering links share one federated <slug>/ namespace",
+				ErrFedConfig, slug, id, name)
+		}
+	}
+	return rows.Err()
 }
 
 // HubOwnSlug is the hub's OWN federation slug — the prefix the hub stamps on
@@ -603,6 +654,14 @@ func slugIsOwnVariant(slug, base string) bool {
 // base is therefore left alone even when a collision-free better form
 // exists; a hub that gains a federation name (slugSource changes) still
 // re-derives, which is what this call exists for.
+//
+// #96 note: this backfill is deliberately NOT cross-checked against peering
+// link namespaces — it runs at dial/reconcile time and its input can be the
+// hello_ack-reported hub name (remote-influenced), so refusing here would
+// let a remote's naming break the spoke's dialer instead of answering at
+// the honest admin door. The guarded doors are create/PATCH
+// (insertHubConnection / UpdateHubConnection); the handshake-name residual
+// is documented in peering.md.
 func EnsureConnectionSlugs(db *sql.DB) error {
 	conns, err := ListHubConnections(db)
 	if err != nil {

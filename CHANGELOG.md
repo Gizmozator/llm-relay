@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Federation/Peering: hub-connection slugs and peering-link namespaces are now cross-checked at the admin doors — creating or renaming a connection into a `<slug>/` namespace a partner already claims, or creating a link into one a connection claims (the unnamed fallbacks `hub`/`partner` included), is refused with an honest 400 naming the slug and the row that holds it; before, either teardown (conn delete / link delete) swept the whole `<slug>/` prefix and could delete the other side's federated groups until its next catalog frame re-materialized them (#96)
+
 ## v0.3.9 — 2026-12-01
 
 - Peering: deleting a peering link now also prunes the partner's `<slug>/` federated groups (members get their recorded visibility back) — they were materialized from the partner's share frames but only ever pruned by later frames, so a deleted link left them, and the namespace their names reserve, behind forever (#94)

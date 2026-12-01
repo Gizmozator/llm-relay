@@ -168,6 +168,14 @@ func CreatePeerLink(db *sql.DB, name, partnerURL, peerToken, direction string) (
 		return nil, "", err
 	}
 	defer tx.Rollback()
+	// #96: until the handshake names the partner, this link's namespace is
+	// the fallback literal — refuse the create if a hub connection already
+	// owns it (see checkLinkSlugFree for why create is the only door here).
+	// Inside the tx (immediate lock): a connection create committing while
+	// this link mints cannot slip its own cross-check past a stale read.
+	if err := checkLinkSlugFree(tx, PeerLinkSlug("")); err != nil {
+		return nil, "", err
+	}
 	res, err := tx.Exec(`INSERT INTO peering_links(name, partner_url, own_hash, peer_token,
 			direction, state, enabled, created_at, updated_at)
 		VALUES(?,?,?,?,?,?,?,?,?)`,
@@ -209,6 +217,38 @@ func requireFedNameForPeering(db *sql.DB) error {
 		return fmt.Errorf("%w: peering requires fed_name to be set (the federation name namespaces every shared model)", ErrPeerLinkConfig)
 	}
 	return nil
+}
+
+// checkLinkSlugFree is the #96 mirror of checkConnSlugFree (hubconns.go) on
+// the peering-link side: the link's namespace is PeerLinkSlug of the
+// partner's handshake-reported federation name, so a FRESH link — no
+// handshake yet — claims the fallback literal "partner". Refuse the create
+// when a hub connection already materializes under that slug: the two
+// teardown prunes (linkRemoved / connRemoved) sweep <slug>/ wholesale and
+// would delete each other's federated groups.
+//
+// Why only create needs the door on this side: partner_name is written
+// exclusively by TouchPeerLink (the handshake sweep) — no admin PATCH feeds
+// PeerLinkSlug — so UpdatePeerLink can never move a link's namespace and
+// has nothing to re-check. The residual that follows is honest and
+// documented (peering.md): a partner that renames its federation INTO a
+// local connection's slug arrives through the handshake, which no local
+// validation door can pre-empt; the fix there is renaming or deleting one
+// side, and a colliding row's PATCH/edits stay allowed so the operator is
+// never locked out of that repair.
+func checkLinkSlugFree(q dbExec, slug string) error {
+	var id int64
+	var holder string
+	err := q.QueryRow(`SELECT id, COALESCE(NULLIF(hub_name,''), NULLIF(label,''), slug)
+		FROM hub_connections WHERE slug=? LIMIT 1`, slug).Scan(&id, &holder)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("%w: namespace %q is already used by hub connection %d (%s) — hub connections and peering links share one federated <slug>/ namespace",
+		ErrPeerLinkConfig, slug, id, holder)
 }
 
 func peerLinkByIDQ(q interface {

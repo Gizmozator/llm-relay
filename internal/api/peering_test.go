@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"llm-relay/internal/store"
 )
@@ -358,5 +359,74 @@ func TestPeerLinkListenerEmptyPartnerURL(t *testing.T) {
 	if body := bodyString(t, resp); resp.StatusCode != http.StatusBadRequest ||
 		!strings.Contains(body, "dialer") {
 		t.Fatalf("clear dialer url = %d %s, want 400 naming the dialer", resp.StatusCode, body)
+	}
+}
+
+// #96 e2e, conn direction: a hub connection whose derived slug lands in a
+// peering partner's <slug>/ namespace is refused at create AND at the
+// slug-moving PATCH — the honest 400 names the slug and the link holding
+// it (either teardown prune would otherwise sweep the other's groups).
+func TestHubConnSlugConflictWithPeerLink(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	becomeNamedHub(t, e)
+	resp := createLink(t, e, `{"name":"to-b","partner_url":"https://127.0.0.1:1","direction":"listener"}`)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("link create = %d, want 201 (%s)", resp.StatusCode, bodyString(t, resp))
+	}
+	var created struct {
+		Link store.PeerLink `json:"link"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	// The handshake lands the partner federation name (TouchPeerLink is its
+	// only writer) — the link now namespaces everything under alpha-corp.
+	if err := store.TouchPeerLink(e.db, created.Link.ID,
+		time.Now().UTC().Format(time.RFC3339), "v1", "Alpha Corp"); err != nil {
+		t.Fatal(err)
+	}
+	admin := login(t, e)
+
+	resp = e.do(t, "POST", "/api/admin/federation/connections",
+		`{"label":"Alpha Corp","hub_url":"https://a.example.fi","fed_token":"fed-x"}`, admin)
+	if body := bodyString(t, resp); resp.StatusCode != http.StatusBadRequest ||
+		!strings.Contains(body, "alpha-corp") || !strings.Contains(body, "peering link") {
+		t.Fatalf("colliding conn create = %d %s, want 400 naming alpha-corp + the link", resp.StatusCode, body)
+	}
+
+	// A clean connection creates fine, then renaming it INTO the namespace
+	// is the same honest 400 (the slug re-derives).
+	resp = e.do(t, "POST", "/api/admin/federation/connections",
+		`{"label":"Beta","hub_url":"https://b.example.fi","fed_token":"fed-y"}`, admin)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("clean conn create = %d, want 201 (%s)", resp.StatusCode, bodyString(t, resp))
+	}
+	resp.Body.Close()
+	resp = e.do(t, "PATCH", "/api/admin/federation/connections/1", `{"label":"Alpha Corp"}`, admin)
+	if body := bodyString(t, resp); resp.StatusCode != http.StatusBadRequest ||
+		!strings.Contains(body, "alpha-corp") {
+		t.Fatalf("colliding rename = %d %s, want 400 naming alpha-corp", resp.StatusCode, body)
+	}
+}
+
+// #96 e2e, link direction (symmetric): a fresh link claims the fallback
+// namespace "partner" until the handshake names the partner — creating it
+// while a hub connection materializes under that slug is a 400 naming the
+// slug and the connection holding it.
+func TestPeerLinkSlugConflictWithHubConn(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	becomeNamedHub(t, e)
+	resp := e.do(t, "POST", "/api/admin/federation/connections",
+		`{"label":"Partner","hub_url":"https://p.example.fi","fed_token":"fed-x"}`, login(t, e))
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("conn create = %d, want 201 (%s)", resp.StatusCode, bodyString(t, resp))
+	}
+	resp.Body.Close()
+
+	resp = createLink(t, e, `{"name":"to-b","partner_url":"https://127.0.0.1:1","direction":"listener"}`)
+	if body := bodyString(t, resp); resp.StatusCode != http.StatusBadRequest ||
+		!strings.Contains(body, "partner") || !strings.Contains(body, "hub connection") {
+		t.Fatalf("colliding link create = %d %s, want 400 naming partner + the connection", resp.StatusCode, body)
 	}
 }
