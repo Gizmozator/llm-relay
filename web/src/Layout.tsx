@@ -3,7 +3,6 @@ import { NavLink, Navigate, Outlet, useLocation } from 'react-router-dom';
 import { useAuth } from './auth';
 import { api, errMsg } from './api';
 import type { VersionInfo } from './api';
-import { shouldShowUpdateBanner, safeReleasesHref, DISMISS_STORAGE_KEY } from './updatecheck';
 import { brandName } from './brand';
 import { useFedRole } from './fedrole';
 import { useUserBackends } from './userbackends';
@@ -13,6 +12,7 @@ import { Loading } from './components/ui';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import AccountModal from './components/AccountModal';
 import NoticeStack from './components/NoticeStack';
+import VersionBanner from './components/VersionBanner';
 import type { ReactNode } from 'react';
 
 export function RequireAuth({ children }: { children: ReactNode }) {
@@ -77,34 +77,10 @@ export default function Layout() {
       cancelled = true;
     };
   }, []);
-  // Update-available banner (#86): shown when the server reports a newer
-  // release. Dismissible per version: the dismissed version lives in one
-  // localStorage key, read LAZILY in the useState initializer so the first
-  // paint that carries the version is already correct — a post-paint effect
-  // would flash the banner for a release the user already dismissed. A newer
-  // release is a different version, so the banner re-arms itself. The version
-  // arrives with the same one-per-session /api/version load as the topbar chip.
-  const [dismissedUpdate, setDismissedUpdate] = useState<string | null>(() => {
-    try {
-      return window.localStorage.getItem(DISMISS_STORAGE_KEY);
-    } catch {
-      return null; // private-mode / quota throws: the banner just always shows
-    }
-  });
-  const showUpdate = shouldShowUpdateBanner(ver, (v) => v === dismissedUpdate);
-  // The link target is runtime data (#97), so it passes the https-only guard
-  // before it can become an href — anything else renders the version as text.
-  const releasesHref = safeReleasesHref(ver?.releases_url);
-  const dismissUpdate = () => {
-    const v = ver?.latest_version;
-    if (!v) return;
-    try {
-      window.localStorage.setItem(DISMISS_STORAGE_KEY, v);
-    } catch {
-      /* dismissal is best-effort: a throw still hides it for this session */
-    }
-    setDismissedUpdate(v);
-  };
+  // The version banner itself (#99) is one combined component: its show/
+  // escalation rules and per-version dismissal live in VersionBanner and the
+  // pure decide() it calls, so the shell just hands it the same one-per-
+  // session /api/version load that feeds the topbar chip.
   // Self-service backends (ticket #35): the "My backends" nav entry appears
   // only when the admin toggle is on. The flag is shared state (fedrole
   // pattern): /api/info carries it to any user (the settings pair itself is
@@ -126,10 +102,6 @@ export default function Layout() {
   }, [fed.error]);
   if (!user) return <Navigate to={ROUTES.login} replace />;
   const isAdmin = user.role === 'admin';
-  // Defensive (#50): the server guarantees a non-empty list whenever it says
-  // "outdated", but a banner reading "older than —" from a field that went
-  // missing is worse than no banner at all.
-  const newerThan = ver?.newer_than ?? [];
 
   return (
     <div className="shell">
@@ -237,45 +209,15 @@ export default function Layout() {
           </div>
         </header>
         {/* Admin notices (ticket #51): the announcement stack shares the
-            banner slot with the version warning — shown on every page for
+            banner slot with the version banner — shown on every page for
             every user, loaded once per shell mount (a tab open for days
-            sees what is active at load time). */}
+            sees what is active at load time). The version side is ONE
+            combined banner (#99): the red outdated alert and the blue
+            GitHub-release notice escalate into a single banner and can
+            never stack. */}
         <div className="banner-slot">
           <NoticeStack />
-          {ver && ver.outdated && ver.warn_enabled && newerThan.length > 0 && (
-            <div className="banner banner-error version-banner" role="alert">
-              <strong>This relay is out of date.</strong> {ver.version} is older than{' '}
-              {newerThan.map((w) => `${w.name} (${w.version})`).join(', ')} —{' '}
-              {newerThan.length === 1 ? 'it' : 'they'} {newerThan.length === 1 ? 'runs' : 'run'} a
-              newer version. Update this server.
-            </div>
-          )}
-          {/* Newer release on GitHub (#86): a calm info banner (not the red
-              outdated alert — that one means a connected peer already runs
-              newer). Shown to every user, dismissible per version. */}
-          {showUpdate && ver?.latest_version && (
-            <div className="banner banner-info version-banner update-banner" role="status">
-              <span>
-                A new version is available:{' '}
-                {/* The link target rides the same /api/version response that
-                    raised the banner (#97) — the bundle holds no repo path.
-                    It is runtime data, so only an absolute https URL becomes
-                    an href (safeReleasesHref); an older server without the
-                    field, or any other value, shows the version as plain
-                    text: no dead '#' link, no javascript: target. */}
-                {releasesHref ? (
-                  <a href={releasesHref} target="_blank" rel="noreferrer">
-                    {ver.latest_version}
-                  </a>
-                ) : (
-                  ver.latest_version
-                )}
-              </span>
-              <button className="btn small" onClick={dismissUpdate}>
-                Dismiss
-              </button>
-            </div>
-          )}
+          <VersionBanner ver={ver} />
         </div>
         <div className="content">
           {/* Route-level boundary (ticket #41): one page's render crash

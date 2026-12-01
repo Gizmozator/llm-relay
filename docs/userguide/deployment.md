@@ -32,7 +32,10 @@ one line about it and annotates the Federation page. If a connected
 instance runs **newer** than this server — this relay is the outdated one —
 the log line is a `VERSION WARNING` and every user sees a red banner under
 the topbar until an admin mutes it (Settings → *Warn when this relay is out
-of date*). Instances whose versions don't parse as semver (`dev`, bare
+of date*). When the update check (below) also knows a newer GitHub release,
+that release rides the same red banner as its releases link — the two
+version notices escalate into one banner and never stack (#99). Instances
+whose versions don't parse as semver (`dev`, bare
 shas from untagged builds) are never compared or flagged. To cut a release:
 `git tag v0.2.0 && git push origin v0.2.0 && make docker-release` — the
 Gitea-registry image lands as `:v0.2.0` and `:latest`, and every connected
@@ -48,7 +51,10 @@ can tell you when a *newer release of llm-relay itself* is published. Every
 anonymous `GET` to GitHub's public "latest release" endpoint for this repo and,
 if the release tag is newer than this build's stamp, every user sees a calm
 "A new version is available: vX.Y.Z" banner under the topbar (dismissible per
-release, so it nags once, not on every page load). Turn it off with
+release, so it nags once, not on every page load). If this relay is *also*
+outdated versus a connected peer, the notice rides the red outdated banner
+instead of stacking a second one — the red alert itself is not user-dismissible
+(an admin mutes it in Settings) (#99). Turn it off with
 `UPDATE_CHECK=0`. **Privacy:** the check is a single outbound request to
 `api.github.com` on that schedule and carries **no instance data** — a generic
 `User-Agent`, no version, no identifiers — so it cannot fingerprint your hub;
