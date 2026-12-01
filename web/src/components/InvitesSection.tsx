@@ -4,8 +4,8 @@ import { api, errMsg } from '../api';
 import type { Invite } from '../api';
 import { DISPLAY_NAME_MAX_BYTES, fmtDateTime, utf8ByteLen } from '../format';
 import { useLoad } from '../useLoad';
-import { useToast } from '../components/Toast';
-import { Banner, ConfirmButton, CopyField, Empty, Field, Loading, Modal } from '../components/ui';
+import { useToast } from './Toast';
+import { Banner, ConfirmButton, CopyField, Empty, Field, Loading, Modal } from './ui';
 
 /** Status → badge class (same visual language as the Users page: ok =
  *  live, err = dead-by-hand, warn = dead-by-clock; used is a plain chip —
@@ -18,12 +18,17 @@ const STATUS_CLASS: Record<Invite['status'], string> = {
 };
 
 /**
- * The Invites section of the Users page (#88 — it used to be its own
- * /admin/invites page). Signup is invite-only, so minting a code belongs
- * beside the account it creates: this renders below the users table and
- * keeps the old page's fetch, table, create/revoke flows untouched.
+ * The Invites drawer body of the Users page. It used to be its own
+ * /admin/invites page; #88 folded it into the Users page as a section below
+ * the users table, and #100 moved that section into a wide drawer opened from
+ * the page head — the same shape the Federation page gave Peering in #90,
+ * which is why this file lives in components/ next to PeeringSection rather
+ * than under pages/: it is drawer content now, not a routed page, and the
+ * default export is what lazyPage needs. Signup is invite-only, so minting a
+ * code belongs beside the accounts it creates: the panel, its fetch, table
+ * and create/revoke flows are the old page's, unchanged.
  */
-export function InvitesSection() {
+export default function InvitesSection() {
   const toast = useToast();
   const invites = useLoad(() => api.invites().then((r) => r.invites), []);
   const [creating, setCreating] = useState(false);
@@ -51,9 +56,7 @@ export function InvitesSection() {
   };
 
   return (
-    // id="invites": the /admin/invites redirect lands here (#invites) so the
-    // bookmark reaches the section, not the top of a possibly long table.
-    <section id="invites" className="panel">
+    <section className="panel">
       <div className="panel-head">
         <h3>Invites</h3>
         <button className="btn primary" onClick={() => setCreating(true)}>

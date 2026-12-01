@@ -222,9 +222,9 @@ test('#50[3] every page is code-split, the shell stays eager', () => {
   const app = src('./App.tsx');
   // 18 routed pages, all behind lazyPage() (lazy + one retry); a new page
   // must join the same pattern. #88 merged three pages into their hosts
-  // (Invites → Users section, Peering → Federation section, Fed performance →
-  // Federation drawer); the drawer body stays code-split — it lazy-loads
-  // inside AdminFederation with the same one-retry rule.
+  // (Invites → Users drawer (#100), Peering → Federation drawer (#90), Fed
+  // performance → Federation drawer); the drawer bodies stay code-split —
+  // they lazy-load inside their host page with the same one-retry rule.
   assert.equal((app.match(/lazyPage\(\(\) => import\('\.\/pages\//g) ?? []).length, 18);
   // The perf drawer body stays code-split through the SHARED one-retry rule
   // (#88 fix round): lazyPage.ts is the only definition — neither App nor the

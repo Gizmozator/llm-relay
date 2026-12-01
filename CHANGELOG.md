@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Users/Invites: the invite list moved out of the page body (the section under the users table) into a wide drawer opened from an **Invites** button in the Users page head — the same lazy drawer shape as Peering and Fed performance; the old `/admin/invites` redirect now opens the drawer instead of scrolling to the section (#100)
+
 ## v0.3.10 — 2026-12-01
 
 - Licensing: the project is now released under the Apache License, Version 2.0 (`LICENSE`); the maintainer's private registry/style host moved to a gitignored `local.mk` so no homelab host is committed

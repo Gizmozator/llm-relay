@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { Suspense, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, errMsg, MIN_PASSWORD_LEN, passwordTooShort } from '../api';
 import type { AdminUser, Role, User } from '../api';
@@ -7,7 +7,19 @@ import { useLoad } from '../useLoad';
 import { useToast } from '../components/Toast';
 import { Banner, ConfirmButton, EditableNumber, EditableText, Empty, Field, Loading, Modal } from '../components/ui';
 import { useAuth } from '../auth';
-import { InvitesSection } from './Invites';
+import { Drawer } from '../components/Drawer';
+import { lazyPage } from '../lazyPage';
+
+/**
+ * Invites drawer (#100): the section #88 merged under the users table now
+ * opens from a head button as a wide drawer — the exact shape the Federation
+ * page gave Peering and Fed performance (#90/#88). The body carries its own
+ * table and modals, so it stays code-split: lazy-loaded when the drawer
+ * first opens, through the shared one-retry lazyPage rule. The page is
+ * admin-only by its route gate (RequireAdmin), so the drawer needs no gate of
+ * its own — open state is all it tracks.
+ */
+const InvitesContent = lazyPage(() => import('../components/InvitesSection'));
 
 export default function UsersPage() {
   const toast = useToast();
@@ -24,14 +36,13 @@ export default function UsersPage() {
   // patch round-trip is running would double-submit.
   const [pending, setPending] = useState<Record<string, boolean>>({});
 
-  // #88 fix round: /admin/invites redirects to /admin/users#invites, and the
-  // browser does not scroll for a hash whose element mounts after the
-  // navigation — so the page scrolls the anchor into view once on mount.
-  useEffect(() => {
-    if (window.location.hash === '#invites') {
-      document.getElementById('invites')?.scrollIntoView();
-    }
-  }, []);
+  // Invites drawer (#100): open state only — the body loads its own invite
+  // list and mounts only while open. The #88 anchor contract survives in one
+  // place: /admin/invites still redirects to /admin/users#invites, and the
+  // hash now OPENS the drawer instead of scrolling to the section — the old
+  // scroll-on-mount could only find the section while it was inline, and the
+  // lazy body is not mounted when the page lands.
+  const [invitesOpen, setInvitesOpen] = useState(() => window.location.hash === '#invites');
 
   const create = async (e: FormEvent) => {
     e.preventDefault();
@@ -136,6 +147,15 @@ export default function UsersPage() {
     <div className="page">
       <div className="page-head">
         <h2>Users</h2>
+        <div className="page-head-actions">
+          {/* #100: Invites moved from an inline section under the users
+              table to this head button + drawer (the Peering /
+              Fed-performance shape). No extra gate: the whole page is
+              admin-only already, and nothing here reads draft state. */}
+          <button className="btn" onClick={() => setInvitesOpen(true)}>
+            Invites
+          </button>
+        </div>
       </div>
 
       <form className="panel form-row" onSubmit={create}>
@@ -315,11 +335,6 @@ export default function UsersPage() {
         )}
       </section>
 
-      {/* Invites merged into this page (#88): minting a one-time signup code
-          belongs beside the accounts it creates, so the old /admin/invites
-          page is this section below the users table. */}
-      <InvitesSection />
-
       {resetFor !== null && (
         <ResetPasswordModal
           // Keyed on the user: a direct A→B switch (no null in between) must
@@ -332,6 +347,22 @@ export default function UsersPage() {
             setResetFor(null);
           }}
         />
+      )}
+
+      {/* Invites drawer (#100): the old inline section, same panel and
+          controls, behind the head button. Rendered only while open —
+          Escape / the × / onClose clears the flag and unmounts the body
+          (Drawer's contract), so the invite list never loads for a page view
+          that does not show it. The create + shown-once-code modals live
+          inside it; while one is up the Drawer stands down (its trap goes
+          inert under a .modal-overlay), so the mint-once code keeps its
+          no-accidental-dismiss guarantee. */}
+      {invitesOpen && (
+        <Drawer title="Invites" onClose={() => setInvitesOpen(false)} wide>
+          <Suspense fallback={<Loading label="Loading invites…" />}>
+            <InvitesContent />
+          </Suspense>
+        </Drawer>
       )}
     </div>
   );

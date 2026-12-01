@@ -6,6 +6,8 @@
 // asserted directly. #90 reshaped the Federation page inside that contract:
 // Peering moved from an inline section to a hub-only head button + drawer
 // (like the perf one), so the peering pins below read the drawer shape.
+// #100 reshaped the Users page the same way: the Invites section moved into
+// a head-button drawer, so the invites pins below read that shape too.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -177,24 +179,54 @@ test('#88 the FedPerf body is drawer content now, with its data fetch intact', (
   assert.match(perf, /<StatsWindowSelect value=\{win\} onChange=\{setWin\} \/>/, 'its own window select lives in the drawer');
 });
 
-// ---------- Users page: invites section ----------
+// ---------- Users page: invites drawer (#100) ----------
 
-test('#88 the Users page carries the Invites section below the users table', () => {
+test('#100 the Users page opens Invites from a head button, as a drawer', () => {
   const users = src('./pages/Users.tsx');
-  assert.match(users, /import \{ InvitesSection \} from '\.\/Invites'/);
-  assert.match(users, /<InvitesSection \/>/);
-  // Below the table: the users table is the only table on the page, so its
-  // close is the marker the section must sit after.
-  assert.ok(
-    users.indexOf('<InvitesSection />') > users.indexOf('</table>'),
-    'the Invites section must render below the users table',
+  // The inline section is gone; the body is the lazy drawer content.
+  assert.doesNotMatch(users, /<InvitesSection \/>/, 'the inline section moved into the drawer');
+  assert.doesNotMatch(users, /from '\.\/Invites'/, 'the body no longer lives under pages/');
+  assert.match(
+    users,
+    /const InvitesContent = lazyPage\(\(\) => import\('\.\.\/components\/InvitesSection'\)\)/,
+    'the drawer body is code-split through the shared one-retry lazyPage',
+  );
+  // Trigger button, drawer state, and the close path — the same contract the
+  // Peering/perf drawers are pinned to.
+  assert.match(users, /const \[invitesOpen, setInvitesOpen\] = useState/);
+  assert.match(users, /onClick=\{\(\) => setInvitesOpen\(true\)\}/);
+  assert.match(
+    users,
+    /\{invitesOpen && \(\s*<Drawer title="Invites" onClose=\{\(\) => setInvitesOpen\(false\)\} wide>/,
+    'the drawer renders only while open (conditional mount, not hidden); onClose clears the flag',
+  );
+  assert.match(
+    users,
+    /<Suspense fallback=\{<Loading label="Loading invites…" \/>\}\s*>\s*<InvitesContent \/>\s*<\/Suspense>/,
   );
 });
 
-test('#88 the Invites panel is a section now, with its CRUD intact', () => {
-  const inv = src('./pages/Invites.tsx');
-  assert.match(inv, /export function InvitesSection/);
-  assert.doesNotMatch(inv, /InvitesPage/, 'the page export is gone — it is a section');
+test('#100 the Invites button sits in the page head, beside the title', () => {
+  const users = src('./pages/Users.tsx');
+  // Between the head opening and the create-user form: the button belongs to
+  // the head row beside the h2, not to the scroll below it.
+  const headStart = users.indexOf('<div className="page-head">');
+  const bodyStart = users.indexOf('<form className="panel form-row"');
+  assert.notEqual(headStart, -1, 'page-head marker missing');
+  assert.notEqual(bodyStart, -1, 'create-user form marker missing');
+  const head = users.slice(headStart, bodyStart);
+  assert.match(head, /page-head-actions/, 'the head keeps the shared actions row');
+  assert.match(
+    head,
+    /<button className="btn" onClick=\{\(\) => setInvitesOpen\(true\)}>\s*Invites\s*<\/button>/,
+    'the Invites button lives in the head, before the page body',
+  );
+});
+
+test('#100 the Invites panel is drawer content now, with its CRUD intact', () => {
+  const inv = src('./components/InvitesSection.tsx');
+  assert.match(inv, /export default function InvitesSection/, 'default export: lazyPage needs it');
+  assert.doesNotMatch(inv, /InvitesPage/, 'the page export is gone — it is drawer content');
   assert.match(inv, /<h3>Invites<\/h3>/);
   assert.match(inv, /api\.invites\(\)/, 'the list still loads itself');
   assert.match(inv, /api\.createInvite/, 'minting still works');
@@ -244,10 +276,14 @@ test('#88 the wide drawer goes full-width below 960px (no 720–958px dead zone)
   assert.match(css, /\.drawer \{[^}]*width: min\(460px/);
 });
 
-test('#88 the invites redirect lands ON the section: anchor id, scroll, margin', () => {
-  assert.match(src('./pages/Invites.tsx'), /<section id="invites" className="panel">/);
+test('#100 the invites redirect opens the drawer: the hash opens it, the scroll machinery is gone', () => {
+  // /admin/invites still redirects to /admin/users#invites (the LEGACY_REDIRECTS
+  // pin above holds the target). The hash now seeds the drawer open instead of
+  // scrolling to a section that is not mounted until the drawer is.
   const users = src('./pages/Users.tsx');
   assert.match(users, /window\.location\.hash === '#invites'/);
-  assert.match(users, /getElementById\('invites'\)\?\.scrollIntoView\(\)/);
-  assert.match(src('./styles.css'), /#invites \{\s*scroll-margin-top: 16px;/);
+  assert.doesNotMatch(users, /scrollIntoView/, 'nothing scrolls — the body mounts on open');
+  assert.doesNotMatch(users, /getElementById\('invites'\)/, 'the dead anchor lookup is gone');
+  // The dead anchor CSS went with the scroll.
+  assert.doesNotMatch(src('./styles.css'), /#invites \{/);
 });
