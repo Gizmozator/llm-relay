@@ -674,9 +674,10 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	// refuses to. For such groups both headers carry the GROUP name (what
 	// the user already sees): the reply says "served by the pool", never
 	// "served by member X on box Y". Plain models and expose_members pools
-	// keep the real names.
+	// keep the real names. The visibility test is memberNamesVisible, shared
+	// with the attribution echo and the chat 502 enrichment.
 	if ci != nil {
-		if tgt.Kind == store.TargetGroup && tgt.Group != nil && !tgt.Group.ExposeMembers {
+		if !memberNamesVisible(tgt) {
 			w.Header().Set("X-Relay-Backend", tgt.Group.Name)
 			w.Header().Set("X-Relay-Model", tgt.Group.Name)
 		} else {
@@ -692,8 +693,10 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	// expose_members groups on purpose: hidden-member pools keep the
 	// historical pass-through (their members are not public names — echoing
 	// them would churn every existing group's responses for no consumer).
+	// The Kind clause scopes the echo to groups; memberNamesVisible is the
+	// shared #31 visibility test (see the header echo above).
 	attrModel := ""
-	if tgt.Kind == store.TargetGroup && tgt.Group != nil && tgt.Group.ExposeMembers {
+	if tgt.Kind == store.TargetGroup && memberNamesVisible(tgt) {
 		attrModel = model.Name
 	}
 
@@ -792,6 +795,25 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	}
 	h.record(meter, start, user, key, r, endpoint, session, model, peek.Model,
 		tok, costs, stream, estimated, status, errMsg, fedOf())
+}
+
+// memberNamesVisible is the single #31 visibility predicate: may the names of
+// the members that actually served tgt be disclosed to this requester? A
+// plain model has no hidden membership (its backend name rides every
+// successful reply anyway), and an expose_members group's promise is exactly
+// that its member names are public; a hidden-membership group keeps them
+// internal wiring.
+//
+// All three disclosure decisions for one target route through this one test —
+// they must agree, or one echo leaks what another hides:
+//   - the X-Relay-Backend/Model chat echo in handle (proxy.go);
+//   - the attribution echo in handle (proxy.go);
+//   - upstreamUnavailableMessage (upstreamerr.go), the chat 502 enrichment.
+//
+// The Group != nil guard is defensive: ResolveTarget always sets Group for a
+// TargetGroup, and handle already dereferences it on the group path.
+func memberNamesVisible(tgt *store.Target) bool {
+	return tgt.Kind != store.TargetGroup || (tgt.Group != nil && tgt.Group.ExposeMembers)
 }
 
 // keepaliveInterval is the maximum upstream silence tolerated in a stream
