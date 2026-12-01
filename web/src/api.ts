@@ -836,13 +836,19 @@ export const FASTPASS_MODES = ['off', 'owner', 'allowlist'] as const;
 export type FastpassMode = (typeof FASTPASS_MODES)[number];
 
 /** Canonical synthetic-backend predicate: mirrors the store's SQL rule
- *  (`syntheticWhere` in internal/store/fedmaterialize.go) — the spoke's
- *  hub:// backends, or a peer://<id> backend on the hub. The SQL is the
- *  broader `LIKE 'peer://%'`; the digit-bound form here covers every row
- *  federation actually writes (`PeerBackendURL` is `peer://` + digits).
+ *  (`syntheticWhereB` in internal/store/fedmaterialize.go) EXACTLY —
+ *  `base_url LIKE 'peer://%' OR base_url LIKE 'hub://%'`, i.e. a bare
+ *  scheme prefix, no shape checks. That covers every form the store writes:
+ *  hub-side borrowed `peer://<id>` and peering `peer://p<link>`; spoke-side
+ *  hub catalog `hub://c<conn>` and relayed `peer://c<conn>.<peer>` /
+ *  `peer://c<conn>.p<link>`; and the pre-#24 `hub://federation`. Case
+ *  follows the canonical Go parser (`ParseSynthetic`, strings.CutPrefix):
+ *  lowercase only. Scheme-only is the whole contract: segment-level parsing
+ *  (connection ids, the relay trailing-dot rule) is a separate concern —
+ *  the #107 relayConn parser owns it — and must not be re-derived here.
  *  Keep the two in lockstep. */
 export function isSyntheticBackendUrl(baseUrl: string): boolean {
-  return /^peer:\/\/\d+$/.test(baseUrl) || baseUrl === 'hub://federation' || baseUrl === 'hub://';
+  return baseUrl.startsWith('peer://') || baseUrl.startsWith('hub://');
 }
 
 /** Remote backends (plan 2026-11-24-remote-backend-v1): base_url remote://<id>,
