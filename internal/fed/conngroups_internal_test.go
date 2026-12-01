@@ -16,14 +16,19 @@ func TestConnRemovedPrunesNamespacedGroups(t *testing.T) {
 	d := scanDB(t)
 	m := &materializer{db: d, logf: func(string, ...any) {}}
 
-	// A local public model: the hub's group frame will absorb it (flip it
-	// internal with prev_visibility recorded), and the teardown must hand
-	// the recorded visibility back.
+	// A local public model named EXACTLY like the frame's catalog model:
+	// group-member resolution is LOCAL-FIRST (ResolveFedMember prefers the
+	// non-synthetic row), so the frame group absorbs THIS row — its
+	// prev_visibility is recorded and it flips internal. A member that only
+	// matched the materialized hub7/shared row would make the restore
+	// assertion below vacuous: DeleteConnSynthetic removes that membership
+	// (FK cascade with the model row) BEFORE the group prune's restore
+	// runs, so the restore SQL could be broken and nothing would notice.
 	b, err := store.CreateBackend(d, "local", "http://local.invalid", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	mem, err := store.CreateModel(d, b.ID, "m1-up", "m1")
+	mem, err := store.CreateModel(d, b.ID, "m1-up", "shared")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,9 +36,9 @@ func TestConnRemovedPrunesNamespacedGroups(t *testing.T) {
 		t.Fatalf("member starts %q, want public", v)
 	}
 
-	// Materialize one hub frame (spoke side, conn 7, slug "hub7"): a model
-	// row on hub://c7 plus a federated group <hub7>/pool whose member maps
-	// to the materialized row.
+	// Materialize one hub frame (spoke side, conn 7, slug "hub7"): the
+	// materialized model row hub7/shared plus a federated group <hub7>/pool
+	// whose member "shared" resolves local-first to the LOCAL model above.
 	const slug = "hub7"
 	cat := &Catalog{
 		Origin: 0,
@@ -47,6 +52,22 @@ func TestConnRemovedPrunesNamespacedGroups(t *testing.T) {
 		slug+"/pool"); n != 1 {
 		t.Fatalf("federated group after frame = %d, want 1", n)
 	}
+	// The absorb must be REAL before the teardown is allowed to prove the
+	// restore: the local model is now internal (group-owned name), with
+	// 'public' recorded as its pre-join visibility. If member resolution
+	// ever stops landing on the local row, this fails loudly here instead
+	// of the restore check below silently passing on an untouched model.
+	if v := modelVisibility(t, d, mem.ID); v != "internal" {
+		t.Fatalf("local model not absorbed by the frame group: visibility = %q, want internal", v)
+	}
+	var prev string
+	if err := d.QueryRow(`SELECT gm.prev_visibility FROM model_group_members gm
+		JOIN model_groups g ON g.id=gm.group_id WHERE g.name=?`, slug+"/pool").Scan(&prev); err != nil {
+		t.Fatalf("prev_visibility lookup: %v", err)
+	}
+	if prev != "public" {
+		t.Fatalf("prev_visibility recorded %q, want public", prev)
+	}
 
 	// Remove the connection: the synthetic rows AND the <slug>/ groups must
 	// both go — nothing will ever frame-materialize this connection again.
@@ -58,6 +79,9 @@ func TestConnRemovedPrunesNamespacedGroups(t *testing.T) {
 		JOIN model_groups g ON g.id=gm.group_id WHERE g.name=?`, slug+"/pool"); n != 0 {
 		t.Errorf("memberships survived connRemoved: %d, want 0", n)
 	}
+	// The LOCAL model (its membership outlives the synthetic delete — it is
+	// not a synthetic row) gets its recorded visibility back: this is the
+	// restore SQL running for real.
 	if v := modelVisibility(t, d, mem.ID); v != "public" {
 		t.Errorf("member visibility after teardown = %q, want public (prev_visibility restored)", v)
 	}
