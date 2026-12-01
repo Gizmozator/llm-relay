@@ -1,8 +1,10 @@
 package updatecheck
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -226,5 +228,66 @@ func TestIntervalFloor(t *testing.T) {
 				t.Errorf("New(stamp, %v).interval = %v, want %v", tc.in, got, tc.want)
 			}
 		})
+	}
+}
+
+// Night scan (a): a release JSON over maxBody truncates and fails Decode
+// with "unexpected EOF". That failure must reach the OPERATOR log (one line
+// per check), not only the no-op debugf — a silently broken checker is
+// indistinguishable from a quiet network otherwise. The state still keeps
+// the previous good answer.
+func TestOversizedPayloadLogsDecodeFailure(t *testing.T) {
+	big := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// Valid JSON prefix, then padding past the 64 KiB cap: the LimitReader
+		// truncates and the decode fails exactly like a huge real release body.
+		fmt.Fprintf(w, `{"tag_name":"v9.9.9","body":"%s"`, strings.Repeat("x", maxBody))
+	}))
+	t.Cleanup(big.Close)
+	c := newTestChecker("v0.3.6", big.URL)
+
+	var logBuf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	c.check(context.Background())
+	if _, latest := c.Verdict(); latest != "" {
+		t.Errorf("oversized payload stored tag %q, want state untouched", latest)
+	}
+	if !strings.Contains(logBuf.String(), "decode failed") {
+		t.Errorf("decode failure reached no operator log line: %q", logBuf.String())
+	}
+	if !c.CheckedAt().IsZero() {
+		t.Error("failed check must not stamp CheckedAt")
+	}
+}
+
+// Night scan (b): CheckedAt reports when the last SUCCESSFUL fetch landed —
+// the field /api/version surfaces as checked_at so "checked, no update" is
+// distinguishable from "never checked".
+func TestCheckedAtSurfaces(t *testing.T) {
+	c := newTestChecker("v0.3.6", "")
+	if !c.CheckedAt().IsZero() {
+		t.Error("fresh checker reports a CheckedAt")
+	}
+	wall := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	c.now = func() time.Time { return wall }
+	good, _, _ := releasesServer(t, "v0.4.0", http.StatusOK)
+	c.url = good.URL
+	c.check(context.Background())
+	if got := c.CheckedAt(); !got.Equal(wall) {
+		t.Errorf("CheckedAt = %v, want %v", got, wall)
+	}
+	// A later failure leaves the stamp at the last success.
+	bad, _, _ := releasesServer(t, "", http.StatusInternalServerError)
+	c.url = bad.URL
+	c.check(context.Background())
+	if got := c.CheckedAt(); !got.Equal(wall) {
+		t.Errorf("CheckedAt moved on failure: %v, want %v", got, wall)
+	}
+	// nil checker is safe (same contract as Verdict).
+	var nilC *Checker
+	if !nilC.CheckedAt().IsZero() {
+		t.Error("nil checker reported a CheckedAt")
 	}
 }

@@ -14,26 +14,32 @@ import (
 
 // fakeUpdate is a fixed UpdateSource for the /api/version update fields.
 type fakeUpdate struct {
-	avail  bool
-	latest string
+	avail     bool
+	latest    string
+	checkedAt time.Time
 }
 
 func (f fakeUpdate) Verdict() (bool, string) { return f.avail, f.latest }
+func (f fakeUpdate) CheckedAt() time.Time    { return f.checkedAt }
 
 // The /api/version update fields (#86): absent checker → false + null; a
 // newer release → true + the tag; an equal/older known tag → false but the
 // tag is still reported (honest about what it saw, no false alarm).
+// checked_at (night scan) carries the last successful check so "checked,
+// no update" is distinguishable from "never checked": null until one lands.
 func TestVersionUpdateFields(t *testing.T) {
+	checked := time.Date(2026, 12, 1, 10, 30, 0, 0, time.UTC)
 	for _, tc := range []struct {
-		name       string
-		update     *fakeUpdate // nil = leave Server.Update unwired
-		wantAvail  bool
-		wantLatest any // string, or nil for JSON null
+		name          string
+		update        *fakeUpdate // nil = leave Server.Update unwired
+		wantAvail     bool
+		wantLatest    any // string, or nil for JSON null
+		wantCheckedAt any // string, or nil for JSON null
 	}{
-		{"unwired", nil, false, nil},
-		{"newer release", &fakeUpdate{true, "v9.9.10"}, true, "v9.9.10"},
-		{"known but not newer", &fakeUpdate{false, "v9.9.9"}, false, "v9.9.9"},
-		{"wired, nothing fetched", &fakeUpdate{false, ""}, false, nil},
+		{"unwired", nil, false, nil, nil},
+		{"newer release", &fakeUpdate{true, "v9.9.10", checked}, true, "v9.9.10", "2026-12-01T10:30:00Z"},
+		{"known but not newer", &fakeUpdate{false, "v9.9.9", checked}, false, "v9.9.9", "2026-12-01T10:30:00Z"},
+		{"wired, nothing fetched", &fakeUpdate{false, "", time.Time{}}, false, nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newTestEnv(t, nil)
@@ -60,6 +66,16 @@ func TestVersionUpdateFields(t *testing.T) {
 			case string:
 				if raw["latest_version"] != want {
 					t.Errorf("latest_version = %v, want %q", raw["latest_version"], want)
+				}
+			}
+			switch want := tc.wantCheckedAt.(type) {
+			case nil:
+				if v, ok := raw["checked_at"]; !ok || v != nil {
+					t.Errorf("checked_at = %v, want JSON null (never checked)", raw["checked_at"])
+				}
+			case string:
+				if raw["checked_at"] != want {
+					t.Errorf("checked_at = %v, want %q", raw["checked_at"], want)
 				}
 			}
 		})

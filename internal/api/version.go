@@ -12,6 +12,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"time"
 
 	"llm-relay/internal/auth"
 	"llm-relay/internal/store"
@@ -56,8 +57,12 @@ func (s *Server) versionWarnings() []version.Warn {
 // interface keeps the api layer free of the fetch machinery and lets tests
 // inject a fixed verdict. available is true only when a release NEWER than
 // this build is known; latest is the newest tag seen ("" until a fetch lands).
+// CheckedAt is when the last successful check landed (zero = never) — the
+// dashboard/operator use it to tell "checked, no update" from "never
+// checked" (night scan: State.CheckedAt was written but never read).
 type UpdateSource interface {
 	Verdict() (available bool, latest string)
+	CheckedAt() time.Time
 }
 
 // ServeVersion serves GET /api/version (session auth, ANY user): this
@@ -77,11 +82,15 @@ func (s *Server) ServeVersion(w http.ResponseWriter, r *http.Request, c *auth.Cl
 	}
 	updateAvailable := false
 	var latestVersion any // nil → JSON null until a fetch lands
+	var checkedAt any     // nil → JSON null until a check lands
 	if s.Update != nil {
 		avail, latest := s.Update.Verdict()
 		updateAvailable = avail
 		if latest != "" {
 			latestVersion = latest
+		}
+		if at := s.Update.CheckedAt(); !at.IsZero() {
+			checkedAt = at.UTC().Format(time.RFC3339)
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -91,5 +100,6 @@ func (s *Server) ServeVersion(w http.ResponseWriter, r *http.Request, c *auth.Cl
 		"warn_enabled":     versionWarnEnabled(s.DB),
 		"update_available": updateAvailable,
 		"latest_version":   latestVersion,
+		"checked_at":       checkedAt,
 	})
 }
