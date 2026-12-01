@@ -153,10 +153,19 @@ test('#99 dismissal re-arms per version and never silences the red banner', () =
   assert.equal(decideVersionBanner({ ...CALM, ...UP }, dismissed), null);
   // …a newer release (different version) re-arms the banner…
   assert.equal(decideVersionBanner({ ...CALM, ...UP, latest_version: 'v0.4.1' }, dismissed)?.tone, 'info');
-  // …and red ignores dismissal entirely (admin mute only, #99).
+  // …red itself is never silenced (admin mute only, #99)…
   const d = decideVersionBanner({ ...RED, ...UP }, dismissed);
   assert.equal(d?.tone, 'error');
-  assert.equal(d?.tone === 'error' && d.update?.version, 'v0.4.0');
+  // …but the GitHub ride-along respects the same per-version dismissal as
+  // the blue arm (#99 ocr round): the dismissed version does NOT resurface
+  // inside the red banner…
+  assert.equal(d?.tone === 'error' && d.update, null);
+  // …while an undismissed release still rides along with its link.
+  const d2 = decideVersionBanner({ ...RED, ...UP, latest_version: 'v0.4.1' }, dismissed);
+  assert.deepEqual(d2?.tone === 'error' && d2.update, {
+    version: 'v0.4.1',
+    releasesHref: 'https://example.invalid/releases',
+  });
 });
 
 test("#99 the red banner's link obeys the same https-only guard", () => {
@@ -193,16 +202,24 @@ test('#86/#99 the banner component wires the policy and the releases link', () =
   // The link comes from the server's response (#97) — the URL must not be
   // retyped in JSX, and no local constant stands behind it. The raw field
   // never reaches the component at all: only decide's https-guarded value
-  // (pinned above) can become an href.
-  assert.match(banner, /href=\{decision\.update\.releasesHref\}/);
-  assert.match(banner, /href=\{decision\.releasesHref\}/);
+  // (pinned above) can become an href. #99 ocr round: the link contract
+  // lives ONCE in VersionLink — exactly one anchor in the file, fed only by
+  // the guarded releasesHref prop, with the plain-text fallback on null.
+  assert.equal((banner.match(/<a /g) ?? []).length, 1);
+  assert.match(banner, /href=\{releasesHref\}/);
+  assert.match(banner, /releasesHref !== null \?/);
+  assert.match(banner, /<VersionLink version=\{decision\.update\.version\} releasesHref=\{decision\.update\.releasesHref\} \/>/);
+  assert.match(banner, /<VersionLink version=\{decision\.version\} releasesHref=\{decision\.releasesHref\} \/>/);
   assert.doesNotMatch(banner, /releases_url/);
   assert.doesNotMatch(banner, /github\.com\/Gizmozator\/llm-relay\/releases/);
   // The version string is what is shown and linked, on both arms.
   assert.match(banner, /\{decision\.update\.version\}/);
   assert.match(banner, /\{decision\.version\}/);
-  // A dismiss affordance exists and calls the handler.
+  // A dismiss affordance exists, calls the handler, and is exactly one —
+  // type="button" because a bare <button> defaults to submit (#99 ocr round).
   assert.match(banner, /onClick=\{dismissUpdate\}/);
+  assert.match(banner, /<button type="button"/);
+  assert.equal((banner.match(/<button/g) ?? []).length, 1);
   // No dead style hooks (review round): every class the banner sets has a rule.
   assert.doesNotMatch(banner, /update-banner-text/);
 });

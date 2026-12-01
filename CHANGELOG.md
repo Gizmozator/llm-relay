@@ -7,7 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
-- Update check: the two version banners — the red "This relay is out of date" (a connected peer runs newer) and the blue "A new version is available" (newer GitHub release) — now escalate into ONE banner: the red alert wins and, when GitHub also has a newer release, carries its releases link so a single banner tells both facts; dismissal semantics are unchanged (red: admin mute only; blue: dismissible per release) (#99)
+- Update check: the two version banners — the red "This relay is out of date" (a connected peer runs newer) and the blue "A new version is available" (newer GitHub release) — now escalate into ONE banner: the red alert wins and, when GitHub also has a newer release, carries its releases link so a single banner tells both facts (a release this browser dismissed stays hidden even inside the red banner); dismissal semantics are unchanged (red: admin mute only; blue: dismissible per release) (#99)
 
 ## v0.3.10 — 2026-12-01
 

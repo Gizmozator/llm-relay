@@ -54,7 +54,8 @@ if the release tag is newer than this build's stamp, every user sees a calm
 release, so it nags once, not on every page load). If this relay is *also*
 outdated versus a connected peer, the notice rides the red outdated banner
 instead of stacking a second one — the red alert itself is not user-dismissible
-(an admin mutes it in Settings) (#99). Turn it off with
+(an admin mutes it in Settings), but a release you dismissed stays hidden even
+inside the red banner (#99). Turn it off with
 `UPDATE_CHECK=0`. **Privacy:** the check is a single outbound request to
 `api.github.com` on that schedule and carries **no instance data** — a generic
 `User-Agent`, no version, no identifiers — so it cannot fingerprint your hub;

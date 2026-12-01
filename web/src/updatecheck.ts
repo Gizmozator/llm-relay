@@ -85,10 +85,13 @@ export function shouldShowUpdateBanner(
 /** What the ONE combined version banner shows (#99). The two arms are the
  *  two notices escalated into one slot:
  *  - `tone: 'error'` — a CONNECTED peer runs newer and the warning is not
- *    muted: the red "out of date" wording wins and names the peers. It is
- *    never user-dismissed (an admin mutes it in Settings), so `isDismissed`
- *    does not gate it; when GitHub also has a newer release, `update` rides
- *    along so the one banner carries both facts.
+ *    muted: the red "out of date" wording wins and names the peers. The red
+ *    notice itself is never user-dismissed (an admin mutes it in Settings),
+ *    so `isDismissed` does not gate it. When GitHub also has a newer release
+ *    `update` rides along so the one banner carries both facts — but the
+ *    ride-along is the GitHub fact, so it respects the same per-version
+ *    dismissal as the info arm: a release this browser dismissed stays
+ *    hidden even inside the red banner (#99 ocr round).
  *  - `tone: 'info'` — no red condition, but GitHub has a newer release this
  *    browser has not dismissed: the calm #86 banner, dismissible per version.
  *  `null` means there is nothing to say. In both arms `releasesHref` is the
@@ -106,24 +109,30 @@ export type VersionBannerDecision =
 
 /** The single show/escalation rule behind the combined version banner
  *  (#99): red wins when the outdated condition holds (outdated && not muted
- *  && a non-empty peer list), the GitHub release becomes the link the red
- *  banner carries; otherwise the undismissed GitHub release shows as the
- *  calm info banner; otherwise nothing. Pure — the caller (VersionBanner.tsx)
- *  injects the dismissal read so the whole matrix is testable without a DOM. */
+ *  && a non-empty peer list), the undismissed GitHub release becomes the
+ *  link the red banner carries; otherwise the undismissed GitHub release
+ *  shows as the calm info banner; otherwise nothing. The release is read
+ *  once (`rel`) and both arms gate it on the same dismissal check, so the
+ *  arms cannot disagree about whether a release exists or was dismissed.
+ *  Pure — the caller (VersionBanner.tsx) injects the dismissal read so the
+ *  whole matrix is testable without a DOM. */
 export function decideVersionBanner(
   info: VersionInfo | null | undefined,
   isDismissed: (version: string) => boolean,
 ): VersionBannerDecision | null {
   if (!info) return null;
   const rel = newerRelease(info);
+  const shown = rel !== null && !isDismissed(rel.version);
   // Defensive (#50): the server guarantees a non-empty list whenever it says
   // "outdated", but a banner reading "older than —" from a field that went
   // missing is worse than no banner at all.
   const newerThan = info.newer_than ?? [];
   if (info.outdated && info.warn_enabled && newerThan.length > 0) {
-    return { tone: 'error', newerThan, update: rel };
+    // Red always speaks (admin mute only); the GitHub fact riding along
+    // respects its own per-version dismissal like the info arm does.
+    return { tone: 'error', newerThan, update: shown ? rel : null };
   }
-  if (rel !== null && shouldShowUpdateBanner(info, isDismissed)) {
+  if (shown && rel !== null) {
     return { tone: 'info', version: rel.version, releasesHref: rel.releasesHref };
   }
   return null;
