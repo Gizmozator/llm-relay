@@ -2,9 +2,11 @@
 // Fed performance, Users→Invites) was still loading — a screen reader announced
 // "Close" with no context and the Tab order started from the wrong place. The
 // fix lives in Drawer itself: a body that is focus-empty at mount holds focus on
-// the dialog container, and a one-shot MutationObserver moves it into the body
-// when the chunk lands. No DOM harness here (node --test only), so the wiring
-// is source-pinned (the hardening.test.ts pattern).
+// the dialog container, and a MutationObserver moves it into the body when the
+// first control lands (child-list OR a disabled/hidden attribute reveal),
+// retiring only once the move verifiably landed. No DOM harness here
+// (node --test only), so the wiring is source-pinned (the hardening.test.ts
+// pattern).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -32,16 +34,27 @@ test('#104 a focus-empty body at mount holds focus on the dialog container', () 
 test('#104 the observer moves focus into the body when the chunk lands', () => {
   const d = src('./components/Drawer.tsx');
   assert.match(d, /lazyObs = new MutationObserver\(/);
-  assert.match(d, /lazyObs\.observe\(body, \{ childList: true, subtree: true \}\)/);
+  assert.match(
+    d,
+    /observe\(body, \{\s*childList: true,\s*subtree: true,\s*attributes: true,\s*attributeFilter: \['disabled', 'hidden'\],\s*\}\)/,
+  );
   // Never a thief: the move happens only while the container still holds the
   // focus — if the user clicked a table row or tabbed to × meanwhile, the
   // next mutation retires the observer instead of stealing focus back.
   assert.match(d, /if \(document\.activeElement !== box\) \{/);
   // The move target is the BODY's first focusable — not the head ×.
   assert.match(d, /const first = focusablesIn\(body\)\[0\];/);
-  assert.match(d, /if \(first\) \{\s*lazyObs\?\.disconnect\(\);\s*first\.focus\(\);/);
-  // One-shot: disconnect on the move, on the give-up, and in cleanup —
-  // later body re-renders (data tables filling in) can never yank focus.
+  // The move is VERIFIED before retiring: focus() is a silent no-op on a
+  // control that cannot take focus (CSS-hidden, inert ancestor), and
+  // disconnecting before the landed check would drop the safety net with
+  // focus still on the container — the very #104 symptom (ocr round).
+  assert.match(
+    d,
+    /if \(first\) \{\s*first\.focus\(\);[\s\S]*?if \(document\.activeElement === first\) \{\s*lazyObs\?\.disconnect\(\);\s*\}/,
+  );
+  // Retires on the landed move, on the give-up, and in cleanup — a landed
+  // move means later body re-renders (data tables filling in) can never
+  // yank focus; an unlanded one keeps waiting for a mutation that moves.
   assert.equal((d.match(/lazyObs\?\.disconnect\(\)/g) ?? []).length, 3);
   const cleanup = d.slice(d.indexOf('return () => {'));
   assert.ok(
@@ -50,12 +63,34 @@ test('#104 the observer moves focus into the body when the chunk lands', () => {
   );
 });
 
+test('#104 a control revealed by a disabled/hidden flip resolves the wait', () => {
+  // A resolved body may render its controls disabled while its data loads
+  // (disabled={!data}); enabling flips an ATTRIBUTE only — no childList
+  // mutation — so the watch must cover exactly the attributes focusablesIn
+  // screens out, or focus would stay parked until some unrelated DOM change.
+  const d = src('./components/Drawer.tsx');
+  assert.match(d, /attributes: true/);
+  assert.match(d, /attributeFilter: \['disabled', 'hidden'\]/);
+});
+
 test('#104 the container is a trap boundary while it holds focus', () => {
   const d = src('./components/Drawer.tsx');
   // While focus rests on the container (lazy body loading), Tab must enter
   // the dialog and Shift+Tab must wrap — not walk out into the page behind.
   assert.match(d, /active === firstEl \|\| active === box \|\| !inside/);
   assert.match(d, /active === lastEl \|\| active === box \|\| !inside/);
+});
+
+test('#104 the parked container focus is visible to sighted keyboard users', () => {
+  // The container focus is announced (aria-labelledby) but must also be
+  // SEEN: the repo idiom is a 2px --accent outline (cf. .btn:focus-visible).
+  // Negative offset — the panel sits flush with the viewport edge, so the
+  // ring has to live inside it.
+  const css = src('./styles.css');
+  assert.match(
+    css,
+    /\.drawer:focus-visible \{\n\s*outline: 2px solid var\(--accent\);\n\s*outline-offset: -2px;\n\s*\}/,
+  );
 });
 
 // ---------- close-restore contract untouched ----------

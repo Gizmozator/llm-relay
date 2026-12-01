@@ -81,29 +81,50 @@ export function Drawer({
         // announce "Close" with no context and starts the Tab order from the
         // wrong place. Hold focus on the dialog container — its
         // aria-labelledby announces the drawer title — and let the observer
-        // below move it into the body when a control lands. For a control-less
-        // readout nothing ever lands and focus honestly stays on the container:
-        // the title announcement still beats a bare "Close".
+        // below move it into the body when a control lands. For a permanently
+        // control-less readout (the fairness ledger, a fully locked model
+        // row) container-parking IS the intended terminal state: nothing
+        // ever lands, the observer stays attached but idle (a static body
+        // never mutates), cleanup disconnects it at unmount — bounded, no
+        // leak — and the title announcement still beats a bare "Close".
         box.focus();
         lazyObs = new MutationObserver(() => {
           // Never a thief: the move happens only while the container still
           // holds the focus (the user has not clicked a table row or tabbed
           // elsewhere — then the next mutation just retires the observer),
           // and only once the body actually has a control (a chunk may
-          // commit text before its buttons). One-shot: after the move or a
-          // give-up it disconnects, so later body re-renders — data tables
-          // filling in, rows re-rendering — can never yank focus around.
+          // commit text before its buttons). The watch covers ATTRIBUTE
+          // reveals too (#104 ocr): a body whose controls arrive disabled
+          // and enable when their data lands mutates no child node at all —
+          // the disabled/hidden flip is the only signal, and the filter
+          // matches exactly what focusablesIn screens out.
           if (document.activeElement !== box) {
             lazyObs?.disconnect();
             return;
           }
           const first = focusablesIn(body)[0];
           if (first) {
-            lazyObs?.disconnect();
             first.focus();
+            // Retire only once the move LANDED (#104 ocr): focus() is a
+            // silent no-op on a control that cannot actually take focus
+            // (CSS-hidden, an inert ancestor — focusablesIn screens out
+            // disabled/[hidden] but not those), and disconnecting before
+            // verifying would drop the safety net with focus still parked
+            // on the container — the very symptom this branch exists to
+            // prevent. A move that did not land simply waits for the next
+            // mutation; the give-up branch above and the cleanup below
+            // still bound the observer's life.
+            if (document.activeElement === first) {
+              lazyObs?.disconnect();
+            }
           }
         });
-        lazyObs.observe(body, { childList: true, subtree: true });
+        lazyObs.observe(body, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['disabled', 'hidden'],
+        });
       } else {
         // Body has its controls at mount (the editable inline consumers):
         // unchanged pre-#104 behavior — first focusable in the box,
