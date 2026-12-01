@@ -241,6 +241,11 @@ test('#105 synthetic rows never print the inert share value', () => {
   assert.match(drawer, /synthetic \? \(\s*\n\s*<span className="dim">managed by the peer<\/span>/);
   assert.match(drawer, /<span>\{FED_VISIBILITY_LABELS\[m\.fed_visibility\]\}<\/span>/);
   assert.match(drawer, /decided by the peer that provides this row/);
+  // #105 push-vs-serve verdict (owner check): borrowed rows ARE re-shared —
+  // the hub relays the provider's catalog to its other spokes (catalog.go
+  // pushHubCatalog relay frames) and serves them (fedShareVisible merged
+  // pool) — so the copy must say so, not hint at local-only.
+  assert.match(drawer, /re-advertises and serves it to its other peers/);
 });
 
 test('#105 audit: borrowed rows print pp as not-shared, not a measured 0', () => {

@@ -436,10 +436,12 @@ export default function AdminModelsPage() {
                       </span>
                       {/* #105: a materialized row's fed_visibility is inert —
                           materialization never writes it (stays 'off' → 'local')
-                          while the relay in fact forwards the row to every peer
-                          but its origin. Printing the stored value lied, so
-                          borrowed rows carry no share tag: the federation badge
-                          already marks the row and the drawer names the manager. */}
+                          while the relay in fact re-advertises and forwards the
+                          row to every peer but its origin (catalog.go relay
+                          frames + fedShareVisible merged-pool gate). Printing
+                          the stored value lied, so borrowed rows carry no share
+                          tag: the federation badge already marks the row and
+                          the drawer names the manager. */}
                       {!isSynthetic(m) && (
                         <span className="tag" title="Federation sharing — who can use it (edit in the drawer)">
                           {FED_VISIBILITY_LABELS[m.fed_visibility]}
@@ -946,7 +948,7 @@ function ModelDrawer({
           label="Share"
           help={
             synthetic
-              ? 'Who can use it in the federation — decided by the peer that provides this row; the local value is not used.'
+              ? 'Who can use it in the federation — decided by the peer that provides this row: while the provider shares it, this relay re-advertises and serves it to its other peers; the local value is not used.'
               : fedShareTitle(fedRole)
           }
         >

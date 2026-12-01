@@ -160,9 +160,11 @@ the relays owned by the selected **users** (a spoke may use the model when its
 owner is listed), and `owner only` shares it with the backend owner's relays
 only (see the backend Owner field). On a spoke, `allowlist` and `owner only` are
 effectively local — only `all` is pushed. Borrowed (materialized) rows are the
-exception: their sharing is managed by the peer that provides them, so the
-drawer shows them as *managed by the peer* and the table carries no share tag
-for them. Nothing leaves the box until you opt a model in. Quickstart: hub → *My keys →
+exception: their sharing is managed by the peer that provides them — while that
+peer shares the model, the hub re-advertises it to its other spokes and serves
+their requests (the merged pool) — so the drawer shows them as *managed by the
+peer* and the table carries no share tag for them. Nothing leaves the box until
+you opt a model in. Quickstart: hub → *My keys →
 Server token* → spoke → *Admin → Federation → spoke + hub URL + token* → spoke
 *Models* → set the models to share to `all`.
 
