@@ -7,6 +7,9 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Setup guide: "No relay on that machine yet?" is now a section header with "Option A — full relay server" and "Option B — bare engine box (remote backend, no dashboard)" as option headings beneath it — before, Option A was fused into the section heading while Option B sat in a panel of its own (#102)
+
+- Chat: when every candidate fails to dial, the dashboard chat 502 now names the failure class per attempt (connection refused / i/o timeout / DNS / TLS) and the backend names where the requester could already see them — a plain model's box or an `expose_members` pool's members; a hidden-membership pool gets classes only ("tried 2 candidates: connection refused, i/o timeout"). Ordinary `/v1` traffic keeps the exact generic "upstream unavailable" phrase (#101)
 - Users/Invites: the invite list moved out of the page body (the section under the users table) into a wide drawer opened from an **Invites** button in the Users page head — the same lazy drawer shape as Peering and Fed performance; the old `/admin/invites` redirect now opens the drawer instead of scrolling to the section (#100)
 - Update check: the two version banners — the red "This relay is out of date" (a connected peer runs newer) and the blue "A new version is available" (newer GitHub release) — now escalate into ONE banner: the red alert wins and, when GitHub also has a newer release, carries its releases link so a single banner tells both facts (a release this browser dismissed stays hidden even inside the red banner); dismissal semantics are unchanged (red: admin mute only; blue: dismissible per release) (#99)
 

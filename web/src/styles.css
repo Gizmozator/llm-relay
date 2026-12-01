@@ -187,6 +187,16 @@ a {
   margin-bottom: 16px;
 }
 
+/* Sub-headings inside a panel (SetupGuide options): the global heading rule
+   sets no font-size, so h4 would fall back to body size and stop reading as
+   a heading — one step under h3 (15px), bold from the global rule, with air
+   above so a later option separates from the previous block. */
+.panel h4 {
+  font-size: 14px;
+  color: var(--text);
+  margin: 18px 0 8px;
+}
+
 .panel-head {
   display: flex;
   justify-content: space-between;

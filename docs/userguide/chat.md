@@ -70,6 +70,15 @@ This is the same stance as the rest of the relay → [privacy](privacy.md).
 - The chat dispatch runs through the full proxy pipeline in-process:
   selection, admission queue, fairness, streaming and metering behave
   exactly as for API-key traffic. Chat traffic is real traffic.
+- When every backend of the picked model fails to answer, the error banner
+  says **why**, per attempt: the failure class (connection refused, i/o
+  timeout, DNS, TLS) and — where you could already see them — the backend
+  names: a plain model's box, or the members of a pool that exposes them
+  (`upstream unavailable — halogen: connection refused (is the engine
+  running?)`). A pool with hidden membership lists the classes only
+  (`tried 2 candidates: connection refused, i/o timeout`) — who is inside a
+  hidden pool stays the operator's business. Ordinary API traffic always
+  gets the generic phrase (#101).
 - Long conversations resend their whole context every turn, so prompt
   tokens grow quadratically — the footer totals are there so you notice.
 - Revoked keys are not offered; a key revoked mid-session is refused.

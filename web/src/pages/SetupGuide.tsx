@@ -161,7 +161,8 @@ export default function SetupGuidePage() {
       </section>
 
       <section className="panel">
-        <h3>No relay on that machine yet? Option A — full relay server</h3>
+        <h3>No relay on that machine yet?</h3>
+        <h4>Option A — full relay server</h4>
         <p className="dim">
           Steps 1–3 assume the machine already runs its own relay. If it does
           not and you want the full server — a dashboard, several models, your
@@ -173,10 +174,7 @@ export default function SetupGuidePage() {
         </p>
         <CodeBlock title="docker-compose.yml" text={fullComposeRaw} />
         <CodeBlock title=".env" text={fullEnvRaw} />
-      </section>
-
-      <section className="panel">
-        <h3>Option B — bare engine box (remote backend, no dashboard)</h3>
+        <h4>Option B — bare engine box (remote backend, no dashboard)</h4>
         <p className="dim">
           If that machine runs just one engine and you only want to expose it to{' '}
           <b>this</b> relay: have an admin create a{' '}

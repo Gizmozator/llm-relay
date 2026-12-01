@@ -561,6 +561,9 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 		}
 	}()
 	var resp *http.Response
+	// Per-attempt dial failures, collected for the chat-only 502 enrichment
+	// (#101, see upstreamerr.go); ordinary traffic ignores the list.
+	var attempts []attemptFailure
 	var admissionDeadline time.Time // zero = no gate; else the shared walk budget end
 	if h.Admission != nil {
 		admissionDeadline = time.Now().Add(h.Admission.MaxWait())
@@ -630,6 +633,9 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 		}
 		// Full error (dial targets, internals) goes to the server log only.
 		log.Printf("relay: upstream %s failed: %v", url, derr)
+		// The caller-facing answer gets at most the failure CLASS (#101);
+		// the disclosure rules live in upstreamerr.go.
+		attempts = append(attempts, attemptFailure{backend: cand.Backend.Name, class: dialFailureClass(derr)})
 		if r.Context().Err() != nil {
 			// The failure was the client hanging up: same rule as the
 			// loop-top guard — no completed call, nothing spent, no row.
@@ -639,7 +645,12 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 		if i == len(candidates)-1 {
 			h.record(meter, start, user, key, r, endpoint, session, model, peek.Model,
 				pricing.Tokens{}, pricing.Costs{}, false, false, http.StatusBadGateway, "upstream request failed", fedOf())
-			writeError(w, http.StatusBadGateway, "upstream unavailable")
+			// Chat gets the per-attempt failure classes (#101); ordinary
+			// traffic keeps the exact generic phrase (#31). The usage-row
+			// status text stays the stable "upstream request failed" for
+			// both: the row records the event, the response carries the
+			// channel-appropriate detail.
+			writeError(w, http.StatusBadGateway, upstreamUnavailableMessage(tgt, attempts, ci != nil))
 			return
 		}
 		// This candidate's admission slot is not needed after all: hand it
