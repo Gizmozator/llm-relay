@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Restart no longer re-gates accepted models: price acceptance is now recorded durably (`fed_price_accepted`, migration 0037) keyed on the model's canonical federation name, so when a hub/spoke restart purges the materialized rows and the reconnecting provider re-pushes its catalog, a model re-materialized at the SAME accepted prices is inserted ungated and resumes serving with no re-acceptance (audited `model.price_autoaccepted`); a re-push at a changed price, and any model the admin never accepted, still gate exactly as before (#128)
+
 ## v0.4.0 — 2026-12-02
 
 - Price acceptance rework: **every** provider price on a materialized row now needs the local admin's acceptance before the row serves or is shared — a first materialization is **born gated** (proposal parked in both the active and pending columns, `price_pending=1`; not resolvable, not listed, not group-eligible, not re-advertised to spokes or peering partners) and the change gate from #59 stands unchanged; the decision set is now **accept-only** (the reject endpoint, UI button and docs are gone — leaving a row gated IS the no), accepts announce via the #51 notice with birth-aware default text ("Now serving: …", no old→new arrows); a pending-count warning banner now rides the Layout banner slot on **every admin page** (count carried by `price_pending_count` on the admin live poll — no new endpoint or poll loop) linking to the catalog's accept doors; pre-existing rows keep serving (no retroactive gating, no migration) (#124)

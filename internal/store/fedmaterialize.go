@@ -891,6 +891,40 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 	// provider's intent by construction; the hub admin's door (and migration
 	// 0034 for pre-#116 rows) makes 'all' the default, not 'off'.
 	//
+	// #128 durable acceptance: a restart purges every synthetic row and the
+	// provider's re-push lands HERE, as a fresh INSERT — so the birth gate
+	// must consult the durable acceptance record before deciding. If the
+	// admin already accepted this exact price for this canonical name
+	// (fed_price_accepted, written by AcceptFedModelPrice), the row is
+	// re-materialized, not born: insert UNGATED (price_pending=0, no pending
+	// proposal — the active columns ARE the accepted price) and audit the
+	// auto-accept. No record, or a different price → the #124 birth gate
+	// below stands exactly as before: a never-accepted model still gates,
+	// and a price the admin never agreed to still gates.
+	birth := [4]int64{in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite}
+	if accepted, has, err := matchAcceptedPrice(tx, in.Name); err != nil {
+		return PriceGateNone, err
+	} else if has && accepted == birth {
+		if _, err := tx.Exec(`INSERT INTO models(backend_id, upstream_model, name, visibility,
+			enabled, price_in, price_out, price_cache_read, price_cache_write, context_length,
+			bench_tok_per_s, concurrency_limit, busy_threshold_pct, max_tokens_cap, max_tokens_default,
+			alias, fed_wire_name, fastpass_mode, fastpass_schedule, fastpass_limit, fastpass_slots, server_owned,
+			fed_provider_online, fed_visibility, price_pending,
+			pending_price_in, pending_price_out, pending_price_cache_read, pending_price_cache_write)
+			VALUES(?,?,?,'public',1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'all',0,NULL,NULL,NULL,NULL)`,
+			backendID, in.UpstreamModel, in.Name, in.PriceIn, in.PriceOut, in.PriceCacheRead,
+			in.PriceCacheWrite, in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit,
+			orDefault(in.BusyThresholdPct, 80), capV, defV,
+			nullable(wantAlias), wire,
+			fpMode, fpSchedule, fpLimit, fpSlots, b2i(in.ServerOwned), provOnline); err != nil {
+			return PriceGateNone, err
+		}
+		if err := insertAuditTx(tx, AuditSystem, "model.price_autoaccepted", in.Name,
+			"re-materialized at previously accepted prices ("+PriceSet(birth)+")"); err != nil {
+			return PriceGateNone, err
+		}
+		return PriceGateNone, tx.Commit()
+	}
 	// #124 birth gate: the row is born price_pending=1 with the proposal in
 	// BOTH the active and the pending columns (Decision 2). The active copy
 	// is unobservable while gated (every serving/listing filter requires
@@ -899,7 +933,6 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 	// auto-clear the change gate has always had. The audit line is part of
 	// this transaction: a new borrowed row awaiting acceptance with no trail
 	// is the silent arrival the gate exists to make loud.
-	birth := [4]int64{in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite}
 	_, err = tx.Exec(`INSERT INTO models(backend_id, upstream_model, name, visibility,
 		enabled, price_in, price_out, price_cache_read, price_cache_write, context_length,
 		bench_tok_per_s, concurrency_limit, busy_threshold_pct, max_tokens_cap, max_tokens_default,
@@ -958,6 +991,46 @@ func readPriceProposal(q rowQuerier, id int64) (*PriceChange, bool, error) {
 	return &pc, true, nil
 }
 
+// recordAcceptedPrice upserts the durable acceptance record for one
+// canonical model name (#128). The admin's decision used to live only as
+// price_pending=0 on the materialized row — but a restart purges every
+// synthetic row (PurgeSynthetic) and the provider's re-push is a fresh
+// INSERT, born gated again: every accepted model went back to "awaiting
+// price acceptance" on every restart (#128). The record lives in
+// fed_price_accepted (migration 0037), which PurgeSynthetic never touches,
+// keyed on models.name — the federation's globally-unique id for a
+// provider-model, stable across reconnects (a synthetic backend's base_url
+// is not: hub://c<conn> changes when the channel reconnects). Runs on the
+// caller's executor so the decision and its record commit as one fact.
+func recordAcceptedPrice(q dbExec, name string, p [4]int64) error {
+	_, err := q.Exec(`INSERT INTO fed_price_accepted(name, price_in, price_out,
+		price_cache_read, price_cache_write) VALUES(?,?,?,?,?)
+		ON CONFLICT(name) DO UPDATE SET price_in=excluded.price_in,
+		price_out=excluded.price_out, price_cache_read=excluded.price_cache_read,
+		price_cache_write=excluded.price_cache_write`,
+		name, p[0], p[1], p[2], p[3])
+	return err
+}
+
+// matchAcceptedPrice reports the durable accepted price for one canonical
+// name (#128): ok=false when the name was never accepted. The birth-gate
+// INSERT arm of UpsertFedModelGated consults it so a row re-materialized
+// after a restart at the price the admin already accepted is born UNGATED —
+// the decision survives the row it was made on.
+func matchAcceptedPrice(q rowQuerier, name string) ([4]int64, bool, error) {
+	var p [4]int64
+	err := q.QueryRow(`SELECT price_in, price_out, price_cache_read, price_cache_write
+		FROM fed_price_accepted WHERE name=?`, name).
+		Scan(&p[0], &p[1], &p[2], &p[3])
+	if errors.Is(err, sql.ErrNoRows) {
+		return [4]int64{}, false, nil
+	}
+	if err != nil {
+		return [4]int64{}, false, err
+	}
+	return p, true, nil
+}
+
 // AcceptFedModelPrice applies a gated row's pending prices and restores
 // serving: the proposal moves into the price columns, the gate and the
 // pending columns clear, all in one transaction. The returned PriceChange
@@ -984,6 +1057,15 @@ func AcceptFedModelPrice(db *sql.DB, id int64) (*PriceChange, error) {
 		price_cache_write=?, price_pending=0, pending_price_in=NULL, pending_price_out=NULL,
 		pending_price_cache_read=NULL, pending_price_cache_write=NULL WHERE id=?`,
 		pc.New[0], pc.New[1], pc.New[2], pc.New[3], id); err != nil {
+		return nil, err
+	}
+	// #128: the decision must outlive the row it was made on — a restart
+	// purges the materialized row and the provider's re-push is born gated
+	// again unless a durable record matches. Record the ACCEPTED prices
+	// (pc.New): a birth accept records the arrival price, a change accept
+	// the new one, so a later restart at that price auto-clears without the
+	// admin. Same tx: the gate clear and its durable record commit together.
+	if err := recordAcceptedPrice(tx, pc.Name, pc.New); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {

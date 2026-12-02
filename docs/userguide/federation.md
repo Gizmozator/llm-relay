@@ -261,6 +261,15 @@ is never cleared this way: the provider re-sending its unchanged catalog is a
 routine reconnect, not your acceptance — only **Accept** unlocks a
 newly-arrived row.
 
+**Your acceptance survives a restart** (#128): a relay restart clears every
+materialized row and the reconnecting provider re-pushes its catalog as a
+fresh arrival — without this, every accepted model would fall back to
+"awaiting price acceptance" on every restart. Acceptance is recorded
+durably per model, so a row re-materialized at the **same accepted prices**
+resumes serving on its own (audited `model.price_autoaccepted`) — no
+re-acceptance round-trip after a hub or spoke restart. A re-push at a
+**changed** price still gates: that is a price you never agreed to.
+
 The count of rows awaiting acceptance shows as a **warning banner on every
 admin page** (linking to the Models page), so the work can't hide on a page
 you never open. Rows that existed before your relay was upgraded to #124 keep
