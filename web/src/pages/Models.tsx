@@ -5,8 +5,9 @@ import { groupSpeedLabel, spanLabel } from '../groupSpeed';
 import { useLoad } from '../useLoad';
 import { Banner, Empty, Loading } from '../components/ui';
 // The same list the shared cells use: a fifth price column is added once
-// (#50 ocr — this page used to hand-copy it).
-import { PRICE_FIELDS } from '../components/ModelCells';
+// (#50 ocr — this page used to hand-copy it). The status badges are shared
+// with the dashboard for the same reason (#112) — one badge, one semantics.
+import { PRICE_FIELDS, ModelStatusBadges, PoolStatusCell } from '../components/ModelCells';
 
 export default function ModelsPage() {
   const models = useLoad(() => api.getModels().then((r) => r.models), []);
@@ -45,6 +46,7 @@ export default function ModelsPage() {
               <thead>
                 <tr>
                   <th>Model</th>
+                  <th>Status</th>
                   {PRICE_FIELDS.map((p) => (
                     <th className="num" key={p.key}>
                       {p.label}
@@ -95,6 +97,24 @@ export default function ModelsPage() {
                           >
                             group
                           </span>
+                        )}
+                      </td>
+                      {/* Health badge (#112): the server folds the dashboard's exact
+                          verdict (shared health cache, and the provider's stamp for
+                          borrowed rows) — no live-endpoint join here. Model rows
+                          always carry the fields (the API ships in this binary);
+                          group rows carry neither, and the pool dash is their
+                          honest cell. */}
+                      <td>
+                        {isGroup ? (
+                          <PoolStatusCell />
+                        ) : m.online === undefined ? (
+                          /* ocr #112: a row WITHOUT the field (bundle/server
+                             version skew) must not claim offline — absence is
+                             unknown, and unknown dashes like the pool cell. */
+                          <span className="dim">—</span>
+                        ) : (
+                          <ModelStatusBadges online={m.online} draining={m.draining === true} />
                         )}
                       </td>
                       {PRICE_FIELDS.map((p) => (

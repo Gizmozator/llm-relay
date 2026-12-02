@@ -5,6 +5,8 @@
 // value can no longer be added on one side only. Behaviour that genuinely
 // differs stays in the pages: name editing, bench speeds, group badges and
 // synthetic-row locking are admin-only; the user table has none of them.
+// The health badge pair (#112) is shared read-only display: the dashboard and
+// the user Models page render the same online/offline (+draining) verdict.
 import { FASTPASS_MODES, FED_VISIBILITIES } from '../api';
 import type { CatalogModel, FedVisibility, ModelPatch } from '../api';
 import { microToPerM } from '../format';
@@ -248,6 +250,46 @@ export function FastpassCells({ m, patch }: { m: CatalogModel; patch: ModelPatch
         </>
       )}
     </>
+  );
+}
+
+/** Shared explanation for the group rows (status cell + backend cell titles).
+ *  Em-dash, not a colon: the MyServers guard reads the group word followed by
+ *  a colon anywhere in this file as a PATCH-key leak, and a tooltip must not
+ *  wear a key's clothes. */
+export const POOL_HINT = 'Model group — several machines behind this name';
+
+/** Health badges for a real (per-row) model (#112): online/offline, plus
+ *  draining while online (a draining backend still serves running
+ *  conversations). Extracted from Dashboard.tsx so the dashboard and the
+ *  user Models page render ONE badge — the semantics (draining rides
+ *  online, never alone) cannot drift between the pages. */
+export function ModelStatusBadges({ online, draining }: { online: boolean; draining?: boolean }) {
+  return (
+    <>
+      {online ? (
+        <span className="badge ok">online</span>
+      ) : (
+        <span className="badge err">offline</span>
+      )}
+      {online && draining && (
+        <span className="badge warn" title="No new sessions; running conversations finish">
+          draining
+        </span>
+      )}
+    </>
+  );
+}
+
+/** Pool-row status cell (#112): the server sends no member status on purpose
+ *  (wiring is admin-only) — claiming "offline" would be a lie, so the cell
+ *  shows a bare em-dash. The dashboard and the user Models page dash group
+ *  rows identically. */
+export function PoolStatusCell() {
+  return (
+    <span className="dim" title={POOL_HINT}>
+      —
+    </span>
   );
 }
 

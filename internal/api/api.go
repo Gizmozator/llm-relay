@@ -548,7 +548,11 @@ func (s *Server) Info(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 // price (ticket #31). A group row carries no single price of its own
 // (billing follows the member that serves), so instead of zeros it carries
 // `ranges`: per-column min–max over its billable members — the Models page
-// renders "0.10–0.30" where a plain row shows one number.
+// renders "0.10–0.30" where a plain row shows one number. Model rows also
+// carry the dashboard's health badge (#112): `online`/`draining` from the
+// shared health cache (cached read, never a probe from this path), folded
+// with the provider stamp exactly as the live view folds it; group rows
+// carry neither — a pool has no per-row status.
 func (s *Server) PublicModels(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	entries, err := store.ListPublicCatalog(s.DB)
 	if err != nil {
@@ -578,6 +582,16 @@ func (s *Server) PublicModels(w http.ResponseWriter, r *http.Request, c *auth.Cl
 		// with at least one federated member. Additive field — clients
 		// that predate it ignore it.
 		Fed bool `json:"fed,omitempty"`
+		// Health (#112): the dashboard's online/offline badge on the
+		// Models page. Same source (the shared health cache, read cached
+		// — this path never probes) and the same fold as the live view:
+		// effectiveOnline(backend verdict, provider stamp), so a borrowed
+		// row can never read online here while the dashboard reads it
+		// offline. Group rows carry NEITHER (pointers stay nil): a pool
+		// has no per-row status — the dashboard dashes it too, and the
+		// client dashes on absence rather than inventing an aggregate.
+		Online   *bool `json:"online,omitempty"`
+		Draining *bool `json:"draining,omitempty"`
 	}
 	// Synthetic-backend id set for the fed marker: one cheap full read,
 	// not a per-row lookup. A failure degrades to "nothing marked" with a
@@ -612,22 +626,26 @@ func (s *Server) PublicModels(w http.ResponseWriter, r *http.Request, c *auth.Cl
 			membersByGroup = mems
 		}
 	}
+	// Per-backend health and draining (#112): ONE backends read and ONE
+	// cached health read for the whole listing — the same constant-query
+	// shape as the ranges read above, and StatusCached never probes (the
+	// dashboard's polling keeps the shared cache warm; a page load must
+	// not dial anyone). A failed backends read degrades to "nothing
+	// known" with a log line, never a 500: ranges fall back to all
+	// members (ComputeGroupRanges) and rows render offline — display
+	// data, not a gate (same idiom as the fed marker above).
+	backends, err := store.ListBackends(s.DB)
+	if err != nil {
+		log.Printf("api: /api/models backends lookup failed: %v", err)
+		backends = nil
+	}
+	draining := map[int64]bool{}
+	for _, b := range backends {
+		draining[b.ID] = b.Draining
+	}
 	online := map[int64]bool{}
-	{
-		seen := map[int64]bool{}
-		var backends []store.Backend
-		for _, mems := range membersByGroup {
-			for _, mem := range mems {
-				if mem.Backend == nil || seen[mem.Backend.ID] {
-					continue
-				}
-				seen[mem.Backend.ID] = true
-				backends = append(backends, *mem.Backend)
-			}
-		}
-		for id, e := range s.healthStatus().StatusCached(backends) {
-			online[id] = e.Online
-		}
+	for id, e := range s.healthStatus().StatusCached(backends) {
+		online[id] = e.Online
 	}
 	out := make([]pubModel, 0, len(entries))
 	for _, en := range entries {
@@ -658,6 +676,13 @@ func (s *Server) PublicModels(w http.ResponseWriter, r *http.Request, c *auth.Cl
 			continue
 		}
 		m := en.Model
+		// The dashboard's exact fold (#113): health-cache verdict AND the
+		// provider's stamp — a borrowed row reads offline here too when
+		// its provider's engine is down even though the channel is up.
+		// Local rows always carry the stamp true, so this is their plain
+		// backend verdict.
+		on := effectiveOnline(online[m.BackendID], m.FedProviderOnline)
+		dr := draining[m.BackendID]
 		out = append(out, pubModel{
 			Kind: "model", Name: m.Name,
 			PriceIn: m.PriceIn, PriceOut: m.PriceOut,
@@ -665,7 +690,8 @@ func (s *Server) PublicModels(w http.ResponseWriter, r *http.Request, c *auth.Cl
 			ContextLength: m.ContextLength, ConcurrencyLimit: m.ConcurrencyLimit,
 			MaxTokensCap: m.MaxTokensCap, MaxTokensDefault: m.MaxTokensDefault,
 			BenchTokPerS: m.BenchTokPerS, BenchPPTokPerS: m.BenchPPTokPerS, BenchAt: m.BenchAt,
-			Fed: synth[m.BackendID],
+			Fed:    synth[m.BackendID],
+			Online: &on, Draining: &dr,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"models": out})
