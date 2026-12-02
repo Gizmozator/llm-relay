@@ -57,6 +57,20 @@ test('#119 the sync modal shows detected modalities and sends the seeds', () => 
   assert.match(bm, /if \(m\.detected && m\.input_modalities && m\.output_modalities\)/);
 });
 
+test('#130 unselected modality chips stay legible on the dark drawer in both themes', () => {
+  const css = src('./styles.css');
+  // The drawer surface (--panel) is dark navy in both themes, so the
+  // unselected chip is pinned to the dashboard's always-dark palette
+  // (--muted text + a visible --text outline) instead of base.css's
+  // theme-flipping --text-main. Both halves must be present: legible text
+  // AND a clickable-looking outline.
+  assert.match(css, /\.modality-chip:not\(\.chip-highlight\) \{[^}]*color: var\(--muted\)/);
+  assert.match(css, /\.modality-chip:not\(\.chip-highlight\) \{[^}]*border-color: color-mix\(in srgb, var\(--text\) 30%, transparent\)/);
+  // The fix is scoped with :not(.chip-highlight): the selected (cyan) state is
+  // left entirely to .chip-highlight, so no rule may re-colour a selected chip.
+  assert.doesNotMatch(css, /\.modality-chip\.chip-highlight \{/);
+});
+
 test('#119 the user Models page shows modality chips beside the name', () => {
   const mp = src('./pages/Models.tsx');
   // The chip component exists and is rendered in the name cell.

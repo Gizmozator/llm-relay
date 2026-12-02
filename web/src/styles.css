@@ -1499,6 +1499,27 @@ tr.row-click {
   padding: 0.2rem 0.7rem;
 }
 
+/* #130: the drawer surface (--panel) is dark navy in BOTH themes — styles.css
+   never flips it for a light OS theme — but base.css's .chip colours its text
+   from --text-main, which DOES flip to dark navy under prefers-color-scheme:
+   light (the app never pins data-theme). An unselected modality chip therefore
+   rendered dark-on-dark there, its --border-light outline going invisible too.
+   Pin the unselected chip to the dashboard's own always-dark palette so it
+   reads the same — and stays legible — in either theme, with a visible outline
+   so an available-but-unselected option looks clickable. Selected chips
+   (.chip-highlight) keep the cyan treatment untouched. */
+.modality-chip:not(.chip-highlight) {
+  color: var(--muted);
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  border-color: color-mix(in srgb, var(--text) 30%, transparent);
+}
+
+.modality-chip:not(.chip-highlight):hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--primary) 12%, transparent);
+  border-color: var(--border-accent);
+}
+
 .modality-source-row {
   display: flex;
   align-items: center;
