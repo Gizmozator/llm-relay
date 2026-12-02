@@ -609,8 +609,8 @@ func (s *Server) AdminPutFederation(w http.ResponseWriter, r *http.Request, c *a
 // The spoke's dial-in LIST (ticket #24). The legacy single-hub PUT above still
 // works (it upserts the PRIMARY connection), but a spoke with more than one
 // hub is managed through these endpoints. The fed- token is a secret this
-// relay mints nothing of but stores as entered: like an invite code it is
-// returned exactly once, on create, and every later read reports only
+// relay mints nothing of but stores as entered: it is NEVER returned by any
+// endpoint — not even on create (#110) — and every read reports only
 // token_set. All four endpoints are admin-only and audited; the audit detail
 // never carries the token.
 
