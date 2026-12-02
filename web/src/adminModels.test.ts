@@ -282,7 +282,10 @@ test('#114 borrowed rows print the EFFECTIVE share value, role-aware', () => {
   // provider's catalog, editing here does nothing.
   assert.match(am, /The stored value is “off” by design — materialization never writes it/);
   assert.match(am, /the relay follows the provider’s catalog, and editing it here does nothing/); // hub copy
-  assert.match(am, /never writes it — and editing it here does nothing/); // spoke copy
+  // ocr #114: the stored-value sentence exists ONCE (a const both branches
+  // interpolate) — the spoke copy is the suffix riding on that interpolation.
+  assert.match(am, /const stored = 'The stored value is “off” by design — materialization never writes it'/);
+  assert.match(am, /\$\{stored\} — and editing it here does nothing/); // spoke copy
 });
 
 test('#105 audit: borrowed rows print pp and tg as not-shared, not a measured 0', () => {

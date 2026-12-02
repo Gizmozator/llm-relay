@@ -855,9 +855,12 @@ function speedHelp(m: CatalogModel, synthetic: boolean): string {
 // catalog, so editing here does nothing.
 function shareHelp(synthetic: boolean, role: string | undefined): string {
   if (synthetic) {
+    // #114 ocr: the stored-value explanation lives ONCE — two verbatim
+    // copies drift on the next wording pass.
+    const stored = 'The stored value is “off” by design — materialization never writes it';
     return role === 'spoke'
-      ? 'Who can use it in the federation — decided by the peer that provides this row. A spoke never re-advertises a borrowed row and never serves it onward: this relay only consumes it locally. The stored value is “off” by design — materialization never writes it — and editing it here does nothing.'
-      : 'Who can use it in the federation — decided by the peer that provides this row: while the provider shares it, this hub re-advertises it to its other spokes and serves their requests (the merged pool). The stored value is “off” by design — materialization never writes it — the relay follows the provider’s catalog, and editing it here does nothing.';
+      ? `Who can use it in the federation — decided by the peer that provides this row. A spoke never re-advertises a borrowed row and never serves it onward: this relay only consumes it locally. ${stored} — and editing it here does nothing.`
+      : `Who can use it in the federation — decided by the peer that provides this row: while the provider shares it, this hub re-advertises it to its other spokes and serves their requests (the merged pool). ${stored} — the relay follows the provider’s catalog, and editing it here does nothing.`;
   }
   return fedShareTitle(role);
 }
