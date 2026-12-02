@@ -294,8 +294,9 @@ test('#113 the inbound chip renders a provider-offline row visibly', () => {
   assert.match(fed, /m\.fed_provider_online === false/);
   assert.match(fed, /\{providerOffline && <span className="dim"> \(offline\)<\/span>\}/);
   assert.match(fed, /the provider reports this engine offline/);
-  // ocr #113: the note COMPOSES with the alias tooltip, never replaces it.
-  assert.match(fed, /`\$\{aliasTitle\} — \$\{offlineNote\}`/);
+  // ocr #113: the note COMPOSES with the base tooltip, never replaces it
+  // (merged form: #109's title-override base + #113's offline note).
+  assert.match(fed, /`\$\{base\} — \$\{offlineNote\}`/);
   // The payload field is optional: undefined = no claim = assume online.
   assert.match(src('./api.ts'), /fed_provider_online\?: boolean/);
 });
