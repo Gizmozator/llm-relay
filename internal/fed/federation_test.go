@@ -11,7 +11,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -370,12 +369,18 @@ func (r *relay) acceptAllPrices(t *testing.T) {
 	}
 	rows.Close()
 	for _, id := range ids {
-		_, err := store.AcceptFedModelPrice(r.db, id)
-		if err != nil && !errors.Is(err, store.ErrInvalid) {
+		if _, err := store.AcceptFedModelPrice(r.db, id); err != nil {
+			// Any error is fatal (#124 review): a gated row read here must
+			// still be gated when the accept lands — nothing may clear a
+			// gate behind the admin's back (if ErrInvalid ever returns
+			// here, something is auto-clearing again — do not tolerate it).
 			t.Fatalf("accept price on model %d: %v", id, err)
 		}
-		// ErrInvalid = the gate cleared between the read and the accept
-		// (a compliant catalog re-push auto-clears — the same end state).
+	}
+	if len(ids) > 0 && r.mgr != nil {
+		// Mirror the production accept door (#124): an accept un-withholds
+		// rows from downstream pushes, so the catalog must be re-pushed.
+		r.mgr.CatalogChanged()
 	}
 }
 
@@ -842,6 +847,19 @@ func TestSpokeToSpokeTransit(t *testing.T) {
 	spokeA := newRelay(t, "spoke-a")
 	spokeA.becomeSpoke(hub, tokA)
 	poll(t, "A online", func() bool { return hub.mgr.Online(pa.ID) })
+	// #124: the hub's copy of gamma is BORN GATED, and a gated row is
+	// withheld from every downstream push — the hub must accept BEFORE A
+	// can materialize the row at all (the old auto-clear-on-reconnect made
+	// this ordering invisible; it is gone).
+	poll(t, "gamma materialized on the hub", func() bool {
+		var n int
+		if err := hub.db.QueryRow(`SELECT COUNT(*) FROM models m JOIN backends b ON b.id=m.backend_id
+			WHERE b.base_url LIKE 'peer://%' AND m.name LIKE '%gamma'`).Scan(&n); err != nil {
+			return false
+		}
+		return n > 0
+	})
+	hub.acceptAllPrices(t)
 	// The relayed row carries the hub's global name VERBATIM and no alias:
 	// the global name is the one federation-wide address, on the hub and on
 	// every spoke (the plain frame name is not a name on A at all).
@@ -850,10 +868,8 @@ func TestSpokeToSpokeTransit(t *testing.T) {
 		return spokeA.db.QueryRow(`SELECT m.name FROM models m JOIN backends b ON b.id=m.backend_id
 			WHERE b.base_url=? AND m.alias IS NULL`, relayedBase(t, spokeA, pb.ID)).Scan(&global) == nil
 	})
-	// #124: the borrowed row is born gated on A and on the hub (whose own
-	// copy the transit resolves) — accept on both.
+	// #124: the borrowed row is born gated on A too — accept there as well.
 	spokeA.acceptAllPrices(t)
-	hub.acceptAllPrices(t)
 
 	resp, body := spokeA.chat(global, "")
 	if resp.StatusCode != 200 || !strings.Contains(string(body), "from-spoke-b") {
@@ -914,13 +930,24 @@ func TestTransitRedLimit(t *testing.T) {
 	spokeA := newRelay(t, "spoke-a")
 	spokeA.becomeSpoke(hub, tokA)
 	poll(t, "A online", func() bool { return hub.mgr.Online(pa.ID) })
+	// #124: accept on the hub FIRST — a birth-gated row is withheld from
+	// every downstream push, so A cannot materialize gamma until the hub
+	// has accepted it.
+	poll(t, "gamma materialized on the hub", func() bool {
+		var n int
+		if err := hub.db.QueryRow(`SELECT COUNT(*) FROM models m JOIN backends b ON b.id=m.backend_id
+			WHERE b.base_url LIKE 'peer://%' AND m.name LIKE '%gamma'`).Scan(&n); err != nil {
+			return false
+		}
+		return n > 0
+	})
+	hub.acceptAllPrices(t)
 	var global string
 	poll(t, "gamma relayed to A under the hub's global name", func() bool {
 		return spokeA.db.QueryRow(`SELECT m.name FROM models m JOIN backends b ON b.id=m.backend_id
 			WHERE b.base_url=? AND m.alias IS NULL`, relayedBase(t, spokeA, pb.ID)).Scan(&global) == nil
 	})
-	spokeA.acceptAllPrices(t) // #124: born gated — accept so the post-clear flow serves
-	hub.acceptAllPrices(t)
+	spokeA.acceptAllPrices(t) // #124: born gated on A too — accept so the post-clear flow serves
 
 	// A's hub-side owner (the hub's own user) runs red: consumed 5 EUR
 	// against a zero limit.
@@ -1682,13 +1709,24 @@ func TestTransitTargetDeathUnblocksRequester(t *testing.T) {
 	spokeA := newRelay(t, "spoke-a")
 	spokeA.becomeSpoke(hub, tokA)
 	poll(t, "A online", func() bool { return hub.mgr.Online(pa.ID) })
+	// #124: accept on the hub FIRST — a birth-gated row is withheld from
+	// every downstream push, so A cannot materialize slowgamma until the
+	// hub has accepted it.
+	poll(t, "slowgamma materialized on the hub", func() bool {
+		var n int
+		if err := hub.db.QueryRow(`SELECT COUNT(*) FROM models m JOIN backends b ON b.id=m.backend_id
+			WHERE b.base_url LIKE 'peer://%' AND m.name LIKE '%slowgamma'`).Scan(&n); err != nil {
+			return false
+		}
+		return n > 0
+	})
+	hub.acceptAllPrices(t)
 	var global string
 	poll(t, "slowgamma relayed to A under the hub's global name", func() bool {
 		return spokeA.db.QueryRow(`SELECT m.name FROM models m JOIN backends b ON b.id=m.backend_id
 			WHERE b.base_url=? AND m.alias IS NULL`, relayedBase(t, spokeA, pb.ID)).Scan(&global) == nil
 	})
-	spokeA.acceptAllPrices(t) // #124: born gated — accept so the transit flows
-	hub.acceptAllPrices(t)
+	spokeA.acceptAllPrices(t) // #124: born gated on A too — accept so the transit flows
 
 	// Fire A→hub→B off the test goroutine: before the fix this request
 	// never returns, so the test bounds it with a select instead of

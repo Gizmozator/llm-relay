@@ -254,9 +254,12 @@ birth accept announces the arrival; a change accept names every old→new pair).
 There is no reject: **leaving a row gated IS the no** — the row simply never
 starts serving, and you can remove the peer that shares it if you want it gone.
 While gated, a provider re-push with **different** prices just refreshes the
-proposal (still gated); a re-push **equal** to the stored prices confirms them
-and clears the gate by itself — on a birth-gated row that means the provider
-confirming its own catalog is what unlocks the row, no admin round-trip needed.
+proposal (still gated). A re-push **equal** to the stored prices clears a
+CHANGE gate by itself — the provider walked back to the price you were
+committed to, so serving resumes with no admin round-trip. A **birth** gate
+is never cleared this way: the provider re-sending its unchanged catalog is a
+routine reconnect, not your acceptance — only **Accept** unlocks a
+newly-arrived row.
 
 The count of rows awaiting acceptance shows as a **warning banner on every
 admin page** (linking to the Models page), so the work can't hide on a page

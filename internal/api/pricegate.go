@@ -66,8 +66,14 @@ func priceNoticeDefault(name, currency string, old, nw [4]int64) (string, string
 }
 
 // priceAuditDetail renders the accepted change for the audit line
-// (micro-units, the same shape the machine-side gate audit uses).
+// (micro-units, the same shape the machine-side gate audit uses). A BIRTH
+// accept (#124: old == new — the proposal was already in the active
+// columns) has no old→new to name: rendering "in:100->100" would read as a
+// no-op reprice, so it rides the store's PriceSet form instead.
 func priceAuditDetail(pc *store.PriceChange) string {
+	if pc.Old == pc.New {
+		return "first acceptance at " + store.PriceSet(pc.New)
+	}
 	return fmt.Sprintf("in:%d->%d out:%d->%d cache_read:%d->%d cache_write:%d->%d",
 		pc.Old[0], pc.New[0], pc.Old[1], pc.New[1], pc.Old[2], pc.New[2], pc.Old[3], pc.New[3])
 }
@@ -135,6 +141,11 @@ func (s *Server) AdminAcceptModelPrice(w http.ResponseWriter, r *http.Request, c
 		return
 	}
 	s.audit(c, "model.price_accept", pc.Name, priceAuditDetail(pc))
+	// #124: the accept may UN-WITHHOLD the row from every downstream push
+	// (a gated row is withheld from all destinations), so the shareable
+	// catalog just moved — without this kick the accepted row would sit
+	// un-advertised to the spokes until the next unrelated push event.
+	s.catalogChanged()
 	out := map[string]any{}
 	if m, err := store.ModelByID(s.DB, id); err == nil {
 		out["model"] = m

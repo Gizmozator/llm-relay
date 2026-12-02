@@ -96,8 +96,9 @@ func TestPriceGateEndToEnd(t *testing.T) {
 	}
 
 	// A second gouge, this time walked back BEFORE the admin acts: the
-	// provider re-pushes the now-stored price and the gate clears by itself
-	// (the provider-confirmation clear — the only recovery there is).
+	// provider re-pushes the now-stored price and the CHANGE gate clears by
+	// itself (the provider walk-back clear — distinct from a birth gate,
+	// which only Accept clears).
 	if _, err := store.UpdateModelPatch(spoke.db, spokeModel,
 		store.ModelPatch{Prices: [4]*int64{ptrI6452(555)}}); err != nil {
 		t.Fatal(err)

@@ -298,32 +298,59 @@ func TestPriceGateBirthRefresh(t *testing.T) {
 	}
 }
 
-// TestPriceGateBirthConfirmClear: the pinned CLEAR RULE (#124 open
-// question) — a re-push whose prices equal the STORED (active) columns
-// clears the gate in the same statement. On a birth-gated row the stored
-// columns ARE the proposal (Decision 2), so the provider confirming its
-// own prices — the plain re-push of an unchanged catalog, a rename frame
-// included — clears the birth gate and serving resumes (audited
-// model.price_cleared). A change-gated row is unchanged: only restoring the
-// agreed (old) prices clears it; re-pushing the proposal keeps it gated.
-func TestPriceGateBirthConfirmClear(t *testing.T) {
-	t.Run("birth gate clears on an equal re-push", func(t *testing.T) {
+// TestPriceGateBirthSurvivesRepush: the pinned CLEAR RULE (#124 gate round).
+// An equal-price re-push clears a CHANGE gate (the provider restored the
+// agreed prices) and a legacy rejected row (no proposal — provider
+// compliance is its recovery), but it must NEVER clear a BIRTH gate: the
+// spoke dialer re-pushes its full, unchanged catalog on every post-connect,
+// so clearing there would silently lift the gate on the next reconnect
+// without the admin ever accepting — the gate would survive zero reconnects.
+// Only ACCEPT clears a birth gate.
+func TestPriceGateBirthSurvivesRepush(t *testing.T) {
+	t.Run("birth gate survives the equal re-push", func(t *testing.T) {
 		e := newRawGateEnv(t)
-		if out := e.push(t, gateInput(func(*store.FedModelInput) {})); out != store.PriceGateCleared {
-			t.Fatalf("equal re-push = %v, want cleared", out)
+		if out := e.push(t, gateInput(func(*store.FedModelInput) {})); out != store.PriceGatePending {
+			t.Fatalf("equal re-push of a birth-gated row = %v, want pending (still gated)", out)
 		}
 		m := e.model(t)
-		if m.PricePending || m.PendingPriceIn != nil {
-			t.Fatalf("gate not cleared: %+v", m)
+		if !m.PricePending {
+			t.Fatal("equal re-push cleared the birth gate — reconnect would silently enable an unaccepted row")
 		}
-		if _, _, err := store.ModelByName(e.d, "hub/alice/model"); err != nil {
-			t.Fatalf("serving not restored: %v", err)
+		if m.PendingPriceIn == nil || *m.PendingPriceIn != 100 {
+			t.Fatalf("proposal lost on re-push: %+v", m)
 		}
-		if n := auditCount(t, e.d, "model.price_cleared", "hub/alice/model"); n != 1 {
-			t.Fatalf("clear audit rows = %d, want 1", n)
+		if _, _, err := store.ModelByName(e.d, "hub/alice/model"); err == nil {
+			t.Fatal("equal re-push made a birth-gated row resolvable")
+		}
+		if n := auditCount(t, e.d, "model.price_cleared", "hub/alice/model"); n != 0 {
+			t.Fatalf("clear audit rows = %d, want 0 (nothing was cleared)", n)
 		}
 	})
-	t.Run("change gate ignores the proposal re-push", func(t *testing.T) {
+	t.Run("reconnect storm keeps the gate until accept", func(t *testing.T) {
+		e := newRawGateEnv(t)
+		// Simulate the dialer: ten post-connect pushes of the unchanged
+		// catalog (hub restarts, blips, spoke restarts).
+		for i := 0; i < 10; i++ {
+			if out := e.push(t, gateInput(func(*store.FedModelInput) {})); out != store.PriceGatePending {
+				t.Fatalf("re-push %d = %v, want pending", i, out)
+			}
+		}
+		if _, _, err := store.ModelByName(e.d, "hub/alice/model"); err == nil {
+			t.Fatal("row served after a reconnect storm without acceptance")
+		}
+		// The admin accepts: serving resumes, and the SAME re-push after
+		// acceptance is a plain no-op (gate already off).
+		if _, err := store.AcceptFedModelPrice(e.d, e.rowID); err != nil {
+			t.Fatal(err)
+		}
+		if out := e.push(t, gateInput(func(*store.FedModelInput) {})); out != store.PriceGateNone {
+			t.Fatalf("re-push after accept = %v, want none", out)
+		}
+		if _, _, err := store.ModelByName(e.d, "hub/alice/model"); err != nil {
+			t.Fatalf("accepted row must serve: %v", err)
+		}
+	})
+	t.Run("change gate keeps its restore-clear", func(t *testing.T) {
 		e := newGateEnv(t) // accepted baseline
 		e.push(t, gateInput(func(in *store.FedModelInput) { in.PriceIn = 100000 }))
 		// Provider insists on its proposal (≠ stored): re-proposed, gated.
@@ -391,8 +418,8 @@ func TestPriceGateTriggerMatrix(t *testing.T) {
 // TestPriceGateNameOnlyChangeIgnored: a re-push that renames the row (slug
 // change through the alias arm) with UNCHANGED prices is not a price event
 // — the rename applies and no gate fires. (On a still-BIRTH-GATED row the
-// same equal-price re-push clears the birth gate — pinned in
-// TestPriceGateBirthConfirmClear; here the row starts accepted.)
+// same equal-price re-push does NOT clear the gate — pinned in
+// TestPriceGateBirthSurvivesRepush; here the row starts accepted.)
 func TestPriceGateNameOnlyChangeIgnored(t *testing.T) {
 	d := migratedDB(t)
 	b, err := store.EnsureSyntheticBackend(d, "peer-fed", store.PeerBackendURL(7))
@@ -683,6 +710,17 @@ func TestPricePendingCount(t *testing.T) {
 	}
 	if n, err := store.PricePendingCount(e.d); err != nil || n != 0 {
 		t.Fatalf("count after accept = %d (%v), want 0", n, err)
+	}
+	// Legacy pre-#124 reject state (gated, NO proposal): accept answers
+	// 409 for it, so the banner must not count it — every counted row has
+	// to be one the admin can actually accept.
+	if _, err := e.d.Exec(`UPDATE models SET price_pending=1, pending_price_in=NULL,
+		pending_price_out=NULL, pending_price_cache_read=NULL, pending_price_cache_write=NULL
+		WHERE id=?`, e.rowID); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := store.PricePendingCount(e.d); err != nil || n != 0 {
+		t.Fatalf("count with a legacy rejected row = %d (%v), want 0 (nothing to accept)", n, err)
 	}
 }
 

@@ -97,14 +97,15 @@ the admin on EVERY page, not only the catalog.
 
 ## Open questions
 
-- Exact clear-rule vs pending values — builder pins + documents (Approach).
-  **Pinned:** the clear rule is UNCHANGED from #59 — a re-push whose prices
-  equal the STORED (active) columns clears the gate. Decision 2 makes a
-  birth-gated row's active columns equal the proposal, so the provider
-  confirming its own catalog (a plain unchanged re-push) is what clears the
-  birth gate; a different-price re-push refreshes the pending columns and
-  stays gated. Pinned behaviorally in `TestPriceGateBirthConfirmClear` and
-  documented in the store docs + userguide.
+- Exact clear-rule vs pending values. **RESOLVED in the gate round** (the
+  builder's original pin — equal re-push clears, Decision 2 making a
+  birth-gated row's active columns equal the proposal — was the B1 flaw:
+  the spoke dialer re-pushes its unchanged catalog on EVERY post-connect,
+  so an equal re-push clearing a birth gate means the next reconnect
+  un-gates the row without the admin ever accepting). The rule now: an
+  equal-price re-push clears a CHANGE gate and a legacy rejected row, but
+  NEVER a birth gate — only ACCEPT clears a birth gate. Pinned by
+  `TestPriceGateBirthSurvivesRepush` (incl. a reconnect-storm walk).
 
 ## Changelog
 
@@ -119,3 +120,12 @@ the admin on EVERY page, not only the catalog.
   SELECT carries `price_pending`); no-retro-gate pinned (behavioral +
   migration-scan test); fed e2e harness accepts birth gates
   (`acceptAllPrices`, `federationUp`, `waitMaterialized`); docs rewritten.
+- 2026-12-02 — gate fix round (reviewer REQUEST_CHANGES): B1 clear-rule flaw
+  fixed (equal re-push never clears a birth gate — birth detected via
+  pending==active, gate + proposal stay, non-price fields apply, no audit
+  spam; `TestPriceGateBirthConfirmClear` → `TestPriceGateBirthSurvivesRepush`);
+  B2 fed-harness `ErrInvalid` tolerance reverted (it masked B1); ocr triage:
+  banner count excludes proposal-less legacy rows, accept audit renders the
+  birth form (`store.PriceSet` exported), `PriceGateBirth` no longer
+  returned with a failed INSERT, `ListHubShareable` high VERIFIED FALSE
+  POSITIVE (synthetic-backend exclusion).

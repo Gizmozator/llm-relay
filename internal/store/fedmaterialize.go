@@ -618,10 +618,12 @@ func priceChangeDetail(old, nw [4]int64) string {
 		old[0], nw[0], old[1], nw[1], old[2], nw[2], old[3], nw[3])
 }
 
-// priceSet renders one price quadruple for the birth-gate audit detail
-// (#124): there is no old→new on a first materialization — the frame's
-// proposal is the whole fact ("in:100 out:200 cache_read:300 cache_write:400").
-func priceSet(p [4]int64) string {
+// PriceSet renders one price quadruple for audit details (#124): there is
+// no old→new on a first materialization — the frame's proposal is the whole
+// fact ("in:100 out:200 cache_read:300 cache_write:400"). Exported so the
+// accept endpoint's audit line renders a BIRTH accept with the same shape
+// instead of a misleading "100->100" arrow (#124 ocr).
+func PriceSet(p [4]int64) string {
 	return fmt.Sprintf("in:%d out:%d cache_read:%d cache_write:%d", p[0], p[1], p[2], p[3])
 }
 
@@ -671,14 +673,16 @@ func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
 // a re-push with DIFFERENT prices while gated refreshes the pending columns
 // and stays gated. The audit line names the arrival awaiting acceptance.
 //
-// CLEAR RULE (both arms, unchanged from #59): a re-push whose prices equal
-// the STORED (active) columns clears the gate in the same statement (pending
-// NULL, price_pending=0) and serving resumes. On a birth-gated row the stored
-// columns ARE the proposal (Decision 2), so the provider confirming its own
-// prices — the plain re-push of an unchanged catalog — is what clears the
-// birth gate: acceptance-on-arrival by provider confirmation. On a
-// change-gated row the clear still requires restoring the agreed (old)
-// prices; re-pushing the proposal keeps the row gated.
+// CLEAR RULE (#124): a re-push whose prices equal the STORED (active)
+// columns clears the gate in the same statement (pending NULL,
+// price_pending=0) and serving resumes — for a CHANGE-gated row that means
+// the provider restored the agreed (old) prices (re-pushing the proposal
+// keeps the row gated), and for a legacy pre-#124 rejected row (gated with
+// no proposal) it is the provider-compliance recovery path. A BIRTH-gated
+// row is the exception: its stored columns ARE the proposal, so an equal
+// re-push is the provider's routine post-connect catalog, NOT a clear —
+// clearing there would lift the gate on the next reconnect without the
+// admin ever deciding. Only ACCEPT clears a birth gate.
 //
 // The gate is receiver-side and role-agnostic: it lands on every materialized
 // row, on a hub (peer://) and on a spoke (hub://) alike — the local admin of
@@ -703,8 +707,10 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 	var rowName string
 	var curPrice [4]int64
 	var curPending int
+	var curPendingPrice [4]sql.NullInt64
 	q := `SELECT id, alias, name, fed_wire_name, price_in, price_out, price_cache_read,
-		price_cache_write, price_pending FROM models WHERE backend_id=? AND (name=?`
+		price_cache_write, price_pending, pending_price_in, pending_price_out,
+		pending_price_cache_read, pending_price_cache_write FROM models WHERE backend_id=? AND (name=?`
 	args := []any{backendID, in.Name}
 	if in.Alias != "" {
 		q += ` OR alias=?`
@@ -717,7 +723,8 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 	q += `) ORDER BY CASE WHEN name=? THEN 0 WHEN alias=? THEN 1 ELSE 2 END LIMIT 1`
 	args = append(args, in.Name, in.Alias)
 	err = tx.QueryRow(q, args...).Scan(&rowID, &curAlias, &rowName, &curWire,
-		&curPrice[0], &curPrice[1], &curPrice[2], &curPrice[3], &curPending)
+		&curPrice[0], &curPrice[1], &curPrice[2], &curPrice[3], &curPending,
+		&curPendingPrice[0], &curPendingPrice[1], &curPendingPrice[2], &curPendingPrice[3])
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return PriceGateNone, err
 	}
@@ -813,15 +820,48 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 			return PriceGatePending, tx.Commit()
 		}
 		// Prices match the stored row: apply everything as before, and clear
-		// any gate this row carries — the provider confirming the stored
-		// prices resumes serving with no admin round-trip. On a birth-gated
-		// row (#124) the stored prices ARE the proposal, so this is the
-		// provider-confirmation clear; it is also the recovery path for a
-		// legacy pre-#124 rejected row (gated with no proposal). The clear
-		// columns ride the same UPDATE so "prices back" and "gate lifted"
-		// are one atomic fact. #116: enabled/visibility/fed_visibility are
-		// NOT in this SET list — the admin's flags on a borrowed row are
-		// durable across re-pushes.
+		// any gate this row carries — the provider restoring the agreed
+		// prices resumes serving with no admin round-trip. #124 BIRTH-GATE
+		// EXCEPTION: on a birth-gated row the stored columns ARE the
+		// proposal (Decision 2), so an equal re-push is just the provider's
+		// routine post-connect catalog push — clearing here would silently
+		// lift the gate on the next reconnect (hub restart, network blip)
+		// without the admin ever accepting, which is exactly what the gate
+		// exists to prevent. Only ACCEPT clears a birth gate. The gated
+		// states are distinguishable in the row: BIRTH = pending columns
+		// equal the active ones; CHANGE-GATED = pending differs (its
+		// restore-clear keeps clearing — the provider walking back is what
+		// un-sticks it); LEGACY pre-#124 reject = gated with NO proposal
+		// (pending NULL) — also keeps clearing, the provider complying is
+		// its recovery path. The clear columns ride the same UPDATE so
+		// "prices back" and "gate lifted" are one atomic fact. #116:
+		// enabled/visibility/fed_visibility are NOT in this SET list — the
+		// admin's flags on a borrowed row are durable across re-pushes.
+		birthGated := curPending == 1 && curPendingPrice == [4]sql.NullInt64{
+			{Int64: curPrice[0], Valid: true}, {Int64: curPrice[1], Valid: true},
+			{Int64: curPrice[2], Valid: true}, {Int64: curPrice[3], Valid: true},
+		}
+		if birthGated {
+			// Routine re-push of a birth-gated row: the non-price fields
+			// still apply (the provider owns those), the gate and the
+			// proposal stay exactly as they are. No audit line: the arrival
+			// was audited at birth, and reconnects are routine — auditing
+			// each one would bury the log.
+			if _, err := tx.Exec(`UPDATE models SET name=?, upstream_model=?,
+				context_length=?, bench_tok_per_s=?,
+				concurrency_limit=?, busy_threshold_pct=?, max_tokens_cap=?, max_tokens_default=?,
+				alias=?, fed_wire_name=?,
+				fastpass_mode=?, fastpass_schedule=?, fastpass_limit=?, fastpass_slots=?,
+				server_owned=?, fed_provider_online=? WHERE id=?`,
+				in.Name, in.UpstreamModel,
+				in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit, in.BusyThresholdPct,
+				capV, defV,
+				nullable(wantAlias), wire, fpMode, fpSchedule, fpLimit, fpSlots,
+				b2i(in.ServerOwned), provOnline, rowID); err != nil {
+				return PriceGatePending, err
+			}
+			return PriceGatePending, tx.Commit()
+		}
 		if _, err := tx.Exec(`UPDATE models SET name=?, upstream_model=?, price_in=?, price_out=?,
 			price_cache_read=?, price_cache_write=?, context_length=?, bench_tok_per_s=?,
 			concurrency_limit=?, busy_threshold_pct=?, max_tokens_cap=?, max_tokens_default=?,
@@ -874,11 +914,14 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 		fpMode, fpSchedule, fpLimit, fpSlots, b2i(in.ServerOwned), provOnline,
 		in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite)
 	if err != nil {
-		return PriceGateBirth, err
+		// No row was created: no gate was set either, so the outcome is
+		// None — a caller must never switch on Birth for a failed upsert
+		// (#124 ocr: Birth+error would log/keep a row that does not exist).
+		return PriceGateNone, err
 	}
 	if err := insertAuditTx(tx, AuditSystem, "model.price_pending", in.Name,
-		"first materialization awaits price acceptance ("+priceSet(birth)+")"); err != nil {
-		return PriceGateBirth, err
+		"first materialization awaits price acceptance ("+PriceSet(birth)+")"); err != nil {
+		return PriceGateNone, err
 	}
 	return PriceGateBirth, tx.Commit()
 }
@@ -1594,11 +1637,15 @@ func ListHubShareable(db *sql.DB, peerID int64) ([]CatalogShareableModel, error)
 // acceptance — the global banner's number, riding the admin live poll.
 // "Materialized" = rows on synthetic (peer:// or hub://) backends: the gate
 // only ever lands there, but the join keeps the count honest about what it
-// counts (local rows must never carry price_pending).
+// counts (local rows must never carry price_pending). The pending-proposal
+// filter keeps the banner's promise true — every counted row is ACCEPTABLE:
+// a legacy pre-#124 rejected row is gated with NO proposal, accept answers
+// 409 for it, and counting it would show the admin a warning they cannot
+// act on (the provider's equal re-push is that row's recovery path).
 func PricePendingCount(db *sql.DB) (int, error) {
 	var n int
 	err := db.QueryRow(`SELECT COUNT(*) FROM models m JOIN backends b ON b.id=m.backend_id
-		WHERE m.price_pending=1 AND (` + syntheticWhereB + `)`).Scan(&n)
+		WHERE m.price_pending=1 AND m.pending_price_in IS NOT NULL AND (` + syntheticWhereB + `)`).Scan(&n)
 	return n, err
 }
 
