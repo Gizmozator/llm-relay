@@ -201,3 +201,36 @@ func TestModelInfoAuth(t *testing.T) {
 		t.Fatalf("status = %d body %s, want 401 (same authKey as the list)", resp.StatusCode, body)
 	}
 }
+
+// A catalog name containing "/" (names are free-form — "vendor/model"
+// upstreams are common and store.CreateModel applies no character rules)
+// must be FETCHABLE at exactly the path the list shows. A single-segment
+// {id} pattern LISTED such a name but 404'd on the fetch, breaking the
+// ticket's own invariant (#122 ocr — the catch-all {rest...} fix).
+func TestModelInfoSlashName(t *testing.T) {
+	h := newHarness(t, jsonAudioUpstream())
+	pub, _, err := store.ModelByName(h.db, "pub-model")
+	if err != nil || pub == nil {
+		t.Fatalf("pub-model seed missing: %v", err)
+	}
+	if _, err := store.CreateModel(h.db, pub.BackendID, "up-vendor", "vendor/model"); err != nil {
+		t.Fatal(err)
+	}
+	entry := listEntry(t, h, "vendor/model")
+	if entry == nil {
+		t.Fatal("slash-name model is not listed")
+	}
+	resp := h.get(t, "/v1/models/vendor/model")
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("slash-name fetch status = %d, want 200: %s", resp.StatusCode, body)
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, entry); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(bytes.TrimSpace(body), compact.Bytes()) {
+		t.Errorf("fetched entry not byte-equal to the list entry:\n got %s\nwant %s", bytes.TrimSpace(body), compact.Bytes())
+	}
+}

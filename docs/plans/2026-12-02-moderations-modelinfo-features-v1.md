@@ -122,6 +122,17 @@ in the wave so the enum enumerates the complete surface in one pass.
 
 - 2026-12-02 — plan created (ticket body + owner features-enum addendum are
   the scope law; LAST in the wave by design).
+- 2026-12-02 — gate fix round (reviewer REQUEST_CHANGES + ocr): lock-step
+  direction 2 was vacuous (source-pin kept the verb in the extracted path —
+  one-char fix, mutation re-proven); moderations array metering now sums
+  PER ELEMENT (a non-string element no longer zeroes the batch — billing
+  evasion); models/{id} became the catch-all {name...} (slash names were
+  listed but unfetchable); moderations `model` documented as required
+  (metering needs a row); main.go now registers generation routes FROM THE
+  TABLE (#126 — the full server never routed images/audio, live-verified
+  404 on the hub) + TestMainGoRegistersFromTheTable pin; /api/info
+  features snapshot concern closed as false positive (fresh slice per
+  call, static table).
 - 2026-12-02 — shipped. Refusal design (open question): **fold + rename** —
   `MediaPaths`/`IsMediaPath` became `FedRefusedPaths`/`IsFedRefusedPath`
   (fed side `fedMediaRefused` → `fedRefusedPath`) with `/v1/moderations`

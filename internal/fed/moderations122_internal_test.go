@@ -134,7 +134,7 @@ func TestTransitFrameRefusesModerations(t *testing.T) {
 //     named (fedEndpointFor answers "" — spoke→spoke transit through a hub
 //     writes no fairness pair on the hub). A genuine gap, NOT a refusal
 //     candidate (Responses-over-fed is a feature); closing it means adding
-//     EpResponses to the transit meter — its own ticket.
+//     EpResponses to the transit meter — filed as #125.
 func TestEveryGenerationRouteMeteredOrRefused(t *testing.T) {
 	ph := proxy.New(nil, nil, false)
 	for _, rt := range ph.GenerationRoutes() {

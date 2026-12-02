@@ -267,13 +267,16 @@ func run() error {
 	// Public relay port: sk-key authenticated OpenAI/Anthropic endpoints.
 	relayMux := http.NewServeMux()
 	relayMux.HandleFunc("GET /healthz", healthz)
-	relayMux.HandleFunc("POST /v1/chat/completions", ph.Chat)
-	relayMux.HandleFunc("POST /v1/completions", ph.Completions)
-	relayMux.HandleFunc("POST /v1/responses", ph.Responses)
-	relayMux.HandleFunc("POST /v1/messages/count_tokens", ph.CountTokens)
-	relayMux.HandleFunc("POST /v1/messages", ph.Messages)
-	relayMux.HandleFunc("POST /v1/embeddings", ph.Embeddings)
+	// EVERY generation route comes from the proxy's one table (#126) — the
+	// same source the headless listener mounts and Features() advertises.
+	// Hand-writing POST /v1/... lines here is exactly how images and audio
+	// shipped unreachable on the full server (404) while headless served
+	// them; the pin TestMainGoRegistersFromTheTable forbids it.
+	for _, rt := range ph.GenerationRoutes() {
+		relayMux.HandleFunc(rt.Pattern, rt.Handler)
+	}
 	relayMux.HandleFunc("GET /v1/models", ph.Models)
+	relayMux.HandleFunc("GET /v1/models/{rest...}", ph.ModelInfo)
 	// Active admin notices for harnesses/agents (ticket #51): sk-key auth,
 	// same set the dashboard banner stack shows.
 	relayMux.HandleFunc("GET /v1/notices", ph.Notices)

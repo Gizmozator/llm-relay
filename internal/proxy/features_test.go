@@ -102,3 +102,33 @@ func TestEveryGenerationRouteRouted(t *testing.T) {
 		}
 	}
 }
+
+// The full server's relay mux must register its generation routes from
+// THE table, never by hand (#126): main.go used to hand-write its POST /v1/
+// lines, so every media endpoint added to the table since #118 shipped
+// 404-ing on the full server while headless (which mounts Mux()) served
+// them — and /api/info advertised features the relay did not route. A
+// hand-written line here is that bug returning.
+func TestMainGoRegistersFromTheTable(t *testing.T) {
+	src, err := os.ReadFile("../../cmd/llm-relay/main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(src)
+	for i, line := range strings.Split(s, "\n") {
+		if strings.Contains(line, `HandleFunc("POST /v1/`) {
+			t.Errorf("main.go:%d hand-registers a POST /v1 route outside the table loop: %s",
+				i+1, strings.TrimSpace(line))
+		}
+	}
+	if !strings.Contains(s, "for _, rt := range ph.GenerationRoutes()") ||
+		!strings.Contains(s, "relayMux.HandleFunc(rt.Pattern, rt.Handler)") {
+		t.Error("main.go does not register generation routes from ph.GenerationRoutes() — the table loop is the only allowed registration site (#126)")
+	}
+	// The single-model fetch is a GET (the table enumerates generation
+	// capabilities only), so it rides main.go by hand — pin that it is
+	// there, with the catch-all pattern the slash-name fix requires.
+	if !strings.Contains(s, `HandleFunc("GET /v1/models/{rest...}", ph.ModelInfo)`) {
+		t.Error(`main.go does not route GET /v1/models/{rest...} — the single-model fetch is unreachable on the full server`)
+	}
+}

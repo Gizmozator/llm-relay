@@ -1,6 +1,6 @@
 // #121: the image edits/variations endpoints are EXPLICITLY refused over
 // the federation — on the serve gate (runServed) and on hub transit
-// (transitFrame) — via the same MediaPaths single source of truth as
+// (transitFrame) — via the same FedRefusedPaths single source of truth as
 // images and audio. The refusals must win even when the local mux would
 // serve the path (the both-sides-new case), and a query- or fragment-
 // suffixed path must not slip past them (the mux routes on the path alone).

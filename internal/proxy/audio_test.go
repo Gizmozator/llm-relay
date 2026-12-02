@@ -647,7 +647,7 @@ func TestRefusedPathsLockStep(t *testing.T) {
 		if i < 0 {
 			continue
 		}
-		rest := line[i+len(`{"`):]
+		rest := line[i+len(`{"POST `):]
 		path := rest[:strings.Index(rest, `"`)]
 		// The media families and moderations are the refused families:
 		// every such table route must be in the refusal list.

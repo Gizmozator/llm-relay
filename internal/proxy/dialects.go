@@ -383,11 +383,19 @@ func moderationsInputChars(body []byte) int64 {
 	if json.Unmarshal(v.Input, &s) == nil {
 		return int64(utf8.RuneCountInString(s))
 	}
-	var arr []string
+	// Per-element decode: a []string decode would fail the WHOLE array if
+	// any element is not a string (["text", 0] is valid JSON), and falling
+	// to 0 there is a trivial billing-evasion path — one trailing non-string
+	// element zeroes an entire batch (#122 ocr). Decode raw and sum only the
+	// string elements; a non-string element contributes nothing.
+	var arr []json.RawMessage
 	if json.Unmarshal(v.Input, &arr) == nil {
 		var n int64
 		for _, e := range arr {
-			n += int64(utf8.RuneCountInString(e))
+			var es string
+			if json.Unmarshal(e, &es) == nil {
+				n += int64(utf8.RuneCountInString(es))
+			}
 		}
 		return n
 	}

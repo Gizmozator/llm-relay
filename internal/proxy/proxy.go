@@ -132,7 +132,7 @@ func (h *Handler) Mux() http.Handler {
 	// capabilities): the catalog list, the single-model fetch (#122), the
 	// notice stack, the agent guide, the utilization view.
 	mux.HandleFunc("GET /v1/models", h.Models)
-	mux.HandleFunc("GET /v1/models/{id}", h.ModelInfo)
+	mux.HandleFunc("GET /v1/models/{rest...}", h.ModelInfo)
 	mux.HandleFunc("GET /v1/notices", h.Notices)
 	mux.HandleFunc("GET /v1/agent-guide", h.AgentGuide)
 	mux.HandleFunc("GET /v1/utilization", h.UtilizationREST)
@@ -199,9 +199,13 @@ func (h *Handler) Translations(w http.ResponseWriter, r *http.Request) {
 }
 
 // Moderations is the OpenAI moderations passthrough (#122): plain JSON in
-// (`{model?, input}` — input is a string or an array of strings), the
+// (`{model, input}` — input is a string or an array of strings), the
 // engine's verdict JSON out, byte-faithful through the same pipeline (auth,
-// per-key buckets, red limit, selection, recording). The reply is a verdict,
+// per-key buckets, red limit, selection, recording). The model field is
+// REQUIRED here, unlike OpenAI's optional default ("text-moderation-stable"):
+// every relayed request is metered against a model row, and there is no
+// moderation row to price a defaulted name against — a missing model is the
+// standard 400 "missing or invalid 'model' field". The reply is a verdict,
 // not content: it never reaches the completion text estimator; the input
 // text is estimated instead (see the EpModerations metering rule).
 func (h *Handler) Moderations(w http.ResponseWriter, r *http.Request) {
@@ -253,7 +257,7 @@ func IsFedRefusedPath(path string) bool {
 
 // modelEntry is one public-catalog entry in the OpenAI /v1/models shape.
 // ONE type behind both the list (GET /v1/models) and the single-model fetch
-// (GET /v1/models/{id}, #122) — the entry bytes cannot drift between the two
+// (GET /v1/models/{rest...}, #122) — the entry bytes cannot drift between the two
 // because there is only one builder (plan Decision 4: what is listed is
 // what is fetchable, byte-identical entries).
 //
@@ -300,13 +304,20 @@ func (h *Handler) Models(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": h.catalogRows(entries)})
 }
 
-// ModelInfo answers the single-model fetch GET /v1/models/{id} (#122):
+// ModelInfo answers the single-model fetch GET /v1/models/{rest...} (#122):
 // the SAME catalog call as the list (ListPublicCatalog) and the SAME entry
 // builder (catalogRows), so a fetched entry is byte-identical to the list's
 // entry for that name and groups resolve exactly like the list advertises
 // them (plan Decision 4 — one truth: what is listed is what is fetchable).
 // The reply is the single entry OBJECT (OpenAI shape: the object, not
 // wrapped in data[]).
+//
+// A catch-all pattern ({rest...}, not {id}): catalog names are free-form
+// and may contain "/" (e.g. "vendor/model" upstreams — store.CreateModel
+// applies no character restrictions), and a single-segment {id} would LIST
+// such a name but 404 on fetching it — breaking the invariant above. The
+// catch-all matches the full remaining path, decoded, so every listed name
+// is fetchable at exactly its listed path.
 //
 // A miss — unknown name, disabled row, internal-hidden row — answers the
 // OpenAI 404 (see writeModelNotFound): the SAME bytes for unknown and
@@ -317,7 +328,7 @@ func (h *Handler) ModelInfo(w http.ResponseWriter, r *http.Request) {
 		authError(w, err)
 		return
 	}
-	id := r.PathValue("id")
+	id := r.PathValue("rest")
 	entries, err := store.ListPublicCatalog(h.DB)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal error")
@@ -348,7 +359,7 @@ func writeModelNotFound(w http.ResponseWriter, id string) {
 }
 
 // catalogRows renders ListPublicCatalog entries into model entries — the
-// ONE builder behind both GET /v1/models and GET /v1/models/{id}.
+// ONE builder behind both GET /v1/models and GET /v1/models/{rest...}.
 //
 // Group modality unions (#119): ONE batched members read for every group
 // row (same constant-query shape as /api/models), folded over the eligible

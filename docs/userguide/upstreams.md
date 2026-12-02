@@ -16,7 +16,7 @@
 | `POST /v1/audio/translations` | OpenAI STT (same plumbing as transcriptions) | yes |
 | `POST /v1/moderations` | OpenAI moderations (JSON verdict passthrough) | yes |
 | `GET /v1/models` | catalog listing | — |
-| `GET /v1/models/{id}` | single-model fetch (entry identical to the list's) | — |
+| `GET /v1/models/{name...}` | single-model fetch (entry identical to the list's) | — |
 
 Usage is taken from upstream `usage` reports (streaming included); a chars/4 heuristic is the
 fallback and such rows are flagged `usage_estimated`. The heuristic counts all visible output
@@ -98,9 +98,12 @@ federation tunnels (`path not served over the federation`).
 (`{"model", "input"}` — `input` is a string or an array of strings), the engine's **verdict
 JSON out** (`{results:[{flagged, categories, category_scores}]}`), byte-faithful, through
 the same pipeline as every other endpoint (auth, per-key buckets, red limit, selection,
-recording). The usage row bills the **input text**: prompt tokens = a chars/4 estimate of
-the request's `input` field — both shapes, and an array's elements are **summed** (billing
-only the first would under-bill a batch) — completion **0**, flagged `usage_estimated`.
+recording). `model` is **required** (unlike OpenAI's optional default): the relay meters
+every request against a model row, and a defaulted name would have no row to price.
+The usage row bills the **input text**: prompt tokens = a chars/4 estimate of
+the request's `input` field — both shapes, and an array's elements are **summed** per
+element (billing only the first would under-bill a batch; a non-string element adds
+nothing but never zeroes the batch) — completion **0**, flagged `usage_estimated`.
 The verdict reply is never run through the completion text estimator: it is a verdict, not
 content, and estimating it would bill the client's own flagged categories as generated
 tokens. An engine that reports a `usage` block wins over these rules, same precedence as
@@ -110,10 +113,12 @@ name the endpoint, so the paths are refused over the federation tunnels
 
 ## Single-model fetch
 
-`GET /v1/models/{id}` (#122) answers the SDK's single-model fetch: the same public catalog
+`GET /v1/models/{name...}` (#122) answers the SDK's single-model fetch: the same public catalog
 as `GET /v1/models`, the same entry shape, and group names resolve exactly as the list
 advertises them — the fetched entry is byte-identical to the list's entry for that name
-(one catalog call, one builder, no drift). The reply is the bare entry object (OpenAI
+(one catalog call, one builder, no drift). The pattern is a catch-all: catalog names are
+free-form and may contain `/` (`vendor/model` upstreams), and every listed name is
+fetchable at exactly its listed path. The reply is the bare entry object (OpenAI
 shape, not wrapped in `data[]`). Unknown, disabled and internal-hidden ids all answer the
 same OpenAI 404 (`{"error":{"message":"The model 'x' does not exist",
 "type":"invalid_request_error"}}`) — the fetch cannot probe the existence of rows the

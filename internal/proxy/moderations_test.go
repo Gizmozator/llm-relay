@@ -140,3 +140,24 @@ func TestModerationsStreamPathSameRule(t *testing.T) {
 		t.Error("estimated must be true")
 	}
 }
+
+// Billing-evasion pin (#122 ocr): a non-string element must not zero the
+// metering of the whole batch. A []string decode fails on ["text", 0] and
+// falling through to 0 there would bill {"input":["huge text", 0]} at zero
+// — a one-character evasion. The sum is per element: non-strings
+// contribute nothing, strings always count.
+func TestModerationsMixedArrayStillMetersStrings(t *testing.T) {
+	stub := moderationStub("")
+	h := newHarness(t, stub)
+	body, _ := json.Marshal(map[string]any{
+		"model": "pub-model",
+		"input": []any{strings.Repeat("a", 80), 0},
+	})
+	resp := h.post(t, "/v1/moderations", string(body), nil)
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	row := h.usageRow(t)
+	if row.Prompt != 20 {
+		t.Errorf("prompt = %d, want 20 (chars/4 of the string element; 0 means one non-string element zeroed the whole batch)", row.Prompt)
+	}
+}
