@@ -156,6 +156,11 @@ func modalityGate(endpoint string, body []byte, tgt *store.Target) string {
 		// need not) parse multipart to know it. Speech claims nothing: its
 		// input is text, and text is never blocked.
 		carried = map[string]bool{store.ModalityAudio: true}
+	case EpImageEdits, EpImageVariations:
+		// #121 Decision 3: an upload to an image-editing endpoint IS image
+		// input, same endpoint-level law as the STT audio claim above —
+		// regardless of what the JSON scanners can read.
+		carried = map[string]bool{store.ModalityImage: true}
 	default:
 		carried = carriedModalities(endpoint, body)
 	}

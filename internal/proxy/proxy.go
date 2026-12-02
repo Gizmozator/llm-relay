@@ -129,6 +129,8 @@ func (h *Handler) Mux() http.Handler {
 	mux.HandleFunc("POST /v1/messages", h.Messages)
 	mux.HandleFunc("POST /v1/embeddings", h.Embeddings)
 	mux.HandleFunc("POST /v1/images/generations", h.Images)
+	mux.HandleFunc("POST /v1/images/edits", h.ImageEdits)
+	mux.HandleFunc("POST /v1/images/variations", h.ImageVariations)
 	mux.HandleFunc("POST /v1/audio/speech", h.Speech)
 	mux.HandleFunc("POST /v1/audio/transcriptions", h.Transcriptions)
 	mux.HandleFunc("POST /v1/audio/translations", h.Translations)
@@ -169,6 +171,19 @@ func (h *Handler) Images(w http.ResponseWriter, r *http.Request) {
 	h.handle(w, r, EpImages, true)
 }
 
+// ImageEdits and ImageVariations are the OpenAI image edits/variations
+// passthrough (#121): multipart in (image file + prompt / mask), reply
+// shape identical to generations. The #120 multipart plumbing in handle()
+// — form-aware peek, byte-surgical model splice, original-Content-Type
+// forwarding — is request-driven and covers them unchanged; the mask is
+// simply a second file part.
+func (h *Handler) ImageEdits(w http.ResponseWriter, r *http.Request) {
+	h.handle(w, r, EpImageEdits, true)
+}
+func (h *Handler) ImageVariations(w http.ResponseWriter, r *http.Request) {
+	h.handle(w, r, EpImageVariations, true)
+}
+
 // The OpenAI audio passthrough (#120): speech is JSON in / binary audio
 // out, transcriptions and translations are multipart in / JSON {text} out.
 // Same pipeline as Images (auth, buckets, red limit, selection, recording);
@@ -186,7 +201,8 @@ func (h *Handler) Translations(w http.ResponseWriter, r *http.Request) {
 }
 
 // MediaPaths lists the media endpoints the mux routes locally (#118 image
-// generation, #120 the audio trio). The federation refusal consults THIS
+// generation, #120 the audio trio, #121 image edits/variations). The
+// federation refusal consults THIS
 // list (fed/serve.go via IsMediaPath) instead of a duplicated literal:
 // one honest "media is not federated" statement that cannot drift from
 // what the relay actually serves (#120 ocr: two hand-maintained lists
@@ -195,6 +211,8 @@ func (h *Handler) Translations(w http.ResponseWriter, r *http.Request) {
 // TestMediaPathsLockStep pins both directions.
 var MediaPaths = []string{
 	"/v1/images/generations",
+	"/v1/images/edits",
+	"/v1/images/variations",
 	"/v1/audio/speech",
 	"/v1/audio/transcriptions",
 	"/v1/audio/translations",
@@ -865,13 +883,15 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 			// Record whatever usage is known — partial streams still consumed
 			// tokens (plan §7.7); costs stay at zero for non-200 rows.
 			if tok, found = acc.result(); !found {
-				if endpoint == EpImages {
+				if endpoint == EpImages || endpoint == EpImageEdits || endpoint == EpImageVariations {
 					// #118 decision 3, stream side: image replies are plain
 					// JSON, so an upstream that streams at an image request
 					// is broken or hostile — it still gets the no-estimate
 					// rule: 0 tokens, image count from the request n (the
-					// data length of a stream is unknowable here).
-					tok = pricing.Tokens{Images: ImageCount(endpoint, body, nil)}
+					// data length of a stream is unknowable here). #121: the
+					// multipart endpoints ride the same rule, with n read
+					// from the form field.
+					tok = pricing.Tokens{Images: ImageCount(endpoint, body, nil, mpBoundary)}
 				} else if endpoint == EpSpeech || endpoint == EpTranscriptions || endpoint == EpTranslations {
 					// #120, stream side (same discipline as #118 above): an
 					// upstream that streams at an audio request is broken or
@@ -927,12 +947,14 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 				_, _ = w.Write(clientBody)
 				if tok, found = ExtractUsage(endpoint, respBody); !found {
 					switch endpoint {
-					case EpImages:
+					case EpImages, EpImageEdits, EpImageVariations:
 						// #118 decision 3: an image reply without a usage
 						// block (DALL-E 3) is a real 0-token billable image
 						// event — the chars/4 estimate would invent tokens
 						// the engine never spent. The image line carries
-						// the bill; estimated stays false.
+						// the bill; estimated stays false. #121: the
+						// multipart endpoints answer the same reply shape
+						// and ride the same rule.
 						tok = pricing.Tokens{}
 					case EpSpeech, EpTranscriptions, EpTranslations:
 						// #120 decisions 2-3: per-direction honesty. A
@@ -949,11 +971,13 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 						estimated = true
 					}
 				}
-				if endpoint == EpImages {
+				if endpoint == EpImages || endpoint == EpImageEdits || endpoint == EpImageVariations {
 					// Image count from the ORIGINAL upstream bytes (same
 					// rule as ExtractUsage above): the reply's data length,
-					// request n as fallback (#118 decision 2).
-					tok.Images = ImageCount(endpoint, body, respBody)
+					// request n as fallback (#118 decision 2; #121 reads the
+					// fallback from the multipart form field when the
+					// request is one).
+					tok.Images = ImageCount(endpoint, body, respBody, mpBoundary)
 				}
 			}
 		}

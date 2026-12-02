@@ -9,6 +9,8 @@
 | `POST /v1/messages/count_tokens` | Anthropic | pass-through |
 | `POST /v1/embeddings` | OpenAI embeddings | yes |
 | `POST /v1/images/generations` | OpenAI images (non-streaming JSON passthrough) | yes |
+| `POST /v1/images/edits` | OpenAI images edits (multipart in, non-streaming JSON passthrough) | yes |
+| `POST /v1/images/variations` | OpenAI images variations (same plumbing as edits) | yes |
 | `POST /v1/audio/speech` | OpenAI TTS (JSON in, binary audio out) | yes |
 | `POST /v1/audio/transcriptions` | OpenAI STT (multipart in, JSON `{text}` out) | yes |
 | `POST /v1/audio/translations` | OpenAI STT (same plumbing as transcriptions) | yes |
@@ -34,6 +36,28 @@ request `n` (default 1) — and the tokens the upstream reports when it reports 
 a peer-forwarded image request is refused over the federation tunnels
 (`path not served over the federation`) — image bodies are multi-MB and unbudgeted for
 tunnel bandwidth.
+
+### Image edits and variations
+
+`POST /v1/images/edits` (multipart: `image` file, `prompt`, optional `mask` file, `n`,
+`size`, `quality`) and `POST /v1/images/variations` (multipart: `image`, `n`, `size`)
+answer the **same reply shape as generations** (`{created, data:[…], usage?}`) — ticket
+#121. The upload rides the same multipart plumbing as the STT endpoints: the relay resolves
+the model from the `model` **form field** and forwards the upload with **only the
+model-field value rewritten** to the engine's upstream name — the image and mask file parts
+reach the engine byte-identical, never re-encoded.
+
+Billing is the #118 rule unchanged: the usage row records the reply's `data` length (the
+reply is what the client got), falling back to the request `n` — read from the multipart
+**form field** on these endpoints — default 1, and bills `price_image` per image. An engine
+`usage` block wins when present (gpt-image style engines report tokens); a no-usage reply
+meters 0 tokens, never an estimate.
+
+**Gate note**: an upload to an image endpoint IS image input — the #119 gate claims `image`
+at the **endpoint** level here, so the model row must declare `image` in its input
+modalities or the request answers `400 unsupported_modality` before any dial
+([models → modalities](models.md)). Edits and variations traffic is **not federated**,
+like every other media path.
 
 ## Audio
 

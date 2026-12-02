@@ -30,7 +30,8 @@ tokens, editable before applying).
 
 ## Price per image
 
-Image models (`POST /v1/images/generations`) carry a fourth price: **Price per image**,
+Image models (`POST /v1/images/generations`, and the #121 `POST /v1/images/edits` /
+`POST /v1/images/variations`) carry a fourth price: **Price per image**,
 in the model drawer. ⚠ Its unit is **micro-units per image** — deliberately NOT the
 per-1M-token unit the other three prices use (images are discrete events; a per-1M unit
 would make every realistic price a 10⁶-scaled fraction). Each image a reply delivers
