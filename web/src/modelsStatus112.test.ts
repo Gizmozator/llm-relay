@@ -44,7 +44,10 @@ test('#112 the Models page renders the shared badge in a Status column', () => {
   );
   assert.match(page, /<th>Status<\/th>/);
   assert.match(page, /<PoolStatusCell \/>/);
-  assert.match(page, /<ModelStatusBadges online=\{m\.online === true\} draining=\{m\.draining === true\} \/>/);
+  // ocr #112: tri-state — a row WITHOUT the field (version skew) dashes;
+  // only an explicit verdict renders a badge.
+  assert.match(page, /m\.online === undefined \?/);
+  assert.match(page, /<ModelStatusBadges online=\{m\.online\} draining=\{m\.draining === true\} \/>/);
   assert.ok(!page.includes('badge ok">online'), 'no hand-copied badge markup');
 });
 

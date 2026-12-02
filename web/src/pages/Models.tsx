@@ -108,8 +108,13 @@ export default function ModelsPage() {
                       <td>
                         {isGroup ? (
                           <PoolStatusCell />
+                        ) : m.online === undefined ? (
+                          /* ocr #112: a row WITHOUT the field (bundle/server
+                             version skew) must not claim offline — absence is
+                             unknown, and unknown dashes like the pool cell. */
+                          <span className="dim">—</span>
                         ) : (
-                          <ModelStatusBadges online={m.online === true} draining={m.draining === true} />
+                          <ModelStatusBadges online={m.online} draining={m.draining === true} />
                         )}
                       </td>
                       {PRICE_FIELDS.map((p) => (
