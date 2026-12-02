@@ -177,6 +177,14 @@ export interface ProbeModel {
   context_length?: number;
   max_tokens_cap?: number;
   max_tokens_default?: number;
+  /** Detected modalities (#119): engine-declared fields first, pinned name
+   *  heuristics second. Present (with `detected`) only when detection says
+   *  more than the text/text default — the same "show what was guessed"
+   *  idiom as the sizing chips. Sent back with the add call so new rows
+   *  are BORN with them (source 'auto'); existing rows are never touched. */
+  input_modalities?: string[];
+  output_modalities?: string[];
+  detected?: boolean;
 }
 
 export interface ProbeResult {
@@ -246,6 +254,11 @@ export type ModelPatch = Partial<{
   fastpass_limit: number;
   /** Max concurrent priority streams; 0 = unlimited. */
   fastpass_slots: number;
+  /** Declared modalities (#119): arrays over the fixed enum
+   *  'text' | 'image' | 'video' | 'audio'. Setting either flips the row's
+   *  modalities_source to 'manual' (server rule); unknown values 400. */
+  input_modalities: string[];
+  output_modalities: string[];
 }>;
 
 /** Body of PATCH /api/models/{id} (the user surface, #36): the admin-only
@@ -317,6 +330,16 @@ export interface CatalogModel {
    *  (undefined) = no claim — an old provider or a local row — treat as
    *  online. Only `=== false` renders offline. */
   fed_provider_online?: boolean;
+  /** Declared modalities (#119): what this model eats and produces, over
+   *  the fixed enum text|image|video|audio (always present, defaults
+   *  text/text). The proxy's input gate enforces input_modalities; output
+   *  is advertising, not enforced. */
+  input_modalities: string[];
+  output_modalities: string[];
+  /** 'auto' = nobody chose (discovery seeded or plain default); 'manual' =
+   *  an admin/owner set the pair (survives every re-scan). Re-detect
+   *  re-seeds from the engine and resets to 'auto'. */
+  modalities_source: string;
 }
 
 /** Minimal identity row from GET /api/users (ticket #36): id + names only —
@@ -443,6 +466,10 @@ export interface PublicModel {
    *  has no per-row status, the client dashes it. */
   online?: boolean;
   draining?: boolean;
+  /** Declared modalities (#119): ALWAYS present (the text/text default is
+   *  a statement). Group rows carry the union over their eligible members. */
+  input_modalities: string[];
+  output_modalities: string[];
 }
 
 export interface Settings {
@@ -1287,11 +1314,17 @@ export const api = {
   ) => request<Backend>('PATCH', `/api/backends/${id}`, { body: patch }),
   deleteMyBackend: (id: number) => request<void>('DELETE', `/api/backends/${id}`),
   probeMyBackend: (id: number) => request<ProbeResult>('POST', `/api/backends/${id}/probe`),
-  addMyBackendModels: (id: number, model_ids: string[]) =>
+  addMyBackendModels: (
+    id: number,
+    model_ids: string[],
+    /** Detected modality seeds (#119) keyed by upstream id; new rows are
+     *  born with them (source 'auto'), existing rows are never touched. */
+    modalities?: Record<string, { input_modalities: string[]; output_modalities: string[] }>,
+  ) =>
     request<{
       created: { id: number; name: string; upstream_model: string }[];
       skipped: string[];
-    }>('POST', `/api/backends/${id}/models`, { body: { model_ids } }),
+    }>('POST', `/api/backends/${id}/models`, { body: { model_ids, modalities } }),
 
   // user model settings (models on the caller's own backends, ticket #36 —
   // same user_backends toggle gate as the backends above; the PATCH refuses
@@ -1415,11 +1448,17 @@ export const api = {
   ) => request<Backend>('PATCH', `/api/admin/backends/${id}`, { body: patch }),
   deleteBackend: (id: number) => request<void>('DELETE', `/api/admin/backends/${id}`),
   probeBackend: (id: number) => request<ProbeResult>('POST', `/api/admin/backends/${id}/probe`),
-  addBackendModels: (id: number, model_ids: string[]) =>
+  addBackendModels: (
+    id: number,
+    model_ids: string[],
+    /** Detected modality seeds (#119) keyed by upstream id; new rows are
+     *  born with them (source 'auto'), existing rows are never touched. */
+    modalities?: Record<string, { input_modalities: string[]; output_modalities: string[] }>,
+  ) =>
     request<{
       created: { id: number; name: string; upstream_model: string }[];
       skipped: string[];
-    }>('POST', `/api/admin/backends/${id}/models`, { body: { model_ids } }),
+    }>('POST', `/api/admin/backends/${id}/models`, { body: { model_ids, modalities } }),
 
   // admin — models
   models: () => request<{ models: CatalogModel[] }>('GET', '/api/admin/models'),
@@ -1433,6 +1472,12 @@ export const api = {
     request<BenchmarkResult>('POST', `/api/admin/models/${id}/benchmark`, {
       timeoutMs: BENCHMARK_TIMEOUT_MS,
     }),
+  /** Re-detect (#119): re-run discovery detection for this row against its
+   *  engine's current /v1/models entry and store the result with source
+   *  'auto'. The one-click fix for an engine that advertises wrong; a
+   *  backend that no longer offers the row answers 400 (nothing to
+   *  re-detect) and the stored values stay untouched. */
+  redetectModel: (id: number) => request<CatalogModel>('POST', `/api/admin/models/${id}/redetect`),
   /** Price gate (#59): ACCEPT applies the provider's pending prices and
    *  restores serving; with notify the server also posts a #51 notice (the
    *  UI prefills the default title/body editable). A row with no pending

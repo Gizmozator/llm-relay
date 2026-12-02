@@ -733,7 +733,7 @@ func TestLiveInternalRowsAdminOnly(t *testing.T) {
 		[]store.GroupMemberInput{{ModelID: sh1.ID, Position: 0}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := store.AddModels(e.db, b2.ID, []string{"shadow-x"}); err != nil {
+	if _, _, err := store.AddModels(e.db, b2.ID, []string{"shadow-x"}, nil); err != nil {
 		t.Fatal(err)
 	}
 

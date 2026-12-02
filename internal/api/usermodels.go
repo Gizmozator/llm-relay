@@ -124,6 +124,12 @@ func (s *Server) UserUpdateMyModel(w http.ResponseWriter, r *http.Request, c *au
 		// "" = clear. Editable here because the owner guard below already
 		// excludes foreign and materialized rows.
 		Alias *string `json:"alias"`
+		// Declared modalities (#119): the owner is the one who knows what
+		// their engine eats and produces — these ride the owner's field
+		// set exactly like context_length does. Setting either flips the
+		// row's modalities_source to 'manual' (store rule).
+		InputModalities  *[]string `json:"input_modalities"`
+		OutputModalities *[]string `json:"output_modalities"`
 		// Admin-only fields, detected by presence: a raw message is nil
 		// exactly when the key is absent from the body.
 		Name           json.RawMessage `json:"name"`
@@ -166,6 +172,12 @@ func (s *Server) UserUpdateMyModel(w http.ResponseWriter, r *http.Request, c *au
 			writeErr(w, http.StatusBadRequest, "alias must differ from the model's own name")
 			return
 		}
+	}
+	// Declared modalities (#119): same closed-enum rule and message as the
+	// admin PATCH; the store re-validates inside the guarded tx.
+	if err := validateModalityFields(in.InputModalities, in.OutputModalities); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	// Field validation mirrors the admin PATCH exactly (validate-then-mutate;
 	// the store re-validates the same rules inside the tx).
@@ -304,6 +316,8 @@ func (s *Server) UserUpdateMyModel(w http.ResponseWriter, r *http.Request, c *au
 		FastpassSchedule: in.FastpassSchedule,
 		FastpassLimit:    in.FastpassLimit,
 		FastpassSlots:    in.FastpassSlots,
+		InputModalities:  in.InputModalities,
+		OutputModalities: in.OutputModalities,
 	})
 	switch {
 	case errors.Is(err, store.ErrNotFound):
@@ -387,6 +401,12 @@ func (s *Server) UserUpdateMyModel(w http.ResponseWriter, r *http.Request, c *au
 	}
 	if in.MaxTokensDefault != nil {
 		changed = append(changed, fmt.Sprintf("max_tokens_default=%d", *in.MaxTokensDefault))
+	}
+	if in.InputModalities != nil {
+		changed = append(changed, "input_modalities="+strings.Join(*in.InputModalities, ","))
+	}
+	if in.OutputModalities != nil {
+		changed = append(changed, "output_modalities="+strings.Join(*in.OutputModalities, ","))
 	}
 	s.audit(c, "model.update", m.Name, strings.Join(changed, " "))
 	writeJSON(w, http.StatusOK, m)

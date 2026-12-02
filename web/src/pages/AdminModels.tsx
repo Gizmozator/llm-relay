@@ -40,6 +40,51 @@ import { PeerAllowlistPicker } from '../components/PeerAllowlistPicker';
 import { FED_VISIBILITY_LABELS, fedShareTitle, safePatch } from '../components/ModelCells';
 import type { ModelPatchFn } from '../components/ModelCells';
 
+// The fixed modality enum (#119) — same closed set the server gates on.
+const MODALITIES = ['text', 'image', 'video', 'audio'] as const;
+
+// nextModality toggles one value in a modality list (sorted, like the
+// server stores them): the drawer chip commit builds the whole array from
+// the current one, so a click never drops the other declarations.
+function nextModality(cur: string[], mod: string): string[] {
+  const next = cur.includes(mod) ? cur.filter((x) => x !== mod) : [...cur, mod];
+  return [...next].sort();
+}
+
+// ModalityChips: the chip-toggle row for one direction (#119). Pressed
+// chips are the declared set; clicking toggles and commits the full array.
+function ModalityChips({
+  values,
+  kind,
+  modelName,
+  onToggle,
+}: {
+  values: string[];
+  kind: 'input' | 'output';
+  modelName: string;
+  onToggle: (mod: string) => void;
+}) {
+  return (
+    <span className="modality-chips">
+      {MODALITIES.map((mod) => {
+        const on = values.includes(mod);
+        return (
+          <button
+            key={mod}
+            type="button"
+            className={`chip modality-chip${on ? ' chip-highlight' : ''}`}
+            aria-pressed={on}
+            aria-label={`${kind} modality ${mod} of ${modelName}`}
+            onClick={() => onToggle(mod)}
+          >
+            {mod}
+          </button>
+        );
+      })}
+    </span>
+  );
+}
+
 export default function AdminModelsPage() {
   const toast = useToast();
   const models = useLoad(() => api.models().then((r) => r.models), []);
@@ -57,6 +102,9 @@ export default function AdminModelsPage() {
   // Id of the model whose benchmark is in flight; the server serializes
   // benchmarks, so while one runs the others would only get a 409.
   const [benching, setBenching] = useState<number | null>(null);
+  // #119: model whose re-detect is in flight (the button shows the wait and
+  // cannot double-fire; a re-detect probes the engine, so it can take seconds).
+  const [redetecting, setRedetecting] = useState<number | null>(null);
   // Model whose price calculator dialog is open.
   const [calcFor, setCalcFor] = useState<CatalogModel | null>(null);
   // #53: the expand-swap rows are gone — rows never change height. Editing
@@ -232,6 +280,27 @@ export default function AdminModelsPage() {
       toast.push('error', errMsg(e));
     } finally {
       setBenching(null);
+    }
+  };
+
+  // Re-detect (#119): re-seed this row's declared modalities from the
+  // engine's current /v1/models entry (engine fields → pinned heuristics →
+  // text/text) and reset the source to 'auto'. The one-click fix for an
+  // engine that advertises wrong; a backend that no longer offers the row
+  // answers 400 and the stored values stay untouched.
+  const redetect = async (m: CatalogModel) => {
+    setRedetecting(m.id);
+    try {
+      const upd = await api.redetectModel(m.id);
+      toast.push(
+        'success',
+        `Re-detected “${m.name}”: in ${upd.input_modalities.join(', ')} · out ${upd.output_modalities.join(', ')}`,
+      );
+      models.reload();
+    } catch (e: unknown) {
+      toast.push('error', errMsg(e));
+    } finally {
+      setRedetecting(null);
     }
   };
 
@@ -630,8 +699,10 @@ export default function AdminModelsPage() {
           peersLoading={peers.loading}
           peersError={peers.error}
           benching={benching}
+          redetecting={redetecting}
           patch={patch}
           onBenchmark={benchmark}
+          onRedetect={redetect}
           onCalc={setCalcFor}
           onDelete={remove}
           onPriceDecided={() => models.reload()}
@@ -996,8 +1067,10 @@ function ModelDrawer({
   peersLoading,
   peersError,
   benching,
+  redetecting,
   patch,
   onBenchmark,
+  onRedetect,
   onCalc,
   onDelete,
   onPriceDecided,
@@ -1024,8 +1097,11 @@ function ModelDrawer({
   peersLoading: boolean;
   peersError: string | null;
   benching: number | null;
+  /** #119: model id whose re-detect is in flight (button disabled + label). */
+  redetecting: number | null;
   patch: ModelPatchFn;
   onBenchmark: (m: CatalogModel) => void;
+  onRedetect: (m: CatalogModel) => void;
   onCalc: (m: CatalogModel) => void;
   onDelete: (m: CatalogModel) => void;
   /** #59: a price decision landed — the page reloads so the badge, the
@@ -1294,6 +1370,67 @@ function ModelDrawer({
               />
             </div>
           </div>
+        )}
+      </DrawerRow>
+
+      {/* #119: declared modalities. Chip toggles per direction (the fixed
+          enum); any edit marks the pair manual and survives every re-scan.
+          The input side is a real control — the relay refuses requests
+          carrying undeclared input (400 before any upstream work); the
+          output side is advertising, not enforced. Re-detect re-seeds from
+          the engine's current entry and resets the source to auto. */}
+      <DrawerRow
+        label="Modalities"
+        help="What this model eats and produces. Requests carrying input the model does not declare are refused (400) before the relay dials the engine; text is never blocked. Declared output is shown to clients but not enforced. Any edit marks the pair manual — a re-scan never touches it; re-detect re-seeds from the engine."
+      >
+        {locked ? (
+          <span className="mono">
+            in {m.input_modalities.join(', ') || '—'} · out {m.output_modalities.join(', ') || '—'}
+          </span>
+        ) : (
+          <>
+            <div className="drawer-fields">
+              <div className="drawer-field">
+                <span className="drawer-field-label">Input</span>
+                <ModalityChips
+                  values={m.input_modalities}
+                  kind="input"
+                  modelName={m.name}
+                  onToggle={(mod) =>
+                    void patch(m.id, {
+                      input_modalities: nextModality(m.input_modalities, mod),
+                    })
+                  }
+                />
+              </div>
+              <div className="drawer-field">
+                <span className="drawer-field-label">Output</span>
+                <ModalityChips
+                  values={m.output_modalities}
+                  kind="output"
+                  modelName={m.name}
+                  onToggle={(mod) =>
+                    void patch(m.id, {
+                      output_modalities: nextModality(m.output_modalities, mod),
+                    })
+                  }
+                />
+              </div>
+            </div>
+            <div className="drawer-fields modality-source-row">
+              <span className="dim">
+                source:{' '}
+                <b>{m.modalities_source === 'manual' ? 'manual' : 'detected'}</b>
+              </span>
+              <button
+                className="btn small"
+                disabled={redetecting !== null}
+                onClick={() => onRedetect(m)}
+              >
+                {redetecting === m.id ? 'Re-detecting…' : 'Re-detect from engine'}
+              </button>
+            </div>
+          </>
         )}
       </DrawerRow>
 

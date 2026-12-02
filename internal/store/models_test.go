@@ -32,7 +32,7 @@ func TestModelBusyThresholdDefault(t *testing.T) {
 		t.Errorf("CreateModel threshold = %d, want 80", m.BusyThresholdPct)
 	}
 
-	created, skipped, err := store.AddModels(d, b.ID, []string{"synced-a", "synced-a", m.UpstreamModel})
+	created, skipped, err := store.AddModels(d, b.ID, []string{"synced-a", "synced-a", m.UpstreamModel}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

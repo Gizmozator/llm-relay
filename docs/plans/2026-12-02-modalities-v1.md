@@ -100,24 +100,24 @@ request carrying content the model does not declare is refused with a clear
 
 | # | task | blocked by | done |
 |---|---|---|---|
-| 1 | migration 0036 + store Model fields + parse/validate helpers | — | ☐ |
-| 2 | doors: admin + owner PATCH arrays, source flip, synthetic refusal | 1 | ☐ |
-| 3 | discovery detection (engine fields → heuristics → default) + proposal payload + create-from-proposal stores auto | 1 | ☐ |
-| 4 | re-detect endpoint/action + drawer UI (chips, source label, re-detect) | 2,3 | ☐ |
-| 5 | /v1/models arrays + group union | 1 | ☐ |
-| 6 | input gate per dialect + 400 shape + group union | 1 | ☐ |
-| 7 | user Models page chips | 5 | ☐ |
-| 8 | Go+JS tests (matrix per area; every heuristic entry pinned; mutation-check all new pins) | all | ☐ |
-| 9 | docs (userguide modalities section incl. gate semantics + output-not-enforced note, api-contract fields, README, CHANGELOG) | all | ☐ |
+| 1 | migration 0036 + store Model fields + parse/validate helpers | — | ☑ |
+| 2 | doors: admin + owner PATCH arrays, source flip, synthetic refusal | 1 | ☑ |
+| 3 | discovery detection (engine fields → heuristics → default) + proposal payload + create-from-proposal stores auto | 1 | ☑ |
+| 4 | re-detect endpoint/action + drawer UI (chips, source label, re-detect) | 2,3 | ☑ |
+| 5 | /v1/models arrays + group union | 1 | ☑ |
+| 6 | input gate per dialect + 400 shape + group union | 1 | ☑ |
+| 7 | user Models page chips | 5 | ☑ |
+| 8 | Go+JS tests (matrix per area; every heuristic entry pinned; mutation-check all new pins) | all | ☑ |
+| 9 | docs (userguide modalities section incl. gate semantics + output-not-enforced note, api-contract fields, README, CHANGELOG) | all | ☑ |
 
 ## Verification
 
-- [ ] `make ci` green.
-- [ ] Migration: existing rows text/text/auto; door matrix (valid arrays, unknown value 400, synthetic refusal, owner path).
-- [ ] Detection: engine-declared wins; heuristics table per entry; unknown engine value filtered; re-scan leaves existing rows untouched (pin).
-- [ ] Gate matrix per dialect: declared-vs-carried (image in, audio in, video in; text never blocked; group union case); 400 body shape pinned; gate fires BEFORE upstream (stub counts zero dials).
-- [ ] /v1/models: arrays always present; group union incl. disabled-member exclusion.
-- [ ] Leak scan empty.
+- [x] `make ci` green.
+- [x] Migration: existing rows text/text/auto; door matrix (valid arrays, unknown value 400, synthetic refusal, owner path).
+- [x] Detection: engine-declared wins; heuristics table per entry; unknown engine value filtered; re-scan leaves existing rows untouched (pin).
+- [x] Gate matrix per dialect: declared-vs-carried (image in, audio in, video in; text never blocked; group union case); 400 body shape pinned; gate fires BEFORE upstream (stub counts zero dials).
+- [x] /v1/models: arrays always present; group union incl. disabled-member exclusion.
+- [x] Leak scan empty.
 
 ## Decisions
 
@@ -128,14 +128,19 @@ request carrying content the model does not declare is refused with a clear
 | 3 | text never blocked even if absent from the set | fail-open on text: a corrupt/empty set must not silence a working text model | strict (rejected: silent outage on bad data) |
 | 4 | document blocks are NOT a modality claim | Anthropic documents are usually PDF-as-text pipelines, not vision | map to image (rejected: false gate hits) |
 | 5 | modalities_source flips manual on ANY admin/owner PATCH | "auto" must mean nobody chose | per-field source (rejected: overkill for 2 fields) |
+| 6 | re-detect is a NEW endpoint (`POST /api/admin/models/{id}/redetect`), not an extension of the backend probe | the probe must never write (#37 invariant) — re-detect is an explicit human action, so the write rides the explicit door; the drawer button calls it and reloads | extend the probe response (rejected: blurs propose-vs-write, the one line #37 drew) |
 
 ## Open questions
 
 - Re-detect as new endpoint vs extension of the backend probe response —
-  builder chooses, cites in report.
+  resolved: new endpoint (Decision 6).
 
 ## Changelog
 
 - 2026-12-02 — plan created (ticket body + owner clarification comment are
   the scope law: auto-detect seeds, owner overrides final, input gating
   in-scope, output side not enforced).
+- 2026-12-02 — shipped: all tasks done; re-detect chose the dedicated
+  endpoint (Decision 6); the heuristics table lives in
+  `internal/store/modalities.go` (`modalityHeuristics`), every entry
+  test-pinned in `internal/store/modalities_test.go`.
