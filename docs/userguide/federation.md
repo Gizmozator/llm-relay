@@ -180,7 +180,16 @@ model's Share switch) and **Shared by them** (the rows the spoke pushed and
 this hub materialized — hovering a chip names what the provider calls the
 model at home). An offline peer keeps its last-known inbound list: the
 materialized rows survive the disconnect so model ids and this view stay
-stable until the next catalog frame. On a spoke, expanding a hub connection
+stable until the next catalog frame. When the hub also **relays** other
+spokes' catalogs to that peer, a third group **Relayed to them** appears
+(only when there is something to show): the union of every *other* peer's
+shared rows — the models that peer can call here even though this hub does
+not host them — and hovering a chip names the **source spoke** the row
+materializes from. The live relay set is the hub's in-memory cache; the
+materialized rows shown are the client-visible proxy (they persist while
+the provider shares). The **Shared** counts stay the share-list →/←
+figures — relayed rows are deliberately not folded into them. On a spoke,
+expanding a hub connection
 shows **Shared by this hub** (its own catalog) and, when the hub forwards
 other spokes' or peering partners' catalogs on that channel, a **Relayed
 through this hub** group; what the spoke shares **out** is spoke-global —

@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { fedInboundIndex, inboundFromHub, inboundFromPeer, relayedViaConn } from './fedinbound.ts';
+import { fedInboundIndex, inboundFromHub, inboundFromPeer, relayedToPeers, relayedViaConn } from './fedinbound.ts';
 import type { Backend, CatalogModel } from './api.ts';
 
 const src = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
@@ -87,6 +87,55 @@ test('#107 joins are empty-safe (no catalog, no backends)', () => {
   assert.deepEqual(relayedViaConn(1, [], []), []);
 });
 
+// ---------- hub side: the relayed-to-them union (#109) ----------
+
+test('#109 relayedToPeers: union of the other peers’ rows, source-attributed', () => {
+  const backends = [
+    backend(10, 'peer://7'), // terom's materialized backend on the hub
+    backend(11, 'peer://8'), // Shayan-PC
+    backend(12, 'peer://9'), // a third spoke
+    backend(13, 'peer://p7'), // a PEERING LINK — not a spoke row, never relayed as one
+    backend(14, 'http://ollama:11434/v1'), // local capacity
+  ];
+  const models = [
+    model(100, 10),
+    model(101, 10),
+    model(200, 11),
+    model(300, 12),
+    model(400, 13),
+    model(500, 14),
+  ];
+  // For Shayan (8) the hub relays terom's and the third spoke's rows — each
+  // tagged with the peer it materializes from (the chip names that source).
+  const rows = relayedToPeers([7, 9], models, backends);
+  assert.deepEqual(
+    rows.map((r) => r.model.id),
+    [100, 101, 300],
+  );
+  assert.deepEqual(
+    rows.map((r) => r.originPeerId),
+    [7, 7, 9],
+  );
+  // Self-exclusion is the caller's contract (catalogCtl.others excludes
+  // exactly the destination): terom's rows are never relayed TO terom.
+  assert.equal(relayedToPeers([8, 9], models, backends).some((r) => r.originPeerId === 7), false);
+  // Peering-link and local rows never ride a spoke union.
+  assert.equal(
+    rows.some((r) => r.model.id === 400 || r.model.id === 500),
+    false,
+  );
+});
+
+test('#109 relayedToPeers is empty when no OTHER peer has inbound', () => {
+  const backends = [backend(10, 'peer://7'), backend(11, 'http://ollama:11434/v1')];
+  const models = [model(100, 10), model(200, 11)];
+  // The only peer on the hub: nothing to relay to it, even though it shares.
+  assert.deepEqual(relayedToPeers([], models, backends), []);
+  // A peer id that never pushed a catalog contributes nothing.
+  assert.deepEqual(relayedToPeers([99], models, backends), []);
+  assert.deepEqual(relayedToPeers([7], [], []), []);
+});
+
 // ---------- the one-pass index (ocr round: per-row lookups must be map
 // reads on a memoized index, not a full scan per row per render) ----------
 
@@ -113,6 +162,11 @@ test('#107 fedInboundIndex agrees with the per-lookup wrappers on every accessor
     assert.deepEqual(idx.fromHub(connId), inboundFromHub(connId, models, backends));
     assert.deepEqual(idx.relayedVia(connId), relayedViaConn(connId, models, backends));
   }
+  // #109: the relayed-to-them union agrees with its wrapper too — same
+  // buckets, same order, no second index.
+  for (const ids of [[7], [7, 8], []]) {
+    assert.deepEqual(idx.relayedTo(ids), relayedToPeers(ids, models, backends));
+  }
   // Spot-check the shapes the equivalence would hide if BOTH sides drifted:
   assert.deepEqual(
     idx.fromPeer(7).map((m) => m.id),
@@ -123,6 +177,14 @@ test('#107 fedInboundIndex agrees with the per-lookup wrappers on every accessor
     [104, 105],
   );
   assert.deepEqual(idx.relayedVia(99), []);
+  // peer 70 must not bleed into peer 7's union entry — exact ids only.
+  assert.deepEqual(
+    idx.relayedTo([7, 70]).map((r) => [r.model.id, r.originPeerId]),
+    [
+      [100, 7],
+      [110, 70],
+    ],
+  );
   // A model whose backend is not in the list attributes to nothing.
   assert.deepEqual(fedInboundIndex([model(999, 42)], backends).fromPeer(42), []);
 });
@@ -165,6 +227,24 @@ test('#107 the spoke connections table expands with the hub’s own + relayed ro
   // The spoke's backends load is no longer hub-only — the join needs it there.
   const backendsLoad = fed.slice(fed.indexOf('const backends = useLoad'));
   assert.match(backendsLoad.slice(0, 240), /curRole === 'standalone'/);
+});
+
+test('#109 the hub expand shows the relayed-to-them group, source-named', () => {
+  const fed = src('./pages/AdminFederation.tsx');
+  // The union is a read on the SAME memoized index — still exactly one
+  // index build site, and only the open row pays the union walk.
+  assert.match(fed, /inboundIndex\.relayedTo\(/);
+  assert.match(fed, /expanded === p\.id[\s\S]{0,40}inboundIndex\.relayedTo\(/, 'only the expanded row builds the union');
+  assert.equal((fed.match(/fedInboundIndex\(/g) ?? []).length, 1, 'one index build site');
+  // Self-exclusion mirrors catalogCtl.others: every peer except the row.
+  assert.match(fed, /\.filter\(\(o\) => o\.id !== p\.id\)/);
+  // Shown only when non-empty; the label; the chip tooltip names the source.
+  assert.match(fed, /relayedTo\.length > 0 && \(/);
+  assert.match(fed, />Relayed to them:<\/span>/);
+  assert.match(fed, /relayed from \$\{peerNameById\.get\(originPeerId\)/);
+  // The Shared column stays the share-list →/← counts: relayed is NOT
+  // folded in (the #107 pin above holds the exact count expression).
+  assert.doesNotMatch(fed, /relayedTo\.length\} ←/);
 });
 
 test('#107 ocr: the loading/error guard exists once, no nested ternary', () => {
