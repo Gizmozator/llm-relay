@@ -21,13 +21,23 @@ const (
 	EpMessages    = "messages"
 	EpEmbeddings  = "embeddings"
 	EpImages      = "images"
+	// Audio endpoints (#120): speech is JSON in / binary audio out,
+	// transcriptions and translations are multipart in / JSON {text} out.
+	EpSpeech         = "speech"
+	EpTranscriptions = "transcriptions"
+	EpTranslations   = "translations"
 )
 
 // ExtractUsage parses the usage block of a non-streaming response body for
 // the given endpoint. ok=false when the response carries no usage at all.
 func ExtractUsage(endpoint string, body []byte) (tok pricing.Tokens, ok bool) {
 	switch endpoint {
-	case EpChat, EpCompletions, EpEmbeddings:
+	case EpChat, EpCompletions, EpEmbeddings,
+		// Audio endpoints (#120, Decision 4): replies carry no usage block
+		// in practice (ok=false → the caller's per-endpoint rule), but an
+		// engine that DOES report usage is authoritative — same OpenAI
+		// shape as chat.
+		EpSpeech, EpTranscriptions, EpTranslations:
 		var v struct {
 			Usage *struct {
 				PromptTokens     int64 `json:"prompt_tokens"`
@@ -446,6 +456,16 @@ func completionTextStats(endpoint string, body []byte) (chars, words int64) {
 		}
 		if json.Unmarshal(body, &v) == nil {
 			add(flattenContent(v.Content))
+		}
+	case EpTranscriptions, EpTranslations:
+		// #120 Decision 3: an STT reply is {"text": "..."} — the produced
+		// text is the measurable completion. The caller passes prompt 0 to
+		// EstimateTokens (audio duration is not measured, never guessed).
+		var v struct {
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(body, &v) == nil {
+			add(v.Text)
 		}
 	}
 	return chars, words

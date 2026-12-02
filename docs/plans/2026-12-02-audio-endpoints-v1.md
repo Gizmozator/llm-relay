@@ -108,13 +108,13 @@ text it produced, and binary audio never touches the chars/4 estimator.
 
 | # | task | blocked by | done |
 |---|---|---|---|
-| 1 | endpoint constants + routes + handlers | — | ☐ |
-| 2 | form-aware peek + original-Content-Type forwarding + spliceMultipartModel | 1 | ☐ |
-| 3 | metering rules per endpoint (ExtractUsage-first, speech in-only, STT out-text, no binary estimator) | 1 | ☐ |
-| 4 | fed refusal (media paths, serve + transit, per-path pins) | 1 | ☐ |
-| 5 | gate endpoint-level audio claim + matrix tests | 1 | ☐ |
-| 6 | tests: e2e stub per endpoint (byte-faithful binary, multipart byte-identity of file parts, model splice, metering matrix, zero-dial gate), fed pins, mutation-check all new pins | all | ☐ |
-| 7 | docs: userguide audio section (per-endpoint billing + caps), README line, CHANGELOG, plan ticks | all | ☐ |
+| 1 | endpoint constants + routes + handlers | — | ☑ |
+| 2 | form-aware peek + original-Content-Type forwarding + spliceMultipartModel | 1 | ☑ |
+| 3 | metering rules per endpoint (ExtractUsage-first, speech in-only, STT out-text, no binary estimator) | 1 | ☑ |
+| 4 | fed refusal (media paths, serve + transit, per-path pins) | 1 | ☑ |
+| 5 | gate endpoint-level audio claim + matrix tests | 1 | ☑ |
+| 6 | tests: e2e stub per endpoint (byte-faithful binary, multipart byte-identity of file parts, model splice, metering matrix, zero-dial gate), fed pins, mutation-check all new pins | all | ☑ |
+| 7 | docs: userguide audio section (per-endpoint billing + caps), README line, CHANGELOG, plan ticks | all | ☑ |
 
 ## Verification
 
@@ -151,3 +151,11 @@ text it produced, and binary audio never touches the chars/4 estimator.
 
 - 2026-12-02 — plan created (ticket body is the scope law; multipart peek +
   byte-faithful forward + per-direction metering honesty are the core).
+- 2026-12-02 — shipped (tasks 1–7): endpoint constants/routes/handlers,
+  form-aware peek + `spliceMultipartModel` + original-Content-Type
+  forwarding, per-endpoint metering on both buffered and stream paths
+  (ExtractUsage-first), `fedMediaRefused` (one predicate for images +
+  audio, serve + transit), endpoint-level audio claim in the #119 gate,
+  e2e matrices (peek / splice byte-identity / metering / zero-dial gate /
+  fed per-path) + mutation checks, userguide + api-contract + README +
+  CHANGELOG. No deviations from the Decisions table.

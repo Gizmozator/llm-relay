@@ -148,7 +148,17 @@ func scanPartsDepth(raw json.RawMessage, types map[string]string, carried map[st
 // so the answer is deterministic when several are missing) that the
 // resolved target does not declare, or "" when the request may proceed.
 func modalityGate(endpoint string, body []byte, tgt *store.Target) string {
-	carried := carriedModalities(endpoint, body)
+	var carried map[string]bool
+	switch endpoint {
+	case EpTranscriptions, EpTranslations:
+		// #120 Decision 5: an upload to an STT endpoint IS audio input,
+		// endpoint-level and unconditionally — the JSON scanners cannot (and
+		// need not) parse multipart to know it. Speech claims nothing: its
+		// input is text, and text is never blocked.
+		carried = map[string]bool{store.ModalityAudio: true}
+	default:
+		carried = carriedModalities(endpoint, body)
+	}
 	if len(carried) == 0 {
 		return ""
 	}
