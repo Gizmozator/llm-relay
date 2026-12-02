@@ -86,12 +86,12 @@ in the wave so the enum enumerates the complete surface in one pass.
 
 | # | task | blocked by | done |
 |---|---|---|---|
-| 1 | Feature enum + route table driving mux registration + Features() | — | ☐ |
-| 2 | /api/info features wiring (main.go + Info) | 1 | ☐ |
-| 3 | moderations: constant + route + metering rule + fed refusal | 1 | ☐ |
-| 4 | GET /v1/models/{id} + OpenAI 404 | — | ☐ |
-| 5 | tests: features pins (every generation route declared; advertised == registered; /api/info additive), moderations e2e (byte-faithful passthrough, input estimated incl. array form, usage-wins, fed pins serve+transit+?x=1), models/{id} matrix (hit/miss/disabled/internal-hidden/group) | all | ☐ |
-| 6 | docs: userguide (moderations + models/{id} + features advertisement), api-contract (2 endpoints + /api/info field), README, CHANGELOG, plan ticks | all | ☐ |
+| 1 | Feature enum + route table driving mux registration + Features() | — | ☑ |
+| 2 | /api/info features wiring (main.go + Info) | 1 | ☑ |
+| 3 | moderations: constant + route + metering rule + fed refusal | 1 | ☑ |
+| 4 | GET /v1/models/{id} + OpenAI 404 | — | ☑ |
+| 5 | tests: features pins (every generation route declared; advertised == registered; /api/info additive), moderations e2e (byte-faithful passthrough, input estimated incl. array form, usage-wins, fed pins serve+transit+?x=1), models/{id} matrix (hit/miss/disabled/internal-hidden/group) | all | ☑ |
+| 6 | docs: userguide (moderations + models/{id} + features advertisement), api-contract (2 endpoints + /api/info field), README, CHANGELOG, plan ticks | all | ☑ |
 
 ## Verification
 
@@ -113,9 +113,29 @@ in the wave so the enum enumerates the complete surface in one pass.
 
 ## Open questions
 
-- Refusal predicate naming (fold vs sibling) — builder chooses, cites.
+- ~~Refusal predicate naming (fold vs sibling) — builder chooses, cites.~~
+  Resolved at ship: **fold + rename** to `FedRefusedPaths`/`IsFedRefusedPath`
+  (see Changelog — the invariant is about fed metering, not media size, so
+  one honestly-named refusal list beats a sibling pair that can drift).
 
 ## Changelog
 
 - 2026-12-02 — plan created (ticket body + owner features-enum addendum are
   the scope law; LAST in the wave by design).
+- 2026-12-02 — shipped. Refusal design (open question): **fold + rename** —
+  `MediaPaths`/`IsMediaPath` became `FedRefusedPaths`/`IsFedRefusedPath`
+  (fed side `fedMediaRefused` → `fedRefusedPath`) with `/v1/moderations`
+  folded in: the invariant is "a /v1/ path the transit meter does not name
+  is REFUSED, not served unmetered" — moderations joins on that reason, not
+  on being media, so the honest name is the refusal list, and one list
+  cannot drift (#120 ocr lesson). Pins: features table (declared features,
+  advertised == registered, no bare `mux.HandleFunc("POST /v1/` outside
+  the table, every table route routed), refused-paths lock-step, fed
+  metered-or-refused over the whole table (two documented pre-existing
+  exceptions: count_tokens pass-through; `/v1/responses` is NOT named by
+  the transit meter — a real pre-existing fairness gap, flagged to the
+  owner, out of #122 scope), moderations e2e (byte-faithful, input
+  estimated incl. summed array form, usage-wins, verdict never estimated
+  as completion, stream-path rule), models/{id} matrix with byte-equal
+  entry pins against the list, /api/info additive pins (features always,
+  empty never null).

@@ -31,6 +31,10 @@ const (
 	// prompt / mask), reply shape identical to generations.
 	EpImageEdits      = "image_edits"
 	EpImageVariations = "image_variations"
+	// Moderations (#122): plain JSON passthrough of the engine's verdict;
+	// the request's input text is the metered side (see the EpModerations
+	// rules in handle()).
+	EpModerations = "moderations"
 )
 
 // ExtractUsage parses the usage block of a non-streaming response body for
@@ -42,7 +46,11 @@ func ExtractUsage(endpoint string, body []byte) (tok pricing.Tokens, ok bool) {
 		// in practice (ok=false → the caller's per-endpoint rule), but an
 		// engine that DOES report usage is authoritative — same OpenAI
 		// shape as chat.
-		EpSpeech, EpTranscriptions, EpTranslations:
+		EpSpeech, EpTranscriptions, EpTranslations,
+		// Moderations (#122): verdict replies carry no usage block in
+		// practice (ok=false → the caller's input-text rule), but the same
+		// authority law holds — an engine that reports usage wins.
+		EpModerations:
 		var v struct {
 			Usage *struct {
 				PromptTokens     int64 `json:"prompt_tokens"`
@@ -355,6 +363,35 @@ func firstStringIn(raw json.RawMessage) string {
 		}
 	}
 	return ""
+}
+
+// moderationsInputChars returns the rune count of a moderations request's
+// `input` field (#122) — the text the engine was given. OpenAI allows BOTH
+// shapes: a plain string and an array of strings; the array's elements are
+// SUMMED, not just the first (Decision 5: billing only the first element
+// would silently under-bill a batch). A body without a parseable string or
+// string-array input yields 0 (a hostile body meters nothing rather than
+// guessing).
+func moderationsInputChars(body []byte) int64 {
+	var v struct {
+		Input json.RawMessage `json:"input"`
+	}
+	if json.Unmarshal(body, &v) != nil {
+		return 0
+	}
+	var s string
+	if json.Unmarshal(v.Input, &s) == nil {
+		return int64(utf8.RuneCountInString(s))
+	}
+	var arr []string
+	if json.Unmarshal(v.Input, &arr) == nil {
+		var n int64
+		for _, e := range arr {
+			n += int64(utf8.RuneCountInString(e))
+		}
+		return n
+	}
+	return 0
 }
 
 func firstUserInResponsesInput(raw json.RawMessage) string {

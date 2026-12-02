@@ -612,29 +612,30 @@ func TestAudioPeekModelFieldTooLong(t *testing.T) {
 }
 
 // ocr finding (#120): the fed refusal set and the mux's media routes are
-// ONE set now (proxy.MediaPaths) — pinned in both directions so #121
-// (image edits/variations) cannot drift one side without a red test:
-//  1. every MediaPaths entry is actually routed by the mux (behavior);
-//  2. every media route the mux registers is IN MediaPaths (source pin).
+// ONE set now (proxy.FedRefusedPaths, #122 fold of the old MediaPaths) —
+// pinned in both directions so no endpoint can drift one side without a red
+// test:
+//  1. every FedRefusedPaths entry is actually routed by the mux (behavior);
+//  2. every media/moderations generation route the mux's own table
+//     registers is IN FedRefusedPaths (source pin on features.go).
 //
-// A missed entry on the fed side would silently federate multi-MB media
-// bodies with no fairness row — the exact invariant fedMediaRefused
-// exists to hold.
-func TestMediaPathsLockStep(t *testing.T) {
+// A missed entry on the fed side would silently federate bodies with no
+// fairness row — the exact invariant fedRefusedPath exists to hold.
+func TestRefusedPathsLockStep(t *testing.T) {
 	h := newHarness(t, jsonAudioUpstream())
-	for _, p := range proxy.MediaPaths {
+	for _, p := range proxy.FedRefusedPaths {
 		resp := h.post(t, p, `{"model":"pub-model"}`, nil)
 		resp.Body.Close()
 		if resp.StatusCode == http.StatusNotFound {
-			t.Errorf("MediaPaths entry %s is not routed by the mux (refusal list without a local route)", p)
+			t.Errorf("FedRefusedPaths entry %s is not routed by the mux (refusal list without a local route)", p)
 		}
 	}
-	src, err := os.ReadFile("proxy.go")
+	src, err := os.ReadFile("features.go")
 	if err != nil {
 		t.Fatal(err)
 	}
 	inList := func(path string) bool {
-		for _, p := range proxy.MediaPaths {
+		for _, p := range proxy.FedRefusedPaths {
 			if p == path {
 				return true
 			}
@@ -642,15 +643,17 @@ func TestMediaPathsLockStep(t *testing.T) {
 		return false
 	}
 	for _, line := range strings.Split(string(src), "\n") {
-		for _, prefix := range []string{`mux.HandleFunc("POST /v1/images/`, `mux.HandleFunc("POST /v1/audio/`} {
-			i := strings.Index(line, prefix)
-			if i < 0 {
-				continue
-			}
-			rest := line[i+len(`mux.HandleFunc("POST `):]
-			path := rest[:strings.Index(rest, `"`)]
+		i := strings.Index(line, `{"POST /v1/`)
+		if i < 0 {
+			continue
+		}
+		rest := line[i+len(`{"`):]
+		path := rest[:strings.Index(rest, `"`)]
+		// The media families and moderations are the refused families:
+		// every such table route must be in the refusal list.
+		if strings.HasPrefix(path, "/v1/images/") || strings.HasPrefix(path, "/v1/audio/") || path == "/v1/moderations" {
 			if !inList(path) {
-				t.Errorf("mux registers media route %s but MediaPaths does not list it (fed would federate it unmetered)", path)
+				t.Errorf("route table registers %s but FedRefusedPaths does not list it (fed would federate it unmetered)", path)
 			}
 		}
 	}

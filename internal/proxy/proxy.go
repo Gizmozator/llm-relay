@@ -119,22 +119,20 @@ func New(db *sql.DB, rec *usage.Recorder, trustProxyHeaders bool) *Handler {
 }
 
 // Mux returns a handler with all relay routes registered — used by main and
-// by tests.
+// by tests. Every generation route comes from the GenerationRoutes table
+// (#122): the table drives registration AND the Features() advertisement,
+// so a POST /v1 route hand-added here outside the table is a pin failure
+// (TestMuxNoBareGenerationRoutes) — it would be served but never advertised.
 func (h *Handler) Mux() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/chat/completions", h.Chat)
-	mux.HandleFunc("POST /v1/completions", h.Completions)
-	mux.HandleFunc("POST /v1/responses", h.Responses)
-	mux.HandleFunc("POST /v1/messages/count_tokens", h.CountTokens)
-	mux.HandleFunc("POST /v1/messages", h.Messages)
-	mux.HandleFunc("POST /v1/embeddings", h.Embeddings)
-	mux.HandleFunc("POST /v1/images/generations", h.Images)
-	mux.HandleFunc("POST /v1/images/edits", h.ImageEdits)
-	mux.HandleFunc("POST /v1/images/variations", h.ImageVariations)
-	mux.HandleFunc("POST /v1/audio/speech", h.Speech)
-	mux.HandleFunc("POST /v1/audio/transcriptions", h.Transcriptions)
-	mux.HandleFunc("POST /v1/audio/translations", h.Translations)
+	for _, rt := range h.GenerationRoutes() {
+		mux.HandleFunc(rt.Pattern, rt.Handler)
+	}
+	// GET routes declare no feature (the enum enumerates generation
+	// capabilities): the catalog list, the single-model fetch (#122), the
+	// notice stack, the agent guide, the utilization view.
 	mux.HandleFunc("GET /v1/models", h.Models)
+	mux.HandleFunc("GET /v1/models/{id}", h.ModelInfo)
 	mux.HandleFunc("GET /v1/notices", h.Notices)
 	mux.HandleFunc("GET /v1/agent-guide", h.AgentGuide)
 	mux.HandleFunc("GET /v1/utilization", h.UtilizationREST)
@@ -200,33 +198,52 @@ func (h *Handler) Translations(w http.ResponseWriter, r *http.Request) {
 	h.handle(w, r, EpTranslations, true)
 }
 
-// MediaPaths lists the media endpoints the mux routes locally (#118 image
-// generation, #120 the audio trio, #121 image edits/variations). The
-// federation refusal consults THIS
-// list (fed/serve.go via IsMediaPath) instead of a duplicated literal:
-// one honest "media is not federated" statement that cannot drift from
-// what the relay actually serves (#120 ocr: two hand-maintained lists
-// drift the moment another media endpoint — image edits, #121 — lands,
-// and a missed entry silently federates multi-MB unbilled bodies).
-// TestMediaPathsLockStep pins both directions.
-var MediaPaths = []string{
+// Moderations is the OpenAI moderations passthrough (#122): plain JSON in
+// (`{model?, input}` — input is a string or an array of strings), the
+// engine's verdict JSON out, byte-faithful through the same pipeline (auth,
+// per-key buckets, red limit, selection, recording). The reply is a verdict,
+// not content: it never reaches the completion text estimator; the input
+// text is estimated instead (see the EpModerations metering rule).
+func (h *Handler) Moderations(w http.ResponseWriter, r *http.Request) {
+	h.handle(w, r, EpModerations, true)
+}
+
+// FedRefusedPaths lists the /v1 paths the federation REFUSES on both the
+// serve gate (fed/serve.go runServed) and hub transit (transitFrame)
+// (#118 images, #120 audio trio, #121 image edits/variations, #122
+// moderations). The invariant: the transit meter (fedEndpointFor) does not
+// name these endpoints, so a tunneled request it forwarded would move a
+// body between relays with NO fairness row — served unmetered (the #118
+// invariant). Refusal is the honest answer; metering them is its own
+// design (media: multi-MB bodies unbudgeted for tunnel bandwidth;
+// moderations: a verdict endpoint with no fed metering design yet).
+// The federation refusal consults THIS list (fed/serve.go via
+// IsFedRefusedPath) instead of a duplicated literal: one honest statement
+// that cannot drift from what the relay actually serves (#120 ocr: two
+// hand-maintained lists drift the moment another endpoint lands, and a
+// missed entry silently federates an unbilled body). TestRefusedPathsLockStep
+// pins both directions, and the fed package pins that every generation
+// route is metered-or-refused.
+var FedRefusedPaths = []string{
 	"/v1/images/generations",
 	"/v1/images/edits",
 	"/v1/images/variations",
 	"/v1/audio/speech",
 	"/v1/audio/transcriptions",
 	"/v1/audio/translations",
+	"/v1/moderations",
 }
 
-// IsMediaPath reports whether a path names a media endpoint. Query and
-// fragment are stripped first (same rule as fedEndpointFor): the mux
-// routes on the path alone and parks the rest, so a sender hiding the
-// path behind "?x=1" must not slip past the federation refusal.
-func IsMediaPath(path string) bool {
+// IsFedRefusedPath reports whether a path names a federation-refused
+// endpoint. Query and fragment are stripped first (same rule as
+// fedEndpointFor): the mux routes on the path alone and parks the rest, so
+// a sender hiding the path behind "?x=1" must not slip past the federation
+// refusal.
+func IsFedRefusedPath(path string) bool {
 	if i := strings.IndexAny(path, "?#"); i >= 0 {
 		path = path[:i]
 	}
-	for _, p := range MediaPaths {
+	for _, p := range FedRefusedPaths {
 		if p == path {
 			return true
 		}
@@ -234,9 +251,11 @@ func IsMediaPath(path string) bool {
 	return false
 }
 
-// Models lists the public catalog under the OpenAI /v1/models shape:
-// enabled groups plus enabled public models — internal members hidden,
-// name shadowing and dedupe resolved store-side (ListPublicCatalog).
+// modelEntry is one public-catalog entry in the OpenAI /v1/models shape.
+// ONE type behind both the list (GET /v1/models) and the single-model fetch
+// (GET /v1/models/{id}, #122) — the entry bytes cannot drift between the two
+// because there is only one builder (plan Decision 4: what is listed is
+// what is fetchable, byte-identical entries).
 //
 // Beyond the OpenAI trio each entry may carry the engine's own sizing
 // fields (context_length, max_tokens_cap, max_tokens_default — #37) so a
@@ -249,8 +268,24 @@ func IsMediaPath(path string) bool {
 // Every entry ALWAYS carries input_modalities / output_modalities (#119) —
 // unlike the sizing trio, the defaults are meaningful (text/text says the
 // model is honestly text↔text, silence would make every client guess).
-// Group entries carry the union over their ELIGIBLE members (a group that
-// routes a vision member is vision-capable; a disabled member's
+type modelEntry struct {
+	ID               string `json:"id"`
+	Object           string `json:"object"`
+	OwnedBy          string `json:"owned_by"`
+	ContextLength    int64  `json:"context_length,omitempty"`
+	MaxTokensCap     int64  `json:"max_tokens_cap,omitempty"`
+	MaxTokensDefault int64  `json:"max_tokens_default,omitempty"`
+	// Always emitted (#119) — no omitempty: the default is a statement.
+	InputModalities  []string `json:"input_modalities"`
+	OutputModalities []string `json:"output_modalities"`
+}
+
+// Models lists the public catalog under the OpenAI /v1/models shape:
+// enabled groups plus enabled public models — internal members hidden,
+// name shadowing and dedupe resolved store-side (ListPublicCatalog).
+//
+// Group entries carry the modality union over their ELIGIBLE members (a
+// group that routes a vision member is vision-capable; a disabled member's
 // capabilities are not on offer); an empty fold is text/text.
 func (h *Handler) Models(w http.ResponseWriter, r *http.Request) {
 	if _, _, err := h.authKey(r); err != nil {
@@ -262,10 +297,64 @@ func (h *Handler) Models(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	// Group modality unions (#119): ONE batched members read for every
-	// group row (same constant-query shape as /api/models), folded over
-	// the eligible members only. A failed read degrades to the text/text
-	// default with a log line — display data, never a gate.
+	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": h.catalogRows(entries)})
+}
+
+// ModelInfo answers the single-model fetch GET /v1/models/{id} (#122):
+// the SAME catalog call as the list (ListPublicCatalog) and the SAME entry
+// builder (catalogRows), so a fetched entry is byte-identical to the list's
+// entry for that name and groups resolve exactly like the list advertises
+// them (plan Decision 4 — one truth: what is listed is what is fetchable).
+// The reply is the single entry OBJECT (OpenAI shape: the object, not
+// wrapped in data[]).
+//
+// A miss — unknown name, disabled row, internal-hidden row — answers the
+// OpenAI 404 (see writeModelNotFound): the SAME bytes for unknown and
+// hidden, so the fetch cannot be used to probe the existence of internal
+// rows the catalog deliberately does not list.
+func (h *Handler) ModelInfo(w http.ResponseWriter, r *http.Request) {
+	if _, _, err := h.authKey(r); err != nil {
+		authError(w, err)
+		return
+	}
+	id := r.PathValue("id")
+	entries, err := store.ListPublicCatalog(h.DB)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	for _, row := range h.catalogRows(entries) {
+		if row.ID == id {
+			writeJSON(w, http.StatusOK, row)
+			return
+		}
+	}
+	writeModelNotFound(w, id)
+}
+
+// writeModelNotFound answers the OpenAI single-model-fetch 404 verbatim:
+// {"error":{"message":"The model 'x' does not exist",
+// "type":"invalid_request_error"}}. The repo's shared writeError maps 404
+// to type "not_found_error" — the OpenAI SDKs' model-fetch contract is
+// invalid_request_error here, so this one writer carries the exact shape
+// (and one message for unknown AND hidden ids — no existence leak).
+func writeModelNotFound(w http.ResponseWriter, id string) {
+	writeJSON(w, http.StatusNotFound, map[string]any{
+		"error": map[string]string{
+			"message": fmt.Sprintf("The model '%s' does not exist", id),
+			"type":    "invalid_request_error",
+		},
+	})
+}
+
+// catalogRows renders ListPublicCatalog entries into model entries — the
+// ONE builder behind both GET /v1/models and GET /v1/models/{id}.
+//
+// Group modality unions (#119): ONE batched members read for every group
+// row (same constant-query shape as /api/models), folded over the eligible
+// members only. A failed read degrades to the text/text default with a log
+// line — display data, never a gate.
+func (h *Handler) catalogRows(entries []store.PublicEntry) []modelEntry {
 	var groupIDs []int64
 	for _, e := range entries {
 		if e.Kind == store.TargetGroup {
@@ -281,20 +370,9 @@ func (h *Handler) Models(w http.ResponseWriter, r *http.Request) {
 			membersByGroup = mems
 		}
 	}
-	type entry struct {
-		ID               string `json:"id"`
-		Object           string `json:"object"`
-		OwnedBy          string `json:"owned_by"`
-		ContextLength    int64  `json:"context_length,omitempty"`
-		MaxTokensCap     int64  `json:"max_tokens_cap,omitempty"`
-		MaxTokensDefault int64  `json:"max_tokens_default,omitempty"`
-		// Always emitted (#119) — no omitempty: the default is a statement.
-		InputModalities  []string `json:"input_modalities"`
-		OutputModalities []string `json:"output_modalities"`
-	}
-	data := []entry{}
+	data := []modelEntry{}
 	for _, e := range entries {
-		row := entry{ID: e.Name, Object: "model", OwnedBy: "llm-relay"}
+		row := modelEntry{ID: e.Name, Object: "model", OwnedBy: "llm-relay"}
 		if e.Model != nil {
 			row.ContextLength = e.Model.ContextLength
 			row.MaxTokensCap = e.Model.MaxTokensCap
@@ -309,7 +387,7 @@ func (h *Handler) Models(w http.ResponseWriter, r *http.Request) {
 		}
 		data = append(data, row)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
+	return data
 }
 
 func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string, record bool) {
@@ -902,6 +980,13 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 					// nothing from a stream → 0.
 					tok = audioFallbackTokens(endpoint, body, nil)
 					estimated = true
+				} else if endpoint == EpModerations {
+					// #122, stream side (same discipline): a moderations
+					// reply is a verdict JSON, never content — the SSE text
+					// stats must not run over it. The input IS text: bill
+					// chars/4 of the request's input field, completion 0.
+					tok = EstimateTokens(moderationsInputChars(body), 0, 0)
+					estimated = true
 				} else {
 					tok = EstimateTokens(int64(len(body)), acc.textChars, acc.textWords)
 					estimated = true
@@ -964,6 +1049,18 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 						// 0 completion. An STT reply bills its `text` field
 						// as completion, prompt 0 (duration not measured).
 						tok = audioFallbackTokens(endpoint, body, respBody)
+						estimated = true
+					case EpModerations:
+						// #122: a moderations reply is the engine's VERDICT
+						// JSON, not content — the text estimator must never
+						// run over it (it would bill the client's own
+						// flagged/censored categories as generated tokens).
+						// The input IS text (like speech): prompt = chars/4
+						// of the request's `input` field — string OR
+						// string-array, ALL elements (billing only the first
+						// would under-bill a batch, Decision 5) — completion
+						// 0, estimated.
+						tok = EstimateTokens(moderationsInputChars(body), 0, 0)
 						estimated = true
 					default:
 						chars, words := completionTextStats(endpoint, respBody)

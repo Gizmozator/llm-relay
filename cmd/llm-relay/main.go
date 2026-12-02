@@ -254,6 +254,10 @@ func run() error {
 	// off answers 404 at the gate before any of this is reached.
 	apiSrv.Chat = ph
 	apiSrv.ChatPage = cfg.ChatPage
+	// The feature enum (#122): /api/info advertises what THIS relay serves,
+	// derived from the proxy's own mux table — registered ⇒ advertised, one
+	// source, nothing to keep in sync by hand.
+	apiSrv.Features = ph.Features()
 
 	healthz := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

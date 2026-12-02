@@ -14,7 +14,9 @@
 | `POST /v1/audio/speech` | OpenAI TTS (JSON in, binary audio out) | yes |
 | `POST /v1/audio/transcriptions` | OpenAI STT (multipart in, JSON `{text}` out) | yes |
 | `POST /v1/audio/translations` | OpenAI STT (same plumbing as transcriptions) | yes |
+| `POST /v1/moderations` | OpenAI moderations (JSON verdict passthrough) | yes |
 | `GET /v1/models` | catalog listing | — |
+| `GET /v1/models/{id}` | single-model fetch (entry identical to the list's) | — |
 
 Usage is taken from upstream `usage` reports (streaming included); a chars/4 heuristic is the
 fallback and such rows are flagged `usage_estimated`. The heuristic counts all visible output
@@ -89,3 +91,42 @@ declare `audio` input answers `400 unsupported_modality` before any dial — dis
 auto-detects whisper-style rows as audio-capable ([models → modalities](models.md)).
 Audio traffic is **not federated**: like images, the audio paths are refused over the
 federation tunnels (`path not served over the federation`).
+
+## Moderations
+
+`POST /v1/moderations` (#122) passes the OpenAI moderations shape through: JSON in
+(`{"model", "input"}` — `input` is a string or an array of strings), the engine's **verdict
+JSON out** (`{results:[{flagged, categories, category_scores}]}`), byte-faithful, through
+the same pipeline as every other endpoint (auth, per-key buckets, red limit, selection,
+recording). The usage row bills the **input text**: prompt tokens = a chars/4 estimate of
+the request's `input` field — both shapes, and an array's elements are **summed** (billing
+only the first would under-bill a batch) — completion **0**, flagged `usage_estimated`.
+The verdict reply is never run through the completion text estimator: it is a verdict, not
+content, and estimating it would bill the client's own flagged categories as generated
+tokens. An engine that reports a `usage` block wins over these rules, same precedence as
+every other dialect. Moderations traffic is **not federated**: the transit meter does not
+name the endpoint, so the paths are refused over the federation tunnels
+(`path not served over the federation`) rather than served with no fairness row.
+
+## Single-model fetch
+
+`GET /v1/models/{id}` (#122) answers the SDK's single-model fetch: the same public catalog
+as `GET /v1/models`, the same entry shape, and group names resolve exactly as the list
+advertises them — the fetched entry is byte-identical to the list's entry for that name
+(one catalog call, one builder, no drift). The reply is the bare entry object (OpenAI
+shape, not wrapped in `data[]`). Unknown, disabled and internal-hidden ids all answer the
+same OpenAI 404 (`{"error":{"message":"The model 'x' does not exist",
+"type":"invalid_request_error"}}`) — the fetch cannot probe the existence of rows the
+catalog deliberately hides.
+
+## What this relay serves — the features list
+
+Every generation route the relay registers declares its **feature** in the mux's own
+registration table: registered ⇒ advertised, nothing to keep in sync by hand. The set
+(`chat`, `completions`, `responses`, `messages`, `embeddings`, `images`, `audio`,
+`moderations` — it grows with the surface) rides `GET /api/info` as `features`, always
+present, sorted. A spoke, SDK or harness can read what **this** relay actually serves
+before trying an endpoint, instead of probing-and-guessing across a version skew. The
+feature enum is what a RELAY serves; the per-model `input_modalities` /
+`output_modalities` (#119) are what a MODEL does — distinct concepts, shared vocabulary
+where they overlap.
