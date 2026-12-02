@@ -423,6 +423,12 @@ export interface PublicModel {
   /** True for a federated entry (#87): a materialized row (or a group with
    *  a federated member). Additive — absent means local. */
   fed?: boolean;
+  /** Health (#112): the dashboard's badge, folded server-side (shared
+   *  health-cache verdict AND, for borrowed rows, the provider's stamp) —
+   *  the page never joins the live endpoint. Absent on group rows: a pool
+   *  has no per-row status, the client dashes it. */
+  online?: boolean;
+  draining?: boolean;
 }
 
 export interface Settings {

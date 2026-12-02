@@ -1,54 +1,22 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api, errMsg } from '../api';
-import type { LiveModel, LiveResponse } from '../api';
+import type { LiveResponse } from '../api';
 import { useAuth } from '../auth';
 import { fmtAgo, fmtDateTime, fmtDurationSec, fmtHourMinuteUTC, fmtInt } from '../format';
 import { formatMetricValue, LIVE_METRICS } from '../metrics';
 import type { Metric } from '../metrics';
 import { Banner, Card, Empty, Loading } from '../components/ui';
 import LineChart from '../components/LineChart';
+import { ModelStatusBadges, POOL_HINT, PoolStatusCell } from '../components/ModelCells';
 import { splitConnections } from './dashboardConnections';
 import { utilAxisMax } from '../utilaxis';
 
 const POLL_MS = 5000;
 const WINDOW_MIN = 60;
 
-/** Status badges for a real (per-row) model: online/offline, plus draining
- *  while online (a draining backend still serves running conversations). */
-function memberStatus(m: LiveModel) {
-  return (
-    <>
-      {m.online ? (
-        <span className="badge ok">online</span>
-      ) : (
-        <span className="badge err">offline</span>
-      )}
-      {m.online && m.draining && (
-        <span className="badge warn" title="No new sessions; running conversations finish">
-          draining
-        </span>
-      )}
-    </>
-  );
-}
-
-// Shared explanation for the group rows (status cell + backend cell titles).
-const POOL_HINT = 'Model group: several machines behind this name';
-
 // Composite key for "rows sharing this name AND upstream" (NUL cannot
 // occur in model names, so the parts cannot alias across fields).
 const keyTwin = (name: string, upstream: string) => `${name}\u0000${upstream}`;
-
-/** Pool row status cell: the server sends no member status on purpose
- *  (wiring is admin-only) — claiming "offline" would be a lie, so the cell
- *  shows a bare em-dash. */
-function poolStatus() {
-  return (
-    <span className="dim" title={POOL_HINT}>
-      —
-    </span>
-  );
-}
 
 /**
  * Default landing view: what the relay is doing right now. Polls /api/live
@@ -407,7 +375,9 @@ export default function DashboardPage() {
                         m.backend
                       )}
                     </td>
-                    <td>{m.pool ? poolStatus() : memberStatus(m)}</td>
+                    <td>
+                      {m.pool ? <PoolStatusCell /> : <ModelStatusBadges online={m.online} draining={m.draining} />}
+                    </td>
                     <td className="num">{fmtInt(m.active)}</td>
                   </tr>
                 ))}

@@ -286,8 +286,8 @@ func TestPublicModelsQueryCountBounded(t *testing.T) {
 	if pools != groups {
 		t.Errorf("only %d/%d pools rendered ranges through the counting handle", pools, groups)
 	}
-	if n := countedQueries.Load(); n > 4 {
-		t.Errorf("PublicModels ran %d queries for %d groups; want bounded (catalog + one batched members query)", n, groups)
+	if n := countedQueries.Load(); n > 5 {
+		t.Errorf("PublicModels ran %d queries for %d groups; want bounded (catalog + one batched members query + synthetic read + one backends read for the #112 status columns)", n, groups)
 	}
 }
 

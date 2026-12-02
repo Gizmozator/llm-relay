@@ -1,5 +1,17 @@
 # Model catalog: benchmark, pricing, output limits, aliases
 
+## Status column
+
+The user-facing **Models** page carries a **Status** column: an `online` /
+`offline` badge per model row, plus `draining` while online (a draining
+backend still serves running conversations but takes no new sessions). It is
+the dashboard's badge, same verdict and same fold: the server stamps each row
+from the shared backend-health cache (re-probed at most once a minute) and,
+for borrowed federation rows, folds in the provider's own health stamp — a row
+whose provider's engine is down reads offline on both pages even while the
+channel is up. Group rows show a dash: a pool has no single per-row status,
+and the page dashes instead of inventing an aggregate.
+
 ## Benchmark
 
 For self-hosted engines, the admin Models page has a **Benchmark** button per model:
