@@ -245,6 +245,10 @@ test('#109 the hub expand shows the relayed-to-them group, source-named', () => 
   // The Shared column stays the share-list →/← counts: relayed is NOT
   // folded in (the #107 pin above holds the exact count expression).
   assert.doesNotMatch(fed, /relayedTo\.length\} ←/);
+  // ocr round: an OFFLINE source peer is excluded — a dead spoke's relay set
+  // is cleared server-side (manager.go cats.set(peerID, nil)), so its
+  // lingering disabled rows must never be claimed as "relayed to them".
+  assert.match(fed, /filter\(\(o\) => o\.id !== p\.id && o\.online\)/);
 });
 
 test('#107 ocr: the loading/error guard exists once, no nested ternary', () => {

@@ -44,7 +44,8 @@ export interface FedInboundIndex {
   /** Hub side (#109): what this hub relays TO a peer from the OTHER spokes'
    *  catalogs — the union of the fromPeer buckets of the given peer ids,
    *  each row tagged with the peer it materializes from. The caller passes
-   *  every peer EXCEPT the destination: the server's relay set
+   *  every ONLINE peer EXCEPT the destination — an offline source's relay set
+   *  is cleared server-side, so its lingering rows must not count: the server's relay set
    *  (catalogCtl.others, internal/fed/catalog.go) excludes exactly the
    *  destination spoke and nothing else from the spoke catalogs, so this
    *  union mirrors it (peering-link catalogs are relayed too but materialize

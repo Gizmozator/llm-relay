@@ -8,7 +8,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 ## Unreleased
 
 - Federation (spoke): the Add-hub modal no longer baits password managers (the hub URL and the pasted `fed-` token now carry autocomplete hygiene — `new-password` on the secret, `off` on the URL), and adding a hub no longer pops a "copy this token now — shown once" modal (the token was minted on the hub and pasted in, so there is nothing to copy — the row's token-set badge confirms the save); the create API no longer echoes `fed_token` back in its response (#110)
-- Federation Servers (hub side): each peer row's expand gained a third group, **Relayed to them** — the models this hub relays to that peer from every OTHER spoke's catalog (the union of the other peers' materialized rows, self-excluded exactly as the server's relay set excludes the destination; each chip's tooltip names the source spoke), shown only when non-empty; the Shared column's →/← counts stay share-list figures with relayed rows deliberately not folded in — the spoke side got its mirror in #107 (#109)
+- Federation Servers (hub side): each peer row's expand gained a third group, **Relayed to them** — the models this hub relays to that peer from every OTHER ONLINE spoke's catalog (the union of the other peers' materialized rows, self-excluded and offline-excluded exactly as the server's relay set behaves: destination excluded, dead peers' relay cleared; each chip's tooltip names the source spoke), shown only when non-empty; the Shared column's →/← counts stay share-list figures with relayed rows deliberately not folded in — the spoke side got its mirror in #107 (#109)
 
 ## v0.3.11 — 2026-12-02
 

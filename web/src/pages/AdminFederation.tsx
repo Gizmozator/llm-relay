@@ -832,10 +832,13 @@ export default function AdminFederationPage() {
                         const inboundKnown = !!models.data && !!backends.data;
                         const inbound = inboundIndex.fromPeer(p.id);
                         // #109: what this hub relays TO this peer from the other
-                        // spokes' catalogs — the union of every OTHER peer's
+                        // spokes' catalogs — the union of every OTHER ONLINE peer's
                         // materialized rows. Self-exclusion mirrors the server's
                         // relay set (catalogCtl.others, internal/fed/catalog.go:
-                        // the destination is the only spoke excluded). Honest
+                        // the destination is the only spoke excluded), and offline
+                        // sources are skipped because a dead peer's relay set is
+                        // cleared server-side (manager.go cats.set(peerID, nil)) —
+                        // its rows linger disabled but are not being relayed. Honest
                         // caveat: the live relay set is the hub's in-memory spoke
                         // cache; these materialized rows are the client-visible
                         // proxy — they persist while the provider shares. Only the
@@ -844,7 +847,7 @@ export default function AdminFederationPage() {
                         const relayedTo =
                           expanded === p.id
                             ? inboundIndex.relayedTo(
-                                (peers.data ?? []).filter((o) => o.id !== p.id).map((o) => o.id),
+                                (peers.data ?? []).filter((o) => o.id !== p.id && o.online).map((o) => o.id),
                               )
                             : [];
                         return (
