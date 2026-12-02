@@ -53,6 +53,10 @@ func isKnownModality(v string) bool {
 // displayed (a corrupt value must be visible, not silently deleted) but
 // never matched — the gate and the catalog only ever read `known`.
 func ParseModalities(csv string) (known, unknown []string) {
+	// Non-nil empties: a row whose column is '' must serialize as [] on
+	// /v1/models, never null (the arrays are ALWAYS-present fields —
+	// #119 ocr / reviewer gap 2).
+	known, unknown = []string{}, []string{}
 	seen := map[string]bool{}
 	for _, part := range strings.Split(csv, ",") {
 		p := strings.TrimSpace(part)
@@ -148,7 +152,11 @@ func DetectModalities(name string, engineIn, engineOut []string) (in, out []stri
 			}
 		}
 		if len(hits) > 0 {
-			set := map[string]bool{}
+			// Heuristics EXTEND the text default (#119 ocr): a name-matched
+			// model still takes text — llava-vl is text+image in, not
+			// image-only. Only engine-declared lists are taken verbatim:
+			// the engine knows, a substring match does not.
+			set := map[string]bool{ModalityText: true}
 			for _, h := range hits {
 				set[h] = true
 			}

@@ -342,10 +342,10 @@ func TestProbeDetectsModalities(t *testing.T) {
 			"text", "text"},
 		{"garbage (not an array) falls to heuristics",
 			`{"id":"whisper-large","input_modalities":"yes"}`,
-			"audio", "text"},
+			"audio,text", "text"},
 		{"no fields: heuristics",
 			`{"id":"sd-v1.5"}`,
-			"text", "image"},
+			"text", "image,text"},
 		{"no fields, no markers: default",
 			`{"id":"qwen3-coder"}`,
 			"text", "text"},
@@ -368,5 +368,90 @@ func TestProbeDetectsModalities(t *testing.T) {
 					m.InputModalities, m.OutputModalities, tc.wantIn, tc.wantOut)
 			}
 		})
+	}
+}
+
+// #119 ocr: the Responses input list accepts BARE content items, not only
+// message-shaped ones — {"input":[{"type":"input_image",…}]} is a valid
+// request and must not walk past the gate. Bare string items claim
+// nothing and must not abort the scan of their siblings.
+func TestModalityGateResponsesBareItems(t *testing.T) {
+	t.Run("bare_item_refused", func(t *testing.T) {
+		g := newGateHarness(t) // text/text
+		body := `{"model":"pub-model","input":[{"type":"input_image","image_url":"http://x/y.png"}]}`
+		resp, errBody := g.postJSON(t, "/v1/responses", body)
+		if resp.StatusCode != 400 || errBody["code"] != "unsupported_modality" {
+			t.Fatalf("bare input_image item: status = %d body = %v, want 400 unsupported_modality", resp.StatusCode, errBody)
+		}
+		if got := g.cnt.n.Load(); got != 0 {
+			t.Errorf("refused bare item dialed %d times, want 0", got)
+		}
+	})
+	t.Run("mixed_with_strings_still_caught", func(t *testing.T) {
+		g := newGateHarness(t)
+		body := `{"model":"pub-model","input":["hi",{"type":"input_image","image_url":"http://x/y.png"}]}`
+		resp, errBody := g.postJSON(t, "/v1/responses", body)
+		if resp.StatusCode != 400 || errBody["code"] != "unsupported_modality" {
+			t.Fatalf("string-prefixed input: status = %d body = %v, want 400", resp.StatusCode, errBody)
+		}
+	})
+}
+
+// #119 ocr: an Anthropic tool_result block may itself carry a block list
+// containing an image — agent traffic returning an image through a tool
+// result IS an image input and must be gated.
+func TestModalityGateNestedToolResult(t *testing.T) {
+	g := newGateHarness(t) // text/text
+	body := `{"model":"pub-model","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"image","source":{"type":"base64","data":"AAA"}}]}]}]}`
+	resp, errBody := g.postJSON(t, "/v1/messages", body)
+	if resp.StatusCode != 400 || errBody["code"] != "unsupported_modality" {
+		t.Fatalf("nested tool_result image: status = %d body = %v, want 400 unsupported_modality", resp.StatusCode, errBody)
+	}
+	if got := g.cnt.n.Load(); got != 0 {
+		t.Errorf("nested refusal dialed %d times, want 0", got)
+	}
+}
+
+// #119 reviewer gap 3: fail-open on unparseable bodies pinned DEDICATED
+// (was only implied by the string-content suite). A body the scanner
+// cannot read claims nothing — it rides to the normal upstream validation
+// instead of inventing a refusal.
+func TestModalityGateMalformedFailsOpen(t *testing.T) {
+	g := newGateHarness(t)
+	for _, body := range []string{
+		`not json at all`,
+		`{"model":"pub-model","messages":"broken`,
+		`{"model":"pub-model","messages":[1,2,3]}`,
+		`{"model":"pub-model","input":[[[{"type":"input_image"}]]]}`,
+	} {
+		resp := g.h.post(t, "/v1/chat/completions", body, nil)
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		// The normal pipeline may answer its own 400 (unreadable model
+		// field) — that is the fail-open ride THROUGH the gate. The gate
+		// lying about an unreadable body is specifically a refusal carrying
+		// its unsupported_modality code.
+		if strings.Contains(string(raw), "unsupported_modality") {
+			t.Errorf("body %q: gate refused an unreadable body, want fail-open", body)
+		}
+	}
+}
+
+// #119 reviewer gap 2: a row whose column is corrupt-empty answers [] on
+// /v1/models (never null) — the arrays are always-present fields.
+func TestV1ModelsEmptySetNotNul(t *testing.T) {
+	g := newGateHarness(t)
+	if _, err := g.h.db.Exec(`UPDATE models SET input_modalities='', output_modalities='' WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	resp := agentGet(t, g.h.server.URL+"/v1/models", g.h.key)
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if strings.Contains(string(raw), `"input_modalities":null`) ||
+		strings.Contains(string(raw), `"output_modalities":null`) {
+		t.Errorf("/v1/models carries null modality arrays: %s", raw)
+	}
+	if !strings.Contains(string(raw), `"input_modalities":[]`) {
+		t.Errorf("/v1/models must show [] for the empty set: %s", raw)
 	}
 }

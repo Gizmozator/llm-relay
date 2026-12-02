@@ -213,30 +213,32 @@ func TestModalitiesPatchDoor(t *testing.T) {
 // Every heuristics-table entry pinned by name (owner addendum: the table
 // lives in ONE place and every entry is test-pinned — heuristics that
 // drift silently are worse than none). Matching is case-insensitive
-// substring on the model id.
+// substring on the model id. Heuristic hits EXTEND the text default
+// (#119 ocr): a name match proves the extra modality, never that text
+// went away.
 func TestDetectModalitiesHeuristics(t *testing.T) {
 	cases := []struct {
 		name string
 		in   string
 		out  string
 	}{
-		{"whisper-large-v3", "audio", "text"},
-		{"llava-vision", "image", "text"},
-		{"llava-vl", "image", "text"},
-		{"tts-1", "text", "audio"},
-		{"gpt-4o-audio-preview", "text", "audio"},
-		{"speech-synthesis-1", "text", "audio"},
-		{"sd-v1.5", "text", "image"},
-		{"sdxl-turbo", "text", "image"},
-		{"flux.1-dev", "text", "image"},
-		{"dall-e-3", "text", "image"},
-		{"imagen-3-generative", "text", "image"},
+		{"whisper-large-v3", "audio,text", "text"},
+		{"llava-vision", "image,text", "text"},
+		{"llava-vl", "image,text", "text"},
+		{"tts-1", "text", "audio,text"},
+		{"gpt-4o-audio-preview", "text", "audio,text"},
+		{"speech-synthesis-1", "text", "audio,text"},
+		{"sd-v1.5", "text", "image,text"},
+		{"sdxl-turbo", "text", "image,text"},
+		{"flux.1-dev", "text", "image,text"},
+		{"dall-e-3", "text", "image,text"},
+		{"imagen-3-generative", "text", "image,text"},
 		// No marker at all → the honest default.
 		{"qwen3-coder", "text", "text"},
 		// Markers accumulate per direction (in from -vision, out from -audio).
-		{"foo-vision-audio", "image", "audio"},
+		{"foo-vision-audio", "image,text", "audio,text"},
 		// Case-insensitive.
-		{"WHISPER-LARGE", "audio", "text"},
+		{"WHISPER-LARGE", "audio,text", "text"},
 	}
 	for _, c := range cases {
 		in, out := store.DetectModalities(c.name, nil, nil)
@@ -258,8 +260,8 @@ func TestDetectModalitiesEngineWins(t *testing.T) {
 	// Engine field present but garbage: filters to empty → NOT a
 	// declaration, heuristics apply (a lie must not beat a good guess).
 	in, out = store.DetectModalities("whisper-large", []string{"holo"}, nil)
-	if strings.Join(in, ",") != "audio" {
-		t.Errorf("garbage engine input = %v, want heuristics [audio]", in)
+	if strings.Join(in, ",") != "audio,text" {
+		t.Errorf("garbage engine input = %v, want heuristics [audio,text]", in)
 	}
 	// Partially known engine list: the known part contributes, the
 	// unknown token is dropped (sorted, deduped on the way out).
@@ -269,8 +271,8 @@ func TestDetectModalitiesEngineWins(t *testing.T) {
 	}
 	// Engine declares input only: output falls to heuristics (tts).
 	_, out = store.DetectModalities("mytts", []string{"text"}, nil)
-	if strings.Join(out, ",") != "audio" {
-		t.Errorf("output fallback = %v, want [audio]", out)
+	if strings.Join(out, ",") != "audio,text" {
+		t.Errorf("output fallback = %v, want [audio,text]", out)
 	}
 }
 
@@ -377,7 +379,7 @@ func TestSetModelModalitiesAuto(t *testing.T) {
 	if _, err := store.SetModelModalitiesAuto(d, m.ID, []string{"holo"}, nil); !errors.Is(err, store.ErrInvalid) {
 		t.Errorf("unknown value = %v, want ErrInvalid", err)
 	}
-	if _, err := store.SetModelModalitiesAuto(d, 9999, []string{"text"}, nil); !errors.Is(err, store.ErrNotFound) {
+	if _, err := store.SetModelModalitiesAuto(d, 9999, []string{"text"}, []string{"text"}); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("missing row = %v, want ErrNotFound", err)
 	}
 }
@@ -402,5 +404,54 @@ func TestUnionModalities(t *testing.T) {
 	in, out = store.UnionModalities(nil, nil)
 	if strings.Join(in, ",") != "text" || strings.Join(out, ",") != "text" {
 		t.Errorf("empty union = %v/%v, want [text]/[text]", in, out)
+	}
+}
+
+// #119 ocr: a heuristic hit EXTENDS the text default — llava-vl is
+// text+image in, not image-only (a name match does not prove the model
+// dropped text). Only engine-declared lists are taken verbatim.
+func TestDetectModalitiesHeuristicsExtendText(t *testing.T) {
+	in, out := store.DetectModalities("llava-vl", nil, nil)
+	if strings.Join(in, ",") != "image,text" {
+		t.Errorf("llava-vl input = %v, want [image,text]", in)
+	}
+	if strings.Join(out, ",") != "text" {
+		t.Errorf("llava-vl output = %v, want [text]", out)
+	}
+	in, out = store.DetectModalities("whisper-large", nil, nil)
+	if strings.Join(in, ",") != "audio,text" {
+		t.Errorf("whisper input = %v, want [audio,text]", in)
+	}
+	// Engine-declared stays verbatim — the engine knows best.
+	in, _ = store.DetectModalities("llava-vl", []string{"image"}, nil)
+	if strings.Join(in, ",") != "image" {
+		t.Errorf("engine-declared input = %v, want verbatim [image]", in)
+	}
+}
+
+// #119 ocr: re-detect must never persist an empty pair (an empty input set
+// would advertise nothing while the fail-open rule admits everything).
+func TestSetModelModalitiesAutoRejectsEmpty(t *testing.T) {
+	d := newModalityDB(t)
+	b, err := store.CreateBackend(d, "eng", "http://127.0.0.1:1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.CreateModel(d, b.ID, "up", "mm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SetModelModalitiesAuto(d, m.ID, nil, []string{"text"}); !errors.Is(err, store.ErrInvalid) {
+		t.Errorf("empty input = %v, want ErrInvalid", err)
+	}
+	if _, err := store.SetModelModalitiesAuto(d, m.ID, []string{"text"}, []string{}); !errors.Is(err, store.ErrInvalid) {
+		t.Errorf("empty output = %v, want ErrInvalid", err)
+	}
+	got, err := store.ModelByID(d, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(got.InputModalities, ",") != "text" {
+		t.Errorf("refused re-detect leaked: %v", got.InputModalities)
 	}
 }

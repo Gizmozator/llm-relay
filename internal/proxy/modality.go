@@ -70,17 +70,30 @@ func carriedModalities(endpoint string, body []byte) map[string]bool {
 		return carried
 	}
 	if endpoint == EpResponses {
-		// Responses dialect: input[] items, each with an optional content
-		// array (string content claims nothing).
+		// Responses dialect: input[] items are EITHER message-shaped (an
+		// optional content array) OR bare content items —
+		// {"input":[{"type":"input_image",…}]} is a valid request shape
+		// (#119 ocr: reading only the message shape let a bare item walk
+		// past the gate). Elements that are neither (bare strings) claim
+		// nothing and must not abort the scan of their siblings, so each
+		// element is read on its own.
 		var in struct {
-			Input []struct {
-				Content json.RawMessage `json:"content"`
-			} `json:"input"`
+			Input []json.RawMessage `json:"input"`
 		}
 		if json.Unmarshal(body, &in) != nil {
 			return carried
 		}
-		for _, item := range in.Input {
+		for _, raw := range in.Input {
+			var item struct {
+				Type    string          `json:"type"`
+				Content json.RawMessage `json:"content"`
+			}
+			if json.Unmarshal(raw, &item) != nil {
+				continue // not an object (e.g. a bare string): claims nothing
+			}
+			if m, ok := types[item.Type]; ok {
+				carried[m] = true
+			}
 			scanContentParts(item.Content, types, carried)
 		}
 		return carried
@@ -103,13 +116,22 @@ func carriedModalities(endpoint string, body []byte) map[string]bool {
 
 // scanContentParts walks one content array (a JSON array of typed parts)
 // and marks every modality a part type claims. A string content (or any
-// non-array) parses to nothing and claims nothing.
+// non-array) parses to nothing and claims nothing. Nested content is
+// walked too (#119 ocr): an Anthropic tool_result block may itself carry a
+// block list containing {"type":"image"} — agent traffic returning an
+// image through a tool result IS an image input. The depth bound only
+// stops pathological nesting; real payloads nest one, maybe two deep.
 func scanContentParts(raw json.RawMessage, types map[string]string, carried map[string]bool) {
-	if len(raw) == 0 {
+	scanPartsDepth(raw, types, carried, 0)
+}
+
+func scanPartsDepth(raw json.RawMessage, types map[string]string, carried map[string]bool, depth int) {
+	if len(raw) == 0 || depth > 4 {
 		return
 	}
 	var parts []struct {
-		Type string `json:"type"`
+		Type    string          `json:"type"`
+		Content json.RawMessage `json:"content"`
 	}
 	if json.Unmarshal(raw, &parts) != nil {
 		return
@@ -118,6 +140,7 @@ func scanContentParts(raw json.RawMessage, types map[string]string, carried map[
 		if m, ok := types[p.Type]; ok {
 			carried[m] = true
 		}
+		scanPartsDepth(p.Content, types, carried, depth+1)
 	}
 }
 

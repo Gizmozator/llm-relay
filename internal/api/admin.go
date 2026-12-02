@@ -693,13 +693,15 @@ func (s *Server) serveProbeBackend(w http.ResponseWriter, r *http.Request, id in
 		MaxTokensCap     int64 `json:"max_tokens_cap,omitempty"`
 		MaxTokensDefault int64 `json:"max_tokens_default,omitempty"`
 		// Detected modalities (#119): engine-declared fields first, pinned
-		// name heuristics second, text/text default. Emitted (with the
-		// detected marker) only when detection says something beyond the
-		// default — the same "show what was guessed" idiom as the sizing
+		// name heuristics second, text/text default. ALWAYS emitted (no
+		// omitempty — #119 ocr: an omitempty'd nil would drop the arrays
+		// while "detected" still rendered, leaving a chip with nothing
+		// under it); the marker says detection said something beyond the
+		// default, the same "show what was guessed" idiom as the sizing
 		// chips above. A proposal only: the probe never writes; the values
 		// reach a row through the add call (source 'auto').
-		InputModalities  []string `json:"input_modalities,omitempty"`
-		OutputModalities []string `json:"output_modalities,omitempty"`
+		InputModalities  []string `json:"input_modalities"`
+		OutputModalities []string `json:"output_modalities"`
 		Detected         bool     `json:"detected,omitempty"`
 	}
 	out := struct {
@@ -717,13 +719,15 @@ func (s *Server) serveProbeBackend(w http.ResponseWriter, r *http.Request, id in
 		}
 		for _, dm := range res.Models {
 			d := disc{ID: dm.ID, ContextLength: dm.ContextLength,
-				MaxTokensCap: dm.MaxTokensCap, MaxTokensDefault: dm.MaxTokensDefault}
+				MaxTokensCap: dm.MaxTokensCap, MaxTokensDefault: dm.MaxTokensDefault,
+				// Detection always yields >= [text] per direction, so the
+				// arrays are always real values now that omitempty is gone.
+				InputModalities:  dm.InputModalities,
+				OutputModalities: dm.OutputModalities}
 			// detected = the pair says more than text/text (the default
 			// needs no chip: nothing was guessed).
 			if !(len(dm.InputModalities) == 1 && dm.InputModalities[0] == store.ModalityText &&
 				len(dm.OutputModalities) == 1 && dm.OutputModalities[0] == store.ModalityText) {
-				d.InputModalities = dm.InputModalities
-				d.OutputModalities = dm.OutputModalities
 				d.Detected = true
 			}
 			if id, ok := inCatalog[dm.ID]; ok {
@@ -779,10 +783,13 @@ func (s *Server) serveAddBackendModels(w http.ResponseWriter, r *http.Request, i
 	}
 	created, skipped, err := store.AddModels(s.DB, id, in.ModelIDs, in.Modalities)
 	if err != nil {
-		if errors.Is(err, store.ErrInvalid) {
+		if errors.Is(err, store.ErrBadModality) {
 			// A seed carried a value outside the modality enum — a client
 			// mistake, not a create failure (same split as every other
-			// door's enum refusal).
+			// door's enum refusal). ErrBadModality, NOT plain ErrInvalid:
+			// AddModels can fail ErrInvalid for other reasons (bad backend,
+			// duplicate row) and this message must not mislabel those
+			// (#119 ocr).
 			writeErr(w, http.StatusBadRequest, "invalid modality in modalities")
 			return
 		}
@@ -884,7 +891,9 @@ func validateModalityFields(in, out *[]string) error {
 		if err := store.ValidateModalities(f.name, *f.val); err != nil {
 			// Unwrap to the client-facing phrase: the ErrInvalid marker
 			// is for store callers, the handler writes a plain 400.
-			return fmt.Errorf("%s", strings.TrimPrefix(err.Error(), store.ErrInvalid.Error()+": "))
+			// errors.New states "a plain client-facing phrase" — no
+			// re-formatting of an already-formatted string (#119 ocr).
+			return errors.New(strings.TrimPrefix(err.Error(), store.ErrInvalid.Error()+": "))
 		}
 	}
 	return nil

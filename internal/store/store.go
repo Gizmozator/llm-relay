@@ -26,6 +26,11 @@ var (
 	// shape) — the caller's request was malformed, nothing clashed.
 	// Handlers map it to 400.
 	ErrInvalid = errors.New("invalid input")
+	// ErrBadModality (#119) marks an ErrInvalid whose cause is specifically
+	// a value outside the modality enum, so a door can answer "invalid
+	// modality" without mislabeling every other ErrInvalid (bad backend id,
+	// duplicate row) as a modality problem.
+	ErrBadModality = errors.New("invalid modality")
 	// ErrLastAdmin marks a user update that would leave the system with no
 	// enabled admin (UpdateUser). Handlers map it to 400.
 	ErrLastAdmin = errors.New("last enabled admin")
@@ -1299,14 +1304,14 @@ func AddModels(db *sql.DB, backendID int64, upstreamIDs []string, seeds map[stri
 		}
 		inCSV, err := ModalitiesCSV(s.InputModalities)
 		if err != nil {
-			return nil, nil, fmt.Errorf("%w: %s: %s", ErrInvalid, mid, err.Error())
+			return nil, nil, fmt.Errorf("%w: %w: %s: %s", ErrInvalid, ErrBadModality, mid, err.Error())
 		}
 		if inCSV == "" {
 			inCSV = ModalityText
 		}
 		outCSV, err := ModalitiesCSV(s.OutputModalities)
 		if err != nil {
-			return nil, nil, fmt.Errorf("%w: %s: %s", ErrInvalid, mid, err.Error())
+			return nil, nil, fmt.Errorf("%w: %w: %s: %s", ErrInvalid, ErrBadModality, mid, err.Error())
 		}
 		if outCSV == "" {
 			outCSV = ModalityText
@@ -1919,6 +1924,14 @@ func updateModelModalitiesTx(tx *sql.Tx, id int64, p ModelPatch) error {
 // until the next manual edit. Validation is the door's (ErrInvalid on an
 // unknown token) so a caller can never seed garbage past the enum.
 func SetModelModalitiesAuto(db *sql.DB, id int64, in, out []string) (*Model, error) {
+	// #119 ocr: re-detect must never persist an empty pair — an empty
+	// input set would (via the fail-open rule) admit everything while
+	// advertising nothing, and an empty output set is a silent lie on
+	// /v1/models. Detection always produces >= [text]; this is the
+	// backstop for any other caller.
+	if len(in) == 0 || len(out) == 0 {
+		return nil, fmt.Errorf("%w: modalities must carry at least one value per direction", ErrInvalid)
+	}
 	inCSV, err := ModalitiesCSV(in)
 	if err != nil {
 		return nil, err

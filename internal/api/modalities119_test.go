@@ -186,12 +186,15 @@ func TestProbeProposalModalities(t *testing.T) {
 		t.Errorf("rich entry = %+v, want detected with [image,text] input", rich)
 	}
 	wh := out.Models[byID["whisper-large"]]
-	if !wh.Detected || strings.Join(wh.InputModalities, ",") != "audio" {
-		t.Errorf("heuristic entry = %+v, want detected with [audio] input", wh)
+	if !wh.Detected || strings.Join(wh.InputModalities, ",") != "audio,text" {
+		t.Errorf("heuristic entry = %+v, want detected with [audio,text] input", wh)
 	}
 	plain := out.Models[byID["plain-chat"]]
-	if plain.Detected || plain.InputModalities != nil {
-		t.Errorf("default entry = %+v, want no arrays and no detected marker", plain)
+	// #119 ocr: the arrays are ALWAYS emitted now (omitempty dropped) —
+	// the default pair rides as ["text"]/["text"] with no detected marker.
+	if plain.Detected || strings.Join(plain.InputModalities, ",") != "text" ||
+		strings.Join(plain.OutputModalities, ",") != "text" {
+		t.Errorf("default entry = %+v, want [text]/[text] and no detected marker", plain)
 	}
 	// The probe never writes: nothing in the catalog changed (no rows on
 	// this backend at all).
@@ -389,5 +392,37 @@ func TestPublicModelsCarriesModalities(t *testing.T) {
 	if strings.Join(out.Models[0].InputModalities, ",") != "image,text" ||
 		strings.Join(out.Models[0].OutputModalities, ",") != "text" {
 		t.Errorf("entry = %s, want [image,text]/[text]", raw)
+	}
+}
+
+// Reviewer gap 1 (#119): modalities_source is NOT writable from the wire.
+// A client must not forge 'manual' (which suppresses re-detect framing)
+// without a real modality edit — the field rides no input struct, so a
+// PATCH mentioning it must leave the source untouched.
+func TestPatchIgnoresModalitiesSource(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	admin := login(t, e)
+	m := m119Model(t, e, "forge-src")
+
+	// Alone: nothing writable was mentioned — source stays 'auto' either
+	// way (no-op 200 or 400, both acceptable; the invariant is the column).
+	resp := e.do(t, "PATCH", pathf("/api/admin/models/%d", m.ID),
+		`{"modalities_source":"manual"}`, admin)
+	resp.Body.Close()
+	if cur := m119Stored(t, e, m.ID); cur.ModalitiesSource != "auto" {
+		t.Errorf("source after forge-only PATCH = %q, want auto", cur.ModalitiesSource)
+	}
+
+	// Mixed with a real field: the real field applies, the forged one does
+	// not (and a modality edit flips the source — that is the ONLY path).
+	if resp := e.do(t, "PATCH", pathf("/api/admin/models/%d", m.ID),
+		`{"modalities_source":"manual","input_modalities":["text","image"]}`, admin); resp.StatusCode != 200 {
+		resp.Body.Close()
+		t.Fatalf("mixed PATCH = %d, want 200", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+	if cur := m119Stored(t, e, m.ID); cur.ModalitiesSource != "manual" {
+		t.Errorf("source after real modality edit = %q, want manual", cur.ModalitiesSource)
 	}
 }
