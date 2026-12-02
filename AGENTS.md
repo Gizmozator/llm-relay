@@ -70,10 +70,20 @@ before releases.
 
 ## Releases
 
-Version bumps: **0.0.1 (patch) by default**. A release that **breaks hub↔spoke
-compatibility** (federation protocol, frame shapes, handshake — anything that
-forces a spoke/hub upgrade pairing) is a **0.1.0 (minor)** bump instead. Owner
-may override either case explicitly. Run `make ci-full-race` before any release.
+We are pre-1.0: **1.0.0 is reserved for leaving beta**, never spent on
+features. Until then the minor digit carries feature signal:
+
+- **0.0.x (patch) by default** — fixes, refinements, docs, internal work, and
+  features that add no new public surface.
+- **0.1.0 (minor)** when the release contains any of: a **new public API
+  surface** (new `/v1` endpoints or modalities, new pricing dimensions), a
+  **federation protocol change** (new frame types or routes, handshake,
+  materialization), or a **hub↔spoke compatibility break** (anything that
+  forces a spoke/hub upgrade pairing).
+
+The minor bar is "a client, spoke, or operator gains something they can use"
+— not "the diff felt big". When unsure, it is a patch. Owner may override
+either case explicitly. Run `make ci-full-race` before any release.
 
 **CHANGELOG.md**: every commit that changes behavior adds **one line** describing
 what changed, inserted at the **top of the `## Unreleased` section** (reference
