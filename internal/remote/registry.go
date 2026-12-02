@@ -91,8 +91,13 @@ func NewRegistry(db *sql.DB, opts *Options, name, version string) *Registry {
 	}
 	o = o.WithDefaults()
 	if o.InstanceName == "" {
+		// Same contract as fed.NewManager (#123): a Docker short container ID
+		// (os.Hostname() inside a container) is a meaningless peer name that
+		// reads like a version hash, so DisplayInstance turns it into the
+		// generic "llm-relay"; a failed or empty hostname lookup keeps the
+		// same default. An explicit name below still overrides this.
 		if hn, err := os.Hostname(); err == nil && hn != "" {
-			o.InstanceName = hn
+			o.InstanceName = buildver.DisplayInstance(hn)
 		} else {
 			o.InstanceName = "llm-relay"
 		}

@@ -29,6 +29,31 @@ func TestLoadValidatesSecret(t *testing.T) {
 	}
 }
 
+// #123: INSTANCE_NAME is the display name this relay advertises on every
+// machine channel (fed hello/hello_ack + the remote registry). It parses into
+// Config.InstanceName verbatim; unset stays empty (the caller then falls back
+// to the hostname, container-ID-safe).
+func TestLoadInstanceName(t *testing.T) {
+	t.Setenv("JWT_SECRET", "0123456789abcdef0123456789abcdef")
+	t.Setenv("INSTANCE_NAME", " hub-1\n") // padded like an echo'd .env line
+	c, err := Load()
+	if err != nil {
+		t.Fatalf("config with INSTANCE_NAME rejected: %v", err)
+	}
+	if c.InstanceName != "hub-1" {
+		t.Errorf("InstanceName = %q, want %q (trimmed like every operator string)", c.InstanceName, "hub-1")
+	}
+	// Unset: empty, so the hostname fallback still applies downstream.
+	t.Setenv("INSTANCE_NAME", "")
+	c, err = Load()
+	if err != nil {
+		t.Fatalf("config without INSTANCE_NAME rejected: %v", err)
+	}
+	if c.InstanceName != "" {
+		t.Errorf("InstanceName = %q, want empty when unset", c.InstanceName)
+	}
+}
+
 // A full server signs dashboard/admin session JWTs, so it must have a real
 // secret; an unset one is refused.
 func TestLoadRequiresJWTForServer(t *testing.T) {

@@ -43,6 +43,15 @@ type Config struct {
 	PublicRelayURL     string `env:"PUBLIC_RELAY_URL"`
 	PublicDashboardURL string `env:"PUBLIC_DASHBOARD_URL"`
 
+	// InstanceName is this relay's display name on every machine channel:
+	// the federation hello/hello_ack identity (fed.Options.InstanceName) and
+	// the remote-backend registry name. Peers and the version banner show it
+	// instead of a raw hostname. Empty (the default) falls back to the
+	// hostname, and a Docker short container ID (a bare 12-hex hostname) to
+	// "llm-relay" — see version.DisplayInstance (#123). Bare-name convention
+	// (no prefix), like JWT_SECRET.
+	InstanceName string `env:"INSTANCE_NAME"`
+
 	// TLS listener for machine channels (plan 2026-11-24-remote-tls-v1):
 	// the relay mux is ALSO served over TLS on this port using the
 	// dashboard-generated (or installed) self-signed certificate; peers pin
@@ -255,6 +264,11 @@ func Load() (*Config, error) {
 	// the key (a trailing newline from an echo'd secret is the classic), and
 	// a whitespace-only value would become a zero-entropy HS256 key. Same
 	// normalization the headless block applies to its required vars.
+	// INSTANCE_NAME (#123): same trim normalization as every other operator
+	// string — this value rides the hello frame verbatim, and a trailing
+	// newline from an echo'd .env line would render as broken chrome in
+	// every peer UI (and make two operators' "hub-1" not match).
+	c.InstanceName = strings.TrimSpace(c.InstanceName)
 	c.JWTSecret = strings.TrimSpace(c.JWTSecret)
 	if c.JWTSecret != "" && len(c.JWTSecret) < 32 {
 		return nil, fmt.Errorf("config: JWT_SECRET must be at least 32 characters (openssl rand -hex 32)")

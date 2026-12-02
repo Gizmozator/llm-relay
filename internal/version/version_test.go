@@ -65,3 +65,37 @@ func TestIsRelease(t *testing.T) {
 		}
 	}
 }
+
+// #123: a Docker short container ID (os.Hostname() inside a container) is a
+// meaningless peer name that reads like a version hash, so it falls back to
+// the generic "llm-relay". ONLY the exact 12-lowercase-hex shape is replaced —
+// real hostnames, compose service names, and near-miss hex strings pass
+// through untouched.
+func TestDisplayInstance(t *testing.T) {
+	for _, tc := range []struct {
+		hostname string
+		want     string
+	}{
+		// The Docker short container ID: exactly 12 lowercase hex chars.
+		{"74fb91dc6c47", "llm-relay"},
+		{"000000000000", "llm-relay"},
+		{"abcdef012345", "llm-relay"},
+		// Real hostnames and compose service names pass through.
+		{"web01", "web01"},
+		{"hub.internal", "hub.internal"},
+		{"llm-relay-hub", "llm-relay-hub"},
+		{"relay", "relay"},
+		// Near-misses on the hex shape are NOT container IDs: wrong length,
+		// uppercase, or a non-hex char all pass through.
+		{"74fb91dc6c4", "74fb91dc6c4"},     // 11 hex
+		{"74fb91dc6c470", "74fb91dc6c470"}, // 13 hex
+		{"74FB91DC6C47", "74FB91DC6C47"},   // uppercase hex
+		{"74fb91dc6c4g", "74fb91dc6c4g"},   // non-hex char
+		// Empty stays empty: the caller keeps its own "lookup failed" branch.
+		{"", ""},
+	} {
+		if got := DisplayInstance(tc.hostname); got != tc.want {
+			t.Errorf("DisplayInstance(%q) = %q, want %q", tc.hostname, got, tc.want)
+		}
+	}
+}

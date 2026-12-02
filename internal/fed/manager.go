@@ -132,8 +132,13 @@ func NewManager(db *sql.DB, opts *Options) *Manager {
 	}
 	o = o.withDefaults() // zero fields get production defaults
 	if o.InstanceName == "" {
+		// No explicit name: fall back to the hostname, but a Docker short
+		// container ID (os.Hostname() inside a container) is a meaningless
+		// peer name that reads like a version hash (#123), so DisplayInstance
+		// turns it into the generic "llm-relay". A hostname lookup that fails
+		// or comes back empty keeps the same generic default.
 		if hn, err := os.Hostname(); err == nil && hn != "" {
-			o.InstanceName = hn
+			o.InstanceName = version.DisplayInstance(hn)
 		} else {
 			o.InstanceName = "llm-relay"
 		}

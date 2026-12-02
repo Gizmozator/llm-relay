@@ -74,3 +74,21 @@ func TestHubVersionWarnings(t *testing.T) {
 		}
 	}
 }
+
+// #123: Options.InstanceName wins over the hostname fallback. The hub echoes
+// its instance name in hello_ack.Name (the value a spoke stores and the red
+// version banner shows), so an operator-set name must reach the peer verbatim
+// — never the raw hostname (which inside Docker is a bare container ID).
+func TestHubHelloAckNameUsesInstanceName(t *testing.T) {
+	e := newHubEnv(t, &fed.Options{InstanceName: "hub-alpha"})
+	e.setRole(t, store.FedRoleHub)
+	c, err := wsDial(t, wsURL(e.srv), e.token, e.srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseNow()
+	ack := clientHello(t, c, fed.Protocol)
+	if ack.Name != "hub-alpha" {
+		t.Errorf("hello_ack.Name = %q, want the configured InstanceName %q", ack.Name, "hub-alpha")
+	}
+}

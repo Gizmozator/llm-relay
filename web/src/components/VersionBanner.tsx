@@ -56,7 +56,11 @@ export default function VersionBanner({ ver }: { ver: VersionInfo | null }) {
     return (
       <div className="banner banner-error version-banner" role="alert">
         <strong>This relay is out of date.</strong> {ver.version} is older than{' '}
-        {decision.newerThan.map((w) => `${w.name} (${w.version})`).join(', ')} —{' '}
+        {/* Each peer reads "<kind> <name> (<version>)" (#123): the kind
+            (spoke|hub|remote) names the machine a bare-hex instance name
+            (a Docker container ID) would otherwise read as a version hash —
+            the same shape the AdminFederation note already uses. */}
+        {decision.newerThan.map((w) => `${w.kind} ${w.name} (${w.version})`).join(', ')} —{' '}
         {n === 1 ? 'it' : 'they'} {n === 1 ? 'runs' : 'run'} a newer version. Update this server.
         {/* #99: when GitHub also has a newer release the red banner carries
             that fact too, so the two notices never stack — and decide has
