@@ -327,6 +327,17 @@ func DeleteConnSynthetic(db *sql.DB, connID int64) error {
 	if _, err := tx.Exec(`DELETE FROM fed_allowlist WHERE model_id IN (` + mods + `)`); err != nil {
 		return err
 	}
+	// #128: forget the durable acceptances for the names this teardown frees
+	// (before the model delete: the subselect reads the rows). The connection
+	// is gone for good, so its slug can be handed to a different provider —
+	// that stranger must not inherit an approval the admin gave to someone
+	// else. PurgeSynthetic deliberately does NOT do this: a restart keeps the
+	// decisions, that is the whole point of #128.
+	if _, err := tx.Exec(`DELETE FROM fed_price_accepted WHERE name IN
+		(SELECT name FROM models WHERE backend_id IN
+			(SELECT id FROM backends WHERE ` + connSyntheticWhere(connID) + `))`); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM models WHERE backend_id IN
 		(SELECT id FROM backends WHERE ` + connSyntheticWhere(connID) + `)`); err != nil {
 		return err
@@ -394,6 +405,16 @@ func DeleteLinkSynthetic(db *sql.DB, linkID int64) error {
 		PeerBackendURLLink(linkID)); err != nil {
 		return err
 	}
+	// #128: forget the durable acceptances for the names this teardown frees
+	// (before the model delete: the subselect reads the rows). A deleted link
+	// can be re-paired with a partner whose slug sanitizes to the same value,
+	// and that stranger must not inherit an approval made for the old one.
+	if _, err := tx.Exec(`DELETE FROM fed_price_accepted WHERE name IN
+		(SELECT name FROM models WHERE backend_id IN
+			(SELECT id FROM backends WHERE base_url=?))`,
+		PeerBackendURLLink(linkID)); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM models WHERE backend_id IN (`+mods+`)`,
 		PeerBackendURLLink(linkID)); err != nil {
 		return err
@@ -425,6 +446,14 @@ func DeleteBackendCascade(db *sql.DB, id int64) error {
 	// and the statement silently deletes nothing).
 	if _, err := tx.Exec(`DELETE FROM fed_allowlist WHERE model_id IN
 		(SELECT id FROM models WHERE backend_id=?)`, id); err != nil {
+		return err
+	}
+	// #128: forget the durable acceptances for the names this teardown frees
+	// (same before-the-model-delete rule as the allowlist sweep above). The
+	// provider is gone for good — a canonical name it held can be re-claimed
+	// by a different origin, which must not inherit this admin's approval.
+	if _, err := tx.Exec(`DELETE FROM fed_price_accepted WHERE name IN
+		(SELECT name FROM models WHERE backend_id=?)`, id); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM models WHERE backend_id=?`, id); err != nil {
@@ -876,6 +905,19 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 			b2i(in.ServerOwned), provOnline, rowID); err != nil {
 			return PriceGateNone, err
 		}
+		// #128 rename-after-accept: this arm renames the row when the frame
+		// matched through the alias or legacy-name arm (a hub slug change, a
+		// pre-namespacing migration) and leaves it UNGATED — the durable
+		// acceptance must move to the new name, or the next restart's re-push
+		// under that name finds no record and re-gates a price the admin
+		// already accepted. The gated arms (change gate, birth gate) are
+		// untouched: a gated row does not serve, and its rename re-keys when
+		// the gate lifts through this arm.
+		if rowName != in.Name {
+			if err := rekeyAcceptedPrice(tx, rowName, in.Name, newPrice); err != nil {
+				return PriceGateNone, err
+			}
+		}
 		if curPending == 0 {
 			return PriceGateNone, tx.Commit()
 		}
@@ -902,21 +944,11 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 	// below stands exactly as before: a never-accepted model still gates,
 	// and a price the admin never agreed to still gates.
 	birth := [4]int64{in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite}
-	if accepted, has, err := matchAcceptedPrice(tx, in.Name); err != nil {
+	if has, err := matchAcceptedPrice(tx, in.Name, birth); err != nil {
 		return PriceGateNone, err
-	} else if has && accepted == birth {
-		if _, err := tx.Exec(`INSERT INTO models(backend_id, upstream_model, name, visibility,
-			enabled, price_in, price_out, price_cache_read, price_cache_write, context_length,
-			bench_tok_per_s, concurrency_limit, busy_threshold_pct, max_tokens_cap, max_tokens_default,
-			alias, fed_wire_name, fastpass_mode, fastpass_schedule, fastpass_limit, fastpass_slots, server_owned,
-			fed_provider_online, fed_visibility, price_pending,
-			pending_price_in, pending_price_out, pending_price_cache_read, pending_price_cache_write)
-			VALUES(?,?,?,'public',1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'all',0,NULL,NULL,NULL,NULL)`,
-			backendID, in.UpstreamModel, in.Name, in.PriceIn, in.PriceOut, in.PriceCacheRead,
-			in.PriceCacheWrite, in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit,
-			orDefault(in.BusyThresholdPct, 80), capV, defV,
-			nullable(wantAlias), wire,
-			fpMode, fpSchedule, fpLimit, fpSlots, b2i(in.ServerOwned), provOnline); err != nil {
+	} else if has {
+		if err := insertMaterializedModel(tx, backendID, in, wantAlias, wire,
+			fpMode, fpSchedule, fpLimit, fpSlots, capV, defV, provOnline, false); err != nil {
 			return PriceGateNone, err
 		}
 		if err := insertAuditTx(tx, AuditSystem, "model.price_autoaccepted", in.Name,
@@ -933,20 +965,8 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 	// auto-clear the change gate has always had. The audit line is part of
 	// this transaction: a new borrowed row awaiting acceptance with no trail
 	// is the silent arrival the gate exists to make loud.
-	_, err = tx.Exec(`INSERT INTO models(backend_id, upstream_model, name, visibility,
-		enabled, price_in, price_out, price_cache_read, price_cache_write, context_length,
-		bench_tok_per_s, concurrency_limit, busy_threshold_pct, max_tokens_cap, max_tokens_default,
-		alias, fed_wire_name, fastpass_mode, fastpass_schedule, fastpass_limit, fastpass_slots, server_owned,
-		fed_provider_online, fed_visibility, price_pending,
-		pending_price_in, pending_price_out, pending_price_cache_read, pending_price_cache_write)
-		VALUES(?,?,?,'public',1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'all',1,?,?,?,?)`,
-		backendID, in.UpstreamModel, in.Name, in.PriceIn, in.PriceOut, in.PriceCacheRead,
-		in.PriceCacheWrite, in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit,
-		orDefault(in.BusyThresholdPct, 80), capV, defV,
-		nullable(wantAlias), wire,
-		fpMode, fpSchedule, fpLimit, fpSlots, b2i(in.ServerOwned), provOnline,
-		in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite)
-	if err != nil {
+	if err := insertMaterializedModel(tx, backendID, in, wantAlias, wire,
+		fpMode, fpSchedule, fpLimit, fpSlots, capV, defV, provOnline, true); err != nil {
 		// No row was created: no gate was set either, so the outcome is
 		// None — a caller must never switch on Birth for a failed upsert
 		// (#124 ocr: Birth+error would log/keep a row that does not exist).
@@ -957,6 +977,45 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 		return PriceGateNone, err
 	}
 	return PriceGateBirth, tx.Commit()
+}
+
+// insertMaterializedModelCols is the shared column list of the two INSERT
+// arms of UpsertFedModelGated (#128 ocr): the birth gate and the #128
+// auto-accept must land the same 29 columns in the same order — hoisting the
+// list means a future models column cannot silently arrive in one arm only.
+const insertMaterializedModelCols = `INSERT INTO models(backend_id, upstream_model, name, visibility,
+		enabled, price_in, price_out, price_cache_read, price_cache_write, context_length,
+		bench_tok_per_s, concurrency_limit, busy_threshold_pct, max_tokens_cap, max_tokens_default,
+		alias, fed_wire_name, fastpass_mode, fastpass_schedule, fastpass_limit, fastpass_slots, server_owned,
+		fed_provider_online, fed_visibility, price_pending,
+		pending_price_in, pending_price_out, pending_price_cache_read, pending_price_cache_write)
+		VALUES(?,?,?,'public',1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'all',`
+
+// insertMaterializedModel writes one materialized row on the INSERT side of
+// UpsertFedModelGated, where the frame refers to no existing row. The two
+// arms differ only in the gate tail: gated=true is the #124 birth gate —
+// price_pending=1 with the frame's proposal parked in the pending columns;
+// gated=false is the #128 auto-accept — price_pending=0 with the pending
+// columns NULL (the active columns ARE the accepted price). The column list
+// and the common argument order live here once so the two arms cannot
+// silently diverge when models grows a column (#128 ocr).
+func insertMaterializedModel(tx *sql.Tx, backendID int64, in FedModelInput,
+	wantAlias, wire string, fpMode, fpSchedule string, fpLimit, fpSlots, capV, defV int64,
+	provOnline int, gated bool) error {
+	args := []any{backendID, in.UpstreamModel, in.Name, in.PriceIn, in.PriceOut, in.PriceCacheRead,
+		in.PriceCacheWrite, in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit,
+		orDefault(in.BusyThresholdPct, 80), capV, defV,
+		nullable(wantAlias), wire,
+		fpMode, fpSchedule, fpLimit, fpSlots, b2i(in.ServerOwned), provOnline}
+	q := insertMaterializedModelCols
+	if gated {
+		q += `1,?,?,?,?)`
+		args = append(args, in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite)
+	} else {
+		q += `0,NULL,NULL,NULL,NULL)`
+	}
+	_, err := tx.Exec(q, args...)
+	return err
 }
 
 // readPriceProposal loads one row's gate state for Accept: the stored
@@ -991,44 +1050,63 @@ func readPriceProposal(q rowQuerier, id int64) (*PriceChange, bool, error) {
 	return &pc, true, nil
 }
 
-// recordAcceptedPrice upserts the durable acceptance record for one
-// canonical model name (#128). The admin's decision used to live only as
+// recordAcceptedPrice records one durable acceptance for one canonical
+// model name (#128). The admin's decision used to live only as
 // price_pending=0 on the materialized row — but a restart purges every
 // synthetic row (PurgeSynthetic) and the provider's re-push is a fresh
 // INSERT, born gated again: every accepted model went back to "awaiting
 // price acceptance" on every restart (#128). The record lives in
 // fed_price_accepted (migration 0037), which PurgeSynthetic never touches,
-// keyed on models.name — the federation's globally-unique id for a
-// provider-model, stable across reconnects (a synthetic backend's base_url
-// is not: hub://c<conn> changes when the channel reconnects). Runs on the
-// caller's executor so the decision and its record commit as one fact.
+// keyed on (models.name, price) — the federation's globally-unique id for a
+// provider-model plus the agreed price, stable across reconnects (a
+// synthetic backend's base_url is not: hub://c<conn> changes when the
+// channel reconnects). A name keeps EVERY price it was ever accepted at:
+// accept P, later accept Q, and both stay agreed — if the provider walks
+// back to P across a restart, that price was demonstrably accepted and
+// must not re-gate (a single-slot record that overwrote P with Q would
+// re-gate the walk-back). Re-accepting the same quadruple dedupes on the
+// composite key. Runs on the caller's executor so the decision and its
+// record commit as one fact.
 func recordAcceptedPrice(q dbExec, name string, p [4]int64) error {
 	_, err := q.Exec(`INSERT INTO fed_price_accepted(name, price_in, price_out,
 		price_cache_read, price_cache_write) VALUES(?,?,?,?,?)
-		ON CONFLICT(name) DO UPDATE SET price_in=excluded.price_in,
-		price_out=excluded.price_out, price_cache_read=excluded.price_cache_read,
-		price_cache_write=excluded.price_cache_write`,
+		ON CONFLICT DO NOTHING`,
 		name, p[0], p[1], p[2], p[3])
 	return err
 }
 
-// matchAcceptedPrice reports the durable accepted price for one canonical
-// name (#128): ok=false when the name was never accepted. The birth-gate
-// INSERT arm of UpsertFedModelGated consults it so a row re-materialized
-// after a restart at the price the admin already accepted is born UNGATED —
-// the decision survives the row it was made on.
-func matchAcceptedPrice(q rowQuerier, name string) ([4]int64, bool, error) {
-	var p [4]int64
-	err := q.QueryRow(`SELECT price_in, price_out, price_cache_read, price_cache_write
-		FROM fed_price_accepted WHERE name=?`, name).
-		Scan(&p[0], &p[1], &p[2], &p[3])
-	if errors.Is(err, sql.ErrNoRows) {
-		return [4]int64{}, false, nil
-	}
+// matchAcceptedPrice reports whether the admin ever accepted this exact
+// price for this canonical name (#128): true iff fed_price_accepted holds
+// a row matching the name AND all four prices. The birth-gate INSERT arm
+// of UpsertFedModelGated consults it so a row re-materialized after a
+// restart at a price the admin already accepted is born UNGATED — the
+// decision survives the row it was made on.
+func matchAcceptedPrice(q rowQuerier, name string, p [4]int64) (bool, error) {
+	var ok int
+	err := q.QueryRow(`SELECT EXISTS(SELECT 1 FROM fed_price_accepted WHERE name=? AND
+		price_in=? AND price_out=? AND price_cache_read=? AND price_cache_write=?)`,
+		name, p[0], p[1], p[2], p[3]).Scan(&ok)
 	if err != nil {
-		return [4]int64{}, false, err
+		return false, err
 	}
-	return p, true, nil
+	return ok == 1, nil
+}
+
+// rekeyAcceptedPrice moves the durable acceptance records from one canonical
+// name to another (#128): the UPDATE arm of UpsertFedModelGated renames a
+// row matched through the alias or legacy-name arm (a hub slug change, a
+// pre-namespacing migration), and the acceptance must follow the row — if
+// it stayed under the stale name the next restart's re-push under the new
+// name would find no record and re-gate a price the admin already accepted.
+// Only an UNGATED row's rename reaches here (its record exists by
+// construction: accept writes it, and the 0037 backfill wrote it for every
+// pre-#128 serving row), so the move is unconditional: delete the old
+// name's history, insert the new name at the row's current prices.
+func rekeyAcceptedPrice(q dbExec, oldName, newName string, p [4]int64) error {
+	if _, err := q.Exec(`DELETE FROM fed_price_accepted WHERE name=?`, oldName); err != nil {
+		return err
+	}
+	return recordAcceptedPrice(q, newName, p)
 }
 
 // AcceptFedModelPrice applies a gated row's pending prices and restores

@@ -903,3 +903,185 @@ func TestPriceGateRestartNeverAcceptedStillGates(t *testing.T) {
 		t.Fatalf("pending count = %d (%v), want both gated rows counted", n, err)
 	}
 }
+
+// TestPriceGateWalkBackRestartUngated (#128 fix round): a name remembers
+// EVERY price it was ever accepted at. Accept P → provider reprices to Q →
+// admin accepts Q → provider walks back to P → restart: the re-push at P
+// must be UNGATED — the admin demonstrably agreed to P once. With the
+// single-slot record (Q overwrote P) this re-push finds no match and is
+// born gated again.
+func TestPriceGateWalkBackRestartUngated(t *testing.T) {
+	e := newRawGateEnv(t) // birth-gated at P = 100/200/300/400
+	if _, err := store.AcceptFedModelPrice(e.d, e.rowID); err != nil {
+		t.Fatal(err)
+	}
+	// Provider reprices to Q; the admin accepts the new price.
+	if out := e.push(t, gateInput(func(in *store.FedModelInput) { in.PriceIn = 999 })); out != store.PriceGatePending {
+		t.Fatalf("reprice to Q = %v, want pending", out)
+	}
+	if _, err := store.AcceptFedModelPrice(e.d, e.rowID); err != nil {
+		t.Fatal(err)
+	}
+	// Provider walks back to P. While the row lives this is still a reprice
+	// away from the stored Q, so it parks pending (#59) — the durable
+	// question is what a RESTART does with a price accepted long ago.
+	if out := e.push(t, gateInput(func(*store.FedModelInput) {})); out != store.PriceGatePending {
+		t.Fatalf("walk-back to P while live = %v, want pending (stored is Q)", out)
+	}
+	if out := restartRePush(t, e, func(*store.FedModelInput) {}); out != store.PriceGateNone {
+		t.Fatalf("restart re-push at the first accepted price = %v, want none (P was accepted)", out)
+	}
+	if m := e.model(t); m.PricePending {
+		t.Fatalf("walk-back re-materialization is gated: %+v", m)
+	}
+	// Q stays accepted too: both prices live in the record.
+	if out := restartRePush(t, e, func(in *store.FedModelInput) { in.PriceIn = 999 }); out != store.PriceGateNone {
+		t.Fatalf("restart re-push at the second accepted price = %v, want none (Q was accepted)", out)
+	}
+	// And the history is not a rubber stamp: a third price nobody accepted
+	// still gates.
+	if out := restartRePush(t, e, func(in *store.FedModelInput) { in.PriceIn = 555 }); out != store.PriceGateBirth {
+		t.Fatalf("restart re-push at a never-accepted price = %v, want birth", out)
+	}
+}
+
+// acceptedRecords counts durable acceptance rows for one name (#128).
+func acceptedRecords(t *testing.T, d *sql.DB, name string) int {
+	t.Helper()
+	var n int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM fed_price_accepted WHERE name=?`, name).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// TestPriceGateTeardownForgets (#128 fix round): a durable acceptance is
+// FORGOTTEN when the provider is permanently removed — DeleteBackendCascade
+// (peer delete), DeleteLinkSynthetic (peering link delete) and
+// DeleteConnSynthetic (hub connection delete) each free the canonical name,
+// and a stranger that later claims it must not inherit an approval made for
+// someone else (the all-zero price makes name+price equality a very weak
+// guard on its own). PurgeSynthetic must NOT forget — that restart keeps the
+// decisions is pinned by TestPriceGateAcceptSurvivesRestart.
+func TestPriceGateTeardownForgets(t *testing.T) {
+	cases := []struct {
+		name     string
+		baseURL  string
+		teardown func(t *testing.T, d *sql.DB, backendID int64)
+	}{
+		{"backend-cascade", store.PeerBackendURL(7), func(t *testing.T, d *sql.DB, id int64) {
+			if err := store.DeleteBackendCascade(d, id); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"link", store.PeerBackendURLLink(3), func(t *testing.T, d *sql.DB, _ int64) {
+			if err := store.DeleteLinkSynthetic(d, 3); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"conn", store.HubBackendURL(1), func(t *testing.T, d *sql.DB, _ int64) {
+			if err := store.DeleteConnSynthetic(d, 1); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := migratedDB(t)
+			b, err := store.EnsureSyntheticBackend(d, "fed", tc.baseURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := &gateEnv{d: d, backendID: b.ID}
+			if out := e.push(t, gateInput(func(*store.FedModelInput) {})); out != store.PriceGateBirth {
+				t.Fatalf("first materialization = %v, want birth", out)
+			}
+			var id int64
+			if err := d.QueryRow(`SELECT id FROM models WHERE name='hub/alice/model'`).Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			e.rowID = id
+			if _, err := store.AcceptFedModelPrice(d, id); err != nil {
+				t.Fatal(err)
+			}
+			if n := acceptedRecords(t, d, "hub/alice/model"); n != 1 {
+				t.Fatalf("records after accept = %d, want 1", n)
+			}
+			tc.teardown(t, d, b.ID)
+			if n := acceptedRecords(t, d, "hub/alice/model"); n != 0 {
+				t.Fatalf("records after teardown = %d, want 0: a freed canonical name must not keep an approval made for the removed provider", n)
+			}
+			// The name is free again: a re-materialization at the forgotten
+			// approval's exact quadruple is BORN GATED — the admin decides
+			// again for whoever this provider turns out to be.
+			b2, err := store.EnsureSyntheticBackend(d, "fed", tc.baseURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.backendID = b2.ID
+			if out := e.push(t, gateInput(func(*store.FedModelInput) {})); out != store.PriceGateBirth {
+				t.Fatalf("re-materialization after teardown = %v, want birth (acceptance forgotten with the provider)", out)
+			}
+		})
+	}
+}
+
+// TestPriceGateRenameAfterAccept (#128 fix round): an accepted row renamed
+// through the legacy-name arm (a hub that upgraded to global naming) must
+// carry its durable acceptance to the new name — if the record stays under
+// the stale name, the next restart's re-push under the new name finds no
+// match and re-gates a price the admin already accepted.
+func TestPriceGateRenameAfterAccept(t *testing.T) {
+	d := migratedDB(t)
+	b, err := store.EnsureSyntheticBackend(d, "peer-fed", store.PeerBackendURL(7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &gateEnv{d: d, backendID: b.ID}
+	// Pre-namespacing arrival: the plain name, accepted.
+	if out := e.push(t, gateInput(func(in *store.FedModelInput) { in.Name = "plain/model" })); out != store.PriceGateBirth {
+		t.Fatalf("first materialization = %v, want birth", out)
+	}
+	var id int64
+	if err := d.QueryRow(`SELECT id FROM models WHERE name='plain/model'`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	e.rowID = id
+	if _, err := store.AcceptFedModelPrice(d, id); err != nil {
+		t.Fatal(err)
+	}
+	// The hub upgrades to global naming: the frame arrives with the new
+	// canonical name plus the legacy plain name at the SAME prices — the row
+	// moves in place through the legacy arm of the ungated clear path.
+	if out := e.push(t, gateInput(func(in *store.FedModelInput) {
+		in.Name, in.LegacyName = "hub/alice/model", "plain/model"
+	})); out != store.PriceGateNone {
+		t.Fatalf("rename re-push = %v, want none", out)
+	}
+	var rowID int64
+	if err := d.QueryRow(`SELECT id FROM models WHERE name='hub/alice/model'`).Scan(&rowID); err != nil {
+		t.Fatalf("row was not renamed: %v", err)
+	}
+	if rowID != id {
+		t.Fatalf("rename changed the row id (%d → %d)", id, rowID)
+	}
+	// Restart: the re-push arrives under the NEW name at the accepted price.
+	if err := store.PurgeSynthetic(d); err != nil {
+		t.Fatal(err)
+	}
+	b2, err := store.EnsureSyntheticBackend(d, "peer-fed", store.PeerBackendURL(7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.backendID = b2.ID
+	if out := e.push(t, gateInput(func(in *store.FedModelInput) { in.Name = "hub/alice/model" })); out != store.PriceGateNone {
+		t.Fatalf("re-push under the renamed accepted row = %v, want none (the acceptance must follow the rename)", out)
+	}
+	// The stale name holds nothing any more: a stranger claiming the old name
+	// cannot ride the moved acceptance.
+	if out := e.push(t, gateInput(func(in *store.FedModelInput) {
+		in.Name, in.UpstreamModel = "plain/model", "up-other"
+	})); out != store.PriceGateBirth {
+		t.Fatalf("re-push under the stale name = %v, want birth (the record moved with the row)", out)
+	}
+}

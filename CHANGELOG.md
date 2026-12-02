@@ -7,7 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
-- Restart no longer re-gates accepted models: price acceptance is now recorded durably (`fed_price_accepted`, migration 0037) keyed on the model's canonical federation name, so when a hub/spoke restart purges the materialized rows and the reconnecting provider re-pushes its catalog, a model re-materialized at the SAME accepted prices is inserted ungated and resumes serving with no re-acceptance (audited `model.price_autoaccepted`); a re-push at a changed price, and any model the admin never accepted, still gate exactly as before (#128)
+- Restart no longer re-gates accepted models: price acceptance is now recorded durably (`fed_price_accepted`, migration 0037) keyed on the model's canonical federation name **and price**, so when a hub/spoke restart purges the materialized rows and the reconnecting provider re-pushes its catalog, a model re-materialized at the SAME accepted prices is inserted ungated and resumes serving with no re-acceptance (audited `model.price_autoaccepted`); a re-push at a changed price, and any model the admin never accepted, still gate exactly as before. A name keeps **every** price it was ever accepted at (a provider walking back to an older accepted price across a restart does not re-gate), the upgrade **backfills** acceptances for synthetic rows already serving at migration time, the record **follows a rename** of an accepted row, and it is **forgotten when the provider is removed** (deleting a peer, hub connection or peering link clears its records, so a different provider later claiming the freed name is born gated instead of inheriting someone else's approval) (#128)
 
 ## v0.4.0 — 2026-12-02
 
