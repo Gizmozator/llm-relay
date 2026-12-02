@@ -580,3 +580,115 @@ func TestMigrate0036ModalityBackfill(t *testing.T) {
 		}
 	}
 }
+
+// 0037 (#128): fed_price_accepted exists after Migrate and holds ONE ROW
+// PER (name, price) pair ever accepted — the composite key keeps the whole
+// acceptance history of a name (accept P, later accept Q: a walk-back to P
+// across a restart must not re-gate a price the admin demonstrably agreed
+// to), and re-inserting the same quadruple — the shape recordAcceptedPrice
+// writes on a repeat accept — dedupes via ON CONFLICT DO NOTHING.
+func TestMigrate0037PriceAcceptedTable(t *testing.T) {
+	d, err := Open(filepath.Join(t.TempDir(), "b37.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	applyUpTo(t, d, "0036_modalities.sql")
+	if err := Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO fed_price_accepted(name, price_in, price_out,
+		price_cache_read, price_cache_write) VALUES('hub/a/m',1,2,3,4)`); err != nil {
+		t.Fatal(err)
+	}
+	// A second accepted price for the same name is a SEPARATE record, not
+	// an overwrite: both stay agreed.
+	if _, err := d.Exec(`INSERT INTO fed_price_accepted(name, price_in, price_out,
+		price_cache_read, price_cache_write) VALUES('hub/a/m',9,2,3,4)
+		ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatal(err)
+	}
+	// The same quadruple again dedupes on the composite key.
+	if _, err := d.Exec(`INSERT INTO fed_price_accepted(name, price_in, price_out,
+		price_cache_read, price_cache_write) VALUES('hub/a/m',1,2,3,4)
+		ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := d.Query(`SELECT price_in, price_out, price_cache_read, price_cache_write
+		FROM fed_price_accepted WHERE name='hub/a/m' ORDER BY price_in`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got [][4]int64
+	for rows.Next() {
+		var p [4]int64
+		if err := rows.Scan(&p[0], &p[1], &p[2], &p[3]); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, p)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != [4]int64{1, 2, 3, 4} || got[1] != [4]int64{9, 2, 3, 4} {
+		t.Errorf("records = %v, want both accepted prices kept once each", got)
+	}
+}
+
+// 0037 backfill (#128 fix round): rows accepted BEFORE this migration existed
+// — synthetic serving rows, price_pending=0 — carry no record, so without the
+// upgrade backfill the first restart after the upgrade re-gates every one of
+// them, the exact symptom the table exists to remove. The backfill records
+// the serving synthetic rows and leaves alone the gated ones (a pending
+// proposal is not an acceptance) and the local ones (not this table's
+// business). Migrations run at DB-open BEFORE PurgeSynthetic, so the upgrade
+// still sees the rows to read.
+func TestMigrate0037BackfillsAcceptedPrices(t *testing.T) {
+	d, err := Open(filepath.Join(t.TempDir(), "old37.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	applyUpTo(t, d, "0036_modalities.sql")
+	// The pre-0037 world: a hub-side peer:// backend and a spoke-side hub://
+	// backend, each with one SERVING (price_pending=0 — accepted or
+	// grandfathered) and one gated model, plus a local backend whose serving
+	// row must stay out of the table.
+	if _, err := d.Exec(`INSERT INTO backends(id,name,base_url,created_at)
+		VALUES(1,'peer','peer://7','t'),(2,'hub-c1','hub://c1','t'),(3,'local','http://local','t')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO models(backend_id,upstream_model,name,enabled,
+			price_in,price_out,price_cache_read,price_cache_write,price_pending)
+		VALUES(1,'up-a','hub/a/accepted',1,11,12,13,14,0),
+		      (1,'up-b','hub/a/gated',1,21,22,23,24,1),
+		      (2,'up-c','hub/c/accepted',1,31,32,33,34,0),
+		      (3,'up-d','local-row',1,41,42,43,44,0)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	var p [4]int64
+	for name, want := range map[string][4]int64{
+		"hub/a/accepted": {11, 12, 13, 14},
+		"hub/c/accepted": {31, 32, 33, 34},
+	} {
+		if err := d.QueryRow(`SELECT price_in, price_out, price_cache_read, price_cache_write
+			FROM fed_price_accepted WHERE name=?`, name).Scan(&p[0], &p[1], &p[2], &p[3]); err != nil {
+			t.Fatalf("serving synthetic row %q got no acceptance record: %v", name, err)
+		}
+		if p != want {
+			t.Errorf("%s record = %v, want the row's serving prices %v", name, p, want)
+		}
+	}
+	var n int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM fed_price_accepted WHERE name IN
+		('hub/a/gated','local-row')`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("backfilled %d rows that must stay out (gated synthetic / local) — a pending proposal is not an acceptance", n)
+	}
+}

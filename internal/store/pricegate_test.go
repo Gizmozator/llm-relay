@@ -777,3 +777,311 @@ func TestNoMigrationRetroGatesPrices(t *testing.T) {
 		}
 	}
 }
+
+// ------------------------------------------------------------ #128 durable acceptance
+
+// restartRePush simulates a hub/spoke restart: PurgeSynthetic (the startup
+// sweep the fed Manager runs on every Reload) deletes the synthetic backend
+// and its materialized rows, then the provider reconnects — EnsureSynthetic
+// Backend re-creates the backend and the catalog re-push re-inserts the row.
+// Returns the env repointed at the fresh backend and the re-materialized
+// row's outcome.
+func restartRePush(t *testing.T, e *gateEnv, mut func(*store.FedModelInput)) store.PriceGateOutcome {
+	t.Helper()
+	if err := store.PurgeSynthetic(e.d); err != nil {
+		t.Fatal(err)
+	}
+	b, err := store.EnsureSyntheticBackend(e.d, "peer-fed", store.PeerBackendURL(7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.backendID = b.ID
+	out := e.push(t, gateInput(mut))
+	var id int64
+	if err := e.d.QueryRow(`SELECT id FROM models WHERE name='hub/alice/model'`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	e.rowID = id
+	return out
+}
+
+// TestPriceGateAcceptSurvivesRestart (#128): the admin's acceptance must
+// outlive the row it was made on. Materialize → accept → restart sweep →
+// re-push at the SAME prices: the row is re-materialized UNGATED (no birth
+// gate, no pending proposal), the banner count is empty, the row serves,
+// and the auto-accept is audited. Without the durable fed_price_accepted
+// record this re-push is born gated again — the exact restart re-gate #128
+// reports.
+func TestPriceGateAcceptSurvivesRestart(t *testing.T) {
+	e := newRawGateEnv(t)
+	if _, err := store.AcceptFedModelPrice(e.d, e.rowID); err != nil {
+		t.Fatal(err)
+	}
+	if out := restartRePush(t, e, func(*store.FedModelInput) {}); out != store.PriceGateNone {
+		t.Fatalf("re-materialization at the accepted price = %v, want none (must not be born gated)", out)
+	}
+	m := e.model(t)
+	if m.PricePending {
+		t.Fatalf("re-materialized row gated again: %+v", m)
+	}
+	if m.PendingPriceIn != nil || m.PendingPriceOut != nil ||
+		m.PendingPriceCacheRead != nil || m.PendingPriceCacheWrite != nil {
+		t.Fatalf("re-materialized row carries a pending proposal: %+v", m)
+	}
+	if got := e.storedPrices(t); got != [4]int64{100, 200, 300, 400} {
+		t.Fatalf("prices = %v, want the accepted set", got)
+	}
+	if n, err := store.PricePendingCount(e.d); err != nil || n != 0 {
+		t.Fatalf("pending count = %d (%v), want 0 after the restart re-push", n, err)
+	}
+	if _, _, err := store.ModelByName(e.d, "hub/alice/model"); err != nil {
+		t.Fatalf("auto-accepted row does not serve: %v", err)
+	}
+	// The auto-accept is audited (loud, like every gate event) and the
+	// restart re-push did NOT re-audit a birth arrival.
+	if n := auditCount(t, e.d, "model.price_autoaccepted", "hub/alice/model"); n != 1 {
+		t.Fatalf("auto-accept audit rows = %d, want 1", n)
+	}
+	if n := auditCount(t, e.d, "model.price_pending", "hub/alice/model"); n != 1 {
+		t.Fatalf("birth audit rows = %d, want only the original birth (the restart must not re-gate)", n)
+	}
+}
+
+// TestPriceGateRestartPriceChangeGates (#128 guard): the durable record
+// matches the ACCEPTED price only. Accept at one price, restart, re-push at
+// a DIFFERENT price: the admin never agreed to this one, so the row is born
+// gated again and the banner counts it.
+func TestPriceGateRestartPriceChangeGates(t *testing.T) {
+	e := newRawGateEnv(t)
+	if _, err := store.AcceptFedModelPrice(e.d, e.rowID); err != nil {
+		t.Fatal(err)
+	}
+	if out := restartRePush(t, e, func(in *store.FedModelInput) { in.PriceIn = 999 }); out != store.PriceGateBirth {
+		t.Fatalf("re-materialization at a new price = %v, want birth (never-accepted price must gate)", out)
+	}
+	if m := e.model(t); !m.PricePending {
+		t.Fatalf("re-priced row not gated: %+v", m)
+	}
+	if n, err := store.PricePendingCount(e.d); err != nil || n != 1 {
+		t.Fatalf("pending count = %d (%v), want 1 (the new price awaits acceptance)", n, err)
+	}
+	// Accepting the new price records it: a second restart at the NEW price
+	// resumes serving without another round-trip.
+	if _, err := store.AcceptFedModelPrice(e.d, e.rowID); err != nil {
+		t.Fatal(err)
+	}
+	if out := restartRePush(t, e, func(in *store.FedModelInput) { in.PriceIn = 999 }); out != store.PriceGateNone {
+		t.Fatalf("re-push at the newly accepted price = %v, want none", out)
+	}
+	if n, err := store.PricePendingCount(e.d); err != nil || n != 0 {
+		t.Fatalf("pending count = %d (%v), want 0 after accepting the new price", n, err)
+	}
+}
+
+// TestPriceGateRestartNeverAcceptedStillGates (#124 guard): the durable
+// record is written ONLY by ACCEPT. A birth-gated row that was never
+// accepted, purged and re-pushed at the same prices, must still be born
+// gated — and so must a brand-new name that was never seen at all. Without
+// this pin, "match the incoming price" could silently lift the birth gate
+// on rows no admin ever decided on.
+func TestPriceGateRestartNeverAcceptedStillGates(t *testing.T) {
+	e := newRawGateEnv(t) // born gated, NEVER accepted
+	if out := restartRePush(t, e, func(*store.FedModelInput) {}); out != store.PriceGateBirth {
+		t.Fatalf("re-push of a never-accepted row = %v, want birth", out)
+	}
+	if m := e.model(t); !m.PricePending {
+		t.Fatalf("never-accepted row not gated after restart: %+v", m)
+	}
+	// A brand-new name on the same backend: no record, born gated. (Fresh
+	// upstream too: (backend_id, upstream_model) is unique per backend.)
+	if out := e.push(t, gateInput(func(in *store.FedModelInput) {
+		in.Name, in.UpstreamModel = "hub/alice/other", "up-other"
+	})); out != store.PriceGateBirth {
+		t.Fatalf("first materialization of a new name = %v, want birth", out)
+	}
+	if n, err := store.PricePendingCount(e.d); err != nil || n != 2 {
+		t.Fatalf("pending count = %d (%v), want both gated rows counted", n, err)
+	}
+}
+
+// TestPriceGateWalkBackRestartUngated (#128 fix round): a name remembers
+// EVERY price it was ever accepted at. Accept P → provider reprices to Q →
+// admin accepts Q → provider walks back to P → restart: the re-push at P
+// must be UNGATED — the admin demonstrably agreed to P once. With the
+// single-slot record (Q overwrote P) this re-push finds no match and is
+// born gated again.
+func TestPriceGateWalkBackRestartUngated(t *testing.T) {
+	e := newRawGateEnv(t) // birth-gated at P = 100/200/300/400
+	if _, err := store.AcceptFedModelPrice(e.d, e.rowID); err != nil {
+		t.Fatal(err)
+	}
+	// Provider reprices to Q; the admin accepts the new price.
+	if out := e.push(t, gateInput(func(in *store.FedModelInput) { in.PriceIn = 999 })); out != store.PriceGatePending {
+		t.Fatalf("reprice to Q = %v, want pending", out)
+	}
+	if _, err := store.AcceptFedModelPrice(e.d, e.rowID); err != nil {
+		t.Fatal(err)
+	}
+	// Provider walks back to P. While the row lives this is still a reprice
+	// away from the stored Q, so it parks pending (#59) — the durable
+	// question is what a RESTART does with a price accepted long ago.
+	if out := e.push(t, gateInput(func(*store.FedModelInput) {})); out != store.PriceGatePending {
+		t.Fatalf("walk-back to P while live = %v, want pending (stored is Q)", out)
+	}
+	if out := restartRePush(t, e, func(*store.FedModelInput) {}); out != store.PriceGateNone {
+		t.Fatalf("restart re-push at the first accepted price = %v, want none (P was accepted)", out)
+	}
+	if m := e.model(t); m.PricePending {
+		t.Fatalf("walk-back re-materialization is gated: %+v", m)
+	}
+	// Q stays accepted too: both prices live in the record.
+	if out := restartRePush(t, e, func(in *store.FedModelInput) { in.PriceIn = 999 }); out != store.PriceGateNone {
+		t.Fatalf("restart re-push at the second accepted price = %v, want none (Q was accepted)", out)
+	}
+	// And the history is not a rubber stamp: a third price nobody accepted
+	// still gates.
+	if out := restartRePush(t, e, func(in *store.FedModelInput) { in.PriceIn = 555 }); out != store.PriceGateBirth {
+		t.Fatalf("restart re-push at a never-accepted price = %v, want birth", out)
+	}
+}
+
+// acceptedRecords counts durable acceptance rows for one name (#128).
+func acceptedRecords(t *testing.T, d *sql.DB, name string) int {
+	t.Helper()
+	var n int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM fed_price_accepted WHERE name=?`, name).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// TestPriceGateTeardownForgets (#128 fix round): a durable acceptance is
+// FORGOTTEN when the provider is permanently removed — DeleteBackendCascade
+// (peer delete), DeleteLinkSynthetic (peering link delete) and
+// DeleteConnSynthetic (hub connection delete) each free the canonical name,
+// and a stranger that later claims it must not inherit an approval made for
+// someone else (the all-zero price makes name+price equality a very weak
+// guard on its own). PurgeSynthetic must NOT forget — that restart keeps the
+// decisions is pinned by TestPriceGateAcceptSurvivesRestart.
+func TestPriceGateTeardownForgets(t *testing.T) {
+	cases := []struct {
+		name     string
+		baseURL  string
+		teardown func(t *testing.T, d *sql.DB, backendID int64)
+	}{
+		{"backend-cascade", store.PeerBackendURL(7), func(t *testing.T, d *sql.DB, id int64) {
+			if err := store.DeleteBackendCascade(d, id); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"link", store.PeerBackendURLLink(3), func(t *testing.T, d *sql.DB, _ int64) {
+			if err := store.DeleteLinkSynthetic(d, 3); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"conn", store.HubBackendURL(1), func(t *testing.T, d *sql.DB, _ int64) {
+			if err := store.DeleteConnSynthetic(d, 1); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := migratedDB(t)
+			b, err := store.EnsureSyntheticBackend(d, "fed", tc.baseURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := &gateEnv{d: d, backendID: b.ID}
+			if out := e.push(t, gateInput(func(*store.FedModelInput) {})); out != store.PriceGateBirth {
+				t.Fatalf("first materialization = %v, want birth", out)
+			}
+			var id int64
+			if err := d.QueryRow(`SELECT id FROM models WHERE name='hub/alice/model'`).Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			e.rowID = id
+			if _, err := store.AcceptFedModelPrice(d, id); err != nil {
+				t.Fatal(err)
+			}
+			if n := acceptedRecords(t, d, "hub/alice/model"); n != 1 {
+				t.Fatalf("records after accept = %d, want 1", n)
+			}
+			tc.teardown(t, d, b.ID)
+			if n := acceptedRecords(t, d, "hub/alice/model"); n != 0 {
+				t.Fatalf("records after teardown = %d, want 0: a freed canonical name must not keep an approval made for the removed provider", n)
+			}
+			// The name is free again: a re-materialization at the forgotten
+			// approval's exact quadruple is BORN GATED — the admin decides
+			// again for whoever this provider turns out to be.
+			b2, err := store.EnsureSyntheticBackend(d, "fed", tc.baseURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.backendID = b2.ID
+			if out := e.push(t, gateInput(func(*store.FedModelInput) {})); out != store.PriceGateBirth {
+				t.Fatalf("re-materialization after teardown = %v, want birth (acceptance forgotten with the provider)", out)
+			}
+		})
+	}
+}
+
+// TestPriceGateRenameAfterAccept (#128 fix round): an accepted row renamed
+// through the legacy-name arm (a hub that upgraded to global naming) must
+// carry its durable acceptance to the new name — if the record stays under
+// the stale name, the next restart's re-push under the new name finds no
+// match and re-gates a price the admin already accepted.
+func TestPriceGateRenameAfterAccept(t *testing.T) {
+	d := migratedDB(t)
+	b, err := store.EnsureSyntheticBackend(d, "peer-fed", store.PeerBackendURL(7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &gateEnv{d: d, backendID: b.ID}
+	// Pre-namespacing arrival: the plain name, accepted.
+	if out := e.push(t, gateInput(func(in *store.FedModelInput) { in.Name = "plain/model" })); out != store.PriceGateBirth {
+		t.Fatalf("first materialization = %v, want birth", out)
+	}
+	var id int64
+	if err := d.QueryRow(`SELECT id FROM models WHERE name='plain/model'`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	e.rowID = id
+	if _, err := store.AcceptFedModelPrice(d, id); err != nil {
+		t.Fatal(err)
+	}
+	// The hub upgrades to global naming: the frame arrives with the new
+	// canonical name plus the legacy plain name at the SAME prices — the row
+	// moves in place through the legacy arm of the ungated clear path.
+	if out := e.push(t, gateInput(func(in *store.FedModelInput) {
+		in.Name, in.LegacyName = "hub/alice/model", "plain/model"
+	})); out != store.PriceGateNone {
+		t.Fatalf("rename re-push = %v, want none", out)
+	}
+	var rowID int64
+	if err := d.QueryRow(`SELECT id FROM models WHERE name='hub/alice/model'`).Scan(&rowID); err != nil {
+		t.Fatalf("row was not renamed: %v", err)
+	}
+	if rowID != id {
+		t.Fatalf("rename changed the row id (%d → %d)", id, rowID)
+	}
+	// Restart: the re-push arrives under the NEW name at the accepted price.
+	if err := store.PurgeSynthetic(d); err != nil {
+		t.Fatal(err)
+	}
+	b2, err := store.EnsureSyntheticBackend(d, "peer-fed", store.PeerBackendURL(7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.backendID = b2.ID
+	if out := e.push(t, gateInput(func(in *store.FedModelInput) { in.Name = "hub/alice/model" })); out != store.PriceGateNone {
+		t.Fatalf("re-push under the renamed accepted row = %v, want none (the acceptance must follow the rename)", out)
+	}
+	// The stale name holds nothing any more: a stranger claiming the old name
+	// cannot ride the moved acceptance.
+	if out := e.push(t, gateInput(func(in *store.FedModelInput) {
+		in.Name, in.UpstreamModel = "plain/model", "up-other"
+	})); out != store.PriceGateBirth {
+		t.Fatalf("re-push under the stale name = %v, want birth (the record moved with the row)", out)
+	}
+}
