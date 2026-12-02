@@ -155,8 +155,10 @@ func DetectModalities(name string, engineIn, engineOut []string) (in, out []stri
 // re-detect. Per direction, in order:
 //
 //  1. engine-declared PATH tokens (modalityDetection.Paths) — verbatim;
-//  2. KEYWORD rules over the entry (modalityDetection.Keywords) — extend
-//     the text floor, like any other heuristic;
+//  2. KEYWORD rules over the entry (modalityDetection.Keywords) — an
+//     ADDITIVE cue extends the text floor (a vision LLM reads text and
+//     image), an EXCLUSIVE cue replaces it on its own side (a whisper's
+//     input is audio, a generator's output is image);
 //  3. the pinned name heuristics;
 //  4. the text default.
 //
@@ -181,27 +183,32 @@ func detectModalityPair(name string, pathIn, pathOut, kwIn, kwOut []string) (in,
 }
 
 // detectOneDirection resolves one direction: explicit engine tokens verbatim,
-// else the keyword tier, else the name heuristics, else text.
+// else the keyword tier (already floor-resolved), else the name heuristics,
+// else text.
 func detectOneDirection(name, direction string, engine, keyword []string) []string {
 	if filtered, _ := ParseModalities(strings.Join(engine, ",")); len(filtered) > 0 {
 		return filtered
 	}
-	hits := keyword
-	if len(hits) == 0 {
-		lower := strings.ToLower(name)
-		for _, h := range modalityHeuristics {
-			if h.direction == direction && strings.Contains(lower, h.marker) {
-				hits = append(hits, h.modality)
-			}
+	if len(keyword) > 0 {
+		// The keyword tier resolved its own text floor (an additive cue kept
+		// it, an exclusive cue dropped it — see keywordModalityHits), so its
+		// set is taken as written and the name heuristics do not run for this
+		// direction.
+		return keyword
+	}
+	var hits []string
+	lower := strings.ToLower(name)
+	for _, h := range modalityHeuristics {
+		if h.direction == direction && strings.Contains(lower, h.marker) {
+			hits = append(hits, h.modality)
 		}
 	}
 	if len(hits) > 0 {
-		// Heuristic hits EXTEND the text default (#119 ocr): a match proves
-		// the extra modality, never that text went away — llava-vl is
+		// Name-heuristic hits EXTEND the text default (#119 ocr): a match
+		// proves the extra modality, never that text went away — llava-vl is
 		// text+image in, a whisper still answers in text. Only engine-declared
 		// lists are taken verbatim: the engine knows, a substring match does
-		// not. This is also why a keyword rule never needs a "both" direction:
-		// text is the floor on both sides.
+		// not.
 		set := map[string]bool{ModalityText: true}
 		for _, h := range hits {
 			if isKnownModality(h) {

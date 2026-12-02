@@ -127,7 +127,7 @@ func TestOwnerPatchModalities(t *testing.T) {
 }
 
 // m119Engine is a fake engine whose /v1/models entries carry modality
-// fields (and one entry with none, for the heuristics/default arms).
+// fields (and one entry with none, for the cue/heuristics/default arms).
 func m119Engine(t *testing.T) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -186,8 +186,10 @@ func TestProbeProposalModalities(t *testing.T) {
 		t.Errorf("rich entry = %+v, want detected with [image,text] input", rich)
 	}
 	wh := out.Models[byID["whisper-large"]]
-	if !wh.Detected || strings.Join(wh.InputModalities, ",") != "audio,text" {
-		t.Errorf("heuristic entry = %+v, want detected with [audio,text] input", wh)
+	// #129 review B1: a specialized-pipeline cue REPLACES the text floor on
+	// its side — a transcriber's input is audio, not audio+text.
+	if !wh.Detected || strings.Join(wh.InputModalities, ",") != "audio" {
+		t.Errorf("cue entry = %+v, want detected with [audio] input", wh)
 	}
 	plain := out.Models[byID["plain-chat"]]
 	// #119 ocr: the arrays are ALWAYS emitted now (omitempty dropped) —

@@ -318,9 +318,10 @@ func TestV1ModelsModalityArrays(t *testing.T) {
 }
 
 // The probe's modality detection from the engine JSON: engine-declared
-// fields win over the name heuristics, supported_modalities feeds both
-// directions, unknown tokens are filtered, and an engine that says nothing
-// falls to the heuristics/default chain.
+// fields win over the cues and the name heuristics, supported_modalities feeds
+// both directions, unknown tokens are filtered, and an engine that says nothing
+// falls to the cue / heuristics / default chain — with a specialized-pipeline
+// cue (whisper, TTS, generation) replacing the text floor on its own side.
 func TestProbeDetectsModalities(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -340,12 +341,12 @@ func TestProbeDetectsModalities(t *testing.T) {
 		{"unknown engine tokens filtered",
 			`{"id":"x","input_modalities":["text","holo"],"output_modalities":["holo"]}`,
 			"text", "text"},
-		{"garbage (not an array) falls to heuristics",
+		{"garbage (not an array) falls to the cues",
 			`{"id":"whisper-large","input_modalities":"yes"}`,
-			"audio,text", "text"},
-		{"no fields: heuristics",
+			"audio", "text"},
+		{"no fields: cues over the id",
 			`{"id":"sd-v1.5"}`,
-			"text", "image,text"},
+			"text", "image"},
 		{"no fields, no markers: default",
 			`{"id":"qwen3-coder"}`,
 			"text", "text"},
@@ -361,15 +362,17 @@ func TestProbeDetectsModalities(t *testing.T) {
 			`{"id":"Llama-3.2-3B-Instruct","labels":["chat","vision","tool-calling"],"recipe":"llamacpp",` +
 				`"checkpoints":{"gguf":"llama-3.2-3b-Q4.gguf","mmproj":"mmproj-F16.bin"}}`,
 			"image,text", "text"},
+		// A specialized pipeline's side is EXACTLY the cue modality (#129
+		// review B1): no text floor on the side the cue defines.
 		{"lemonade whisper (recipe whispercpp)",
 			`{"id":"whisper-base.en","labels":["transcription"],"recipe":"whispercpp"}`,
-			"audio,text", "text"},
+			"audio", "text"},
 		{"lemonade kokoro tts (recipe kokoro)",
 			`{"id":"kokoro-js-1x","labels":["chat","tts"],"recipe":"kokoro"}`,
-			"text", "audio,text"},
+			"text", "audio"},
 		{"lemonade sd-cpp generation",
 			`{"id":"stable-diffusion-v1-5","labels":["text-to-image"],"recipe":"sd-cpp"}`,
-			"text", "image,text"},
+			"text", "image"},
 		// Direction pins (#129 owner): a cue names ONE side. The exact values
 		// above already pin these; they are repeated here by name so the rule
 		// is visible in the probe's own matrix.
@@ -378,7 +381,7 @@ func TestProbeDetectsModalities(t *testing.T) {
 			"image,text", "text"},
 		{"generation cue never leaks into input",
 			`{"id":"flux.1-dev","recipe":"sd-cpp"}`,
-			"text", "image,text"},
+			"text", "image"},
 		{"a bare ambiguous word claims nothing",
 			`{"id":"mystery","labels":["image","audio","video"]}`,
 			"text", "text"},

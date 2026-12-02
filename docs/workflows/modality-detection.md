@@ -30,7 +30,8 @@ of it forever.
 
 ```
 engine-declared PATH tokens   → taken verbatim (the engine knows)
-KEYWORD cue                   → extends the text floor
+KEYWORD cue                   → additive: adds to the text floor
+                              → exclusive: IS that side's set (floor dropped)
 pinned name heuristics (id)   → extends the text floor
 text                          → the default
 ```
@@ -42,15 +43,24 @@ still gets its output guessed.
 `both` is reserved for a genuinely bidirectional engine declaration
 (`supported_modalities` is the one seeded case). A bare ambiguous word —
 `image`, `audio`, `video` — is a cue nowhere in the table, because the word
-alone does not say which side it belongs to. The net effects a reviewer should
-expect:
+alone does not say which side it belongs to.
+
+**Additive vs exclusive** (#129 review B1). A cue on a *text model that gained
+a modality* is additive: the text floor stays. A cue that names a *specialized
+pipeline* is exclusive (`Exclusive: true`): the direction it fires on becomes
+exactly that cue's modality and the text floor is dropped — a transcriber does
+not read text, a generator does not answer in text. When both fire on one
+direction, exclusive wins (the floor stays down) and the additive cue's
+modality is kept in the set.
+
+The four net effects a reviewer should expect:
 
 | engine shape | input | output |
 |---|---|---|
-| vision LLM (`labels:["vision"]`, `checkpoints.mmproj`) | text, image | text |
-| image generation (recipe `sd-cpp`, `flux`, `dall-e`) | text | text, image |
-| whisper / transcription | text, audio | text |
-| TTS (`kokoro`, `tts`) | text | text, audio |
+| vision LLM (`labels:["vision"]`, `checkpoints.mmproj`) — additive cue | text, image | text |
+| image generation (recipe `sd-cpp`, `flux`, `dall-e`) — exclusive cue | text | image |
+| whisper / transcription — exclusive cue | audio | text |
+| TTS (`kokoro`, `tts`) — exclusive cue | text | audio |
 
 ## The two rule kinds
 
@@ -60,13 +70,14 @@ anything else is not a declaration. Rules are ordered and the **first** one
 that yields enum-valid tokens fills its direction, which is what keeps
 `input_modalities` ahead of `supported_modalities`.
 
-**KEYWORD** — `{Fields, Match, Modality, Dir}`. `Fields` are dot-paths whose
-string values get scanned (a string yields itself, an array its string
-elements); a `.*` suffix scans the **keys** of the object there
+**KEYWORD** — `{Fields, Match, Modality, Dir, Exclusive}`. `Fields` are
+dot-paths whose string values get scanned (a string yields itself, an array its
+string elements); a `.*` suffix scans the **keys** of the object there
 (`checkpoints.*` — the key `mmproj` is the cue, its value is a file path).
-`Match` tokens are case-insensitive substrings. Keep them specific: a keyword
-rule is a guess, and the only thing bounding a wrong guess is the manual
-override.
+`Match` tokens are case-insensitive substrings. `Exclusive` says the cue is a
+specialized pipeline (its side loses the text floor) rather than a modality a
+text model gained. Keep match tokens specific: a keyword rule is a guess, and
+the only thing bounding a wrong guess is the manual override.
 
 Bounds, so a hostile engine costs nothing: entry ≤ 1 MiB, path ≤ 6 segments,
 ≤ 64 collected strings per field, ≤ 4 KiB per scanned string. Anything past a
@@ -85,9 +96,11 @@ degrades to "the engine said nothing".
    feel the need to touch the crawler, the shape is not expressible and the
    ticket should say so.
    - PATH: put it in the right order (specific before general).
-   - KEYWORD: name ONE direction, and pick a cue that cannot fire inside an
-     unrelated word (`sd` is fine because generation ids say `sd`; `image` is
-     banned because it says nothing about direction).
+   - KEYWORD: name ONE direction, decide ADDITIVE or EXCLUSIVE (does the cue
+     describe a text model that gained a modality, or a pipeline that only
+     does this one thing on that side?), and pick a cue that cannot fire inside
+     an unrelated word (`sd` is fine because generation ids say `sd`; `image`
+     is banned because it says nothing about direction).
 4. **Add the tests**:
    - `TestModalityDetectionConfig` — the literal pin; it must match the table
      you just edited, and it refuses a rule without a direction, a modality

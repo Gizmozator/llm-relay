@@ -24,7 +24,10 @@
 //     it (input_modalities before supported_modalities).
 //   - KEYWORD rules are the heuristic tier for engines that declare nothing
 //     readable: they scan the string values at the named fields for match
-//     tokens and, on a hit, add a modality to a direction.
+//     tokens and, on a hit, put a modality on a direction. A cue is either
+//     ADDITIVE (adds to the text floor — a vision LLM still reads text) or
+//     EXCLUSIVE (the cue is that side's whole capability — a whisper's input
+//     is audio, a generator's output is image). See modalityKeywordRule.
 //
 // DIRECTION IS MANDATORY (#129 owner refinement): every modality a rule
 // discovers lands on one named side, never on both by default. `both` exists
@@ -82,8 +85,8 @@ type modalityPathRule struct {
 }
 
 // modalityKeywordRule is the heuristic tier: it scans the STRING values found
-// at Fields (case-insensitively) and, when any Match token appears, adds
-// Modality to Dir.
+// at Fields (case-insensitively) and, when any Match token appears, puts
+// Modality on Dir.
 type modalityKeywordRule struct {
 	// Fields are dot-paths whose string values are scanned: a string yields
 	// itself, an array yields its string elements. A path ending in ".*"
@@ -100,6 +103,13 @@ type modalityKeywordRule struct {
 	// Dir is REQUIRED (dirIn | dirOut; dirBoth only for a genuinely
 	// bidirectional cue). An empty dir makes the rule inert.
 	Dir string
+	// Exclusive says the cue describes a SPECIALIZED PIPELINE: when it fires,
+	// that direction's capability IS the cue modality and the text floor is
+	// dropped for it (#129 review B1 — a whisper's input is audio, not
+	// audio+text; a generator's output is image, not image+text). Left false
+	// the cue is ADDITIVE: it adds its modality to the text floor, which is
+	// what a cue on a text model means (a vision LLM takes text AND image).
+	Exclusive bool
 }
 
 // modalityDetection is THE detection table. It lives in one place and every
@@ -123,34 +133,47 @@ var modalityDetection = struct {
 	Keywords: []modalityKeywordRule{
 		// Every rule scans the same four places: the human labels, the
 		// engine's recipe name, the model id, and the checkpoint keys.
-		// image IN — a vision LLM (image in, text out). 'vl' is the
-		// llama.cpp/llava naming, 'mmproj' the vision projector file.
+		//
+		// ADDITIVE vs EXCLUSIVE is the #129 review B1 line: a cue on a text
+		// model ADDS a modality to the text floor, a cue that names a
+		// SPECIALIZED pipeline replaces the floor on its side. The four net
+		// effects the owner pinned: vision LLM in{text,image}/out{text},
+		// image generation in{text}/out{image}, whisper in{audio}/out{text},
+		// TTS in{text}/out{audio}.
+		//
+		// image IN — a vision LLM (image in, text out), so text stays: this is
+		// the additive case. 'vl' is the llama.cpp/llava naming, 'mmproj' the
+		// vision projector file.
 		{
 			Fields:   []string{"labels", "recipe", "id", "checkpoints.*"},
 			Match:    []string{"vision", "vl", "mmproj", "multimodal"},
 			Modality: ModalityImage,
 			Dir:      dirIn,
 		},
-		// image OUT — generation (text in, image out).
+		// image OUT — generation (text in, image out): the model does not
+		// produce text, so the floor goes.
 		{
-			Fields:   []string{"labels", "recipe", "id", "checkpoints.*"},
-			Match:    []string{"sd", "stable-diffusion", "sd-turbo", "flux", "dall-e", "imagen", "sd-cpp"},
-			Modality: ModalityImage,
-			Dir:      dirOut,
+			Fields:    []string{"labels", "recipe", "id", "checkpoints.*"},
+			Match:     []string{"sd", "stable-diffusion", "sd-turbo", "flux", "dall-e", "imagen", "sd-cpp"},
+			Modality:  ModalityImage,
+			Dir:       dirOut,
+			Exclusive: true,
 		},
-		// audio IN — transcription.
+		// audio IN — transcription: it does not read text.
 		{
-			Fields:   []string{"labels", "recipe", "id", "checkpoints.*"},
-			Match:    []string{"whisper", "whispercpp", "transcription", "asr", "speech-to-text"},
-			Modality: ModalityAudio,
-			Dir:      dirIn,
+			Fields:    []string{"labels", "recipe", "id", "checkpoints.*"},
+			Match:     []string{"whisper", "whispercpp", "transcription", "asr", "speech-to-text"},
+			Modality:  ModalityAudio,
+			Dir:       dirIn,
+			Exclusive: true,
 		},
-		// audio OUT — synthesis.
+		// audio OUT — synthesis: it does not answer in text.
 		{
-			Fields:   []string{"labels", "recipe", "id", "checkpoints.*"},
-			Match:    []string{"tts", "kokoro", "text-to-speech", "speech-synth"},
-			Modality: ModalityAudio,
-			Dir:      dirOut,
+			Fields:    []string{"labels", "recipe", "id", "checkpoints.*"},
+			Match:     []string{"tts", "kokoro", "text-to-speech", "speech-synth"},
+			Modality:  ModalityAudio,
+			Dir:       dirOut,
+			Exclusive: true,
 		},
 	},
 }
@@ -269,14 +292,30 @@ func modalityFieldStrings(entry map[string]any, spec string) []string {
 	return out
 }
 
-// keywordModalityHits applies the KEYWORD rules. A malformed rule (unknown
-// modality, missing direction, no fields or no match tokens) is inert rather
-// than fatal — the table is pinned by TestModalityDetectionConfig, but a
-// detector that trusted its own config would be one typo from a bad probe.
+// keywordModalityHits applies the KEYWORD rules and resolves the text floor
+// per direction, so what it returns is that direction's finished keyword-tier
+// set (or nil — "no cue", which lets the name heuristics run):
+//
+//   - an ADDITIVE cue (Exclusive=false) ADDS its modality to the text floor:
+//     a vision LLM reads text AND image;
+//   - an EXCLUSIVE cue (Exclusive=true) says the pipeline on that side has
+//     exactly one modality, so the floor is dropped and the set is the
+//     exclusive cues (plus any additive cue that also fired): a whisper's
+//     input is audio, a generator's output is image (#129 review B1).
+//
+// Exclusive wins when both fire on one direction — a model that transcribes
+// audio does not start reading text on that side just because it also carries
+// a vision label — and the additive cue still survives inside the set.
+//
+// A malformed rule (unknown modality, missing direction, no fields or no match
+// tokens) is inert rather than fatal — the table is pinned by
+// TestModalityDetectionConfig, but a detector that trusted its own config would
+// be one typo from a bad probe.
 func keywordModalityHits(entry map[string]any) (in, out []string) {
 	if entry == nil {
 		return nil, nil
 	}
+	var addIn, addOut, excIn, excOut []string
 	for _, r := range modalityDetection.Keywords {
 		if !isKnownModality(r.Modality) || len(r.Match) == 0 || len(r.Fields) == 0 {
 			continue
@@ -306,15 +345,34 @@ func keywordModalityHits(entry map[string]any) (in, out []string) {
 			continue
 		}
 		if r.Dir == dirIn || r.Dir == dirBoth {
-			in = append(in, r.Modality)
+			if r.Exclusive {
+				excIn = append(excIn, r.Modality)
+			} else {
+				addIn = append(addIn, r.Modality)
+			}
 		}
 		if r.Dir == dirOut || r.Dir == dirBoth {
-			out = append(out, r.Modality)
+			if r.Exclusive {
+				excOut = append(excOut, r.Modality)
+			} else {
+				addOut = append(addOut, r.Modality)
+			}
 		}
 	}
 	// Sorted + deduped through the enum parser, so the tier's output is
 	// deterministic whatever order the map keys came in.
-	in, _ = ParseModalities(strings.Join(in, ","))
-	out, _ = ParseModalities(strings.Join(out, ","))
-	return in, out
+	resolve := func(add, exc []string) []string {
+		if len(exc) == 0 && len(add) == 0 {
+			return nil
+		}
+		vals := append(append([]string{}, exc...), add...)
+		if len(exc) == 0 {
+			// Nothing specialized fired: this is a text model that gained a
+			// modality, so the floor stands (#119 ocr).
+			vals = append(vals, ModalityText)
+		}
+		set, _ := ParseModalities(strings.Join(vals, ","))
+		return set
+	}
+	return resolve(addIn, excIn), resolve(addOut, excOut)
 }

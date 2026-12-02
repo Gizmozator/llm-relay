@@ -83,16 +83,18 @@ direction, in order:
    `sd`/`flux`/`dall-e`/`imagen` → image out);
 4. `text` / `text`.
 
-A cue always names ONE direction (**#129**): a vision LLM is
-`in{text,image}` / `out{text}` — its image input never becomes image output —
-a generator is `in{text}` / `out{image}`, a whisper takes audio and answers
-text, a TTS takes text and answers audio. A bare ambiguous word (`image`,
-`audio`) is a cue nowhere. Engine-declared lists are taken verbatim; every
-heuristic only ever *adds* to the `text` floor. Junk in an entry (a string
-where an array belongs, a megabyte blob, JSON nested 500 deep) reads as
-"nothing declared" and never fails the probe. The table is compiled in, so
-teaching the relay a new engine shape is a code change with a test — see
-[`docs/workflows/modality-detection.md`](../workflows/modality-detection.md).
+A cue always names ONE direction (**#129**), and it also says what happens to
+the `text` floor: a cue on a text model that *gained* a modality keeps the
+floor — a vision LLM is `in{text,image}` / `out{text}`, its image input never
+becomes image output — while a cue that names a *specialized pipeline*
+replaces it on its own side: a generator is `in{text}` / `out{image}`, a
+whisper `in{audio}` / `out{text}`, a TTS `in{text}` / `out{audio}`. A bare
+ambiguous word (`image`, `audio`) is a cue nowhere. Engine-declared lists are
+taken verbatim; the name heuristics only ever *add* to the `text` floor. Junk
+in an entry (a string where an array belongs, a megabyte blob, JSON nested 500
+deep) reads as "nothing declared" and never fails the probe. The table is
+compiled in, so teaching the relay a new engine shape is a code change with a
+test — see [`docs/workflows/modality-detection.md`](../workflows/modality-detection.md).
 
 The sync
 modal shows what was guessed before you accept. A **re-scan never touches** a

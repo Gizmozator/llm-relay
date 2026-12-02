@@ -30,16 +30,27 @@ func TestModalityDetectionConfig(t *testing.T) {
 		t.Errorf("path rules drifted:\n got %v\nwant %v", modalityDetection.Paths, wantPaths)
 	}
 	wantKeywords := []modalityKeywordRule{
-		{[]string{"labels", "recipe", "id", "checkpoints.*"},
-			[]string{"vision", "vl", "mmproj", "multimodal"}, ModalityImage, dirIn},
-		{[]string{"labels", "recipe", "id", "checkpoints.*"},
-			[]string{"sd", "stable-diffusion", "sd-turbo", "flux", "dall-e", "imagen", "sd-cpp"},
-			ModalityImage, dirOut},
-		{[]string{"labels", "recipe", "id", "checkpoints.*"},
-			[]string{"whisper", "whispercpp", "transcription", "asr", "speech-to-text"},
-			ModalityAudio, dirIn},
-		{[]string{"labels", "recipe", "id", "checkpoints.*"},
-			[]string{"tts", "kokoro", "text-to-speech", "speech-synth"}, ModalityAudio, dirOut},
+		// The vision cue is ADDITIVE: a vision LLM still reads text.
+		{Fields: []string{"labels", "recipe", "id", "checkpoints.*"},
+			Match: []string{"vision", "vl", "mmproj", "multimodal"}, Modality: ModalityImage, Dir: dirIn},
+		// The three specialized-pipeline cues are EXCLUSIVE: they replace the
+		// text floor on their side (#129 review B1) — out{image}, in{audio},
+		// out{audio}, not those sets plus text.
+		{Fields: []string{"labels", "recipe", "id", "checkpoints.*"},
+			Match:     []string{"sd", "stable-diffusion", "sd-turbo", "flux", "dall-e", "imagen", "sd-cpp"},
+			Modality:  ModalityImage,
+			Dir:       dirOut,
+			Exclusive: true},
+		{Fields: []string{"labels", "recipe", "id", "checkpoints.*"},
+			Match:     []string{"whisper", "whispercpp", "transcription", "asr", "speech-to-text"},
+			Modality:  ModalityAudio,
+			Dir:       dirIn,
+			Exclusive: true},
+		{Fields: []string{"labels", "recipe", "id", "checkpoints.*"},
+			Match:     []string{"tts", "kokoro", "text-to-speech", "speech-synth"},
+			Modality:  ModalityAudio,
+			Dir:       dirOut,
+			Exclusive: true},
 	}
 	if !reflect.DeepEqual(modalityDetection.Keywords, wantKeywords) {
 		t.Errorf("keyword rules drifted:\n got %v\nwant %v", modalityDetection.Keywords, wantKeywords)
@@ -119,26 +130,37 @@ func TestModalityDetectionRuleIsDataNotCode(t *testing.T) {
 		t.Fatalf("unknown shape = %v/%v, want text/text before the rules exist", in, out)
 	}
 
-	// Add the rules — this is all a new engine needs.
+	// Add the rules — this is all a new engine needs. One cue is EXCLUSIVE (a
+	// dedicated synth: its output is audio, not audio+text) and one is
+	// ADDITIVE (a text model that gained video out), so both floor behaviours
+	// are reachable from config alone.
 	modalityDetection.Paths = append(modalityDetection.Paths,
 		modalityPathRule{Path: "freenet.modes.in", Dir: dirIn},
 		modalityPathRule{Path: "freenet.modes.out", Dir: dirOut})
 	modalityDetection.Keywords = append(modalityDetection.Keywords,
 		modalityKeywordRule{Fields: []string{"tags"}, Match: []string{"voicebox"},
-			Modality: ModalityAudio, Dir: dirOut})
+			Modality: ModalityAudio, Dir: dirOut, Exclusive: true},
+		modalityKeywordRule{Fields: []string{"tags"}, Match: []string{"panorama"},
+			Modality: ModalityVideo, Dir: dirOut})
 
 	in, out = DetectEntryModalities("fn-1", entry)
 	if strings.Join(in, ",") != "text,video" || strings.Join(out, ",") != "text" {
 		t.Errorf("after the path rules = %v/%v, want [text,video]/[text]", in, out)
 	}
-	// The keyword rule fires on an entry with no declared lists at all.
+	// The exclusive keyword rule fires on an entry with no declared lists at
+	// all, and its side is EXACTLY the cue modality — no text floor.
 	in, out = DetectEntryModalities("fn-2", []byte(`{"id":"fn-2","tags":["voicebox-mini"]}`))
-	if strings.Join(in, ",") != "text" || strings.Join(out, ",") != "audio,text" {
-		t.Errorf("keyword rule = %v/%v, want [text]/[audio,text]", in, out)
+	if strings.Join(in, ",") != "text" || strings.Join(out, ",") != "audio" {
+		t.Errorf("exclusive keyword rule = %v/%v, want [text]/[audio]", in, out)
 	}
-	// And it is still direction-pinned: the cue adds audio OUT only.
+	// The additive rule keeps the floor.
+	in, out = DetectEntryModalities("fn-3", []byte(`{"id":"fn-3","tags":["panorama-pro"]}`))
+	if strings.Join(in, ",") != "text" || strings.Join(out, ",") != "text,video" {
+		t.Errorf("additive keyword rule = %v/%v, want [text]/[text,video]", in, out)
+	}
+	// And neither leaked across directions.
 	if strings.Contains(strings.Join(in, ","), "audio") {
-		t.Errorf("the new rule leaked audio into input: %v", in)
+		t.Errorf("the new rules leaked into input: %v", in)
 	}
 }
 

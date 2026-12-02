@@ -3,7 +3,10 @@
 // in modalities_test.go; this file pins the EMBEDDED CONFIG — the three real
 // engine shapes it is seeded with, the direction rule the owner made hard
 // (#129 comment: every discovered modality lands on a NAMED side, a bare
-// ambiguous word never fills both), and the tolerance the crawler owes a
+// ambiguous word never fills both) and its review B1 refinement (a specialized
+// pipeline's side is EXACTLY the cue modality — whisper in{audio}, generator
+// out{image}, TTS out{audio} — while a vision cue merely ADDS image to the
+// text floor), and the tolerance the crawler owes a
 // hostile engine (garbage, oversized, deeply nested fields read as unset and
 // never fail the probe).
 package store_test
@@ -71,7 +74,7 @@ func TestDetectEntryModalitiesEngineShapes(t *testing.T) {
 			"image,text", "text"},
 		{"halogen garbage architecture is not a declaration",
 			`{"id":"whisper-large-v3","architecture":{"input_modalities":"yes"}}`,
-			"audio,text", "text"},
+			"audio", "text"},
 		{"halogen top level wins over architecture",
 			`{"id":"m","input_modalities":["text"],"architecture":{"input_modalities":["text","video"]}}`,
 			"text", "text"},
@@ -83,14 +86,14 @@ func TestDetectEntryModalitiesEngineShapes(t *testing.T) {
 		{"lemonade whisper",
 			`{"id":"whisper-base.en","labels":["transcription"],"recipe":"whispercpp",` +
 				`"checkpoints":{"gguf":"ggml-base.en.bin"}}`,
-			"audio,text", "text"},
+			"audio", "text"},
 		{"lemonade kokoro tts",
 			`{"id":"kokoro-js-1x","labels":["chat","tts"],"recipe":"kokoro","checkpoints":{"onnx":"model.onnx"}}`,
-			"text", "audio,text"},
+			"text", "audio"},
 		{"lemonade sd-cpp image generation",
 			`{"id":"stable-diffusion-v1-5","labels":["text-to-image"],"recipe":"sd-cpp",` +
 				`"checkpoints":{"gguf":"sd-v1-5-Q4.gguf"}}`,
-			"text", "image,text"},
+			"text", "image"},
 		// --- direction pins: a cue names ONE side ---
 		{"bare ambiguous tokens fill neither side",
 			`{"id":"mystery","labels":["image","audio","video"]}`,
@@ -100,7 +103,13 @@ func TestDetectEntryModalitiesEngineShapes(t *testing.T) {
 			"image,text", "text"},
 		{"generation cue does not leak into input",
 			`{"id":"flux.1-dev","recipe":"sd-cpp"}`,
-			"text", "image,text"},
+			"text", "image"},
+		// An exclusive cue drops the text floor on ITS side; an additive cue on
+		// the same side still survives inside the set (a vision transcriber
+		// takes audio AND image, and neither one makes it a text reader).
+		{"exclusive cue drops text, additive cue on the same side survives",
+			`{"id":"m","labels":["vision","transcription"]}`,
+			"audio,image", "text"},
 		// --- garbage: reads as unset, never a failure ---
 		{"garbage everywhere",
 			`{"id":"m","architecture":"nope","labels":"nope","recipe":42,` +
@@ -123,54 +132,63 @@ func TestDetectEntryModalitiesEngineShapes(t *testing.T) {
 	}
 }
 
-// The owner's hard rule on #129, asserted as presence/absence rather than as
-// an exact set, so a future modality added to the enum cannot quietly satisfy
-// it: a vision LLM never claims image OUTPUT, a generator never claims image
-// INPUT, and a bare ambiguous word claims nothing on either side.
+// The owner's four lines (#129 + the review B1 refinement), asserted as EXACT
+// sets: a cue names ONE side, and a specialized pipeline's side is EXACTLY its
+// cue modality — no text floor. A vision LLM keeps text on both sides because
+// it is a text model that gained image input; a whisper, a generator and a TTS
+// are not.
 func TestDetectEntryModalitiesDirectionPins(t *testing.T) {
-	has := func(vals []string, want string) bool {
-		for _, v := range vals {
-			if v == want {
-				return true
-			}
-		}
-		return false
-	}
-	t.Run("vision llm: image in, never out", func(t *testing.T) {
+	eq := func(vals []string, want string) bool { return strings.Join(vals, ",") == want }
+	t.Run("vision llm: in{text,image} / out{text}", func(t *testing.T) {
 		in, out := detectEntry(t, `{"id":"Llama-3.2-3B","labels":["chat","vision","tool-calling"],`+
 			`"checkpoints":{"gguf":"a.gguf","mmproj":"mmproj.bin"}}`)
-		if !has(in, "image") {
-			t.Errorf("vision input = %v, want image in", in)
+		if !eq(in, "image,text") {
+			t.Errorf("vision input = %v, want exactly [image,text]", in)
 		}
-		if has(out, "image") {
-			t.Errorf("vision output = %v, must NOT contain image", out)
+		if !eq(out, "text") {
+			t.Errorf("vision output = %v, want exactly [text] — image input must not become image output", out)
 		}
 	})
-	t.Run("image generation: image out, never in", func(t *testing.T) {
+	t.Run("image generation: in{text} / out{image} only", func(t *testing.T) {
 		in, out := detectEntry(t, `{"id":"sd-turbo","recipe":"sd-cpp"}`)
-		if !has(out, "image") {
-			t.Errorf("generation output = %v, want image out", out)
+		if !eq(in, "text") {
+			t.Errorf("generation input = %v, want exactly [text] (no image)", in)
 		}
-		if has(in, "image") {
-			t.Errorf("generation input = %v, must NOT contain image", in)
+		if !eq(out, "image") {
+			t.Errorf("generation output = %v, want EXACTLY [image] — the exclusive cue drops the text floor", out)
 		}
 	})
-	t.Run("whisper: audio in, text out", func(t *testing.T) {
+	t.Run("whisper: in{audio} only / out{text}", func(t *testing.T) {
 		in, out := detectEntry(t, `{"id":"whisper-large-v3","recipe":"whispercpp"}`)
-		if !has(in, "audio") || has(out, "audio") {
-			t.Errorf("whisper = %v/%v, want audio in and text out", in, out)
+		if !eq(in, "audio") {
+			t.Errorf("whisper input = %v, want EXACTLY [audio] — a transcriber does not read text", in)
+		}
+		if !eq(out, "text") {
+			t.Errorf("whisper output = %v, want exactly [text]", out)
 		}
 	})
-	t.Run("tts: audio out, text in", func(t *testing.T) {
+	t.Run("tts: in{text} / out{audio} only", func(t *testing.T) {
 		in, out := detectEntry(t, `{"id":"kokoro-v1","labels":["text-to-speech"]}`)
-		if !has(out, "audio") || has(in, "audio") {
-			t.Errorf("tts = %v/%v, want audio out and text in", in, out)
+		if !eq(in, "text") {
+			t.Errorf("tts input = %v, want exactly [text]", in)
+		}
+		if !eq(out, "audio") {
+			t.Errorf("tts output = %v, want EXACTLY [audio] — a synthesizer does not answer in text", out)
+		}
+	})
+	t.Run("exclusive cue keeps an additive cue but drops text", func(t *testing.T) {
+		in, out := detectEntry(t, `{"id":"m","labels":["vision","transcription"]}`)
+		if !eq(in, "audio,image") {
+			t.Errorf("mixed cue input = %v, want exactly [audio,image]", in)
+		}
+		if !eq(out, "text") {
+			t.Errorf("mixed cue output = %v, want exactly [text]", out)
 		}
 	})
 	t.Run("bare ambiguous token fills neither side", func(t *testing.T) {
 		for _, label := range []string{"image", "audio", "video"} {
 			in, out := detectEntry(t, `{"id":"m","labels":[`+fmt.Sprintf("%q", label)+`],"recipe":"plain"}`)
-			if has(in, label) || has(out, label) {
+			if !eq(in, "text") || !eq(out, "text") {
 				t.Errorf("bare label %q leaked: %v/%v, want text/text", label, in, out)
 			}
 		}

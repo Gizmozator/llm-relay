@@ -164,3 +164,11 @@ request carrying content the model does not declare is refused with a clear
   refinement carried as a hard rule: **direction is mandatory** — every cue
   names `in` or `out`, a bare ambiguous word is a cue nowhere. Runbook:
   `docs/workflows/modality-detection.md`.
+- 2026-12-03 — review B1 on #129: the keyword tier no longer extends the text
+  floor for specialized pipelines. Keyword rules gained `Exclusive` — an
+  additive cue (vision → image IN) keeps the floor, an exclusive cue (image
+  OUT, audio IN, audio OUT) makes its direction exactly the cue modality. The
+  four owner lines now come out literally: vision `in{text,image}/out{text}`,
+  generation `in{text}/out{image}`, whisper `in{audio}/out{text}`, TTS
+  `in{text}/out{audio}`. The name-heuristics tier and the untouched
+  `DetectModalities` path still extend text (migration 0036 seed unaffected).
