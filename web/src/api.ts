@@ -1475,7 +1475,8 @@ export const api = {
   putFedSettings: (body: { role: FedRole; hub_url: string; hub_token: string; hub_pin: string; fed_name: string }) =>
     request<FedSettings>('PUT', '/api/admin/federation', { body }),
   // hub connections (ticket #24): the spoke's LIST of hubs it dials. The
-  // fed- token comes back exactly once, on create, and never again.
+  // fed- token is entered by the operator (minted on the hub) and is NEVER
+  // returned by any endpoint — not even on create (#110).
   hubConnections: () => request<HubConnection[]>('GET', '/api/admin/federation/connections'),
   createHubConnection: (body: {
     label: string;
@@ -1484,7 +1485,7 @@ export const api = {
     hub_pin?: string;
     enabled?: boolean;
   }) =>
-    request<{ connection: HubConnection; fed_token: string; warning?: string }>(
+    request<{ connection: HubConnection; warning?: string }>(
       // `warning` (ticket #41): the create committed but the dialer
       // reconcile failed — the token is still valid, the dial is late.
       'POST',

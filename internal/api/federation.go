@@ -664,7 +664,9 @@ func (s *Server) AdminListHubConnections(w http.ResponseWriter, r *http.Request,
 
 // AdminCreateHubConnection serves POST /api/admin/federation/connections
 // {label, hub_url, fed_token, hub_pin?, enabled?}. The response carries the
-// token once — the operator's only chance to read it back.
+// created row only — the token is NOT echoed back (#110): the spoke already
+// holds the secret it just pasted in (it was minted on the hub), so returning
+// it is needless exposure. Every read reports token_set only.
 func (s *Server) AdminCreateHubConnection(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	var in struct {
 		Label    string `json:"label"`
@@ -691,16 +693,15 @@ func (s *Server) AdminCreateHubConnection(w http.ResponseWriter, r *http.Request
 		return
 	}
 	// Reconcile AFTER the row is committed — and deliver the response even
-	// when the reconcile fails: this is the operator's only chance to see
-	// the token (every read path reports token_set only), so a reload
-	// failure is a degraded status reported beside the payload, never a
-	// 500 that swallows the secret and forces delete+recreate.
+	// when the reconcile fails: the create is real and committed, so a reload
+	// failure is a degraded status reported beside the payload, never a 500
+	// that makes the operator delete+recreate a row that already saved.
 	reloadErr := s.reloadFedErr()
 	s.audit(c, "hubconn.create", conn.Label, fmt.Sprintf("hub_url=%s slug=%s enabled=%v", conn.HubURL, conn.Slug, conn.Enabled))
+	// The token is deliberately absent (#110): the spoke already holds the
+	// secret it pasted in, so echoing it back on create is needless exposure.
 	body := map[string]any{
 		"connection": s.connView(*conn),
-		// Shown once: the plaintext token, exactly as the operator typed it.
-		"fed_token": in.FedToken,
 	}
 	if reloadErr != nil {
 		body["warning"] = "saved, but the live reload failed — the connection dials after the next reconcile or restart"

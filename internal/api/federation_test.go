@@ -929,22 +929,23 @@ func TestHubConnectionTokenDiscipline(t *testing.T) {
 		t.Errorf("alice create = %d, want 403", resp.StatusCode)
 	}
 
-	// Create: 201, the token rides the response once, token_set is true.
+	// Create: 201, token_set is true, and the response does NOT echo the secret
+	// back (#110): the spoke already holds the token it pasted in, so returning
+	// it is needless exposure — defense in depth keeps it out of the payload.
 	resp := e.do(t, "POST", "/api/admin/federation/connections",
 		`{"label":"main","hub_url":"https://h1.example.fi","fed_token":"fed-secret1"}`, tok)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create = %d, want 201", resp.StatusCode)
 	}
+	createBody := bodyString(t, resp)
+	if strings.Contains(createBody, "fed-secret1") || strings.Contains(createBody, `"fed_token"`) {
+		t.Errorf("create response must not echo the secret: %s", createBody)
+	}
 	var created struct {
 		Connection store.HubConnection `json:"connection"`
-		FedToken   string              `json:"fed_token"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+	if err := json.Unmarshal([]byte(createBody), &created); err != nil {
 		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if created.FedToken != "fed-secret1" {
-		t.Errorf("create fed_token = %q, want the entered token shown once", created.FedToken)
 	}
 	if !created.Connection.TokenSet || created.Connection.Label != "main" {
 		t.Errorf("created row = %+v, want token_set on label main", created.Connection)
@@ -1035,12 +1036,12 @@ func blockNextReload(t *testing.T, e *testEnv) {
 	}
 }
 
-// Finding 9 (MED): a failed live reload after a COMMITTED create must not
-// swallow the one-time token — the row is stored, the secret is delivered,
-// and the degraded reconcile rides as a warning beside it. Pre-fix the 500
-// left the operator no read path to the token: delete+recreate was the only
-// recovery.
-func TestHubConnCreateDeliversTokenDespiteReloadFailure(t *testing.T) {
+// Finding 9 (MED), reshaped by #110: a failed live reload after a COMMITTED
+// create must not turn into a 500 — the row is stored and the degraded
+// reconcile rides as a warning beside it. The response no longer carries the
+// token (#110: the spoke already holds the secret it pasted in), so the
+// invariant is now "201 + connection + warning, and the secret stays out".
+func TestHubConnCreateSurvivesReloadFailure(t *testing.T) {
 	e := newTestEnv(t, http.NotFoundHandler())
 	tok := login(t, e)
 	if resp := e.do(t, "PUT", "/api/admin/federation",
@@ -1054,13 +1055,14 @@ func TestHubConnCreateDeliversTokenDespiteReloadFailure(t *testing.T) {
 		`{"label":"second","hub_url":"https://h2.example.fi","fed_token":"fed-2"}`, tok)
 	body := bodyString(t, resp)
 	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create with failing reload = %d %s, want 201 + token", resp.StatusCode, body)
-	}
-	if !strings.Contains(body, "fed-2") {
-		t.Errorf("one-time token missing from the response: %s", body)
+		t.Fatalf("create with failing reload = %d %s, want 201 + warning", resp.StatusCode, body)
 	}
 	if !strings.Contains(body, "warning") {
 		t.Errorf("no degraded-reload warning beside the payload: %s", body)
+	}
+	// #110: even on the degraded path the secret is never echoed back.
+	if strings.Contains(body, "fed-2") || strings.Contains(body, `"fed_token"`) {
+		t.Errorf("create must not echo the secret even when the reload fails: %s", body)
 	}
 }
 
