@@ -264,6 +264,11 @@ func Load() (*Config, error) {
 	// the key (a trailing newline from an echo'd secret is the classic), and
 	// a whitespace-only value would become a zero-entropy HS256 key. Same
 	// normalization the headless block applies to its required vars.
+	// INSTANCE_NAME (#123): same trim normalization as every other operator
+	// string — this value rides the hello frame verbatim, and a trailing
+	// newline from an echo'd .env line would render as broken chrome in
+	// every peer UI (and make two operators' "hub-1" not match).
+	c.InstanceName = strings.TrimSpace(c.InstanceName)
 	c.JWTSecret = strings.TrimSpace(c.JWTSecret)
 	if c.JWTSecret != "" && len(c.JWTSecret) < 32 {
 		return nil, fmt.Errorf("config: JWT_SECRET must be at least 32 characters (openssl rand -hex 32)")

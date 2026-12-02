@@ -35,13 +35,13 @@ func TestLoadValidatesSecret(t *testing.T) {
 // to the hostname, container-ID-safe).
 func TestLoadInstanceName(t *testing.T) {
 	t.Setenv("JWT_SECRET", "0123456789abcdef0123456789abcdef")
-	t.Setenv("INSTANCE_NAME", "hub-1")
+	t.Setenv("INSTANCE_NAME", " hub-1\n") // padded like an echo'd .env line
 	c, err := Load()
 	if err != nil {
 		t.Fatalf("config with INSTANCE_NAME rejected: %v", err)
 	}
 	if c.InstanceName != "hub-1" {
-		t.Errorf("InstanceName = %q, want %q", c.InstanceName, "hub-1")
+		t.Errorf("InstanceName = %q, want %q (trimmed like every operator string)", c.InstanceName, "hub-1")
 	}
 	// Unset: empty, so the hostname fallback still applies downstream.
 	t.Setenv("INSTANCE_NAME", "")
