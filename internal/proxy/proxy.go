@@ -128,6 +128,7 @@ func (h *Handler) Mux() http.Handler {
 	mux.HandleFunc("POST /v1/messages/count_tokens", h.CountTokens)
 	mux.HandleFunc("POST /v1/messages", h.Messages)
 	mux.HandleFunc("POST /v1/embeddings", h.Embeddings)
+	mux.HandleFunc("POST /v1/images/generations", h.Images)
 	mux.HandleFunc("GET /v1/models", h.Models)
 	mux.HandleFunc("GET /v1/notices", h.Notices)
 	mux.HandleFunc("GET /v1/agent-guide", h.AgentGuide)
@@ -156,6 +157,13 @@ func (h *Handler) CountTokens(w http.ResponseWriter, r *http.Request) {
 }
 func (h *Handler) Embeddings(w http.ResponseWriter, r *http.Request) {
 	h.handle(w, r, EpEmbeddings, true)
+}
+
+// Images is the OpenAI image-generation passthrough (#118): plain JSON in,
+// plain JSON out, same non-streamed shape as Embeddings — auth, per-key
+// buckets, red limit, selection and usage recording all ride handle().
+func (h *Handler) Images(w http.ResponseWriter, r *http.Request) {
+	h.handle(w, r, EpImages, true)
 }
 
 // Models lists the public catalog under the OpenAI /v1/models shape:
@@ -730,8 +738,17 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 			// Record whatever usage is known — partial streams still consumed
 			// tokens (plan §7.7); costs stay at zero for non-200 rows.
 			if tok, found = acc.result(); !found {
-				tok = EstimateTokens(int64(len(body)), acc.textChars, acc.textWords)
-				estimated = true
+				if endpoint == EpImages {
+					// #118 decision 3, stream side: image replies are plain
+					// JSON, so an upstream that streams at an image request
+					// is broken or hostile — it still gets the no-estimate
+					// rule: 0 tokens, image count from the request n (the
+					// data length of a stream is unknowable here).
+					tok = pricing.Tokens{Images: ImageCount(endpoint, body, nil)}
+				} else {
+					tok = EstimateTokens(int64(len(body)), acc.textChars, acc.textWords)
+					estimated = true
+				}
 			} else if endpoint == EpMessages && !acc.anthInF && tok.Prompt == 0 {
 				// Delta-only Anthropic capture (#55): message_start was
 				// missed, so the upstream never reported the input side.
@@ -772,9 +789,24 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 				w.WriteHeader(status)
 				_, _ = w.Write(clientBody)
 				if tok, found = ExtractUsage(endpoint, respBody); !found {
-					chars, words := completionTextStats(endpoint, respBody)
-					tok = EstimateTokens(int64(len(body)), chars, words)
-					estimated = true
+					if endpoint == EpImages {
+						// #118 decision 3: an image reply without a usage
+						// block (DALL-E 3) is a real 0-token billable image
+						// event — the chars/4 estimate would invent tokens
+						// the engine never spent. The image line carries
+						// the bill; estimated stays false.
+						tok = pricing.Tokens{}
+					} else {
+						chars, words := completionTextStats(endpoint, respBody)
+						tok = EstimateTokens(int64(len(body)), chars, words)
+						estimated = true
+					}
+				}
+				if endpoint == EpImages {
+					// Image count from the ORIGINAL upstream bytes (same
+					// rule as ExtractUsage above): the reply's data length,
+					// request n as fallback (#118 decision 2).
+					tok.Images = ImageCount(endpoint, body, respBody)
 				}
 			}
 		}
@@ -1098,16 +1130,21 @@ func (h *Handler) record(record bool, start time.Time, u *store.User, k *store.A
 		Completion:    tok.Completion,
 		Cached:        tok.Cached,
 		CacheWrite:    tok.CacheWrite,
-		CostIn:        costs.In,
-		CostOut:       costs.Out,
-		CostCache:     costs.Cache,
-		CostWrite:     costs.Write,
-		CostTotal:     costs.Total,
-		Streamed:      stream,
-		Estimated:     estimated,
-		Status:        status,
-		LatencyMS:     time.Since(start).Milliseconds(),
-		Error:         errMsg,
+		// Images rides the normalized token struct (pricing.Tokens.Images):
+		// the recording path set it from the reply's data length (request n
+		// as fallback), and pricing.Compute billed costs.Images from it.
+		Images:     tok.Images,
+		CostIn:     costs.In,
+		CostOut:    costs.Out,
+		CostCache:  costs.Cache,
+		CostWrite:  costs.Write,
+		CostImages: costs.Images,
+		CostTotal:  costs.Total,
+		Streamed:   stream,
+		Estimated:  estimated,
+		Status:     status,
+		LatencyMS:  time.Since(start).Milliseconds(),
+		Error:      errMsg,
 	}
 	if fed != nil {
 		ev.FedDirection = fed.direction

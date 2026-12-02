@@ -20,6 +20,7 @@ const (
 	EpResponses   = "responses"
 	EpMessages    = "messages"
 	EpEmbeddings  = "embeddings"
+	EpImages      = "images"
 )
 
 // ExtractUsage parses the usage block of a non-streaming response body for
@@ -92,6 +93,32 @@ func ExtractUsage(endpoint string, body []byte) (tok pricing.Tokens, ok bool) {
 		}
 		return tok, true
 
+	case EpImages:
+		// gpt-image-1 reports token usage on image replies; DALL-E 3 does
+		// not report any (the caller's no-estimate rule then meters a real
+		// 0-token image event). Same authority rules as the responses
+		// branch: all-zero is "no usage reported", any negative field
+		// makes the block untrustworthy.
+		var v struct {
+			Usage *struct {
+				Input  int64 `json:"input_tokens"`
+				Output int64 `json:"output_tokens"`
+				Total  int64 `json:"total_tokens"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal(body, &v); err != nil || v.Usage == nil {
+			return tok, false
+		}
+		if v.Usage.Input <= 0 && v.Usage.Output <= 0 {
+			return pricing.Tokens{}, false
+		}
+		if v.Usage.Input < 0 || v.Usage.Output < 0 || v.Usage.Total < 0 {
+			return pricing.Tokens{}, false
+		}
+		tok.Prompt = v.Usage.Input
+		tok.Completion = v.Usage.Output
+		return tok, true
+
 	case EpMessages:
 		var v struct {
 			Usage *struct {
@@ -133,6 +160,43 @@ func addSat(a, b int64) int64 {
 		return math.MaxInt64
 	}
 	return a + b
+}
+
+// ImageCount returns how many images an image-generation reply delivered
+// (#118 decision 2): the length of the reply's data array when the body is
+// a parseable image reply with a non-empty data array — the reply is what
+// the client actually got, and request n lies when the engine returns
+// fewer. Otherwise it falls back to the request's n (default 1). Never
+// negative: a hostile n (negative, or a non-number that fails the parse)
+// lands on the default. Returns 1 for any other endpoint (defensive: the
+// recording path only calls this for EpImages).
+func ImageCount(endpoint string, reqBody, respBody []byte) int64 {
+	if endpoint != EpImages {
+		return 1
+	}
+	var v struct {
+		// RawMessage elements: the array may carry any object shape
+		// (b64_json, url, revised_prompt) — only its LENGTH matters, and a
+		// typed element struct would fail the unmarshal on shapes it was
+		// not written for and lose the count.
+		Data []json.RawMessage `json:"data"`
+	}
+	if json.Unmarshal(respBody, &v) == nil && len(v.Data) > 0 {
+		return int64(len(v.Data))
+	}
+	var req struct {
+		// RawMessage, not int64: a request whose n is absent, null, or a
+		// non-number must not fail the whole unmarshal and take a valid
+		// read down with it — n is read on its own and defaults to 1.
+		N json.RawMessage `json:"n"`
+	}
+	if json.Unmarshal(reqBody, &req) == nil {
+		var n int64
+		if json.Unmarshal(req.N, &n) == nil && n > 0 {
+			return n
+		}
+	}
+	return 1
 }
 
 // DeriveSession returns a stable session id for a conversation-shaped request

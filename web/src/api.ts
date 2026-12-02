@@ -213,6 +213,9 @@ export type ModelPatch = Partial<{
   price_out: number;
   price_cache_read: number;
   price_cache_write: number;
+  /** Per-image price (#118), micro-units PER IMAGE — deliberately not the
+   *  per-1M unit the token prices use. 0 = free. */
+  price_image: number;
   context_length: number;
   concurrency_limit: number;
   busy_threshold_pct: number;
@@ -266,6 +269,9 @@ export interface CatalogModel {
   price_out: number;
   price_cache_read: number;
   price_cache_write: number;
+  /** Per-image price (#118): micro-units PER IMAGE, not per 1M — the
+   *  drawer labels the unit out loud. 0 = free. */
+  price_image: number;
   context_length: number;
   concurrency_limit: number;
   busy_threshold_pct: number;

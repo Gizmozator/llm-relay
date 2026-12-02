@@ -60,11 +60,12 @@ NAT dial *in*. One static binary and one SQLite file run the whole thing.
 **Metering, pricing and fairness — supported, not the headline**
 
 Every request is metered — input / output / cached / cache-write tokens, per key, session
-and client IP — across OpenAI chat/text/Responses/embeddings **and** Anthropic Messages,
-streaming included ([upstreams](docs/userguide/upstreams.md)). Pricing is optional:
+and client IP — across OpenAI chat/text/Responses/embeddings/images **and** Anthropic
+Messages, streaming included ([upstreams](docs/userguide/upstreams.md)). Pricing is optional:
 per-model prices with a **cost-recovery calculator** (benchmark a model, enter power draw
-and electricity price, get defensible numbers — [models](docs/userguide/models.md)) and
-per-user cost pages. For shared federations that want give-and-take to stay honest, a
+and electricity price, get defensible numbers — [models](docs/userguide/models.md)), a
+**per-image price** for image generation (micro-units per image —
+[upstreams](docs/userguide/upstreams.md#image-generation)) and per-user cost pages. For shared federations that want give-and-take to stay honest, a
 **fairness ledger** tracks what each account serves vs consumes — measured in **cost or
 total tokens**, whichever fits the group — with an optional **red limit** that pauses
 accounts that only take

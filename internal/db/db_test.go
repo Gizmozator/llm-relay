@@ -479,3 +479,44 @@ func TestMigrate0034FlipsBorrowedRows(t *testing.T) {
 		t.Errorf("allowlist rows survived the model delete: %d", n)
 	}
 }
+
+// 0035 (#118): models.price_image and usage_log.images / cost_images exist
+// and default to 0 — an untouched row is a free image model and a
+// token-only usage row carries no image line.
+func TestMigrate0035ImageDefaults(t *testing.T) {
+	d, err := Open(filepath.Join(t.TempDir(), "b35.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	applyUpTo(t, d, "0034_fed_peer_allowlist.sql")
+	if _, err := d.Exec(`INSERT INTO backends(name, base_url, created_at) VALUES('b','http://e:1','now')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO models(backend_id, upstream_model, name) VALUES(1,'up','img')`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	var priceImage int64
+	if err := d.QueryRow(`SELECT price_image FROM models WHERE name='img'`).Scan(&priceImage); err != nil {
+		t.Fatal(err)
+	}
+	if priceImage != 0 {
+		t.Errorf("pre-existing model price_image = %d, want 0", priceImage)
+	}
+	// A usage row written after the migration (omitting the new columns —
+	// exactly what a token-only insert does) defaults both image columns 0.
+	if _, err := d.Exec(`INSERT INTO usage_log(ts, endpoint) VALUES('now','chat')`); err != nil {
+		t.Fatal(err)
+	}
+	var images, costImages int64
+	if err := d.QueryRow(`SELECT images, cost_images FROM usage_log`).Scan(&images, &costImages); err != nil {
+		t.Fatal(err)
+	}
+	if images != 0 || costImages != 0 {
+		t.Errorf("usage defaults = %d/%d, want 0/0", images, costImages)
+	}
+}

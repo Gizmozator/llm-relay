@@ -874,16 +874,21 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 		// Alias (ticket #52): the admin-set local second name. nil = leave
 		// alone, "" = clear. On a federated row it is the ONLY writable
 		// field — see the carve-out below the federated guard.
-		Alias            *string `json:"alias"`
-		Enabled          *bool   `json:"enabled"`
-		Visibility       *string `json:"visibility"`
-		PriceIn          *int64  `json:"price_in"`
-		PriceOut         *int64  `json:"price_out"`
-		PriceCacheRead   *int64  `json:"price_cache_read"`
-		PriceCacheWrite  *int64  `json:"price_cache_write"`
-		ContextLength    *int64  `json:"context_length"`
-		ConcurrencyLimit *int64  `json:"concurrency_limit"`
-		BusyThresholdPct *int64  `json:"busy_threshold_pct"`
+		Alias           *string `json:"alias"`
+		Enabled         *bool   `json:"enabled"`
+		Visibility      *string `json:"visibility"`
+		PriceIn         *int64  `json:"price_in"`
+		PriceOut        *int64  `json:"price_out"`
+		PriceCacheRead  *int64  `json:"price_cache_read"`
+		PriceCacheWrite *int64  `json:"price_cache_write"`
+		// PriceImage (#118): micro-units PER IMAGE — not the per-1M unit
+		// the token prices use (the drawer copy spells the unit out). Rides
+		// the same door as the token prices: the reflection freeze below
+		// refuses it on a federated row the day it exists.
+		PriceImage       *int64 `json:"price_image"`
+		ContextLength    *int64 `json:"context_length"`
+		ConcurrencyLimit *int64 `json:"concurrency_limit"`
+		BusyThresholdPct *int64 `json:"busy_threshold_pct"`
 		// Output-token limits (#37): the engine's per-request output ceiling
 		// and default, carried in the engine's own names (0 = unset).
 		MaxTokensCap     *int64   `json:"max_tokens_cap"`
@@ -1001,7 +1006,7 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 			}
 		}
 	}
-	for _, p := range []*int64{in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite} {
+	for _, p := range []*int64{in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite, in.PriceImage} {
 		if p != nil && *p < 0 {
 			writeErr(w, http.StatusBadRequest, "prices cannot be negative")
 			return
@@ -1231,6 +1236,10 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 			Alias:   in.Alias,
 			Enabled: in.Enabled,
 			Prices:  [4]*int64{in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite},
+			// Per-image price (#118): its own patch field — a different unit
+			// (micro-units per image, not per 1M), so it never rides the
+			// token-price array.
+			PriceImage: in.PriceImage,
 			// Manual visibility edit (group members included: re-exposing a
 			// member is allowed, the resolution layer keeps the group in front
 			// while it serves).
@@ -1322,7 +1331,7 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 			// how the allowlist moved, not who is on it.
 			changed = append(changed, fmt.Sprintf("fed_peer_ids=%d", len(*in.FedPeerIDs)))
 		}
-		if in.PriceIn != nil || in.PriceOut != nil || in.PriceCacheRead != nil || in.PriceCacheWrite != nil {
+		if in.PriceIn != nil || in.PriceOut != nil || in.PriceCacheRead != nil || in.PriceCacheWrite != nil || in.PriceImage != nil {
 			changed = append(changed, "prices")
 		}
 		if in.ContextLength != nil {

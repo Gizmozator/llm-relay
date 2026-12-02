@@ -809,20 +809,25 @@ func RecordProbe(db *sql.DB, id int64, probeErr, version *string) error {
 // ---------------------------------------------------------------- models
 
 type Model struct {
-	ID               int64  `json:"id"`
-	BackendID        int64  `json:"backend_id"`
-	BackendName      string `json:"backend_name"`
-	Name             string `json:"name"`
-	UpstreamModel    string `json:"upstream_model"`
-	Visibility       string `json:"visibility"`
-	Enabled          bool   `json:"enabled"`
-	PriceIn          int64  `json:"price_in"`
-	PriceOut         int64  `json:"price_out"`
-	PriceCacheRead   int64  `json:"price_cache_read"`
-	PriceCacheWrite  int64  `json:"price_cache_write"`
-	ContextLength    int64  `json:"context_length"`
-	ConcurrencyLimit int64  `json:"concurrency_limit"`
-	BusyThresholdPct int64  `json:"busy_threshold_pct"`
+	ID              int64  `json:"id"`
+	BackendID       int64  `json:"backend_id"`
+	BackendName     string `json:"backend_name"`
+	Name            string `json:"name"`
+	UpstreamModel   string `json:"upstream_model"`
+	Visibility      string `json:"visibility"`
+	Enabled         bool   `json:"enabled"`
+	PriceIn         int64  `json:"price_in"`
+	PriceOut        int64  `json:"price_out"`
+	PriceCacheRead  int64  `json:"price_cache_read"`
+	PriceCacheWrite int64  `json:"price_cache_write"`
+	// PriceImage (#118): micro-units PER IMAGE — deliberately NOT the
+	// per-1M unit the token prices above use (images are discrete events).
+	// Mixing the two units puts the ledger out by 10^6; every reader says
+	// the unit out loud. 0 = free.
+	PriceImage       int64 `json:"price_image"`
+	ContextLength    int64 `json:"context_length"`
+	ConcurrencyLimit int64 `json:"concurrency_limit"`
+	BusyThresholdPct int64 `json:"busy_threshold_pct"`
 	// Output-token limits carried from the engine (#37), in the engine's own
 	// field names so clients see the same shape through the relay as at the
 	// engine: MaxTokensCap is the hard per-request output ceiling,
@@ -896,7 +901,7 @@ type Model struct {
 }
 
 const modelCols = `m.id, m.backend_id, b.name, m.name, m.upstream_model, m.visibility, m.enabled,
-	m.price_in, m.price_out, m.price_cache_read, m.price_cache_write,
+	m.price_in, m.price_out, m.price_cache_read, m.price_cache_write, m.price_image,
 	m.context_length, m.concurrency_limit, m.busy_threshold_pct,
 	m.max_tokens_cap, m.max_tokens_default, m.bench_tok_per_s,
 	m.bench_pp_tok_per_s, COALESCE(m.bench_at,''), m.fed_visibility,
@@ -934,7 +939,7 @@ func modelScanTargets(m *Model) (targets []any, finalize func()) {
 	var pIn, pOut, pCR, pCW sql.NullInt64
 	targets = []any{
 		&m.ID, &m.BackendID, &m.BackendName, &m.Name, &m.UpstreamModel, &m.Visibility, &en,
-		&m.PriceIn, &m.PriceOut, &m.PriceCacheRead, &m.PriceCacheWrite,
+		&m.PriceIn, &m.PriceOut, &m.PriceCacheRead, &m.PriceCacheWrite, &m.PriceImage,
 		&m.ContextLength, &m.ConcurrencyLimit, &m.BusyThresholdPct,
 		&m.MaxTokensCap, &m.MaxTokensDefault, &m.BenchTokPerS,
 		&m.BenchPPTokPerS, &m.BenchAt, &m.FedVisibility, &fedUsers, &fedPeers, &m.Alias,
@@ -1374,6 +1379,33 @@ func updateModelTx(tx *sql.Tx, id int64, name *string, enabled *bool, prices [4]
 	return nil
 }
 
+// updateModelPriceImageTx writes the per-image price (#118) inside the
+// PATCH tx. Separate from updateModelTx's [4] token-price array: that
+// signature is UpdateModel's long-standing contract (and the federation
+// fold's), and price_image rides a different UNIT (micro-units per image,
+// not per 1M), so it travels as its own patch field rather than a fifth
+// array slot that would invite the 10^6 unit mix-up.
+// Consequence (review #118): the federation fold never carries
+// price_image — materialized rows keep 0. That is sound while image
+// traffic is explicitly refused over the federation (fedImageRefused,
+// #118): a borrowed row has no image price to fold because no peer can
+// bill one here. A future image-federation ticket must extend the fold
+// AND remove the refusal together, or borrowed image rows bill free.
+func updateModelPriceImageTx(tx *sql.Tx, id int64, price *int64) error {
+	if price == nil {
+		return nil
+	}
+	// #118 ocr: the [4]-array token path's non-negativity is validated
+	// upstream at the door; this separate door validates HERE — a negative
+	// per-image price would bill negative cost (free images plus a
+	// growing credit) straight into the ledger sum.
+	if *price < 0 {
+		return fmt.Errorf("%w: price_image must be >= 0", ErrInvalid)
+	}
+	_, err := tx.Exec(`UPDATE models SET price_image=? WHERE id=?`, *price, id)
+	return err
+}
+
 // UpdateModelVisibility is the manual visibility editor (admin API): it
 // applies 'public' or 'internal' verbatim, ErrInvalid for anything else and
 // ErrNotFound for an unknown id. Membership still overrides it: joining a
@@ -1585,9 +1617,14 @@ func joinIDList(ids []int64) string {
 // ModelPatch carries every field the admin model PATCH can touch. Nil
 // pointers (and FedVisibility == "") leave the field unchanged.
 type ModelPatch struct {
-	Name             *string
-	Enabled          *bool
-	Prices           [4]*int64
+	Name    *string
+	Enabled *bool
+	Prices  [4]*int64
+	// PriceImage (#118): the per-image price in micro-units PER IMAGE
+	// (not per 1M — see Model.PriceImage). nil = leave alone. Rides the
+	// same door as Prices: refused on synthetic rows, editable wherever
+	// the token prices are.
+	PriceImage       *int64
 	Visibility       *string
 	ContextLength    *int64
 	ConcurrencyLimit *int64
@@ -1678,6 +1715,9 @@ func UpdateModelPatch(db *sql.DB, id int64, p ModelPatch) (*Model, error) {
 // change (_txlock=immediate serializes writers).
 func updateModelPatchTx(tx *sql.Tx, id int64, p ModelPatch) error {
 	if err := updateModelTx(tx, id, p.Name, p.Enabled, p.Prices); err != nil {
+		return err
+	}
+	if err := updateModelPriceImageTx(tx, id, p.PriceImage); err != nil {
 		return err
 	}
 	if p.Alias != nil {
