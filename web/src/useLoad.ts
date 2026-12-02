@@ -8,10 +8,12 @@ export interface LoadState<T> {
   error: string | null;
   /**
    * True when `data` is present but no longer current: a refetch is in
-   * flight or the last refetch failed (ticket #41). Consumers that render
-   * data-if-present must mark it visually as stale — the Fairness page
-   * pattern ("Refreshing…" / "figures are from the last successful load")
-   * — instead of letting old rows read as fresh.
+   * flight or the last refetch failed (ticket #41). The #115 contract: an
+   * in-flight refetch renders NOTHING (silent background refresh — the old
+   * "Refreshing…" blink jumped the layout for a blink on every poll); the
+   * flag must be surfaced when the refresh FAILED over retained data — the
+   * page's failed-refresh Banner or the shared StaleNote — so old rows
+   * never read as fresh.
    */
   stale: boolean;
   reload: () => void;

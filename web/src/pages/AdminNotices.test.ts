@@ -76,7 +76,10 @@ test('the list panel uses flat early returns and surfaces stale reloads', () => 
   const panel = src.slice(src.indexOf('function NoticePanel'));
   assert.notEqual(panel.length, src.length, 'NoticePanel present');
   assert.match(panel, /if \(state\.loading && !state\.data\) return <Loading \/>;/);
-  assert.match(panel, /state\.stale && !state\.error/);
+  // #115 ocr round: the retained-branch Banner is the single failure
+  // message — no shared-note double-message on this page.
+  assert.match(panel, /Refresh failed — showing the last loaded values/);
+  assert.ok(!panel.includes('<StaleNote'));
   // The old nested ternary chain (loading ? … : empty ? (error ? … : …) : …)
   // is prohibited: no `? (` ternary branch may follow another ternary here.
   assert.doesNotMatch(panel, /\? \(\n\s*state\.error \?/);

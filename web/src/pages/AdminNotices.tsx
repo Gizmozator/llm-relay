@@ -98,8 +98,8 @@ export default function AdminNoticesPage() {
 
 /** The list panel with FLAT early returns (nested ternary chains are
  *  prohibited here): loading / failed-with-nothing / empty / table. The
- *  table branch surfaces `stale` — a refetch in flight over old rows must
- *  not read as fresh (the #41 honesty rule). */
+ *  table branch is silent while a refetch is in flight (#115) and says so
+ *  when one fails over retained rows (the #41 honesty rule). */
 function NoticePanel({
   state,
   deleting,
@@ -118,7 +118,9 @@ function NoticePanel({
   }
   return (
     <>
-      {state.stale && !state.error && <p className="dim">Refreshing…</p>}
+      {/* An in-flight refetch says nothing (#115): the rows update in place.
+          A failing one keeps the rows and says so — the banner naming the
+          error is the single message. */}
       {state.error && (
         <Banner>Refresh failed — showing the last loaded values. {state.error}</Banner>
       )}

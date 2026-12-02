@@ -276,7 +276,14 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
             onChange={(e) => changeFilter(() => setKeyId(e.target.value))}
           >
             <option value="">All keys</option>
-            {(keys.stale ? [] : (keys.data ?? [])).map((k) => (
+            {/* Retained options keep rendering while a refresh is in flight
+                (#115): they are still valid choices, and emptying them made
+                the dropdown contents vanish for every poll window. Acting on
+                them is what the stale flag guards — the select is disabled
+                while stale (keyDropdownDisabled) and key_id only rides the
+                query with the user it belongs to (keyFilterValue), so the
+                submit-time validity the #41/#44 pins demand is unchanged. */}
+            {(keys.data ?? []).map((k) => (
               <option key={k.id} value={k.id}>
                 {k.name}
                 {k.revoked_at ? ' (revoked)' : ''}
@@ -360,18 +367,17 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
             {rows.error && (
               <Banner>Refresh failed — this empty result may be stale. {rows.error}</Banner>
             )}
-            {rows.stale && !rows.error && <p className="dim">Refreshing…</p>}
             <Empty label="No requests in this range." />
           </>
         ) : (
           <>
-            {/* A failed refetch keeps the rows and says what happened, and an
-                in-flight refetch marks them as not-current (#50): the rows
-                are the last known truth, not a fresh page. */}
+            {/* A failed refetch keeps the rows and says what happened (#50):
+                the rows are the last known truth, not a fresh page. An
+                in-flight refetch says nothing (#115): the rows update in
+                place when the poll lands. */}
             {rows.error && (
               <Banner>Refresh failed — showing the last loaded rows. {rows.error}</Banner>
             )}
-            {rows.stale && !rows.error && <p className="dim">Refreshing…</p>}
             <div className="table-scroll">
             <table>
               <thead>

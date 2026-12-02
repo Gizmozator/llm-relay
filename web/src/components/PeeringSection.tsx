@@ -164,7 +164,10 @@ function LinkPanel({
   }
   return (
     <>
-      {state.stale && !state.error && <p className="dim">Refreshing…</p>}
+      {/* An in-flight refetch says nothing (#115): the rows update in place.
+          A failing one keeps the rows and says so — the banner naming the
+          error is the single message (ocr #115: the shared note would have
+          double-messaged exactly this page too). */}
       {state.error && <Banner>Refresh failed — showing the last loaded values. {state.error}</Banner>}
       <div className="table-scroll">
         <table>

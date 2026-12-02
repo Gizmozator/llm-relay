@@ -282,7 +282,14 @@ export default function UsagePage({ admin }: { admin: boolean }) {
             onChange={(e) => changeFilter(() => setKeyFilter(e.target.value))}
           >
             <option value="">All keys</option>
-            {(keyOptions.stale ? [] : (keyOptions.data ?? [])).map((k) => (
+            {/* Retained options keep rendering while a refresh is in flight
+                (#115): they are still valid choices, and emptying them made
+                the dropdown contents vanish for every poll window. Acting on
+                them is what the stale flag guards — the select is disabled
+                while stale (keyDropdownDisabled) and key_id only rides the
+                query with the user it belongs to (keyFilterValue), so the
+                submit-time validity the #41/#44 pins demand is unchanged. */}
+            {(keyOptions.data ?? []).map((k) => (
               <option key={k.id} value={k.id}>
                 {k.name}
                 {k.revoked_at ? ' (revoked)' : ''}
@@ -331,12 +338,10 @@ export default function UsagePage({ admin }: { admin: boolean }) {
       ) : (
         <>
           {/* The summary keeps its numbers across a failed refetch, and says
-              so; an in-flight refetch marks them as not current (#50 ocr). */}
+              so (#50 ocr). An in-flight refetch shows nothing (#115): the
+              cards update in place when the poll lands. */}
           {daySummary.error && (
             <Banner>Refresh failed — showing the last loaded summary. {daySummary.error}</Banner>
-          )}
-          {(daySummary.stale || groupSummary.stale) && !daySummary.error && (
-            <p className="dim">Refreshing…</p>
           )}
           <div className="cards">
             <Card label="Requests" value={fmtInt(totals?.requests ?? 0)} />
@@ -465,19 +470,17 @@ export default function UsagePage({ admin }: { admin: boolean }) {
             {detail.error && (
               <Banner>Refresh failed — this empty result may be stale. {detail.error}</Banner>
             )}
-            {detail.stale && !detail.error && <p className="dim">Refreshing…</p>}
             <Empty label="No requests in this range." />
           </>
         ) : (
           <>
             {/* The panel-level half of the same fix (#50 ocr): a failed
-                refetch keeps the rows and says what happened, an in-flight
-                refetch marks them as not-current — History's shape, so the
-                two tables tell the same story. */}
+                refetch keeps the rows and says what happened — History's
+                shape, so the two tables tell the same story. An in-flight
+                refetch says nothing (#115): the rows update in place. */}
             {detail.error && (
               <Banner>Refresh failed — showing the last loaded rows. {detail.error}</Banner>
             )}
-            {detail.stale && !detail.error && <p className="dim">Refreshing…</p>}
             <div className="table-scroll">
             <table>
               <thead>
