@@ -1,0 +1,495 @@
+// Store-level tests for the borrowed-row admin control (ticket #116): the
+// peer allowlist table, the single visibility verdict every gate shares
+// (FedBorrowVisible), the name-based forward lookup (FedNameWithheldForPeer),
+// the narrow admin PATCH (UpdateFedBorrowedPatch), and the persistence rule —
+// a provider re-push must never undo the admin's flags on a materialized row.
+package store_test
+
+import (
+	"database/sql"
+	"errors"
+	"testing"
+
+	"llm-relay/internal/db"
+	"llm-relay/internal/store"
+)
+
+func borrowDB(t *testing.T) *sql.DB {
+	t.Helper()
+	d, err := db.Open(t.TempDir() + "/borrow.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	return d
+}
+
+// borrowPeer creates a user + peer registration and returns the peer id.
+func borrowPeer(t *testing.T, d *sql.DB, name string) int64 {
+	t.Helper()
+	u, err := store.CreateUser(d, name, "", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _, err := store.CreatePeer(d, name, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p.ID
+}
+
+// borrowRow seeds a hub-side materialized row: a synthetic peer:// backend
+// plus a model on it (CreateModel defaults: enabled, public, fed_visibility
+// 'off' — the tests set the flags they care about).
+func borrowRow(t *testing.T, d *sql.DB, backend, name string) *store.Model {
+	t.Helper()
+	be, err := store.CreateBackend(d, backend, backend, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.CreateModel(d, be.ID, "up-"+name, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func setFlags(t *testing.T, d *sql.DB, modelID int64, enabled int, vis string) {
+	t.Helper()
+	if _, err := d.Exec(`UPDATE models SET enabled=?, fed_visibility=? WHERE id=?`,
+		enabled, vis, modelID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func allowPeer(t *testing.T, d *sql.DB, modelID, peerID int64) {
+	t.Helper()
+	if _, err := d.Exec(`INSERT INTO fed_peer_allowlist(model_id, peer_id) VALUES(?,?)`,
+		modelID, peerID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFedBorrowVisibleMatrix(t *testing.T) {
+	d := borrowDB(t)
+	dest := borrowPeer(t, d, "dest")
+	origin := borrowPeer(t, d, "origin")
+	m := borrowRow(t, d, store.PeerBackendURL(origin), "shared")
+
+	cases := []struct {
+		name    string
+		enabled int
+		vis     string
+		allow   bool
+		want    bool
+	}{
+		{"all+enabled", 1, "all", false, true},
+		{"off+enabled", 1, "off", false, false},
+		{"allowlist+listed", 1, "allowlist", true, true},
+		{"allowlist+unlisted", 1, "allowlist", false, false},
+		{"all+disabled", 0, "all", false, false},
+		{"allowlist+listed+disabled", 0, "allowlist", true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := d.Exec(`DELETE FROM fed_peer_allowlist WHERE model_id=?`, m.ID); err != nil {
+				t.Fatal(err)
+			}
+			setFlags(t, d, m.ID, tc.enabled, tc.vis)
+			if tc.allow {
+				allowPeer(t, d, m.ID, dest)
+			}
+			got, err := store.FedBorrowVisible(d, m.ID, dest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Errorf("FedBorrowVisible = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	// A gone row is ErrNotFound, not a silent "withheld".
+	if _, err := store.FedBorrowVisible(d, 9999, dest); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("missing row = %v, want ErrNotFound", err)
+	}
+}
+
+func TestFedNameWithheldForPeer(t *testing.T) {
+	d := borrowDB(t)
+	dest := borrowPeer(t, d, "dest")
+	origin := borrowPeer(t, d, "origin")
+
+	// A namespaced row: canonical name + the provider's wire name. Both must
+	// resolve to the same verdict (the forward path peeks whatever the
+	// client typed).
+	m := borrowRow(t, d, store.PeerBackendURL(origin), "peerA/alice/m1")
+	if _, err := d.Exec(`UPDATE models SET fed_wire_name='m1', fed_visibility='off' WHERE id=?`,
+		m.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"peerA/alice/m1", "m1"} {
+		found, withheld, err := store.FedNameWithheldForPeer(d, name, dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !found || !withheld {
+			t.Errorf("%q: found=%v withheld=%v, want withheld 'off' row", name, found, withheld)
+		}
+	}
+	// enabled=1 + all → not withheld.
+	setFlags(t, d, m.ID, 1, "all")
+	if found, withheld, _ := store.FedNameWithheldForPeer(d, "m1", dest); !found || withheld {
+		t.Errorf("visible row reported withheld (found=%v)", found)
+	}
+	// A disabled row is STILL FOUND (the gate must see it — ResolveTarget
+	// would not) and withheld.
+	setFlags(t, d, m.ID, 0, "all")
+	if found, withheld, _ := store.FedNameWithheldForPeer(d, "m1", dest); !found || !withheld {
+		t.Errorf("disabled row: found=%v withheld=%v, want found+withheld", found, withheld)
+	}
+	// allowlist: listed → not withheld; unlisted → withheld.
+	setFlags(t, d, m.ID, 1, "allowlist")
+	if found, withheld, _ := store.FedNameWithheldForPeer(d, "m1", dest); !found || !withheld {
+		t.Errorf("unlisted allowlist: found=%v withheld=%v, want withheld", found, withheld)
+	}
+	allowPeer(t, d, m.ID, dest)
+	if found, withheld, _ := store.FedNameWithheldForPeer(d, "m1", dest); !found || withheld {
+		t.Errorf("listed allowlist: found=%v withheld=%v, want visible", found, withheld)
+	}
+	// Names that name no borrowed row: found=false, the caller's rules apply.
+	borrowRow(t, d, "http://engine:8080", "local-model")
+	if found, _, err := store.FedNameWithheldForPeer(d, "local-model", dest); err != nil || found {
+		t.Errorf("local model: found=%v err=%v, want found=false", found, err)
+	}
+	if found, _, err := store.FedNameWithheldForPeer(d, "no-such-model", dest); err != nil || found {
+		t.Errorf("unknown name: found=%v err=%v, want found=false", found, err)
+	}
+	// Spoke-side forms never carry hub admin flags: the conn form and hub://.
+	spokeSide := borrowRow(t, d, store.PeerBackendURLVia(3, origin), "via-conn")
+	if found, _, _ := store.FedNameWithheldForPeer(d, "via-conn", dest); found {
+		t.Error("peer://c… row resolved as a borrowed row — spoke-side form must be excluded")
+	}
+	hubSide := borrowRow(t, d, "hub://federation", "hub-row")
+	if found, _, _ := store.FedNameWithheldForPeer(d, "hub-row", dest); found {
+		t.Error("hub:// row resolved as a borrowed row — spoke-side form must be excluded")
+	}
+	_ = spokeSide
+	_ = hubSide
+}
+
+func TestFedPeerAllowlistHelpers(t *testing.T) {
+	d := borrowDB(t)
+	p1 := borrowPeer(t, d, "p1")
+	p2 := borrowPeer(t, d, "p2")
+	m := borrowRow(t, d, store.PeerBackendURL(p2), "row")
+
+	// MissingPeerIDs: batched, deduped, order-preserving.
+	missing, err := store.MissingPeerIDs(d, []int64{p2, 4242, 4242, p1, 777})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(missing) != 2 || missing[0] != 4242 || missing[1] != 777 {
+		t.Errorf("missing = %v, want [4242 777]", missing)
+	}
+	if missing, err := store.MissingPeerIDs(d, []int64{p1, p2}); err != nil || missing != nil {
+		t.Errorf("all-present = %v/%v, want nil/nil", missing, err)
+	}
+
+	// SetFedPeerAllowlistTx: wholesale replace, dedup, unknown id refuses.
+	tx, err := d.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetFedPeerAllowlistTx(tx, m.ID, []int64{p1, p1, p2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	list, err := store.FedPeerAllowlist(d, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 || list[0] != p1 || list[1] != p2 {
+		t.Errorf("allowlist = %v, want [%d %d]", list, p1, p2)
+	}
+	tx, err = d.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetFedPeerAllowlistTx(tx, m.ID, []int64{9999}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("unknown peer = %v, want ErrNotFound", err)
+	}
+	tx.Rollback()
+	tx, err = d.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetFedPeerAllowlistTx(tx, m.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ := store.FedPeerAllowlist(d, m.ID); len(list) != 0 {
+		t.Errorf("empty commit must clear, got %v", list)
+	}
+}
+
+func TestUpdateFedBorrowedPatch(t *testing.T) {
+	d := borrowDB(t)
+	p1 := borrowPeer(t, d, "p1")
+	p2 := borrowPeer(t, d, "p2")
+	m := borrowRow(t, d, store.PeerBackendURL(p2), "patchable")
+
+	// Enum: 'owner' is user-derived — never valid on a borrowed row. An
+	// unknown value is refused the same way (the gates have no case for it —
+	// fail closed at the write, the CHECK constraint is the last line).
+	if _, err := store.UpdateFedBorrowedPatch(d, m.ID,
+		store.FedBorrowedPatch{FedVisibility: "owner"}); !errors.Is(err, store.ErrFedConfig) {
+		t.Errorf("owner = %v, want ErrFedConfig", err)
+	}
+	if _, err := store.UpdateFedBorrowedPatch(d, m.ID,
+		store.FedBorrowedPatch{FedVisibility: "sideways"}); !errors.Is(err, store.ErrFedConfig) {
+		t.Errorf("unknown vis = %v, want ErrFedConfig", err)
+	}
+	// allowlist requires a non-empty list (paired at the door, re-checked here).
+	if _, err := store.UpdateFedBorrowedPatch(d, m.ID,
+		store.FedBorrowedPatch{FedVisibility: "allowlist"}); !errors.Is(err, store.ErrFedConfig) {
+		t.Errorf("allowlist without peers = %v, want ErrFedConfig", err)
+	}
+	peers := []int64{p1}
+	got, err := store.UpdateFedBorrowedPatch(d, m.ID, store.FedBorrowedPatch{
+		FedVisibility: "allowlist", FedPeerIDs: &peers,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.FedVisibility != "allowlist" || len(got.FedPeerIDs) != 1 || got.FedPeerIDs[0] != p1 {
+		t.Errorf("after allowlist patch: %s %v", got.FedVisibility, got.FedPeerIDs)
+	}
+	// Switching to off/all CLEARS the list on purpose: a stale list under a
+	// mode that ignores it is a lie the UI could re-apply.
+	got, err = store.UpdateFedBorrowedPatch(d, m.ID, store.FedBorrowedPatch{FedVisibility: "off"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.FedVisibility != "off" || len(got.FedPeerIDs) != 0 {
+		t.Errorf("after off: %s %v, want off + empty list", got.FedVisibility, got.FedPeerIDs)
+	}
+	// enabled + visibility + alias ride the same tx.
+	off := false
+	pub := "public"
+	alias := "friendly"
+	got, err = store.UpdateFedBorrowedPatch(d, m.ID, store.FedBorrowedPatch{
+		Enabled: &off, Visibility: &pub, Alias: &alias,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Enabled || got.Visibility != "public" || got.Alias != "friendly" {
+		t.Errorf("patch = %+v, want disabled/public/friendly", got)
+	}
+	if _, err := store.UpdateFedBorrowedPatch(d, m.ID,
+		store.FedBorrowedPatch{Visibility: strptr("private")}); !errors.Is(err, store.ErrInvalid) {
+		t.Errorf("bad visibility = %v, want ErrInvalid", err)
+	}
+}
+
+func strptr(s string) *string { return &s }
+
+// The persistence rule (#116): the materializer's UPDATE arms must never
+// overwrite the admin's fields — only the INSERT takes defaults. A provider
+// re-push (same prices AND gated repricing) must leave enabled, visibility,
+// fed_visibility and the peer allowlist exactly as the admin left them.
+func TestMaterializeKeepsAdminFlags(t *testing.T) {
+	d := borrowDB(t)
+	dest := borrowPeer(t, d, "dest")
+	origin := borrowPeer(t, d, "origin")
+	be, err := store.CreateBackend(d, store.PeerBackendURL(origin), store.PeerBackendURL(origin), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := store.FedModelInput{Name: "peerA/alice/m1", UpstreamModel: "m1",
+		Alias: "m1", PriceIn: 10, PriceOut: 20}
+
+	// First materialization: the row is born fed_visibility='all' (inherit).
+	if _, err := store.UpsertFedModelGated(d, be.ID, in); err != nil {
+		t.Fatal(err)
+	}
+	m, _, err := store.ModelByName(d, "peerA/alice/m1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.FedVisibility != "all" || !m.Enabled || m.Visibility != "public" {
+		t.Errorf("fresh materialization = %s enabled=%v vis=%s, want all/true/public",
+			m.FedVisibility, m.Enabled, m.Visibility)
+	}
+
+	// The admin overrides everything the door owns.
+	peers := []int64{dest}
+	disabled := false
+	internal := "internal"
+	if _, err := store.UpdateFedBorrowedPatch(d, m.ID, store.FedBorrowedPatch{
+		Enabled: &disabled, Visibility: &internal,
+		FedVisibility: "allowlist", FedPeerIDs: &peers,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-push with the SAME prices: the plain UPDATE arm.
+	if _, err := store.UpsertFedModelGated(d, be.ID, in); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.ModelByID(d, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Enabled || got.Visibility != "internal" || got.FedVisibility != "allowlist" {
+		t.Errorf("re-push undid the admin: enabled=%v vis=%s fed=%s",
+			got.Enabled, got.Visibility, got.FedVisibility)
+	}
+	if list, _ := store.FedPeerAllowlist(d, m.ID); len(list) != 1 || list[0] != dest {
+		t.Errorf("re-push undid the allowlist: %v", list)
+	}
+
+	// Re-push with DIFFERENT prices: the #59 gated UPDATE arm must hold the
+	// line just the same.
+	gated := in
+	gated.PriceIn = 99
+	if _, err := store.UpsertFedModelGated(d, be.ID, gated); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.ModelByID(d, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Enabled || got.Visibility != "internal" || got.FedVisibility != "allowlist" {
+		t.Errorf("gated re-push undid the admin: enabled=%v vis=%s fed=%s",
+			got.Enabled, got.Visibility, got.FedVisibility)
+	}
+	if list, _ := store.FedPeerAllowlist(d, m.ID); len(list) != 1 || list[0] != dest {
+		t.Errorf("gated re-push undid the allowlist: %v", list)
+	}
+	// The row is still the SAME row (no delete+insert sneaking defaults in).
+	if got.ID != m.ID {
+		t.Errorf("row id moved %d → %d", m.ID, got.ID)
+	}
+}
+
+func TestFedBorrowedAdminSnapshot(t *testing.T) {
+	d := borrowDB(t)
+	dest := borrowPeer(t, d, "dest")
+	origin := borrowPeer(t, d, "origin")
+	other := borrowPeer(t, d, "other")
+
+	// Hub-side borrowed rows on origin's backend (ONE backend: the rows
+	// share it, like real materialization).
+	be, err := store.CreateBackend(d, store.PeerBackendURL(origin), store.PeerBackendURL(origin), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newModel := func(name string) *store.Model {
+		m, err := store.CreateModel(d, be.ID, "up-"+name, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	offRow := newModel("off-row")
+	setFlags(t, d, offRow.ID, 1, "off")
+	disRow := newModel("dis-row")
+	setFlags(t, d, disRow.ID, 0, "all")
+	alRow := newModel("al-row")
+	setFlags(t, d, alRow.ID, 1, "allowlist")
+	allowPeer(t, d, alRow.ID, dest)
+	// A wire-named row: the snapshot must key BOTH names.
+	wireRow := newModel("peerA/alice/wire")
+	setFlags(t, d, wireRow.ID, 1, "off")
+	if _, err := d.Exec(`UPDATE models SET fed_wire_name='wire' WHERE id=?`, wireRow.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Rows that must NOT enter the snapshot: local + spoke-side conn form.
+	borrowRow(t, d, "http://engine:8080", "local")
+	borrowRow(t, d, store.PeerBackendURLVia(3, origin), "spoke-side")
+
+	snap, err := store.FedBorrowedAdmin(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byOrigin := snap[origin]
+	if byOrigin == nil {
+		t.Fatalf("origin %d missing from snapshot: %v", origin, snap)
+	}
+	if len(snap) != 1 {
+		t.Errorf("snapshot has extra origins: %v", snap)
+	}
+	if f := byOrigin["off-row"]; f == nil || f.WithheldFor(dest) != true {
+		t.Error("off-row not withheld")
+	}
+	if f := byOrigin["dis-row"]; f == nil || f.WithheldFor(dest) != true {
+		t.Error("disabled row not withheld")
+	}
+	if f := byOrigin["al-row"]; f == nil || f.WithheldFor(dest) != false {
+		t.Error("allowlisted row withheld from listed peer")
+	}
+	if f := byOrigin["al-row"]; f.WithheldFor(other) != true {
+		t.Error("allowlisted row relayed to unlisted peer")
+	}
+	// Dual keying: canonical AND wire name resolve to the same flags.
+	for _, k := range []string{"peerA/alice/wire", "wire"} {
+		if f := byOrigin[k]; f == nil || f.WithheldFor(dest) != true {
+			t.Errorf("wire row key %q missing or not withheld", k)
+		}
+	}
+	// A nil entry (frame raced materialization) relays.
+	var none *store.FedRowAdmin
+	if none.WithheldFor(dest) {
+		t.Error("missing row must relay, not withhold")
+	}
+}
+
+// The group-member filter's preload must see borrowed allowlist rows too
+// (memberVisible's allow map), not just the user-side arms.
+func TestPeerSharedModelIDsBorrowedArm(t *testing.T) {
+	d := borrowDB(t)
+	dest := borrowPeer(t, d, "dest")
+	origin := borrowPeer(t, d, "origin")
+	m := borrowRow(t, d, store.PeerBackendURL(origin), "group-member")
+	setFlags(t, d, m.ID, 1, "allowlist")
+	allowPeer(t, d, m.ID, dest)
+	set, err := store.PeerSharedModelIDs(d, dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !set[m.ID] {
+		t.Errorf("borrowed allowlist row missing from PeerSharedModelIDs: %v", set)
+	}
+	other, err := store.PeerSharedModelIDs(d, origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other[m.ID] {
+		t.Error("row shared to dest must not appear for another peer")
+	}
+}
+
+func TestModelSyntheticRef(t *testing.T) {
+	d := borrowDB(t)
+	p := borrowPeer(t, d, "p")
+	m := borrowRow(t, d, store.PeerBackendURL(p), "ref-row")
+	ref, ok, err := store.ModelSyntheticRef(d, m.ID)
+	if err != nil || !ok || ref.Kind != store.FedSchemePeer || ref.ConnID != 0 || ref.PeerID != p {
+		t.Errorf("borrowed ref = %+v ok=%v err=%v", ref, ok, err)
+	}
+	local := borrowRow(t, d, "http://engine:8080", "ref-local")
+	if _, ok, err := store.ModelSyntheticRef(d, local.ID); err != nil || ok {
+		t.Errorf("local ref = ok=%v err=%v, want false/nil", ok, err)
+	}
+	if _, _, err := store.ModelSyntheticRef(d, 9999); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("missing model = %v, want ErrNotFound", err)
+	}
+}

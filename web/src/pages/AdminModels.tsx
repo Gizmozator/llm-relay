@@ -11,6 +11,7 @@ import { api, errMsg, isSyntheticBackendUrl, FASTPASS_MODES, FED_VISIBILITIES, V
 import type {
   CatalogModel,
   FastpassMode,
+  FedPeer,
   FedVisibility,
   GroupPatch,
   ModelGroup,
@@ -35,6 +36,7 @@ import {
 } from '../components/ui';
 import { Drawer, DrawerRow } from '../components/Drawer';
 import { UserAllowlistPicker } from '../components/UserAllowlistPicker';
+import { PeerAllowlistPicker } from '../components/PeerAllowlistPicker';
 import { FED_VISIBILITY_LABELS, fedShareTitle, safePatch } from '../components/ModelCells';
 import type { ModelPatchFn } from '../components/ModelCells';
 
@@ -82,6 +84,15 @@ export default function AdminModelsPage() {
   // The allowlist picker names USERS (ticket #21): a spoke may use a model
   // when its owner is listed, so the list is accounts, not spokes.
   const users = useLoad(() => api.users().then((r) => r.users), []);
+  // #116: a borrowed row's allowlist names PEERS instead — the hub's own
+  // spoke registrations (names local to this hub; usernames never enter
+  // federation visibility). Hub role only: a spoke/standalone box has no
+  // peer rows to pick and the door is closed there anyway.
+  const fedIsHub = fedRole.data?.role === 'hub';
+  const peers = useLoad(
+    () => (fedIsHub ? api.adminPeers().then((r) => r.peers) : Promise.resolve([])),
+    [fedIsHub],
+  );
   const syntheticBackends = useMemo(
     () => (backends.data ?? []).filter((b) => isSyntheticBackendUrl(b.base_url)),
     [backends.data],
@@ -92,6 +103,18 @@ export default function AdminModelsPage() {
   );
   const syntheticBackendNames = useMemo(
     () => new Set(syntheticBackends.map((b) => b.name)),
+    [syntheticBackends],
+  );
+  // #116: the hub-side synthetic backends — base_url peer://… (borrowed from
+  // spokes). On a hub these are the borrowed rows' homes: the spoke-side
+  // forms (hub://c…, peer://c….…) never exist here, and the hub admin's door
+  // (fed_visibility / visibility / enabled, server-enforced) opens on their
+  // rows. Empty until the backend list lands → hubBorrowed fails closed.
+  const peerBackendIds = useMemo(
+    () =>
+      new Set(
+        syntheticBackends.filter((b) => b.base_url.startsWith('peer://')).map((b) => b.id),
+      ),
     [syntheticBackends],
   );
   // #59: rows whose provider re-pushed changed prices — the table badges
@@ -114,16 +137,26 @@ export default function AdminModelsPage() {
   // its rows must not flash fully editable while the revalidation below
   // lands (scan2 #41). Locking a local row for a beat is the safe error.
   const isSynthetic = (m: CatalogModel) => syntheticBackendIds.has(m.backend_id);
+  // #116: a hub-side borrowed row — the rows whose door is open (Share /
+  // Visibility / Enabled). Fails closed with the backend list (unknown
+  // backend → isLocked stays, no door).
+  const hubBorrowed = (m: CatalogModel) => fedIsHub === true && peerBackendIds.has(m.backend_id);
   const isLocked = (m: CatalogModel) =>
     backends.data === null || !knownBackendIds.has(m.backend_id) || isSynthetic(m);
   // Honest read-only copy: only true synthetic rows are peer-managed; an
   // unknown-backend lock says what it actually is. The drawer shows this as
   // a visible banner (#53: locked rows explain their lock, never silently
-  // disable).
-  const lockTitle = (m: CatalogModel) =>
-    isSynthetic(m)
-      ? 'Managed by the peer — to stop serving this model, disable the peer in the Servers section'
-      : 'Backend not in the loaded list — editing stays locked until the backend list catches up';
+  // disable). #116: on a hub-side borrowed row the lock is partial — the
+  // provider owns the model data, the admin owns Share/Visibility/Enabled.
+  const lockTitle = (m: CatalogModel) => {
+    if (!isSynthetic(m)) {
+      return 'Backend not in the loaded list — editing stays locked until the backend list catches up';
+    }
+    if (hubBorrowed(m)) {
+      return 'Borrowed from a peer — the provider owns the model data; Share, Visibility and Enabled are yours';
+    }
+    return 'Managed by the peer — to stop serving this model, disable the peer in the Servers section';
+  };
   // The lock is computed from the backend list, so the list must not go
   // stale under the model table: any models.reload() can surface rows for
   // backends created since the last snapshot. Revalidate — but only when a
@@ -410,7 +443,11 @@ export default function AdminModelsPage() {
                     {/* The toggle cell stops propagation: flipping Enabled
                         must never pop the drawer open (row-click rule). */}
                     <td onClick={(e) => e.stopPropagation()}>
-                      {isLocked(m) ? (
+                      {/* #116: the Enabled toggle is the hub admin's "I do not
+                          want this model on my hub" switch — it renders on
+                          borrowed rows too (durable: the materializer no
+                          longer re-enables behind the admin). */}
+                      {isLocked(m) && !hubBorrowed(m) ? (
                         <span className="dim" title={lockTitle(m)}>
                           {m.enabled ? 'on' : 'off'}
                         </span>
@@ -432,16 +469,15 @@ export default function AdminModelsPage() {
                       <span className="tag" title="Visibility — who can see it on this relay (edit in the drawer)">
                         {m.visibility}
                       </span>
-                      {/* #105: a materialized row's fed_visibility is inert —
-                          materialization never writes it (stays 'off' → 'local')
-                          while the hub in fact re-advertises and serves it to
-                          its other peers (catalog.go relay frames +
-                          fedShareVisible merged-pool gate) — a spoke only
-                          consumes it locally. Printing the stored value lied,
-                          so borrowed rows carry no share tag: the federation
-                          badge already marks the row and the drawer names the
-                          manager. */}
-                      {!isSynthetic(m) && (
+                      {/* #105: a materialized row's stored fed_visibility used
+                          to be inert (never written) — printing it lied, so
+                          borrowed rows carried no share tag. #116 made it
+                          REAL on the hub: the materializer now writes 'all'
+                          and the admin's door edits it, so hub-side borrowed
+                          rows print the label again. A spoke-side borrowed
+                          row keeps no tag: there the stored value is still
+                          not what happens (a spoke never re-advertises). */}
+                      {(!isSynthetic(m) || hubBorrowed(m)) && (
                         <span className="tag" title="Federation sharing — who can use it (edit in the drawer)">
                           {FED_VISIBILITY_LABELS[m.fed_visibility]}
                         </span>
@@ -583,12 +619,16 @@ export default function AdminModelsPage() {
           currency={currency}
           locked={isLocked(drawerModel)}
           synthetic={isSynthetic(drawerModel)}
+          hubBorrowed={hubBorrowed(drawerModel)}
           lockReason={lockTitle(drawerModel)}
           groupName={groupOf.get(drawerModel.id)}
           fedRole={fedRole.data?.role}
           users={users.data}
           usersLoading={users.loading}
           usersError={users.error}
+          peers={peers.data}
+          peersLoading={peers.loading}
+          peersError={peers.error}
           benching={benching}
           patch={patch}
           onBenchmark={benchmark}
@@ -842,47 +882,77 @@ function speedHelp(m: CatalogModel, synthetic: boolean): string {
     : 'Manual values — run a benchmark to measure timed generation (TG) and prompt-processing (PP) speed.';
 }
 
-// #105 — the Share row's help, role-aware: the hub re-advertises borrowed
-// rows to its other spokes and serves them onward (the merged pool,
-// catalog.go relay frames + fedShareVisible merged-pool gate); a spoke only
-// consumes them locally (SpokePublishSet excludes synthetic rows;
-// fedShareVisible refuses synthetic members on the spoke path). Own rows
-// keep the role-neutral fedShareTitle. #114 — both borrowed copies also say
-// WHY the cell is read-only: the stored fed_visibility is 'off' by design
-// (the materializer never writes it), the relay follows the provider's
-// catalog, so editing here does nothing.
+// #105 — the Share row's help, role-aware. #116 rewrote the hub copy: on a
+// hub the stored fed_visibility is now the admin's OWN switch (born 'all' =
+// inherit the provider, editable off/all/allowlist), so the help spells out
+// the inherit semantics instead of the old "editing does nothing". A spoke
+// keeps the read-only copy: a spoke never re-advertises a borrowed row and
+// never serves it onward, and the stored value there is still inert. Own
+// rows keep the role-neutral fedShareTitle.
 function shareHelp(synthetic: boolean, role: string | undefined): string {
   if (synthetic) {
-    // #114 ocr: the stored-value explanation lives ONCE — two verbatim
-    // copies drift on the next wording pass.
-    const stored = 'The stored value is “off” by design — materialization never writes it';
-    return role === 'spoke'
-      ? `Who can use it in the federation — decided by the peer that provides this row. A spoke never re-advertises a borrowed row and never serves it onward: this relay only consumes it locally. ${stored} — and editing it here does nothing.`
-      : `Who can use it in the federation — decided by the peer that provides this row: while the provider shares it, this hub re-advertises it to its other spokes and serves their requests (the merged pool). ${stored} — the relay follows the provider’s catalog, and editing it here does nothing.`;
+    if (role === 'spoke') {
+      // #114 ocr: the stored-value explanation lives ONCE — two verbatim
+      // copies drift on the next wording pass.
+      const stored = 'The stored value is “off” by design — materialization never writes it';
+      return `Who can use it in the federation — decided by the peer that provides this row. A spoke never re-advertises a borrowed row and never serves it onward: this relay only consumes it locally. ${stored} — and editing it here does nothing.`;
+    }
+    if (role === 'hub') {
+      return 'Who can use it in the federation — decided by THIS hub: all = inherit the provider (the row exists only while the provider shares it, and while it does, this hub re-advertises it to its other spokes and serves their requests); off = this hub does not re-share it — LOCAL use is unaffected, that is Visibility; allowlist = only the checked spokes.';
+    }
+    return 'Who can use it in the federation — decided by the peer that provides this row.';
   }
   return fedShareTitle(role);
 }
 
-// #114 — the EFFECTIVE share value of a borrowed row, role-aware. The stored
-// fed_visibility is 'off' on every borrowed row (the materializer INSERT never
-// sets it), but on a hub that is not what happens: the relay re-advertises the
-// row to every other spoke while the provider shares it (catalog.go relay
-// frames, from memory — not from this row's flag), so the honest value is
-// 'all · via relay'. A spoke never re-advertises a borrowed row, so there the
-// effective value is 'off · local only'. Read-only either way — the provider's
-// catalog is the real switch.
-function borrowedShareValue(role: string | undefined): string {
-  return role === 'spoke' ? 'off · local only' : 'all · via relay';
+// #114 — the EFFECTIVE share value of a borrowed row on a SPOKE: a spoke
+// never re-advertises, so the effective value is 'off · local only', and it
+// stays read-only (the provider's catalog is the real switch there). #116
+// retired the hub-side read-only twin: on a hub the stored fed_visibility is
+// now the admin's own switch (born 'all' = inherit), so the hub renders the
+// editable select instead.
+function borrowedShareValue(): string {
+  return 'off · local only';
 }
 
-// #105 — the Share value: locked rows print read-only (locked already includes
-// synthetic — synthetic → the effective value via borrowedShareValue, own →
-// stored label); anything else prints the editable select. Flat helper keeps
-// the JSX un-nested.
-function shareValue(m: CatalogModel, locked: boolean, synthetic: boolean, role: string | undefined, patch: ModelPatchFn) {
+// The borrowed-row Share select (#116): 'owner' is user-derived and never
+// valid on a borrowed row — the server refuses it there, so the select
+// never offers it.
+const BORROWED_SHARES = FED_VISIBILITIES.filter((v) => v !== 'owner');
+
+// #105 — the Share value: #116 hub-side borrowed rows get the editable
+// select (off/all/allowlist, PATCH fed_visibility); locked rows print
+// read-only (spoke-side synthetic → the effective value via
+// borrowedShareValue, own or hub-side fail-closed lock → stored label);
+// anything else prints the editable select. Flat helper keeps the JSX
+// un-nested.
+function shareValue(
+  m: CatalogModel,
+  locked: boolean,
+  synthetic: boolean,
+  role: string | undefined,
+  patch: ModelPatchFn,
+  hubBorrowed = false,
+) {
+  if (hubBorrowed) {
+    return (
+      <select
+        className="input input-inline"
+        value={m.fed_visibility}
+        aria-label={`Federation sharing of ${m.name}`}
+        onChange={(e) => safePatch(patch, m.id, { fed_visibility: e.target.value as FedVisibility })}
+      >
+        {BORROWED_SHARES.map((v) => (
+          <option key={v} value={v}>
+            {FED_VISIBILITY_LABELS[v]}
+          </option>
+        ))}
+      </select>
+    );
+  }
   if (locked) {
-    return synthetic
-      ? <span className="dim">{borrowedShareValue(role)}</span>
+    return synthetic && role === 'spoke'
+      ? <span className="dim">{borrowedShareValue()}</span>
       : <span>{FED_VISIBILITY_LABELS[m.fed_visibility]}</span>;
   }
   return (
@@ -915,12 +985,16 @@ function ModelDrawer({
   currency,
   locked,
   synthetic,
+  hubBorrowed,
   lockReason,
   groupName,
   fedRole,
   users,
   usersLoading,
   usersError,
+  peers,
+  peersLoading,
+  peersError,
   benching,
   patch,
   onBenchmark,
@@ -933,6 +1007,9 @@ function ModelDrawer({
   currency: string;
   locked: boolean;
   synthetic: boolean;
+  /** #116: hub-side borrowed row (peer:// backend on a hub) — the drawer
+   *  opens Share (off/all/allowlist), Visibility and Enabled for it. */
+  hubBorrowed: boolean;
   lockReason: string;
   groupName?: string;
   fedRole?: string;
@@ -941,6 +1018,11 @@ function ModelDrawer({
   users: { id: number; username: string; display_name?: string }[] | null;
   usersLoading: boolean;
   usersError: string | null;
+  /** #116: this hub's peer registrations for the borrowed-row allowlist
+   *  (hub role only; null until loaded). */
+  peers: FedPeer[] | null;
+  peersLoading: boolean;
+  peersError: string | null;
   benching: number | null;
   patch: ModelPatchFn;
   onBenchmark: (m: CatalogModel) => void;
@@ -1001,6 +1083,24 @@ function ModelDrawer({
         )}
       </DrawerRow>
 
+      {/* #116: the Enabled switch on a borrowed row is the hub admin's "I do
+          not want this model on my hub" control: off takes the row out of
+          local use AND out of the federation (not advertised, not forwarded)
+          and survives provider re-pushes — the materializer no longer
+          re-enables what the admin disabled. */}
+      {hubBorrowed && (
+        <DrawerRow
+          label="Enabled"
+          help="Off takes this borrowed model off your hub: local users cannot use it, and this hub neither advertises it to the other spokes nor forwards requests for it. The provider’s re-pushes will not turn it back on."
+        >
+          <Toggle
+            checked={m.enabled}
+            ariaLabel={`Enable ${m.name}`}
+            onChange={(v) => patch(m.id, { enabled: v })}
+          />
+        </DrawerRow>
+      )}
+
       <DrawerRow
         label="Visibility"
         help={
@@ -1009,7 +1109,11 @@ function ModelDrawer({
             : 'Who can see it on this relay: public = listed on /v1/models and the dashboard; internal = hidden from the catalog but still directly requestable.'
         }
       >
-        {locked ? (
+        {/* #116: on a hub-side borrowed row visibility is admin-owned (the
+            group-member use case: hide the row, expose it through a group
+            name), so the read-only branch is the lock WITHOUT the borrowed
+            door. */}
+        {locked && !hubBorrowed ? (
           <span>{m.visibility}</span>
         ) : (
           <select
@@ -1042,7 +1146,28 @@ function ModelDrawer({
           label="Share"
           help={shareHelp(synthetic, fedRole)}
         >
-          {shareValue(m, locked, synthetic, fedRole, patch)}
+          {shareValue(m, locked, synthetic, fedRole, patch, hubBorrowed)}
+        </DrawerRow>
+      )}
+
+      {/* #116: the borrowed-row allowlist names PEERS (this hub's spokes),
+          never users — usernames do not cross spokes and must not enter
+          federation visibility. The user picker above can never render here
+          (borrowed rows are locked for everything the door does not open). */}
+      {hubBorrowed && m.fed_visibility === 'allowlist' && (
+        <DrawerRow
+          label="Peer allowlist"
+          help="Only the checked spokes may see and use this borrowed model through this hub. The provider keeps serving you either way — this list is what THIS hub re-shares."
+        >
+          <PeerAllowlistPicker
+            title="Check the spokes this hub may re-share this borrowed model with"
+            ariaLabel={`Peer allowlist of ${m.name}`}
+            ids={m.fed_peer_ids}
+            peers={peers}
+            loading={peersLoading}
+            error={peersError}
+            onCommit={(ids) => void patch(m.id, { fed_visibility: 'allowlist', fed_peer_ids: ids })}
+          />
         </DrawerRow>
       )}
 

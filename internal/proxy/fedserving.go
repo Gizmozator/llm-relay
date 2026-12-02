@@ -367,7 +367,16 @@ func fedShareVisible(db *sql.DB, mem store.GroupMember, fs *FedServe) (bool, err
 		if fs.LocalOnly || fs.LinkID > 0 {
 			return false, nil
 		}
-		return kind == store.FedSchemePeer && peerID != fs.OriginPeer, nil
+		if kind != store.FedSchemePeer || peerID == fs.OriginPeer {
+			return false, nil
+		}
+		// #116: the hub's own admin flags gate the borrowed row it is about
+		// to forward onward — disabled, fed_visibility 'off', or an
+		// allowlist without the requesting peer all refuse here, so serving
+		// can never outrun the relay filter's advertisement (both read the
+		// same store.fedBorrowVisible verdict). Rows born before #116 carry
+		// 'all' via migration 0034, so untouched behavior is unchanged.
+		return store.FedBorrowVisible(db, mem.Model.ID, fs.OriginPeer)
 	}
 	if fs.LinkID > 0 {
 		ok, err := store.PeerLinkSharesModel(db, fs.LinkID, mem.Model.ID)

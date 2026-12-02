@@ -550,6 +550,36 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 			}
 		}
 	}
+	// #116 forward gate: a peer asking the hub to forward to the provider of
+	// a row the hub WITHHOLDS from it (admin disabled it, fed_visibility
+	// 'off', or an allowlist without this peer) is refused here — the same
+	// three conditions the relay filter advertises on and the serve-here
+	// gate (fedShareVisible) enforces, so forwarding can never hand out a
+	// model the destination was never shown. The check deliberately resolves
+	// beyond ResolveTarget's eligibility (FedNameWithheldForPeer sees
+	// disabled rows): a disabled borrowed row must not ride through on its
+	// wire name either. An unparseable body names no model and rides
+	// through — the target's own 400/404 stays honest (same fail-open as the
+	// wire rewrite below). A failed check is a DB error: answer generically
+	// (#84 — nothing internal crosses the tunnel), never as "not shared".
+	var gatePeek struct {
+		Model string `json:"model"`
+	}
+	if json.Unmarshal(req.Body, &gatePeek) == nil && gatePeek.Model != "" {
+		found, withheld, werr := store.FedNameWithheldForPeer(m.db, gatePeek.Model, fromPeer)
+		switch {
+		case werr != nil:
+			m.opts.Log.Printf("fed: transit withheld check for %q: %v", gatePeek.Model, werr)
+			m.unregisterTransit(req.ID)
+			_ = m.hub.Send(fromPeer, &ResEnd{T: TResEnd, ID: req.ID, Error: "internal error"})
+			return
+		case found && withheld:
+			m.unregisterTransit(req.ID)
+			_ = m.hub.Send(fromPeer, &ResEnd{T: TResEnd, ID: req.ID,
+				Error: fmt.Sprintf("model %q is not shared with this peer", gatePeek.Model)})
+			return
+		}
+	}
 	ch, rel, err := m.openOnTarget(req.TargetPeer, req.ID)
 	if err != nil {
 		m.unregisterTransit(req.ID)

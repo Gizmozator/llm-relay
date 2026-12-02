@@ -840,6 +840,11 @@ type Model struct {
 	// "allowlist", empty otherwise (a spoke passes the list through its owner).
 	FedVisibility string  `json:"fed_visibility"`
 	FedUserIDs    []int64 `json:"fed_user_ids"`
+	// FedPeerIDs is the BORROWED-row allowlist side (#116): peer ids when
+	// FedVisibility=="allowlist" on a materialized row, empty otherwise.
+	// Peer-based on purpose — usernames never cross spokes, so a borrowed
+	// row's allowlist names the hub's own peer rows (fed_peer_allowlist).
+	FedPeerIDs []int64 `json:"fed_peer_ids"`
 	// Alias is the compat name (ticket #24): a second, globally unique name
 	// the row also answers to. The materializer moves a renamed federated
 	// row's old name here so old clients keep resolving; admins may set it on
@@ -896,6 +901,7 @@ const modelCols = `m.id, m.backend_id, b.name, m.name, m.upstream_model, m.visib
 	m.max_tokens_cap, m.max_tokens_default, m.bench_tok_per_s,
 	m.bench_pp_tok_per_s, COALESCE(m.bench_at,''), m.fed_visibility,
 	COALESCE((SELECT GROUP_CONCAT(fa.user_id) FROM fed_allowlist fa WHERE fa.model_id=m.id), ''),
+	COALESCE((SELECT GROUP_CONCAT(fp.peer_id) FROM fed_peer_allowlist fp WHERE fp.model_id=m.id), ''),
 	COALESCE(m.alias,''), COALESCE(m.fed_wire_name,''), m.fastpass_mode, m.fastpass_user_ids,
 	m.fastpass_schedule, m.fastpass_limit, m.fastpass_slots,
 	m.price_pending, m.pending_price_in, m.pending_price_out,
@@ -922,7 +928,7 @@ func scanModel(row interface{ Scan(...any) error }) (*Model, error) {
 // other. finalize applies the int→bool conversions after a successful Scan.
 func modelScanTargets(m *Model) (targets []any, finalize func()) {
 	var en int
-	var fedUsers, fpUsers string
+	var fedUsers, fedPeers, fpUsers string
 	var pricePending int
 	var providerOnline int
 	var pIn, pOut, pCR, pCW sql.NullInt64
@@ -931,7 +937,7 @@ func modelScanTargets(m *Model) (targets []any, finalize func()) {
 		&m.PriceIn, &m.PriceOut, &m.PriceCacheRead, &m.PriceCacheWrite,
 		&m.ContextLength, &m.ConcurrencyLimit, &m.BusyThresholdPct,
 		&m.MaxTokensCap, &m.MaxTokensDefault, &m.BenchTokPerS,
-		&m.BenchPPTokPerS, &m.BenchAt, &m.FedVisibility, &fedUsers, &m.Alias,
+		&m.BenchPPTokPerS, &m.BenchAt, &m.FedVisibility, &fedUsers, &fedPeers, &m.Alias,
 		&m.FedWireName,
 		&m.FastpassMode, &fpUsers, &m.FastpassSchedule, &m.FastpassLimit, &m.FastpassSlots,
 		&pricePending, &pIn, &pOut, &pCR, &pCW,
@@ -940,6 +946,7 @@ func modelScanTargets(m *Model) (targets []any, finalize func()) {
 	finalize = func() {
 		m.Enabled = en != 0
 		m.FedUserIDs = parseIDList(fedUsers)
+		m.FedPeerIDs = parseIDList(fedPeers)
 		m.FastpassUserIDs = parseIDList(fpUsers)
 		m.PricePending = pricePending != 0
 		m.FedProviderOnline = providerOnline != 0

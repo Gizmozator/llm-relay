@@ -641,12 +641,16 @@ func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
 // serving (ModelByName/ListPublicModels/group eligibility all refuse the
 // row — the same 404 shape as a disabled model), and an audit line names
 // the proposal, all in the same transaction. Non-price fields keep applying
-// (the provider owns them), and the frame still re-enables the row: the
-// gate lives on price_pending precisely because `enabled` churns with every
-// frame. A first-time materialization is never gated (nothing is committed
-// to yet). When the provider re-pushes prices equal to the stored ones, the
-// gate clears in the same statement (pending NULL, price_pending=0) and
-// serving resumes — that is also the recovery path after a REJECT, which
+// (the provider owns them). Since #116 the frame does NOT re-apply `enabled`:
+// the admin's disable of a borrowed row is durable across re-pushes (the
+// gate lives on price_pending, never on the admin's enable flag), and the
+// UPDATE arms never touch visibility or fed_visibility either — the hub
+// admin's overrides survive every provider push. Only the INSERT takes the
+// defaults (enabled=1, visibility public, fed_visibility 'all' = inherit
+// provider intent). A first-time materialization is never gated (nothing is
+// committed to yet). When the provider re-pushes prices equal to the stored
+// ones, the gate clears in the same statement (pending NULL, price_pending=0)
+// and serving resumes — that is also the recovery path after a REJECT, which
 // keeps the row gated with no proposal until the provider complies.
 func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGateOutcome, error) {
 	tx, err := db.Begin()
@@ -747,14 +751,15 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 			// wait in the pending columns and price_pending disables serving
 			// until the admin accepts (or the provider restores the stored
 			// prices, which auto-clears). Every non-price field still applies
-			// (the provider owns those), and enabled=1 as always: the gate is
-			// price_pending, never the admin's enable flag. The audit line is
-			// part of this transaction: a gated row with no trail is the
-			// silent change the gate exists to prevent.
+			// (the provider owns those). #116: the admin-owned trio (enabled,
+			// visibility, fed_visibility) is NOT written here — a re-push must
+			// never resurrect a disabled row or undo a share override. The
+			// audit line is part of this transaction: a gated row with no
+			// trail is the silent change the gate exists to prevent.
 			if _, err := tx.Exec(`UPDATE models SET name=?, upstream_model=?,
 				context_length=?, bench_tok_per_s=?,
 				concurrency_limit=?, busy_threshold_pct=?, max_tokens_cap=?, max_tokens_default=?,
-				enabled=1, alias=?, fed_wire_name=?,
+				alias=?, fed_wire_name=?,
 				fastpass_mode=?, fastpass_schedule=?, fastpass_limit=?, fastpass_slots=?,
 				server_owned=?, fed_provider_online=?, price_pending=1,
 				pending_price_in=?, pending_price_out=?, pending_price_cache_read=?,
@@ -778,11 +783,13 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 		// prices resumes serving with no admin round-trip (this is also the
 		// recovery path after a reject, which keeps the row gated with no
 		// proposal). The clear columns ride the same UPDATE so "prices back"
-		// and "gate lifted" are one atomic fact.
+		// and "gate lifted" are one atomic fact. #116: enabled/visibility/
+		// fed_visibility are NOT in this SET list — the admin's flags on a
+		// borrowed row are durable across re-pushes.
 		if _, err := tx.Exec(`UPDATE models SET name=?, upstream_model=?, price_in=?, price_out=?,
 			price_cache_read=?, price_cache_write=?, context_length=?, bench_tok_per_s=?,
 			concurrency_limit=?, busy_threshold_pct=?, max_tokens_cap=?, max_tokens_default=?,
-			enabled=1, alias=?, fed_wire_name=?,
+			alias=?, fed_wire_name=?,
 			fastpass_mode=?, fastpass_schedule=?, fastpass_limit=?, fastpass_slots=?,
 			server_owned=?, fed_provider_online=?, price_pending=0, pending_price_in=NULL, pending_price_out=NULL,
 			pending_price_cache_read=NULL, pending_price_cache_write=NULL WHERE id=?`,
@@ -803,12 +810,16 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 		return PriceGateCleared, tx.Commit()
 	}
 	// busy_threshold_pct explicit (column default is 0, cf. AddModels).
+	// fed_visibility 'all' (#116): a materialized row is born INHERIT — the
+	// row exists only while the provider shares it, so re-sharing it is the
+	// provider's intent by construction; the hub admin's door (and migration
+	// 0034 for pre-#116 rows) makes 'all' the default, not 'off'.
 	_, err = tx.Exec(`INSERT INTO models(backend_id, upstream_model, name, visibility,
 		enabled, price_in, price_out, price_cache_read, price_cache_write, context_length,
 		bench_tok_per_s, concurrency_limit, busy_threshold_pct, max_tokens_cap, max_tokens_default,
 		alias, fed_wire_name, fastpass_mode, fastpass_schedule, fastpass_limit, fastpass_slots, server_owned,
-		fed_provider_online)
-		VALUES(?,?,?,'public',1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		fed_provider_online, fed_visibility)
+		VALUES(?,?,?,'public',1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'all')`,
 		backendID, in.UpstreamModel, in.Name, in.PriceIn, in.PriceOut, in.PriceCacheRead,
 		in.PriceCacheWrite, in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit,
 		orDefault(in.BusyThresholdPct, 80), capV, defV,
@@ -1617,6 +1628,12 @@ func ListHubGroups(db *sql.DB) ([]CatalogGroup, error) {
 // (ticket #21). This is the in-memory group-visibility filter's only DB
 // need besides ListHubGroups. A peer id with no peers row (the spoke-side
 // LocalOnly check uses 0) matches nothing.
+//
+// #116 adds the borrowed-row arm: rows on this peer's fed_peer_allowlist.
+// The user-based arm can never match a materialized row (the door only ever
+// writes the peer list there), so the two arms partition cleanly: local rows
+// resolve through users, borrowed rows through peers — and the group-member
+// filter (memberVisible) gets both from this one preload.
 func PeerSharedModelIDs(db *sql.DB, peerID int64) (map[int64]bool, error) {
 	rows, err := db.Query(`
 		SELECT m.id FROM models m
@@ -1628,7 +1645,11 @@ func PeerSharedModelIDs(db *sql.DB, peerID int64) (map[int64]bool, error) {
 		JOIN backends b ON b.id=m.backend_id
 		JOIN peers p ON p.id=?
 		WHERE m.fed_visibility='owner' AND b.owner_user_id IS NOT NULL
-			AND b.owner_user_id = p.owner_user_id`, peerID, peerID)
+			AND b.owner_user_id = p.owner_user_id
+		UNION
+		SELECT fpa.model_id FROM fed_peer_allowlist fpa
+		JOIN models m ON m.id = fpa.model_id
+		WHERE fpa.peer_id=? AND m.fed_visibility='allowlist'`, peerID, peerID, peerID)
 	if err != nil {
 		return nil, err
 	}

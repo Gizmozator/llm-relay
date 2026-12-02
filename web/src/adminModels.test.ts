@@ -71,7 +71,9 @@ test('#53 quick toggles stay one-click in the table (Enabled only)', () => {
   // select lives in the flat shareValue helper the drawer row calls —
   // the drawer pin proves the row exists; the helper pins prove the path.
   const drawer = am.slice(am.indexOf('function ModelDrawer'), am.indexOf('function GroupDrawer'));
-  assert.match(drawer, /shareValue\(m, locked, synthetic, fedRole, patch\)/);
+  // #116: the helper gained the hubBorrowed flag (the hub-side borrowed door
+  // renders the editable select there too) — the editable path is unchanged.
+  assert.match(drawer, /shareValue\(m, locked, synthetic, fedRole, patch, hubBorrowed\)/);
   assert.match(am, /aria-label=\{`Federation sharing of \$\{m\.name\}`\}/);
   assert.match(am, /safePatch\(patch, m\.id, \{ fed_visibility: e\.target\.value as FedVisibility \}\)/);
 });
@@ -222,34 +224,39 @@ test('#53 final owner round: read-only visibility + share indicators on each mod
 });
 
 test('#105 synthetic rows never print the inert share value', () => {
-  // Shares two surfaces: the table Access cell hides the share tag entirely,
-  // the drawer's Share row shows the manager's copy. Both come from the
+  // Shares two surfaces: the table Access cell hides the share tag for
+  // spoke-side synthetic rows, the drawer's Share row shows the manager's
+  // copy. #116 narrowed this pin: on a HUB the stored fed_visibility is now
+  // real (the materializer writes 'all', the admin door edits it), so
+  // hub-side borrowed rows print the tag again — the guard hides only what
+  // is still inert (spoke-side borrowed rows). Both surfaces come from the
   // flat shareValue/shareHelp helpers (no nested ternaries).
   const am = src('./pages/AdminModels.tsx');
-  // Table: share tag behind an isSynthetic guard; visibility stays
-  // unconditional (it is a real local fact on borrowed rows).
+  // Table: share tag behind the synthetic-minus-hub-borrowed guard;
+  // visibility stays unconditional (it is a real local fact on borrowed
+  // rows).
   const table = am.slice(
     am.indexOf('table-scroll table-wrap'),
     am.indexOf('<h3>Model groups</h3>'),
   );
   const accessCell = table.match(/<td className="col-access">([\s\S]*?)<\/td>/);
   assert.ok(accessCell, 'access column cell not found');
-  const guard = accessCell[1].indexOf('{!isSynthetic(m) && (');
-  assert.ok(guard > 0, 'share tag must sit behind an isSynthetic guard');
+  const guard = accessCell[1].indexOf('{(!isSynthetic(m) || hubBorrowed(m)) && (');
+  assert.ok(guard > 0, 'share tag must sit behind the isSynthetic/hubBorrowed guard (#116)');
   assert.match(accessCell[1].slice(guard), /FED_VISIBILITY_LABELS\[m\.fed_visibility\]/);
   assert.ok(
     accessCell[1].indexOf('{m.visibility}') < guard,
     'visibility tag stays unconditional — only the share tag is gated',
   );
-  // Drawer: the value renders via the flat helper; synthetic → the effective
-  // value (#114, below); own locked row → stored label (still pinned for own
-  // rows).
+  // Drawer: the value renders via the flat helper; spoke-side synthetic →
+  // the effective value (#114, below); own or hub-side fail-closed lock →
+  // stored label.
   const helper = (re) => assert.match(am, re);
-  helper(/function shareValue\(m: CatalogModel, locked: boolean, synthetic: boolean, role: string \| undefined, patch: ModelPatchFn\)/);
-  helper(/synthetic\s*\n\s*\? <span className="dim">\{borrowedShareValue\(role\)\}<\/span>/);
+  helper(new RegExp('function shareValue\\(\\s*m: CatalogModel,\\s*locked: boolean,\\s*synthetic: boolean,\\s*role: string \\| undefined,\\s*patch: ModelPatchFn,\\s*hubBorrowed = false,?\\s*\\)'));
+  helper(/synthetic && role === 'spoke'\s*\n\s*\? <span className="dim">\{borrowedShareValue\(\)\}<\/span>/);
   helper(/<span>\{FED_VISIBILITY_LABELS\[m\.fed_visibility\]\}<\/span>/);
   // Role-aware copy: a spoke only consumes borrowed rows locally; a hub
-  // re-advertises and serves them (the merged pool). Own rows keep the
+  // decides re-sharing itself (#116 inherit-or-override). Own rows keep the
   // role-neutral fedShareTitle.
   helper(/role === 'spoke'/); // helper param, called with fedRole
   helper(/A spoke never re-advertises a borrowed row and never serves it onward/);
@@ -257,33 +264,31 @@ test('#105 synthetic rows never print the inert share value', () => {
   helper(/decided by the peer that provides this row/);
   const drawer = am.slice(am.indexOf('function ModelDrawer'), am.indexOf('function GroupDrawer'));
   assert.match(drawer, /shareHelp\(synthetic, fedRole\)/);
-  assert.match(drawer, /shareValue\(m, locked, synthetic, fedRole, patch\)/);
+  assert.match(drawer, /shareValue\(m, locked, synthetic, fedRole, patch, hubBorrowed\)/);
 });
 
-test('#114 borrowed rows print the EFFECTIVE share value, role-aware', () => {
-  // The stored fed_visibility on a borrowed row is 'off' by design (the
-  // materializer INSERT never writes it), but the row IS shared onward on a
-  // hub — the relay re-advertises it from the provider's catalog, not from
-  // this flag. #105 printed 'managed by the peer' to dodge the lie; the owner
-  // wants the real value: 'all · via relay' on a hub, 'off · local only' on
-  // a spoke (a spoke never re-advertises). Still read-only: the provider's
-  // catalog is the real switch.
+test('#114 borrowed rows print the EFFECTIVE share value — spoke only (#116)', () => {
+  // #114's hub-side twin ('all · via relay') is RETIRED by #116: on a hub the
+  // stored fed_visibility is now the admin's own switch (the materializer
+  // writes 'all', the door edits it), so the hub renders the editable select
+  // and no read-only copy. What survives: a SPOKE never re-advertises a
+  // borrowed row, so there the effective value stays 'off · local only',
+  // read-only — the provider's catalog is the real switch on a spoke.
   const am = src('./pages/AdminModels.tsx');
-  // One flat role helper (mirrors shareHelp's role idiom), both strings exact.
-  assert.match(am, /function borrowedShareValue\(role: string \| undefined\): string \{/);
-  assert.match(am, /return role === 'spoke' \? 'off · local only' : 'all · via relay';/);
-  // The synthetic Share cell is the dim span fed by that helper — read-only
-  // (no select, no patch), so the provider's catalog stays the only switch.
+  // One flat helper, no role parameter anymore (the hub branch is gone).
+  assert.match(am, /function borrowedShareValue\(\): string \{/);
+  assert.match(am, /return 'off · local only';/);
+  // The read-only cell only feeds the spoke-side synthetic lock; the hub-side
+  // borrowed row takes the editable select (hubBorrowed branch first).
   const shareValue = am.slice(am.indexOf('function shareValue'), am.indexOf('// ---------- model details drawer'));
-  assert.match(shareValue, /<span className="dim">\{borrowedShareValue\(role\)\}<\/span>/);
-  assert.doesNotMatch(shareValue.slice(shareValue.indexOf('if (locked)'), shareValue.indexOf('return (')), /<select/);
-  // The tooltip says WHY the cell cannot be edited: the stored flag is 'off'
-  // by design (materialization never writes it), the hub's relay follows the
-  // provider's catalog, editing here does nothing.
+  assert.match(shareValue, /synthetic && role === 'spoke'/);
+  assert.match(shareValue, /<span className="dim">\{borrowedShareValue\(\)\}<\/span>/);
+  assert.doesNotMatch(am, /all · via relay/);
+  // The spoke tooltip keeps the stored-value explanation: on a spoke the
+  // stored flag is still inert (materialization never writes it there).
   assert.match(am, /The stored value is “off” by design — materialization never writes it/);
-  assert.match(am, /the relay follows the provider’s catalog, and editing it here does nothing/); // hub copy
-  // ocr #114: the stored-value sentence exists ONCE (a const both branches
-  // interpolate) — the spoke copy is the suffix riding on that interpolation.
+  // ocr #114: the stored-value sentence exists ONCE (a const the copy
+  // interpolates).
   assert.match(am, /const stored = 'The stored value is “off” by design — materialization never writes it'/);
   assert.match(am, /\$\{stored\} — and editing it here does nothing/); // spoke copy
 });

@@ -811,6 +811,47 @@ func (s *Server) checkUserIDs(w http.ResponseWriter, field string, ids []int64) 
 	return true
 }
 
+// maxPeerListMembers bounds the fed_peer_ids allowlist (#116), mirroring
+// maxUserListMembers: the list is re-read on every relay push and per serve
+// gate, and a hub's spoke count is small by construction. The store re-checks
+// the same bound inside the write tx.
+const maxPeerListMembers = 256
+
+// checkPeerIDs validates a peer-id allowlist before it is saved (#116): the
+// checkUserIDs shape — cap first, then one IN-list existence query. Writes
+// the failure response and reports false when the list must not be saved.
+func (s *Server) checkPeerIDs(w http.ResponseWriter, field string, ids []int64) bool {
+	if len(ids) > maxPeerListMembers {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf(
+			"%s lists too many peers (max %d)", field, maxPeerListMembers))
+		return false
+	}
+	missing, err := store.MissingPeerIDs(s.DB, ids)
+	if err != nil {
+		log.Printf("api: %s peer existence check failed: %v", field, err)
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return false
+	}
+	if len(missing) > 0 {
+		writeErr(w, http.StatusBadRequest, field+" contains an unknown peer")
+		return false
+	}
+	return true
+}
+
+// fedRoleFromSettings reads the configured federation role straight from the
+// settings table (the same source the store gates read, e.g. the peering
+// guard in store/groups.go): the door must judge the role this instance is
+// configured as, and the settings row IS that source — the live Manager is
+// reconciled from it. A missing key is the standalone default.
+func (s *Server) fedRoleFromSettings() string {
+	role, err := store.GetSetting(s.DB, store.SettingFedRole)
+	if err != nil || role == "" {
+		return store.FedRoleStandalone
+	}
+	return role
+}
+
 func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	id, err := pathID(r)
 	if err != nil {
@@ -848,6 +889,12 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 		// fed_visibility="allowlist".
 		FedVisibility *string  `json:"fed_visibility"`
 		FedUserIDs    *[]int64 `json:"fed_user_ids"`
+		// FedPeerIDs (#116): the BORROWED-row allowlist — peer ids, not
+		// users (usernames never cross spokes). Replaces the list wholesale
+		// and, like fed_user_ids, is only accepted together with
+		// fed_visibility="allowlist". Editable only on a hub-side borrowed
+		// row (see the federated freeze below).
+		FedPeerIDs *[]int64 `json:"fed_peer_ids"`
 		// Admission fast-pass (ticket #33): concurrency_limit above is the
 		// permanent gate; these configure the priority side.
 		// fastpass_user_ids replaces the allowlist wholesale and is only
@@ -896,20 +943,48 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	// Ticket #116 opens a narrow door on a HUB's borrowed rows (backend
+	// peer://… with no connection segment — spoke-side borrowed rows ride
+	// hub://c… or peer://c… and stay frozen: a spoke never re-advertises,
+	// editing there would lie). The admin owns exactly three knobs there:
+	// fed_visibility (off/all/allowlist — the re-share switch whose real
+	// effect the relay filter and serve gates implement), visibility
+	// (public/internal — the group-member use case) and enabled (the "I do
+	// not want this model on my hub" switch, durable because the materializer
+	// no longer re-applies it). Every other field stays peer-owned, and on a
+	// spoke or standalone box the freeze is total as before — standalone has
+	// no peers, so there is nothing a share flag could mean.
+	hubBorrowed := false
+	if federated && s.fedRoleFromSettings() == store.FedRoleHub {
+		ref, _, rerr := store.ModelSyntheticRef(s.DB, id)
+		if rerr != nil && !errors.Is(rerr, store.ErrNotFound) {
+			writeErr(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		hubBorrowed = ref.Kind == store.FedSchemePeer && ref.ConnID == 0
+	}
 	if federated {
-		if in.Alias == nil {
+		if in.Alias == nil && in.Enabled == nil && in.Visibility == nil &&
+			in.FedVisibility == nil && in.FedPeerIDs == nil {
 			writeErr(w, http.StatusBadRequest, "cannot edit a federated model's settings - managed by the peer")
 			return
 		}
 		// The freeze is enforced by REFLECTION over the request struct, not
-		// a hand-list (#52 review): every pointer field except Alias is
-		// peer-owned, so a field added to the struct above can never be
-		// silently writable on a federated row — it is refused the day it
+		// a hand-list (#52 review): every pointer field except the allowed
+		// set is peer-owned, so a field added to the struct above can never
+		// be silently writable on a federated row — it is refused the day it
 		// exists. Every field is a pointer (nil = not mentioned), which is
 		// what makes the IsNil sweep total.
+		allowed := map[string]bool{"Alias": true}
+		if hubBorrowed {
+			allowed["Enabled"] = true
+			allowed["Visibility"] = true
+			allowed["FedVisibility"] = true
+			allowed["FedPeerIDs"] = true
+		}
 		v := reflect.ValueOf(in)
 		for i := range v.NumField() {
-			if v.Type().Field(i).Name == "Alias" {
+			if allowed[v.Type().Field(i).Name] {
 				continue
 			}
 			if !v.Field(i).IsNil() {
@@ -1024,6 +1099,33 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 	if in.FedUserIDs != nil && !s.checkUserIDs(w, "fed_user_ids", *in.FedUserIDs) {
 		return
 	}
+	// Borrowed-row sharing (#116): the door's enum is narrower there —
+	// 'owner' is user-derived and never valid on a borrowed row (the select
+	// is off/all/allowlist). fed_peer_ids is the borrowed allowlist: only
+	// meaningful on such a row, paired with fed_visibility=allowlist exactly
+	// like fed_user_ids, and the allowlist mode must arrive WITH a non-empty
+	// list — an empty allowlist silently withholding the row from everyone
+	// is what 'off' says out loud.
+	if hubBorrowed && fedVis == store.FedVisOwner {
+		writeErr(w, http.StatusBadRequest, "fed_visibility on a borrowed model must be off, all or allowlist")
+		return
+	}
+	if in.FedPeerIDs != nil && !hubBorrowed {
+		writeErr(w, http.StatusBadRequest, "fed_peer_ids is only editable on a borrowed model")
+		return
+	}
+	if in.FedPeerIDs != nil && fedVis != store.FedVisAllowlist {
+		writeErr(w, http.StatusBadRequest, "fed_peer_ids requires fed_visibility=allowlist")
+		return
+	}
+	if hubBorrowed && fedVis == store.FedVisAllowlist &&
+		(in.FedPeerIDs == nil || len(*in.FedPeerIDs) == 0) {
+		writeErr(w, http.StatusBadRequest, "fed_visibility=allowlist requires a non-empty fed_peer_ids")
+		return
+	}
+	if in.FedPeerIDs != nil && !s.checkPeerIDs(w, "fed_peer_ids", *in.FedPeerIDs) {
+		return
+	}
 	// Admission fast-pass fields (ticket #33) validate with every other
 	// field — validate-then-mutate — and the cross-field invariants are
 	// checked against the EFFECTIVE post-PATCH values (current row + this
@@ -1105,37 +1207,52 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 	}
 	// One store transaction for the whole PATCH: the four independent calls
 	// this replaces could commit the early fields and fail on a later one,
-	// leaving a half-applied edit behind a "failed" response.
-	m, err := store.UpdateModelPatch(s.DB, id, store.ModelPatch{
-		Name:    in.Name,
-		Alias:   in.Alias,
-		Enabled: in.Enabled,
-		Prices:  [4]*int64{in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite},
-		// Manual visibility edit (group members included: re-exposing a
-		// member is allowed, the resolution layer keeps the group in front
-		// while it serves).
-		Visibility:       in.Visibility,
-		ContextLength:    in.ContextLength,
-		ConcurrencyLimit: in.ConcurrencyLimit,
-		BusyThresholdPct: in.BusyThresholdPct,
-		MaxTokensCap:     in.MaxTokensCap,
-		MaxTokensDefault: in.MaxTokensDefault,
-		BenchTokPerS:     in.BenchTokPerS,
-		BenchPPTokPerS:   in.BenchPPTokPerS,
-		// The fed pair was validated up front; the store keeps the PATCH
-		// semantics: an unmentioned list does not change (switching to
-		// allowlist keeps the stored one), switching to off/all/owner
-		// clears it on purpose.
-		FedVisibility: fedVis,
-		FedUserIDs:    in.FedUserIDs,
-		// Fast-pass fields were validated up front (enum, schedule shape,
-		// pairing, cross-field invariants); the store re-checks and writes.
-		FastpassMode:     in.FastpassMode,
-		FastpassUserIDs:  in.FastpassUserIDs,
-		FastpassSchedule: in.FastpassSchedule,
-		FastpassLimit:    in.FastpassLimit,
-		FastpassSlots:    in.FastpassSlots,
-	})
+	// leaving a half-applied edit behind a "failed" response. On a borrowed
+	// row (#116) the write goes through UpdateFedBorrowedPatch instead: a
+	// narrow function whose writable columns ARE the door's promise, so the
+	// generic patch machinery — prices, fast-pass, the user allowlist —
+	// cannot be reached there even by a future handler slip.
+	var m *store.Model
+	if hubBorrowed {
+		m, err = store.UpdateFedBorrowedPatch(s.DB, id, store.FedBorrowedPatch{
+			Alias:         in.Alias,
+			Enabled:       in.Enabled,
+			Visibility:    in.Visibility,
+			FedVisibility: fedVis,
+			FedPeerIDs:    in.FedPeerIDs,
+		})
+	} else {
+		m, err = store.UpdateModelPatch(s.DB, id, store.ModelPatch{
+			Name:    in.Name,
+			Alias:   in.Alias,
+			Enabled: in.Enabled,
+			Prices:  [4]*int64{in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite},
+			// Manual visibility edit (group members included: re-exposing a
+			// member is allowed, the resolution layer keeps the group in front
+			// while it serves).
+			Visibility:       in.Visibility,
+			ContextLength:    in.ContextLength,
+			ConcurrencyLimit: in.ConcurrencyLimit,
+			BusyThresholdPct: in.BusyThresholdPct,
+			MaxTokensCap:     in.MaxTokensCap,
+			MaxTokensDefault: in.MaxTokensDefault,
+			BenchTokPerS:     in.BenchTokPerS,
+			BenchPPTokPerS:   in.BenchPPTokPerS,
+			// The fed pair was validated up front; the store keeps the PATCH
+			// semantics: an unmentioned list does not change (switching to
+			// allowlist keeps the stored one), switching to off/all/owner
+			// clears it on purpose.
+			FedVisibility: fedVis,
+			FedUserIDs:    in.FedUserIDs,
+			// Fast-pass fields were validated up front (enum, schedule shape,
+			// pairing, cross-field invariants); the store re-checks and writes.
+			FastpassMode:     in.FastpassMode,
+			FastpassUserIDs:  in.FastpassUserIDs,
+			FastpassSchedule: in.FastpassSchedule,
+			FastpassLimit:    in.FastpassLimit,
+			FastpassSlots:    in.FastpassSlots,
+		})
+	}
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "model not found")
@@ -1154,7 +1271,15 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 		// string: the store error text is an internal detail.
 		writeErr(w, http.StatusConflict, "model name already in use")
 	case errors.Is(err, store.ErrFedConfig):
-		writeErr(w, http.StatusBadRequest, "fed_visibility must be off, all, allowlist or owner")
+		if hubBorrowed {
+			// The borrowed door's enum is off/all/allowlist-with-peers; the
+			// handler pre-checks both rules, this is the store-backstop
+			// phrasing for that narrower contract (#116).
+			writeErr(w, http.StatusBadRequest,
+				"fed_visibility on a borrowed model must be off, all or allowlist with a non-empty peer list")
+		} else {
+			writeErr(w, http.StatusBadRequest, "fed_visibility must be off, all, allowlist or owner")
+		}
 	case errors.Is(err, store.ErrInvalid):
 		// Backstop for the store-side re-validation (visibility, alias,
 		// fast-pass invariants): the handler already checked the same rules
@@ -1186,6 +1311,11 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 		}
 		if in.FedUserIDs != nil {
 			changed = append(changed, fmt.Sprintf("fed_user_ids=%d", len(*in.FedUserIDs)))
+		}
+		if in.FedPeerIDs != nil {
+			// Count only (#116): same rule as fed_user_ids — the audit says
+			// how the allowlist moved, not who is on it.
+			changed = append(changed, fmt.Sprintf("fed_peer_ids=%d", len(*in.FedPeerIDs)))
 		}
 		if in.PriceIn != nil || in.PriceOut != nil || in.PriceCacheRead != nil || in.PriceCacheWrite != nil {
 			changed = append(changed, "prices")
