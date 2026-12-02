@@ -389,6 +389,18 @@ func (m *Manager) runServed(c *Conn, fs *proxy.FedServe, req *Req) {
 		_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: "path not served over the federation"})
 		return
 	}
+	// #118: image generation is explicitly OUT of the federation. Image
+	// replies are multi-MB and unbudgeted for tunnel bandwidth, and the
+	// transit meter never names the endpoint (fedEndpointFor answers "" —
+	// no fairness row), so serving them would move large unbilled bodies
+	// between relays. The proxy mux now routes this path locally, so
+	// without this gate a peer could push image traffic through the
+	// tunnel on any both-sides-new federation: refuse it here, before the
+	// local handler is reached, with the same answer as the gate above.
+	if fedImageRefused(req.Path) {
+		_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: "path not served over the federation"})
+		return
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	// The channel dying aborts everything it was serving: a generation
 	// must not keep burning an upstream into a socket that can no longer
@@ -515,6 +527,16 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 	if origin == req.TargetPeer {
 		_ = m.hub.Send(fromPeer, &ResEnd{T: TResEnd, ID: req.ID,
 			Error: "loop guard: request returned to its origin"})
+		return
+	}
+	// #118: image frames are refused at transit too — the hub must not
+	// relay multi-MB unbudgeted bodies toward the target only for the
+	// target's serve gate to refuse them (same refusal, same idiom as the
+	// loop guard; placed BEFORE registerTransit so there is no route to
+	// unwind and no target slot to release).
+	if fedImageRefused(req.Path) {
+		_ = m.hub.Send(fromPeer, &ResEnd{T: TResEnd, ID: req.ID,
+			Error: "path not served over the federation"})
 		return
 	}
 	// Register BEFORE any DB read: a Cancel dispatched on the requester's
@@ -1017,6 +1039,20 @@ func (m *Manager) meterTransitLink(fromPeer, linkID int64, mt *transitMeter) {
 	if err := store.InsertUsage(m.db, &served); err != nil {
 		m.opts.Log.Printf("fed peering: transit served row: %v", err)
 	}
+}
+
+// fedImageRefused reports whether a tunneled path names the image
+// generation endpoint (#118): image traffic is EXPLICITLY refused over the
+// federation — on the serve gate (runServed) and on hub transit
+// (transitFrame) — not accidentally unmetered. Query and fragment are
+// stripped with the same rule as fedEndpointFor: the mux routes on the
+// path alone and parks the rest, so a sender hiding the path behind
+// "?x=1" must not slip past the refusal.
+func fedImageRefused(path string) bool {
+	if i := strings.IndexAny(path, "?#"); i >= 0 {
+		path = path[:i]
+	}
+	return path == "/v1/images/generations"
 }
 
 // fedEndpointFor maps a served path to the usage_log endpoint name

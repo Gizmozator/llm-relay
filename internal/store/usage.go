@@ -25,16 +25,21 @@ type UsageEvent struct {
 	Completion    int64
 	Cached        int64
 	CacheWrite    int64
-	CostIn        int64
-	CostOut       int64
-	CostCache     int64
-	CostWrite     int64
-	CostTotal     int64
-	Streamed      bool
-	Estimated     bool
-	Status        int
-	LatencyMS     int64
-	Error         string
+	// Images (#118, migration 0035): how many images an image-generation
+	// reply delivered (response data length, request n as fallback). 0 on
+	// every token row. CostImages is the money line they cost.
+	Images     int64
+	CostImages int64
+	CostIn     int64
+	CostOut    int64
+	CostCache  int64
+	CostWrite  int64
+	CostTotal  int64
+	Streamed   bool
+	Estimated  bool
+	Status     int
+	LatencyMS  int64
+	Error      string
 	// Federation attribution (migration 0013): "" = plain local traffic;
 	// "served"/"consumed" from this relay's point of view. FedPeerID is the
 	// counterparty peer (nil = none: a spoke's served row has no local peer
@@ -119,14 +124,17 @@ func InsertUsageContext(ctx context.Context, db *sql.DB, e *UsageEvent) error {
 	_, err := db.ExecContext(ctx, `INSERT INTO usage_log(ts, user_id, api_key_id, client_ip, session_id, endpoint,
 			model_id, model_requested, model_upstream,
 			prompt_tokens, completion_tokens, cached_tokens, cache_write_tokens,
-			cost_in, cost_out, cost_cache, cost_write, cost_total,
+			images,
+			cost_in, cost_out, cost_cache, cost_write, cost_images, cost_total,
 			streamed, usage_estimated, status_code, latency_ms, error,
 			fed_direction, fed_peer_id, fed_user, fed_conn_id, fed_link_id)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		e.TS, e.UserID, e.KeyID, e.ClientIP, nullable(e.SessionID), e.Endpoint,
 		e.ModelID, e.ModelRequ, e.ModelUpstream,
 		clampTokens(e.Prompt), clampTokens(e.Completion), clampTokens(e.Cached), clampTokens(e.CacheWrite),
-		clampCost(e.CostIn), clampCost(e.CostOut), clampCost(e.CostCache), clampCost(e.CostWrite), clampCost(e.CostTotal),
+		clampTokens(e.Images),
+		clampCost(e.CostIn), clampCost(e.CostOut), clampCost(e.CostCache), clampCost(e.CostWrite),
+		clampCost(e.CostImages), clampCost(e.CostTotal),
 		b2i(e.Streamed), b2i(e.Estimated), e.Status, e.LatencyMS, nullable(e.Error),
 		e.FedDirection, e.FedPeerID, e.FedUser, e.FedConnID, e.FedLinkID)
 	return err
@@ -260,7 +268,12 @@ type UsageGroup struct {
 	Completion int64  `json:"completion_tokens"`
 	Cached     int64  `json:"cached_tokens"`
 	CacheWrite int64  `json:"cache_write_tokens"`
-	CostMicro  int64  `json:"cost_micro"`
+	// Images / CostImages (#118): summed image count and its cost line for
+	// the bucket (0 for a bucket with no image rows) — the summary side of
+	// the detail row's `images` field.
+	Images     int64 `json:"images"`
+	CostImages int64 `json:"cost_images"`
+	CostMicro  int64 `json:"cost_micro"`
 }
 
 var groupExprs = map[string]string{
@@ -371,16 +384,19 @@ func SummarizeUsage(ctx context.Context, db *sql.DB, f *UsageFilter, groupBy str
 
 	totals := UsageGroup{}
 	err := db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0),
-			COALESCE(SUM(cached_tokens),0), COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(cost_total),0)
+			COALESCE(SUM(cached_tokens),0), COALESCE(SUM(cache_write_tokens),0),
+			COALESCE(SUM(images),0), COALESCE(SUM(cost_images),0), COALESCE(SUM(cost_total),0)
 		FROM usage_log u`+where, args...).
-		Scan(&totals.Requests, &totals.Prompt, &totals.Completion, &totals.Cached, &totals.CacheWrite, &totals.CostMicro)
+		Scan(&totals.Requests, &totals.Prompt, &totals.Completion, &totals.Cached, &totals.CacheWrite,
+			&totals.Images, &totals.CostImages, &totals.CostMicro)
 	if err != nil {
 		return totals, nil, false, err
 	}
 
 	rows, err := db.QueryContext(ctx, `SELECT `+expr+` AS gk, COUNT(*), COALESCE(SUM(prompt_tokens),0),
 			COALESCE(SUM(completion_tokens),0), COALESCE(SUM(cached_tokens),0),
-			COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(cost_total),0)
+			COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(images),0),
+			COALESCE(SUM(cost_images),0), COALESCE(SUM(cost_total),0)
 		FROM usage_log u
 		LEFT JOIN api_keys k ON k.id = u.api_key_id
 		LEFT JOIN users us ON us.id = u.user_id
@@ -401,7 +417,8 @@ func SummarizeUsage(ctx context.Context, db *sql.DB, f *UsageFilter, groupBy str
 			break
 		}
 		var g UsageGroup
-		if err := rows.Scan(&g.Key, &g.Requests, &g.Prompt, &g.Completion, &g.Cached, &g.CacheWrite, &g.CostMicro); err != nil {
+		if err := rows.Scan(&g.Key, &g.Requests, &g.Prompt, &g.Completion, &g.Cached, &g.CacheWrite,
+			&g.Images, &g.CostImages, &g.CostMicro); err != nil {
 			return totals, groups, truncated, err
 		}
 		g.Label = g.Key
@@ -654,12 +671,15 @@ type UsageRow struct {
 	Completion    int64   `json:"completion_tokens"`
 	Cached        int64   `json:"cached_tokens"`
 	CacheWrite    int64   `json:"cache_write_tokens"`
-	CostMicro     int64   `json:"cost_micro"`
-	Streamed      bool    `json:"streamed"`
-	Estimated     bool    `json:"usage_estimated"`
-	Status        int     `json:"status_code"`
-	LatencyMS     int64   `json:"latency_ms"`
-	Error         *string `json:"error"`
+	// Images (#118): image count on an image-generation row (0 on token
+	// rows) — the count the image cost line was billed at.
+	Images    int64   `json:"images"`
+	CostMicro int64   `json:"cost_micro"`
+	Streamed  bool    `json:"streamed"`
+	Estimated bool    `json:"usage_estimated"`
+	Status    int     `json:"status_code"`
+	LatencyMS int64   `json:"latency_ms"`
+	Error     *string `json:"error"`
 }
 
 // usageRowSelect is the shared per-request row SELECT: the detail table and
@@ -670,6 +690,7 @@ const usageRowSelect = `SELECT u.id, u.ts, COALESCE(us.username,''), COALESCE(k.
 		(u.api_key_id IS NOT NULL AND u.api_key_id != 0), p.name,
 		u.client_ip, u.session_id, u.endpoint, u.model_requested, u.model_upstream,
 		u.prompt_tokens, u.completion_tokens, u.cached_tokens, u.cache_write_tokens,
+		u.images,
 		u.cost_total, u.streamed, u.usage_estimated, u.status_code, u.latency_ms, u.error
 	FROM usage_log u
 	LEFT JOIN users us ON us.id = u.user_id
@@ -681,7 +702,7 @@ func scanUsageRow(rows *sql.Rows, r *UsageRow) error {
 	var streamed, est, keyLocal int
 	if err := rows.Scan(&r.ID, &r.TS, &r.Username, &r.KeyName, &keyLocal, &r.FedPeer, &r.ClientIP, &r.SessionID, &r.Endpoint,
 		&r.ModelRequ, &r.ModelUpstream, &r.Prompt, &r.Completion, &r.Cached, &r.CacheWrite,
-		&r.CostMicro, &streamed, &est, &r.Status, &r.LatencyMS, &r.Error); err != nil {
+		&r.Images, &r.CostMicro, &streamed, &est, &r.Status, &r.LatencyMS, &r.Error); err != nil {
 		return err
 	}
 	r.Streamed = streamed != 0

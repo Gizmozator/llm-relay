@@ -11,30 +11,36 @@ import (
 // Tokens are the normalized token counts of one request:
 // Prompt is the TOTAL input (cached/cache-write included), matching the
 // OpenAI convention; extractors normalize other dialects to it.
+// Images is the image count of an image-generation reply (#118) — NOT a
+// token count: it is billed by the model's per-image price (no /1M
+// divisor) and stays 0 on every token endpoint.
 type Tokens struct {
 	Prompt     int64
 	Completion int64
 	Cached     int64
 	CacheWrite int64
+	Images     int64
 }
 
 // Costs is the money snapshot stored with the usage row.
 type Costs struct {
-	In    int64
-	Out   int64
-	Cache int64
-	Write int64
-	Total int64
+	In     int64
+	Out    int64
+	Cache  int64
+	Write  int64
+	Images int64
+	Total  int64
 }
 
 const million = 1_000_000
 
-// maxComponent bounds one cost line item: four of them still sum into
-// Costs.Total without overflowing int64. Reaching it means the input was
-// absurd (hostile or corrupt token counts), not a billable request. The
-// stored row is bounded further at insert (store.maxRowCostMicro) so one
-// saturated row cannot poison SUM(cost_total) aggregates.
-const maxComponent = math.MaxInt64 / 4
+// maxComponent bounds one cost line item: the five line items (with
+// headroom for future ones) still sum into Costs.Total without overflowing
+// int64. Reaching it means the input was absurd (hostile or corrupt token
+// counts), not a billable request. The stored row is bounded further at
+// insert (store.maxRowCostMicro) so one saturated row cannot poison
+// SUM(cost_total) aggregates.
+const maxComponent = math.MaxInt64 / 8
 
 // mulDiv computes tokens*price/million with round-half-up. A hostile or
 // corrupt token count (upstream-reported, peer-forwarded) near int64 max
@@ -65,6 +71,22 @@ func mulDiv(tokens, price int64) int64 {
 	return cost
 }
 
+// mulImages computes images × price_image: plain micro-units PER IMAGE,
+// with no /1M divisor (#118 decision 1: images are discrete events, a
+// per-1M unit would make every realistic price a 10^6-scaled fraction).
+// Same overflow discipline as mulDiv — a hostile or corrupt image count
+// must not wrap the product into a negative cost, so the multiply
+// saturates at maxComponent instead.
+func mulImages(images, price int64) int64 {
+	if images <= 0 || price <= 0 {
+		return 0
+	}
+	if price > maxComponent/images {
+		return maxComponent
+	}
+	return images * price
+}
+
 // Compute returns the cost of tok under model m's prices.
 func Compute(m *store.Model, tok Tokens) Costs {
 	// Clamp the cache buckets into [0, Prompt] before billing: a hostile or
@@ -87,13 +109,18 @@ func Compute(m *store.Model, tok Tokens) Costs {
 		cacheWrite = prompt - cached
 	}
 	billableIn := prompt - cached - cacheWrite
-	c := Costs{
-		In:    mulDiv(billableIn, m.PriceIn),
-		Out:   mulDiv(tok.Completion, m.PriceOut),
-		Cache: mulDiv(cached, m.PriceCacheRead),
-		Write: mulDiv(cacheWrite, m.PriceCacheWrite),
+	images := tok.Images
+	if images < 0 {
+		images = 0
 	}
-	c.Total = c.In + c.Out + c.Cache + c.Write
+	c := Costs{
+		In:     mulDiv(billableIn, m.PriceIn),
+		Out:    mulDiv(tok.Completion, m.PriceOut),
+		Cache:  mulDiv(cached, m.PriceCacheRead),
+		Write:  mulDiv(cacheWrite, m.PriceCacheWrite),
+		Images: mulImages(images, m.PriceImage),
+	}
+	c.Total = c.In + c.Out + c.Cache + c.Write + c.Images
 	return c
 }
 
@@ -112,9 +139,9 @@ func ApplyMultiplier(c *Costs, mult float64) {
 	// large) component times a big multiplier is reachable with the same
 	// hostile token counts mulDiv was written for. NaN is rejected above:
 	// `mult <= 0 || mult == 1` is false for NaN, so it would otherwise slip
-	// through and int64(NaN) is garbage. Four components each clamped to
-	// maxComponent still sum into Total without overflow (maxComponent is
-	// MaxInt64/4 by construction), so Total needs no clamp.
+	// through and int64(NaN) is garbage. The five components each clamped
+	// to maxComponent still sum into Total without overflow (maxComponent
+	// is MaxInt64/8 by construction), so Total needs no clamp.
 	scale := func(v *int64) {
 		f := float64(*v) * mult
 		switch {
@@ -130,5 +157,6 @@ func ApplyMultiplier(c *Costs, mult float64) {
 	scale(&c.Out)
 	scale(&c.Cache)
 	scale(&c.Write)
-	c.Total = c.In + c.Out + c.Cache + c.Write
+	scale(&c.Images)
+	c.Total = c.In + c.Out + c.Cache + c.Write + c.Images
 }

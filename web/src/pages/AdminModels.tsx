@@ -1232,6 +1232,25 @@ function ModelDrawer({
         )}
       </DrawerRow>
 
+      {/* #118: the per-image price rides its own row because its unit is
+          different — micro-units PER IMAGE, not per 1M like the token
+          prices above. The copy spells the unit out: mixing the two units
+          puts the ledger out by 10^6. */}
+      <DrawerRow
+        label="Price per image"
+        help="Charged in micro-units per image — a different unit from the per-1M token prices above. 0 = free."
+      >
+        {locked ? (
+          <span className="mono">{m.price_image} micro-units per image</span>
+        ) : (
+          <EditableNumber
+            display={String(m.price_image)}
+            ariaLabel={`Price per image of ${m.name}`}
+            onCommit={(n) => patch(m.id, { price_image: Math.round(n) })}
+          />
+        )}
+      </DrawerRow>
+
       <DrawerRow
         label="Context window"
         help="Input window in tokens the engine advertises (0 = unset). Keep the prompt plus the output inside it."

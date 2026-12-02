@@ -28,6 +28,17 @@ enter the machine's power draw for generation and prompt processing plus the
 electricity price, and it derives cost-recovery prices (rounded up to 1 cent per 1M
 tokens, editable before applying).
 
+## Price per image
+
+Image models (`POST /v1/images/generations`) carry a fourth price: **Price per image**,
+in the model drawer. ⚠ Its unit is **micro-units per image** — deliberately NOT the
+per-1M-token unit the other three prices use (images are discrete events; a per-1M unit
+would make every realistic price a 10⁶-scaled fraction). Each image a reply delivers
+bills `1 × price_image` as its own `cost_images` line inside the request total; token
+prices still apply on top when the upstream reports token usage (gpt-image-1 does,
+DALL-E 3 does not — a no-usage reply meters 0 tokens, never an estimate). The Usage
+summary carries `images` / `cost_images` alongside the token lines.
+
 ## Output token limits
 
 Engines that advertise per-request **output token limits** on their `/v1/models`

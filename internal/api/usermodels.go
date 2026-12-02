@@ -91,15 +91,19 @@ func (s *Server) UserUpdateMyModel(w http.ResponseWriter, r *http.Request, c *au
 		return
 	}
 	var in struct {
-		Enabled          *bool   `json:"enabled"`
-		Visibility       *string `json:"visibility"`
-		PriceIn          *int64  `json:"price_in"`
-		PriceOut         *int64  `json:"price_out"`
-		PriceCacheRead   *int64  `json:"price_cache_read"`
-		PriceCacheWrite  *int64  `json:"price_cache_write"`
-		ContextLength    *int64  `json:"context_length"`
-		ConcurrencyLimit *int64  `json:"concurrency_limit"`
-		BusyThresholdPct *int64  `json:"busy_threshold_pct"`
+		Enabled         *bool   `json:"enabled"`
+		Visibility      *string `json:"visibility"`
+		PriceIn         *int64  `json:"price_in"`
+		PriceOut        *int64  `json:"price_out"`
+		PriceCacheRead  *int64  `json:"price_cache_read"`
+		PriceCacheWrite *int64  `json:"price_cache_write"`
+		// PriceImage (#118): micro-units PER IMAGE (not per 1M like the
+		// token prices — the admin drawer spells the unit out). Rides the
+		// owner's price set exactly like price_in.
+		PriceImage       *int64 `json:"price_image"`
+		ContextLength    *int64 `json:"context_length"`
+		ConcurrencyLimit *int64 `json:"concurrency_limit"`
+		BusyThresholdPct *int64 `json:"busy_threshold_pct"`
 		// Output-token limits (#37): meta about the owner's own engine, in
 		// the owner's field set exactly like context_length — the owner is
 		// the one who knows what their engine advertises, and the values
@@ -165,7 +169,7 @@ func (s *Server) UserUpdateMyModel(w http.ResponseWriter, r *http.Request, c *au
 	}
 	// Field validation mirrors the admin PATCH exactly (validate-then-mutate;
 	// the store re-validates the same rules inside the tx).
-	for _, p := range []*int64{in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite} {
+	for _, p := range []*int64{in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite, in.PriceImage} {
 		if p != nil && *p < 0 {
 			writeErr(w, http.StatusBadRequest, "prices cannot be negative")
 			return
@@ -286,6 +290,7 @@ func (s *Server) UserUpdateMyModel(w http.ResponseWriter, r *http.Request, c *au
 		Enabled:          in.Enabled,
 		Alias:            in.Alias,
 		Prices:           [4]*int64{in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite},
+		PriceImage:       in.PriceImage,
 		Visibility:       in.Visibility,
 		ContextLength:    in.ContextLength,
 		ConcurrencyLimit: in.ConcurrencyLimit,
@@ -350,7 +355,7 @@ func (s *Server) UserUpdateMyModel(w http.ResponseWriter, r *http.Request, c *au
 		// the allowlist moved, not who is on it (same rule as the admin audit).
 		changed = append(changed, fmt.Sprintf("fed_user_ids=%d", len(*in.FedUserIDs)))
 	}
-	if in.PriceIn != nil || in.PriceOut != nil || in.PriceCacheRead != nil || in.PriceCacheWrite != nil {
+	if in.PriceIn != nil || in.PriceOut != nil || in.PriceCacheRead != nil || in.PriceCacheWrite != nil || in.PriceImage != nil {
 		changed = append(changed, "prices")
 	}
 	if in.ContextLength != nil {

@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Image generation: `POST /v1/images/generations` passes the OpenAI image shape through byte-faithfully on the existing pipeline (auth, buckets, red limit, selection, recording), meters honestly — image count from the reply's `data` length with request-`n` fallback (default 1), upstream token usage recorded when reported (gpt-image-1) while a no-usage reply (DALL-E 3) meters 0 tokens and never a chars/4 estimate — and bills a new per-model **price per image** (micro-units PER IMAGE, not per 1M; its own `cost_images` line inside `cost_total`, scaled by the user multiplier), with `images`/`cost_images` on usage rows and summaries, an admin/owner drawer field whose copy spells the unit out, and image paths EXPLICITLY refused over the federation (serve gate and hub transit both answer `path not served over the federation` before the local mux sees the frame) (migration 0035) (#118)
+
 ## v0.3.12 — 2026-12-02
 
 - Federation: the hub admin gets real control over borrowed (spoke-sourced) rows — each materialized row now accepts `enabled`, `visibility`, `fed_visibility` (`off`/`all`/`allowlist`, never `owner`) and a **peer** allowlist (`fed_peer_allowlist`, migration 0034; peer-based because usernames never cross spokes), the materializer's UPDATE arms never re-apply those fields so a provider re-push cannot undo the admin's flags (new rows are born `all` = inherit, migration flips pre-#116 rows), and one shared verdict (`fedBorrowVisible`) gates the relay frame filter, the serve-here gate, the transit forward gate and the group-member filter — a withheld row is not advertised, not served, and not forwarded (`model is not shared with this peer`) (#116)

@@ -363,3 +363,27 @@ test('#53 the drawer is a focus-trapped dialog with a responsive scrim', () => {
   assert.match(narrow, /\.drawer \{\n\s*width: 100%/);
   assert.match(narrow, /\.col-owner,\s*\n?\s*\.col-access,\s*\n?\s*\.col-metrics \{\n\s*display: none/);
 });
+
+test('#118 the drawer carries the per-image price with the unit spelled out', () => {
+  const am = src('./pages/AdminModels.tsx');
+  const drawer = am.slice(am.indexOf('function ModelDrawer'), am.indexOf('function GroupDrawer'));
+  // Its own row, not a fifth cell in "Prices per 1M": the unit is
+  // micro-units PER IMAGE, not per 1M — the copy must say it out loud
+  // (mixing the two units puts the ledger out by 10^6).
+  assert.match(drawer, /label="Price per image"/);
+  assert.match(drawer, /micro-units per image/);
+  assert.match(drawer, /Price per image of \$\{m\.name\}/);
+  // Raw micro-units commit — NO ×1e6 (that is the token-price idiom and
+  // would bill images 10^6 too cheap).
+  assert.match(drawer, /price_image: Math\.round\(n\)/);
+  assert.doesNotMatch(drawer, /price_image: Math\.round\(n \* 1e6\)/);
+  // The locked (synthetic) shape prints the stored value WITH the unit.
+  assert.match(drawer, /\{m\.price_image\} micro-units per image/);
+});
+
+test('#118 the client types carry price_image', () => {
+  const api = src('./api.ts');
+  // ModelPatch (PATCH body) and CatalogModel (the admin row) both carry it.
+  assert.equal((api.match(/price_image: number;/g) ?? []).length >= 2, true,
+    'price_image must ride both ModelPatch and CatalogModel');
+});

@@ -71,6 +71,11 @@ func newEngine(t *testing.T, marker string, delay time.Duration) *engine {
 			`"choices":[{"index":0,"message":{"role":"assistant","content":"from-%s"},"finish_reason":"stop"}],`+
 			`"usage":{"prompt_tokens":10,"completion_tokens":5}}`, in.Model, e.marker)
 	})
+	mux.HandleFunc("POST /v1/images/generations", func(w http.ResponseWriter, r *http.Request) {
+		e.hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"created":1,"data":[{"b64_json":"aGk="}]}`)
+	})
 	e.srv = httptest.NewServer(mux)
 	t.Cleanup(e.srv.Close)
 	return e
@@ -168,6 +173,10 @@ func newRelayOpts(t *testing.T, name string, tune func(*fed.Options)) *relay {
 	mgr.SetRedGate(ph.RedCheckUser)
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", ph.Chat)
+	// #118: the relay's own mux carries the image route (as production
+	// does) so the fed refusal test proves the tunnel gate fires even when
+	// the local mux would serve the path.
+	mux.HandleFunc("POST /v1/images/generations", ph.Images)
 	mux.HandleFunc("GET /v1/models", ph.Models)
 	mgr.AttachServe(mux)
 	srv := httptest.NewTLSServer(mux)

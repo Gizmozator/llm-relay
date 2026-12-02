@@ -19,9 +19,15 @@ where it shows the other usage lines.
 
 - `/v1/images/edits` and `/v1/images/variations` (multipart bodies — separate ticket).
 - Video generation (no standard shape).
-- Federation of image traffic: `fed.endpointFromPath` keeps answering `""`
-  for this path, so a peer-forwarded image request gets the existing
-  unknown-endpoint refusal. This is a PINNED behavior, not an accident.
+- Federation of image traffic: image paths are EXPLICITLY refused on the
+  fed tunnels — `runServed` (serve gate, shared by hub- and spoke-side
+  serving) and `transitFrame` (hub transit) answer the existing
+  `path not served over the federation` refusal for
+  `/v1/images/generations` before the local mux sees the frame. (The
+  original premise — that `fedEndpointFor` answering `""` produced a
+  refusal — was factually wrong: that map only drives transit METERING,
+  `""` means "no ledger row", never a denial. Amended after parent
+  code-check.) This is a PINNED behavior, not an accident.
 - Streaming (image replies are plain JSON).
 - User-facing Models-page price column for `price_image` (admin editor +
   drawer only in v1; the user Models page stays a token-price table).
@@ -81,33 +87,36 @@ where it shows the other usage lines.
 
 | # | task | blocked by | done |
 |---|---|---|---|
-| 1 | migration 0035 (price_image, usage_log.images, usage_log.cost_images) | — | ☐ |
-| 2 | EpImages constant + route + handler | — | ☐ |
-| 3 | ImageCount + ExtractUsage images case + no-estimate rule wired into recording | 1,2 | ☐ |
-| 4 | pricing: Images fields + Compute line (no /1M) | 1 | ☐ |
-| 5 | InsertUsage + usage JSON carry images/cost_images | 1,4 | ☐ |
-| 6 | admin door + drawer field for price_image | 1 | ☐ |
-| 7 | Go tests: passthrough byte-faith (stub upstream, incl. multi-MB b64), images=1/n>1/data-length precedence, usage-tokens recorded when present and absent-when-not (no estimate), cost math incl. overflow saturation, fed refusal pin, door matrix | 3,4,5,6 | ☐ |
-| 8 | JS pins (drawer field, unit copy) + Usage page images column | 5,6 | ☐ |
-| 9 | docs + CHANGELOG | all | ☐ |
+| 1 | migration 0035 (price_image, usage_log.images, usage_log.cost_images) | — | ☑ |
+| 2 | EpImages constant + route + handler | — | ☑ |
+| 3 | ImageCount + ExtractUsage images case + no-estimate rule wired into recording | 1,2 | ☑ |
+| 4 | pricing: Images fields + Compute line (no /1M) | 1 | ☑ |
+| 5 | InsertUsage + usage JSON carry images/cost_images | 1,4 | ☑ |
+| 6 | admin door + drawer field for price_image | 1 | ☑ |
+| 7 | Go tests: passthrough byte-faith (stub upstream, incl. multi-MB b64), images=1/n>1/data-length precedence, usage-tokens recorded when present and absent-when-not (no estimate), cost math incl. overflow saturation, fed image refusal (serve gate + hub transit refuse the image path even when the local mux would serve it; local non-fed image call unaffected), door matrix | 3,4,5,6 | ☑ |
+| 8 | JS pins (drawer field, unit copy) + Usage page images column (JSON-only, see Open questions) | 5,6 | ☑ |
+| 9 | docs + CHANGELOG | all | ☑ |
 
 ## Verification
 
-- [ ] `make ci` green (Go + node:test pins).
-- [ ] Stub-upstream end-to-end test: POST /v1/images/generations → reply
+- [x] `make ci` green (Go + node:test pins).
+- [x] Stub-upstream end-to-end test: POST /v1/images/generations → reply
     with `data:[{b64_json}]` + `usage` → usage row has images=1, tokens
     recorded, cost = images×price_image + token costs; reply bytes pass
     through unchanged (compare body hash).
-- [ ] Multi-MB b64 reply (≥5 MB) arrives intact (no truncation).
-- [ ] DALL-E-3 shape (no usage block): images recorded, tokens 0, NO
+- [x] Multi-MB b64 reply (≥5 MB) arrives intact (no truncation).
+- [x] DALL-E-3 shape (no usage block): images recorded, tokens 0, NO
     char/4 estimate on the row.
-- [ ] n=3 with data length 3 → images=3; malformed reply → falls back to
+- [x] n=3 with data length 3 → images=3; malformed reply → falls back to
     request n (default 1).
-- [ ] Fed refusal: image path through the fed endpoint mapper answers ""
+- [x] Fed refusal: a Req frame for `/v1/images/generations` (also with
+    `?query`/`#fragment`) gets `path not served over the federation` on
+    both the serve gate and hub transit — even when the local mux would
+    serve it; a local (non-fed) image call on the same relay still works
     (pinned in fed tests).
-- [ ] price_image on a synthetic (peer://) row stays refused (existing door
+- [x] price_image on a synthetic (peer://) row stays refused (existing door
     message).
-- [ ] Leak scan of added lines empty.
+- [x] Leak scan of added lines empty.
 
 ## Decisions
 
@@ -116,7 +125,7 @@ where it shows the other usage lines.
 | 1 | `price_image` is micro-units PER IMAGE | images are discrete; a per-1M unit would make every realistic price a fraction | per-1M like tokens (rejected: 10⁶-scaled fractions), per-size/quality tiers (rejected for v1: no engine in the fleet needs tiers yet) |
 | 2 | image count from RESPONSE data length, request n as fallback | the reply is what the client got; n lies when the engine returns fewer | trust n always (rejected: lies on partial replies) |
 | 3 | no token ESTIMATE for images | an image reply without usage is a real 0-token billable image event; estimating prompt chars/4 invents tokens | estimate anyway (rejected: phantom tokens in the ledger) |
-| 4 | federation stays refused (endpointFromPath untouched) | image bodies are large and unbudgeted for tunnels; refusing is today's behavior and honest | forward like chat (rejected: needs frame-size work, separate ticket) |
+| 4 | federation EXPLICITLY refuses image paths: `runServed` and `transitFrame` gate `/v1/images/generations` (query/fragment stripped) with the existing `path not served over the federation` refusal | image bodies are large and unbudgeted for tunnels, and the transit meter never names the endpoint — serving would move large unbilled MBs between relays. Amended after parent code-check: the original "endpointFromPath untouched answers `""` → refusal" premise was wrong (that map only skips metering; the serve gate is the `/v1/` prefix check, so a both-sides-new federation would silently SERVE image frames) | forward like chat (rejected: needs frame-size work, separate ticket); rely on the meter-map gap (rejected: silently serves, meters nothing) |
 | 5 | reuse `handle()` unchanged | auth/buckets/red-limit/selection all apply for free, same as Embeddings | bespoke handler (rejected: forks the pipeline) |
 
 ## Open questions
@@ -124,7 +133,22 @@ where it shows the other usage lines.
 - Should the Usage page gain a visible Images column in v1 or is the JSON
   field enough? (Builder: implement the column if the existing table makes
   it a one-liner; otherwise JSON-only and note it here.)
+  - **Resolved (builder):** JSON-only in v1. It is not a one-liner: the
+    Usage page has TWO tables (summary groups + per-request detail) each
+    needing a header cell, a body cell, the day/user/key/model roll-up
+    copy, and the ≤720px column-shed rules — plus pins for all of it. The
+    store JSON now carries `images` on every detail row and
+    `images`/`cost_images` on summary totals/groups, so the column is a
+    pure UI follow-up whenever it is wanted.
 
 ## Changelog
 
 - 2026-12-02 — plan created.
+- 2026-12-02 — Decision #4 amended after parent code-check:
+  `fedEndpointFor` only drives transit METERING (`""` = no ledger row,
+  never a refusal; the serve gate is the `/v1/` prefix check), so the
+  original "untouched mapper ⇒ refusal" premise was wrong — a both-sides-
+  new hub would have SERVED spoke-forwarded image frames while skipping
+  fairness metering. Image paths are now explicitly refused in `runServed`
+  and `transitFrame`; Tasks row 7 and the Verification bullet updated to
+  the refusal tests.
