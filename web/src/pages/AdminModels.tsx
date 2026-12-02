@@ -300,8 +300,6 @@ export default function AdminModelsPage() {
         ) : (
           <Banner>Backend list unavailable — model rows stay locked (federation state unknown): {backends.error}</Banner>
         )
-      ) : backends.stale ? (
-        <p className="dim">Refreshing backend list…</p>
       ) : null}
       {fedRole.error && (
         <Banner>Federation role unavailable — Share controls hidden: {fedRole.error}</Banner>

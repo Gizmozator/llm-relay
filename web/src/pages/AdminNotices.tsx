@@ -7,7 +7,7 @@ import { useLoad } from '../useLoad';
 import type { LoadState } from '../useLoad';
 import { expirySubmitValue, expiryUnreadable } from '../notices';
 import { useToast, staleRefresh } from '../components/Toast';
-import { Banner, ConfirmButton, Empty, Field, Loading, Modal } from '../components/ui';
+import { Banner, ConfirmButton, Empty, Field, Loading, Modal, StaleNote } from '../components/ui';
 
 const SEVERITY_CLASS: Record<Notice['severity'], string> = {
   info: 'badge',
@@ -98,8 +98,8 @@ export default function AdminNoticesPage() {
 
 /** The list panel with FLAT early returns (nested ternary chains are
  *  prohibited here): loading / failed-with-nothing / empty / table. The
- *  table branch surfaces `stale` — a refetch in flight over old rows must
- *  not read as fresh (the #41 honesty rule). */
+ *  table branch is silent while a refetch is in flight (#115) and says so
+ *  when one fails over retained rows (the #41 honesty rule). */
 function NoticePanel({
   state,
   deleting,
@@ -118,7 +118,10 @@ function NoticePanel({
   }
   return (
     <>
-      {state.stale && !state.error && <p className="dim">Refreshing…</p>}
+      {/* An in-flight refetch says nothing (#115): the rows update in place.
+          A failing one keeps the rows and says so — the shared note plus the
+          banner naming the error. */}
+      <StaleNote stale={state.stale} error={state.error} />
       {state.error && (
         <Banner>Refresh failed — showing the last loaded values. {state.error}</Banner>
       )}

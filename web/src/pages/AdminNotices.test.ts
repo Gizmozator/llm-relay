@@ -76,7 +76,7 @@ test('the list panel uses flat early returns and surfaces stale reloads', () => 
   const panel = src.slice(src.indexOf('function NoticePanel'));
   assert.notEqual(panel.length, src.length, 'NoticePanel present');
   assert.match(panel, /if \(state\.loading && !state\.data\) return <Loading \/>;/);
-  assert.match(panel, /state\.stale && !state\.error/);
+  assert.match(panel, /<StaleNote stale=\{state\.stale\} error=\{state\.error\}/);
   // The old nested ternary chain (loading ? … : empty ? (error ? … : …) : …)
   // is prohibited: no `? (` ternary branch may follow another ternary here.
   assert.doesNotMatch(panel, /\? \(\n\s*state\.error \?/);

@@ -38,11 +38,11 @@ test('#2 every request carries an abort deadline; long endpoints declare their o
 });
 
 test('#3 the central stale flag has real consumers (no dead API)', () => {
-  // Fairness switched from its hand-rolled rule to the flag; Backends
-  // shows the in-flight hint through it (#41 ocr round).
-  assert.match(src('./pages/Fairness.tsx'), /stats\.stale && !stats\.error/);
+  // #115: the in-flight hint is gone (it blinked every poll); the flag's
+  // consumers are now the persistent failed-refresh notes — Fairness keeps
+  // its own Banner, Backends renders the shared StaleNote (#41 honesty).
   assert.match(src('./pages/Fairness.tsx'), /stats\.stale && stats\.error/);
-  assert.match(src('./pages/Backends.tsx'), /backends\.stale && !backends\.error/);
+  assert.match(src('./pages/Backends.tsx'), /<StaleNote stale=\{backends\.stale\} error=\{backends\.error\}/);
 });
 
 test('#4/#5 Backends keeps the table on a failed poll and surfaces the users feed', () => {
@@ -349,8 +349,10 @@ test('#50[35]/[62]/[64]/[65]/[78]/[79] shared provider machinery and useLoad pat
 });
 
 test('#50[36]/[38]/[39]/[40]/[48]/[rev-fx] admin page honesty', () => {
-  // Audit: an in-flight refetch over retained rows says "Refreshing…".
-  assert.match(src('./pages/AdminAudit.tsx'), /data\.stale && !data\.error \? <p className="dim">Refreshing…<\/p>/);
+  // Audit: a failed refresh over retained rows says so persistently (#115 —
+  // the shared note, one copy riding both branches; the in-flight blink is
+  // gone).
+  assert.match(src('./pages/AdminAudit.tsx'), /<StaleNote stale=\{data\.stale\} error=\{data\.error\}/);
   // FedPerf copy no longer asserts server-side constants.
   const perf = src('./pages/AdminFedPerf.tsx');
   assert.doesNotMatch(perf, /tier-3b default/);
@@ -400,13 +402,14 @@ test('#50[42]/[46]/[47]/[66]/[67]/[70] guides and settings', () => {
 });
 
 test('#50[44]/[45]/[51]/[52]/[68]/[72]/[73]/[74]/[75]/[76]/[77] list pages', () => {
-  // History: failed refetch keeps the rows and says so; in-flight marks them;
-  // the aux-error seen-set resets on recovery; an export note never describes
+  // History: failed refetch keeps the rows and says so; an in-flight poll is
+  // silent (#115) and the shared note covers the failing one; the aux-error
+  // seen-set resets on recovery; an export note never describes
   // a query the filter bar no longer shows.
   const hist = src('./pages/History.tsx');
   assert.match(hist, /rows\.error && !rows\.data/);
   assert.match(hist, /Refresh failed — showing the last loaded rows/);
-  assert.match(hist, /rows\.stale && !rows\.error/);
+  assert.match(hist, /<StaleNote stale=\{rows\.stale\} error=\{rows\.error\}/);
   assert.match(hist, /collectErrors\(users\.error, keys\.error, modelSummary\.error\)/);
   assert.match(hist, /diffErrorFeed\(seen\.current, auxErrors\)/);
   assert.match(hist, /JSON\.stringify\(queryRef\.current\) !== askedFor/);
@@ -422,7 +425,7 @@ test('#50[44]/[45]/[51]/[52]/[68]/[72]/[73]/[74]/[75]/[76]/[77] list pages', () 
   assert.match(usage, /\.\.\.baseQuery,\n\s+model: undefined/);
   assert.doesNotMatch(usage, /useEffect\(\(\) => setPage\(1\)/);
   assert.match(usage, /Refresh failed — showing the last loaded rows/);
-  assert.match(usage, /detail\.stale && !detail\.error/);
+  assert.match(usage, /Refresh failed — this empty result may be stale/);
   // Users: delete carries the same double-fire guard as the toggle; the reset
   // modal remounts per user; the role select keeps the user's pick while a
   // PATCH is in flight.

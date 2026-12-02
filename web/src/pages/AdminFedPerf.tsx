@@ -78,16 +78,12 @@ export default function FedPerfContent() {
         <StatsWindowSelect value={win} onChange={setWin} />
       </div>
 
-      {/* Two stale cases, kept apart (ocr #45, the Fairness/Backends
-        pattern): in-flight is NOT a failure — a window switch keeps the
-        previous payload on screen while the new one loads, so say
-        "Refreshing…"; only an errored refresh may claim the figures are
-        from the last successful load. Rendered ABOVE the figures they
-        describe (attack scan: below the content, "figures below" pointed
-        at nothing). */}
-      {perf.stale && perf.data?.role === 'hub' && !perf.error && (
-        <p className="dim">Refreshing… the figures below are from the previous load.</p>
-      )}
+      {/* Only an errored refresh may claim the figures are from the last
+        successful load (ocr #45); an in-flight one — including a window
+        switch keeping the previous payload on screen — says nothing (#115),
+        the figures update in place when the load lands. Rendered ABOVE the
+        figures they describe (attack scan: below the content, "figures
+        below" pointed at nothing). */}
       {perf.stale && perf.data?.role === 'hub' && perf.error && (
         <Banner kind="info">Refresh failed — figures are from the last successful load. {perf.error}</Banner>
       )}
