@@ -849,23 +849,39 @@ function speedHelp(m: CatalogModel, synthetic: boolean): string {
 // catalog.go relay frames + fedShareVisible merged-pool gate); a spoke only
 // consumes them locally (SpokePublishSet excludes synthetic rows;
 // fedShareVisible refuses synthetic members on the spoke path). Own rows
-// keep the role-neutral fedShareTitle.
+// keep the role-neutral fedShareTitle. #114 — both borrowed copies also say
+// WHY the cell is read-only: the stored fed_visibility is 'off' by design
+// (the materializer never writes it), the relay follows the provider's
+// catalog, so editing here does nothing.
 function shareHelp(synthetic: boolean, role: string | undefined): string {
   if (synthetic) {
     return role === 'spoke'
-      ? 'Who can use it in the federation — decided by the peer that provides this row. A spoke never re-advertises a borrowed row and never serves it onward: this relay only consumes it locally.'
-      : 'Who can use it in the federation — decided by the peer that provides this row: while the provider shares it, this hub re-advertises it to its other spokes and serves their requests (the merged pool); the local value is not used.';
+      ? 'Who can use it in the federation — decided by the peer that provides this row. A spoke never re-advertises a borrowed row and never serves it onward: this relay only consumes it locally. The stored value is “off” by design — materialization never writes it — and editing it here does nothing.'
+      : 'Who can use it in the federation — decided by the peer that provides this row: while the provider shares it, this hub re-advertises it to its other spokes and serves their requests (the merged pool). The stored value is “off” by design — materialization never writes it — the relay follows the provider’s catalog, and editing it here does nothing.';
   }
   return fedShareTitle(role);
 }
 
+// #114 — the EFFECTIVE share value of a borrowed row, role-aware. The stored
+// fed_visibility is 'off' on every borrowed row (the materializer INSERT never
+// sets it), but on a hub that is not what happens: the relay re-advertises the
+// row to every other spoke while the provider shares it (catalog.go relay
+// frames, from memory — not from this row's flag), so the honest value is
+// 'all · via relay'. A spoke never re-advertises a borrowed row, so there the
+// effective value is 'off · local only'. Read-only either way — the provider's
+// catalog is the real switch.
+function borrowedShareValue(role: string | undefined): string {
+  return role === 'spoke' ? 'off · local only' : 'all · via relay';
+}
+
 // #105 — the Share value: locked rows print read-only (locked already includes
-// synthetic — synthetic → manager's copy, own → stored label); anything else
-// prints the editable select. Flat helper keeps the JSX un-nested.
-function shareValue(m: CatalogModel, locked: boolean, synthetic: boolean, patch: ModelPatchFn) {
+// synthetic — synthetic → the effective value via borrowedShareValue, own →
+// stored label); anything else prints the editable select. Flat helper keeps
+// the JSX un-nested.
+function shareValue(m: CatalogModel, locked: boolean, synthetic: boolean, role: string | undefined, patch: ModelPatchFn) {
   if (locked) {
     return synthetic
-      ? <span className="dim">managed by the peer</span>
+      ? <span className="dim">{borrowedShareValue(role)}</span>
       : <span>{FED_VISIBILITY_LABELS[m.fed_visibility]}</span>;
   }
   return (
@@ -1016,13 +1032,16 @@ function ModelDrawer({
           old table cell had. #105: on synthetic rows the stored value is
           inert (materialization never writes it), so the read-only span
           prints who actually decides sharing — echoing the lock banner and
-          the Federation row below — instead of a misleading 'local'. */}
+          the Federation row below — instead of a misleading 'local'. #114:
+          that read-only span now prints the EFFECTIVE value — 'all · via
+          relay' on a hub (the relay re-advertises the row), 'off · local
+          only' on a spoke (a spoke never re-advertises). */}
       {fedRole !== undefined && (
         <DrawerRow
           label="Share"
           help={shareHelp(synthetic, fedRole)}
         >
-          {shareValue(m, locked, synthetic, patch)}
+          {shareValue(m, locked, synthetic, fedRole, patch)}
         </DrawerRow>
       )}
 
