@@ -2040,3 +2040,41 @@ func TestFederatedGroupServedThroughTunnel(t *testing.T) {
 		t.Fatalf("group chat after re-push = %d %s", resp.StatusCode, body)
 	}
 }
+
+// TestHubRestartAcceptedModelResumes (#128): a hub restart purges every
+// materialized row (the Manager's startup sweep), and the reconnecting
+// spoke re-pushes its catalog — the re-materialization is a fresh INSERT,
+// so without the durable acceptance record the row is born gated again and
+// the admin's decision is silently destroyed on every restart. With the
+// record (fed_price_accepted), a re-push at the SAME accepted prices lands
+// UNGATED: the row serves again with no re-acceptance round-trip.
+func TestHubRestartAcceptedModelResumes(t *testing.T) {
+	hub, spoke, peer := federationUp(t) // materializes alpha, hub accepts
+
+	// Simulate the hub restart: the startup sweep deletes the synthetic
+	// backend and its accepted row.
+	if err := store.PurgeSynthetic(hub.db); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(hub.db, `SELECT COUNT(*) FROM models`); n != 0 {
+		t.Fatalf("hub still has %d model rows after the purge sweep", n)
+	}
+	// The spoke reconnects and re-pushes its unchanged catalog.
+	spoke.mgr.CatalogChanged()
+	pollLog(t, hub, spoke)("alpha re-materialized ungated", func() bool {
+		return countRows(hub.db, `SELECT COUNT(*) FROM models m
+			JOIN backends b ON b.id=m.backend_id
+			WHERE m.alias='alpha' AND b.base_url=? AND m.price_pending=0`,
+			store.PeerBackendURL(peer.ID)) == 1
+	})
+	// No birth audit for the re-push; the auto-accept is the audited fact.
+	if n := countRows(hub.db, `SELECT COUNT(*) FROM audit_log
+		WHERE action='model.price_autoaccepted'`); n != 1 {
+		t.Errorf("auto-accept audit rows = %d, want 1", n)
+	}
+	// Serving works with NO re-acceptance.
+	resp, body := hub.chat("alpha", "")
+	if resp.StatusCode != 200 || !strings.Contains(string(body), "from-spoke-a") {
+		t.Fatalf("chat after hub restart = %d %s (row should serve without re-accept)", resp.StatusCode, body)
+	}
+}

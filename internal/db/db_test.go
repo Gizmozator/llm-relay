@@ -580,3 +580,35 @@ func TestMigrate0036ModalityBackfill(t *testing.T) {
 		}
 	}
 }
+
+// 0037 (#128): fed_price_accepted exists after Migrate, is keyed on the
+// canonical name, and upserts on that key (one durable acceptance record per
+// model — AcceptFedModelPrice rewrites it when the admin accepts a new
+// price).
+func TestMigrate0037PriceAcceptedTable(t *testing.T) {
+	d, err := Open(filepath.Join(t.TempDir(), "b37.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	applyUpTo(t, d, "0036_modalities.sql")
+	if err := Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO fed_price_accepted(name, price_in, price_out,
+		price_cache_read, price_cache_write) VALUES('hub/a/m',1,2,3,4)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO fed_price_accepted(name, price_in) VALUES('hub/a/m',9)
+		ON CONFLICT(name) DO UPDATE SET price_in=excluded.price_in`); err != nil {
+		t.Fatal(err)
+	}
+	var p [4]int64
+	if err := d.QueryRow(`SELECT price_in, price_out, price_cache_read, price_cache_write
+		FROM fed_price_accepted WHERE name='hub/a/m'`).Scan(&p[0], &p[1], &p[2], &p[3]); err != nil {
+		t.Fatal(err)
+	}
+	if p != [4]int64{9, 2, 3, 4} {
+		t.Errorf("record = %v, want the upserted price_in with the untouched rest", p)
+	}
+}
