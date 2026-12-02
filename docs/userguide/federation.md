@@ -165,8 +165,10 @@ effectively local — only `all` is pushed. Borrowed (materialized) rows are the
 exception: their sharing is managed by the peer that provides them. The hub
 re-advertises them to its other spokes and serves their requests (the merged
 pool) while the provider shares them; a spoke only consumes them locally —
-neither re-advertises nor serves them onward. So the drawer shows them as
-*managed by the peer* and the table carries no share tag for them. Nothing leaves the box until
+neither re-advertises nor serves them onward. So the drawer shows their
+effective value — *all · via relay* on a hub, *off · local only* on a spoke
+(the stored flag is `off` by design — materialization never writes it, and
+editing here does nothing) — and the table carries no share tag for them. Nothing leaves the box until
 you opt a model in. Quickstart: hub → *My keys →
 Server token* → spoke → *Admin → Federation → spoke + hub URL + token* → spoke
 *Models* → set the models to share to `all`.

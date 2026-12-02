@@ -71,7 +71,7 @@ test('#53 quick toggles stay one-click in the table (Enabled only)', () => {
   // select lives in the flat shareValue helper the drawer row calls —
   // the drawer pin proves the row exists; the helper pins prove the path.
   const drawer = am.slice(am.indexOf('function ModelDrawer'), am.indexOf('function GroupDrawer'));
-  assert.match(drawer, /shareValue\(m, locked, synthetic, patch\)/);
+  assert.match(drawer, /shareValue\(m, locked, synthetic, fedRole, patch\)/);
   assert.match(am, /aria-label=\{`Federation sharing of \$\{m\.name\}`\}/);
   assert.match(am, /safePatch\(patch, m\.id, \{ fed_visibility: e\.target\.value as FedVisibility \}\)/);
 });
@@ -241,11 +241,12 @@ test('#105 synthetic rows never print the inert share value', () => {
     accessCell[1].indexOf('{m.visibility}') < guard,
     'visibility tag stays unconditional — only the share tag is gated',
   );
-  // Drawer: the value renders via the flat helper; synthetic → manager's
-  // copy; own locked row → stored label (still pinned for own rows).
+  // Drawer: the value renders via the flat helper; synthetic → the effective
+  // value (#114, below); own locked row → stored label (still pinned for own
+  // rows).
   const helper = (re) => assert.match(am, re);
-  helper(/function shareValue\(m: CatalogModel, locked: boolean, synthetic: boolean, patch: ModelPatchFn\)/);
-  helper(/synthetic\s*\n\s*\? <span className="dim">managed by the peer<\/span>/);
+  helper(/function shareValue\(m: CatalogModel, locked: boolean, synthetic: boolean, role: string \| undefined, patch: ModelPatchFn\)/);
+  helper(/synthetic\s*\n\s*\? <span className="dim">\{borrowedShareValue\(role\)\}<\/span>/);
   helper(/<span>\{FED_VISIBILITY_LABELS\[m\.fed_visibility\]\}<\/span>/);
   // Role-aware copy: a spoke only consumes borrowed rows locally; a hub
   // re-advertises and serves them (the merged pool). Own rows keep the
@@ -256,7 +257,35 @@ test('#105 synthetic rows never print the inert share value', () => {
   helper(/decided by the peer that provides this row/);
   const drawer = am.slice(am.indexOf('function ModelDrawer'), am.indexOf('function GroupDrawer'));
   assert.match(drawer, /shareHelp\(synthetic, fedRole\)/);
-  assert.match(drawer, /shareValue\(m, locked, synthetic, patch\)/);
+  assert.match(drawer, /shareValue\(m, locked, synthetic, fedRole, patch\)/);
+});
+
+test('#114 borrowed rows print the EFFECTIVE share value, role-aware', () => {
+  // The stored fed_visibility on a borrowed row is 'off' by design (the
+  // materializer INSERT never writes it), but the row IS shared onward on a
+  // hub — the relay re-advertises it from the provider's catalog, not from
+  // this flag. #105 printed 'managed by the peer' to dodge the lie; the owner
+  // wants the real value: 'all · via relay' on a hub, 'off · local only' on
+  // a spoke (a spoke never re-advertises). Still read-only: the provider's
+  // catalog is the real switch.
+  const am = src('./pages/AdminModels.tsx');
+  // One flat role helper (mirrors shareHelp's role idiom), both strings exact.
+  assert.match(am, /function borrowedShareValue\(role: string \| undefined\): string \{/);
+  assert.match(am, /return role === 'spoke' \? 'off · local only' : 'all · via relay';/);
+  // The synthetic Share cell is the dim span fed by that helper — read-only
+  // (no select, no patch), so the provider's catalog stays the only switch.
+  const shareValue = am.slice(am.indexOf('function shareValue'), am.indexOf('// ---------- model details drawer'));
+  assert.match(shareValue, /<span className="dim">\{borrowedShareValue\(role\)\}<\/span>/);
+  assert.doesNotMatch(shareValue.slice(shareValue.indexOf('if (locked)'), shareValue.indexOf('return (')), /<select/);
+  // The tooltip says WHY the cell cannot be edited: the stored flag is 'off'
+  // by design (materialization never writes it), the hub's relay follows the
+  // provider's catalog, editing here does nothing.
+  assert.match(am, /The stored value is “off” by design — materialization never writes it/);
+  assert.match(am, /the relay follows the provider’s catalog, and editing it here does nothing/); // hub copy
+  // ocr #114: the stored-value sentence exists ONCE (a const both branches
+  // interpolate) — the spoke copy is the suffix riding on that interpolation.
+  assert.match(am, /const stored = 'The stored value is “off” by design — materialization never writes it'/);
+  assert.match(am, /\$\{stored\} — and editing it here does nothing/); // spoke copy
 });
 
 test('#105 audit: borrowed rows print pp and tg as not-shared, not a measured 0', () => {
