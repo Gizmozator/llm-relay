@@ -11,6 +11,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -346,6 +347,38 @@ func (r *relay) forgeSyntheticModel(kind, name string) {
 	}
 }
 
+// acceptAllPrices (#124): the admin's YES — accepts the birth gate on every
+// materialized row of this relay. Every provider price (first materialization
+// included) needs acceptance before the row serves or is listed, so tests
+// that merely want to SERVE a borrowed model run this after the materialization
+// poll. It only ever accepts gated rows, so it is a no-op on accepted or local
+// rows and safe to call repeatedly. The gate's own tests do not call it.
+func (r *relay) acceptAllPrices(t *testing.T) {
+	r.t.Helper()
+	rows, err := r.db.Query(`SELECT id FROM models WHERE price_pending=1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	for _, id := range ids {
+		_, err := store.AcceptFedModelPrice(r.db, id)
+		if err != nil && !errors.Is(err, store.ErrInvalid) {
+			t.Fatalf("accept price on model %d: %v", id, err)
+		}
+		// ErrInvalid = the gate cleared between the read and the accept
+		// (a compliant catalog re-push auto-clears — the same end state).
+	}
+}
+
 // ------------------------------------------------------------ client helpers
 
 func (r *relay) get(path string) (*http.Response, []byte) {
@@ -491,6 +524,10 @@ func federationUp(t *testing.T) (hub, spoke *relay, peer *store.Peer) {
 		return countRows(hub.db, `SELECT COUNT(*) FROM models m JOIN backends b ON b.id=m.backend_id
 			WHERE m.alias='alpha' AND b.base_url=?`, store.PeerBackendURL(peer.ID)) == 1
 	})
+	// #124: the materialized row is BORN gated — the hub admin accepts it so
+	// the shared baseline serves, exactly the pre-#124 starting state these
+	// tests were written against. Gate tests re-gate via price changes.
+	hub.acceptAllPrices(t)
 	return
 }
 
@@ -614,6 +651,7 @@ func TestNotSharedAbsentAndForbidden(t *testing.T) {
 		return countRows(spoke.db, `SELECT COUNT(*) FROM models m JOIN backends b ON b.id=m.backend_id
 			WHERE m.alias='open' AND m.name LIKE '%/open' AND b.base_url LIKE 'hub://c%'`) == 1
 	})
+	spoke.acceptAllPrices(t) // #124: born gated — accept so it serves
 	resp, body = spoke.chat("open", "")
 	if resp.StatusCode != 200 || !strings.Contains(string(body), "from-hub") {
 		t.Fatalf("spoke→hub chat = %d %s", resp.StatusCode, body)
@@ -676,6 +714,7 @@ func TestServedGroupLocalMembersServedMaterializedForbidden(t *testing.T) {
 		return countRows(spoke.db, `SELECT COUNT(*) FROM models m JOIN backends b ON b.id=m.backend_id
 			WHERE m.alias='alpha' AND m.name LIKE '%/alpha' AND b.base_url LIKE 'hub://c%'`) == 1
 	})
+	spoke.acceptAllPrices(t) // #124: born gated — accept so the 403-origin path is what answers
 
 	// The group resolves (group rows never carry a backend of their own —
 	// the gate filters MEMBERS, and both members are local + shared) and
@@ -811,6 +850,10 @@ func TestSpokeToSpokeTransit(t *testing.T) {
 		return spokeA.db.QueryRow(`SELECT m.name FROM models m JOIN backends b ON b.id=m.backend_id
 			WHERE b.base_url=? AND m.alias IS NULL`, relayedBase(t, spokeA, pb.ID)).Scan(&global) == nil
 	})
+	// #124: the borrowed row is born gated on A and on the hub (whose own
+	// copy the transit resolves) — accept on both.
+	spokeA.acceptAllPrices(t)
+	hub.acceptAllPrices(t)
 
 	resp, body := spokeA.chat(global, "")
 	if resp.StatusCode != 200 || !strings.Contains(string(body), "from-spoke-b") {
@@ -876,6 +919,8 @@ func TestTransitRedLimit(t *testing.T) {
 		return spokeA.db.QueryRow(`SELECT m.name FROM models m JOIN backends b ON b.id=m.backend_id
 			WHERE b.base_url=? AND m.alias IS NULL`, relayedBase(t, spokeA, pb.ID)).Scan(&global) == nil
 	})
+	spokeA.acceptAllPrices(t) // #124: born gated — accept so the post-clear flow serves
+	hub.acceptAllPrices(t)
 
 	// A's hub-side owner (the hub's own user) runs red: consumed 5 EUR
 	// against a zero limit.
@@ -961,6 +1006,7 @@ func TestHubGroupServeDoubleEntry(t *testing.T) {
 		return countRows(hub.db, `SELECT COUNT(*) FROM models m JOIN backends b ON b.id=m.backend_id
 			WHERE m.alias='gamma' AND b.base_url=?`, store.PeerBackendURL(pb.ID)) == 1
 	})
+	hub.acceptAllPrices(t) // #124: born gated — accept so the group member is eligible
 
 	// A real admin group: hub-local member + the synthetic peer://B member.
 	// The local member is then disabled so the walk deterministically
@@ -1188,6 +1234,7 @@ func TestCancelAbortsUpstream(t *testing.T) {
 	poll(t, "slow materialized", func() bool {
 		return countRows(hub.db, `SELECT COUNT(*) FROM models WHERE alias='slow'`) == 1
 	})
+	hub.acceptAllPrices(t) // #124: born gated — accept so the request reaches the engine
 
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
@@ -1299,6 +1346,7 @@ func TestHubLocalNeverRenamedByMaterialization(t *testing.T) {
 		return countRows(hub.db, `SELECT COUNT(*) FROM models
 			WHERE name='hub/hub/dup-2' AND alias='dup'`) == 1
 	})
+	hub.acceptAllPrices(t) // #124: born gated — accept so the global name serves
 
 	// The local row is untouched: same name, same backend, same id.
 	var backendID, idNow int64
@@ -1358,6 +1406,7 @@ func TestHubGlobalNamingServedBothNames(t *testing.T) {
 		return countRows(hub.db, `SELECT COUNT(*) FROM models
 			WHERE name='ranta/alice/llama' AND alias='llama'`) == 1
 	})
+	hub.acceptAllPrices(t) // #124: born gated — accept so it lists and serves
 
 	// /v1/models advertises the canonical global name only.
 	_, body := hub.get("/v1/models")
@@ -1421,6 +1470,7 @@ func TestHubUniquifySameOwnerSpokes(t *testing.T) {
 		return countRows(hub.db, `SELECT COUNT(*) FROM models
 			WHERE name='ranta/alice/llama-2' AND alias='llama'`) == 1
 	})
+	hub.acceptAllPrices(t) // #124: both hub rows born gated — accept so they route
 
 	spokeC := newRelay(t, "spoke-c")
 	spokeC.becomeSpoke(hub, tokC)
@@ -1431,6 +1481,7 @@ func TestHubUniquifySameOwnerSpokes(t *testing.T) {
 		return countRows(spokeC.db, `SELECT COUNT(*) FROM models WHERE name='ranta/alice/llama'`) == 1 &&
 			countRows(spokeC.db, `SELECT COUNT(*) FROM models WHERE name='ranta/alice/llama-2'`) == 1
 	})
+	spokeC.acceptAllPrices(t) // #124: born gated on C too
 	// And the suffixed name routes: C → hub → B, with the hub rewriting
 	// the last hop to B's own catalog name.
 	if resp, body := spokeC.chat("ranta/alice/llama-2", ""); resp.StatusCode != 200 ||
@@ -1518,6 +1569,7 @@ func TestSpokeAliasTakenByLocalStaysLocal(t *testing.T) {
 			JOIN backends b ON b.id=m.backend_id
 			WHERE m.name LIKE '%/dup' AND m.alias='dup' AND b.base_url LIKE 'hub://c%'`) == 1
 	})
+	spoke.acceptAllPrices(t) // #124: born gated — accept so the namespaced name serves
 	// The plain name still resolves to the LOCAL row: exact canonical
 	// matches beat aliases, so nothing about the spoke's own clients
 	// changed.
@@ -1635,6 +1687,8 @@ func TestTransitTargetDeathUnblocksRequester(t *testing.T) {
 		return spokeA.db.QueryRow(`SELECT m.name FROM models m JOIN backends b ON b.id=m.backend_id
 			WHERE b.base_url=? AND m.alias IS NULL`, relayedBase(t, spokeA, pb.ID)).Scan(&global) == nil
 	})
+	spokeA.acceptAllPrices(t) // #124: born gated — accept so the transit flows
+	hub.acceptAllPrices(t)
 
 	// Fire A→hub→B off the test goroutine: before the fix this request
 	// never returns, so the test bounds it with a select instead of
@@ -1788,6 +1842,10 @@ func TestSpokeConnectedToTwoHubs(t *testing.T) {
 		return countRows(hub2.db, `SELECT COUNT(*) FROM models
 			WHERE name='beta/hub2/mine' AND alias='mine'`) == 1
 	})
+	// #124: every borrowed row on all three boxes is born gated — accept.
+	spoke.acceptAllPrices(t)
+	hub1.acceptAllPrices(t)
+	hub2.acceptAllPrices(t)
 	// Isolation across hubs: hub1 never hears about hub2's model and vice
 	// versa — the spoke's push carries only its own rows (the frame that
 	// delivered "mine" would have carried any echo).
@@ -1878,6 +1936,7 @@ func TestFederatedGroupServedThroughTunnel(t *testing.T) {
 	if !strings.HasPrefix(memberURL, "hub://c") {
 		t.Errorf("group member backend = %s, want the hub:// synthetic backend", memberURL)
 	}
+	spoke.acceptAllPrices(t) // #124: the member row is born gated — accept so the group resolves
 
 	// Serve: the namespaced group name resolves to the materialized member
 	// and the request rides the tunnel to the hub engine.

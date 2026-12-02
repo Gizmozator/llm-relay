@@ -472,6 +472,7 @@ func TestChannelDeathAbortsServed(t *testing.T) {
 	poll(t, "slow materialized", func() bool {
 		return countRows(hub.db, `SELECT COUNT(*) FROM models WHERE alias='slow'`) == 1
 	})
+	hub.acceptAllPrices(t) // #124: born gated — accept so the served request lands
 
 	go hub.chat("slow", "") // abandoned mid-generation by the kick below
 	poll(t, "engine started", func() bool { return e.hits.Load() == 1 })
@@ -508,6 +509,7 @@ func TestCloseAbortsServedRequests(t *testing.T) {
 	poll(t, "slow materialized", func() bool {
 		return countRows(hub.db, `SELECT COUNT(*) FROM models WHERE alias='slow'`) == 1
 	})
+	hub.acceptAllPrices(t) // #124: born gated — accept so the served request lands
 
 	go hub.chat("slow", "")
 	poll(t, "engine started", func() bool { return e.hits.Load() == 1 })

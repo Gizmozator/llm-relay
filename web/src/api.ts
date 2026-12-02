@@ -999,6 +999,10 @@ export interface LiveResponse {
   connections?: LiveConnection[];
   /** Admin route only: per-user most recent usage within 24 h. */
   last_used?: LiveLastUsed[];
+  /** Admin route only (#124): materialized rows awaiting price acceptance —
+   *  the count the global banner renders. Rides this poll so the banner needs
+   *  no endpoint or poll of its own. */
+  price_pending_count?: number;
 }
 
 export interface Info {
@@ -1478,20 +1482,18 @@ export const api = {
    *  backend that no longer offers the row answers 400 (nothing to
    *  re-detect) and the stored values stay untouched. */
   redetectModel: (id: number) => request<CatalogModel>('POST', `/api/admin/models/${id}/redetect`),
-  /** Price gate (#59): ACCEPT applies the provider's pending prices and
-   *  restores serving; with notify the server also posts a #51 notice (the
-   *  UI prefills the default title/body editable). A row with no pending
-   *  proposal answers 409. */
+  /** Price gate (#59, #124): ACCEPT applies the provider's pending prices
+   *  (first materialization included — rows are born gated) and restores
+   *  serving; with notify the server also posts a #51 notice (the UI
+   *  prefills the default title/body editable). A row with no pending
+   *  proposal answers 409. Leaving a row gated IS the no — there is no
+   *  reject door (#124). */
   acceptModelPrice: (id: number, input?: { notify?: boolean; title?: string; body?: string }) =>
     request<{ model: CatalogModel; notice?: Notice; notice_error?: string }>(
       'POST',
       `/api/admin/models/${id}/price/accept`,
       { body: input ?? {} },
     ),
-  /** REJECT keeps the old price and the gate: the row stays disabled until
-   *  the provider re-pushes the stored prices. */
-  rejectModelPrice: (id: number) =>
-    request<{ model: CatalogModel }>('POST', `/api/admin/models/${id}/price/reject`),
 
   // admin — model groups
   groups: () => request<{ groups: ModelGroup[] }>('GET', '/api/admin/groups'),

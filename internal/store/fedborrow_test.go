@@ -318,9 +318,12 @@ func TestMaterializeKeepsAdminFlags(t *testing.T) {
 		Alias: "m1", PriceIn: 10, PriceOut: 20}
 
 	// First materialization: the row is born fed_visibility='all' (inherit).
+	// (#124: and born price-gated — accept so the flag tests below see a
+	// serving row; the re-push arms are unchanged by the gate.)
 	if _, err := store.UpsertFedModelGated(d, be.ID, in); err != nil {
 		t.Fatal(err)
 	}
+	acceptBirthGate(t, d, "peerA/alice/m1")
 	m, _, err := store.ModelByName(d, "peerA/alice/m1")
 	if err != nil {
 		t.Fatal(err)

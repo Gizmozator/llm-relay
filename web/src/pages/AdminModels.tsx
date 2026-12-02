@@ -22,6 +22,7 @@ import { fmtDateTime, microToPerM } from '../format';
 import { groupPatchToast } from '../groupPatch';
 import { parseNumInput, parsePriceFields, posNumInput } from '../numinput';
 import { useLoad } from '../useLoad';
+import { usePriceGate } from '../pricegate';
 import { useToast } from '../components/Toast';
 import {
   Banner,
@@ -422,9 +423,9 @@ export default function AdminModelsPage() {
         <section className="panel">
           {pendingPriceCount > 0 && (
             <Banner kind="info">
-              {pendingPriceCount} materialized model{pendingPriceCount === 1 ? ' has' : 's have'} a
-              pending price change from the provider — serving is disabled until you accept or
-              reject it in the model’s drawer.
+              {pendingPriceCount} materialized model{pendingPriceCount === 1 ? ' awaits' : 's await'}{' '}
+              price acceptance from the provider — serving and sharing stay off until you accept it
+              in the model’s drawer.
             </Banner>
           )}
           {/* Scan layer (#53): one row per model, constant height — nothing
@@ -483,12 +484,13 @@ export default function AdminModelsPage() {
                           federation
                         </span>
                       )}
-                      {/* Price gate (#59): the provider re-priced this row and
-                          the change waits for review — serving is disabled. */}
+                      {/* Price gate (#59, #124): the provider's prices for this
+                          row await review — first materialization included —
+                          and serving stays off until they are accepted. */}
                       {m.price_pending && (
                         <span
                           className="badge warn"
-                          title="The provider changed this model’s prices — serving is disabled until you accept or reject the change in the drawer"
+                          title="The provider's prices for this model await your acceptance — serving is disabled until you accept them in the drawer"
                         >
                           price review
                         </span>
@@ -779,25 +781,41 @@ function pricePairs(m: CatalogModel): [string, number, number | null | undefined
 }
 
 /** The default announcement text the accept checkbox prefills (editable
- *  pre-save). Mirrors the server's generated default, so a scripted
+ *  pre-save). Mirrors the server's generated default (#124: a birth accept
+ *  — old == new — announces a new arrival, not a change), so a scripted
  *  {"notify":true} accept and a UI accept announce the same way. */
 function priceNoticeDefaults(m: CatalogModel, currency: string) {
   const unit = currency ? `${currency} per 1M tokens` : 'per 1M tokens';
+  const pairs = pricePairs(m);
+  if (priceIsBirth(m)) {
+    const body =
+      `The provider of ${m.name} now shares it on this relay; the accepted prices are now in effect (${unit}):\n` +
+      pairs.map(([label, , nw]) => `  ${label.toLowerCase()}: ${microToPerM(nw ?? 0)}`).join('\n');
+    return { title: `Now serving: ${m.name}`, body };
+  }
   const body =
     `The provider of ${m.name} changed its prices and the new prices are now in effect (${unit}):\n` +
-    pricePairs(m)
+    pairs
       .map(([label, old, nw]) => `  ${label.toLowerCase()}: ${microToPerM(old)} -> ${microToPerM(nw ?? 0)}`)
       .join('\n');
   return { title: `Price change: ${m.name}`, body };
 }
 
+/** A birth-gated row (#124): the proposal equals the stored prices (the
+ *  frame's proposal was written to BOTH column sets), so accepting applies
+ *  nothing new — it just lifts the flag. A change-gated row always has
+ *  pending ≠ stored (the gate only fires on a difference). */
+function priceIsBirth(m: CatalogModel): boolean {
+  return pricePairs(m).every(([, old, nw]) => nw != null && nw === old);
+}
+
 /**
- * The drawer's decision panel for a gated row (#59): the old→new price
- * table, Accept (optionally announcing via a #51 notice whose default text
- * is prefilled editable) and Reject (keep the old price — the row stays
- * disabled until the provider restores the agreed prices). Renders only
- * while price_pending; unlike the field rows it is actionable even on a
- * locked (synthetic) row, because the decision is exactly the admin's.
+ * The drawer's decision panel for a gated row (#59, #124): the price table
+ * and ACCEPT (optionally announcing via a #51 notice whose default text is
+ * prefilled editable). There is no REJECT (#124 Decision 3 — the hub admin
+ * does not decide provider costs): leaving the row gated IS the no. Renders
+ * only while price_pending; unlike the field rows it is actionable even on
+ * a locked (synthetic) row, because the decision is exactly the admin's.
  */
 function PriceGateSection({
   m,
@@ -809,8 +827,10 @@ function PriceGateSection({
   onDecided: () => void;
 }) {
   const toast = useToast();
+  const priceGate = usePriceGate();
   const [busy, setBusy] = useState(false);
   const [notify, setNotify] = useState(false);
+  const birth = priceIsBirth(m);
   const defaults = priceNoticeDefaults(m, currency);
   const [title, setTitle] = useState(defaults.title);
   const [body, setBody] = useState(defaults.body);
@@ -827,23 +847,10 @@ function PriceGateSection({
     try {
       const r = await api.acceptModelPrice(m.id, notify ? { notify: true, title, body } : {});
       if (r.notice_error) toast.push('error', r.notice_error);
+      else if (birth) toast.push('success', `Prices accepted for “${m.name}” — now serving.`);
       else toast.push('success', `Price change accepted for “${m.name}” — serving restored.`);
       onDecided();
-    } catch (e: unknown) {
-      toast.push('error', errMsg(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-  const reject = async () => {
-    setBusy(true);
-    try {
-      await api.rejectModelPrice(m.id);
-      toast.push(
-        'success',
-        `Price change rejected for “${m.name}” — the row stays disabled until the provider restores the agreed prices.`,
-      );
-      onDecided();
+      priceGate.refresh(); // the global banner drops with the accept
     } catch (e: unknown) {
       toast.push('error', errMsg(e));
     } finally {
@@ -853,18 +860,28 @@ function PriceGateSection({
   return (
     <div className="price-gate">
       <p className="price-gate-head">
-        <b>The provider changed this model’s prices.</b> Serving is disabled until you decide.
+        {birth ? (
+          <>
+            <b>A borrowed model awaits price acceptance.</b> Serving stays off — and the row is
+            not shared on — until you accept the provider’s prices.
+          </>
+        ) : (
+          <>
+            <b>The provider changed this model’s prices.</b> Serving is disabled until you
+            accept the new ones — leaving it gated is your no.
+          </>
+        )}
       </p>
       {hasProposal ? (
         <>
           <div className="drawer-grid">
             <span />
-            <span className="dim">current → proposed</span>
+            <span className="dim">{birth ? 'proposed' : 'current → proposed'}</span>
             {pricePairs(m).map(([label, old, nw]) => (
               <Fragment key={label}>
                 <span>{label}</span>
                 <span className="mono">
-                  {microToPerM(old)} → {microToPerM(nw ?? 0)}
+                  {birth ? microToPerM(nw ?? 0) : `${microToPerM(old)} → ${microToPerM(nw ?? 0)}`}
                 </span>
               </Fragment>
             ))}
@@ -898,17 +915,14 @@ function PriceGateSection({
           )}
           <div className="price-gate-actions">
             <button className="btn small primary" disabled={busy} onClick={accept}>
-              Accept new prices
-            </button>
-            <button className="btn small" disabled={busy} onClick={reject}>
-              Reject (keep current price)
+              Accept prices
             </button>
           </div>
         </>
       ) : (
         <p className="dim">
-          You rejected the provider’s proposal. This row stays disabled until the provider
-          re-pushes the agreed prices.
+          No price proposal is pending on this row — it stays disabled until the provider
+          re-pushes its prices.
         </p>
       )}
     </div>

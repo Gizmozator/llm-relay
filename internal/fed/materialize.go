@@ -364,6 +364,11 @@ func (m *materializer) applyModels(backendID int64, models []CatalogModel, slug 
 			m.logf("fed: price change on shared model %q held for admin approval — serving disabled until accepted", canonical)
 		case store.PriceGateCleared:
 			m.logf("fed: price gate on shared model %q cleared — provider re-pushed the stored prices, serving resumed", canonical)
+		case store.PriceGateBirth:
+			// #124: a first materialization is born gated — the row neither
+			// serves nor is re-advertised until the local admin accepts its
+			// prices (or the provider re-push confirms them, which auto-clears).
+			m.logf("fed: shared model %q materialized awaiting price acceptance — serving disabled until accepted", canonical)
 		case store.PriceGateNone:
 		}
 		keep = append(keep, canonical)

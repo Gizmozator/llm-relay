@@ -144,6 +144,7 @@ func TestServerOwnedFreeAcrossTheFamily(t *testing.T) {
 			JOIN backends b ON b.id=m.backend_id
 			WHERE m.alias IN ('hubfree','hubpaid') AND b.base_url LIKE 'hub://%'`) == 2
 	})
+	spoke.acceptAllPrices(t) // #124: born gated — accept so they serve
 
 	// Spoke user spends on the hub's server-owned model: served, metered
 	// locally as a plain row (nominal cost kept), but the spoke's fairness

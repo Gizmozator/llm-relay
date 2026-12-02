@@ -1,11 +1,11 @@
-// Price-change approval gate HTTP surface (ticket #59): the admin accept /
-// reject endpoints for materialized rows whose provider re-pushed changed
-// prices. The gate itself lives in the store (UpsertFedModelGated holds the
-// proposal pending and disables serving); these handlers are the admin's
-// two decisions: ACCEPT applies the proposal and restores serving, with an
-// optional #51 notice announcing the change; REJECT discards the proposal
-// and keeps the row gated (the provider must comply — see the store docs
-// for the reject semantics). Both audit the old→new they decided on.
+// Price-acceptance gate HTTP surface (#59, reworked by #124): the admin
+// ACCEPT endpoint for materialized rows whose provider price — first
+// materialization included — awaits acceptance. The gate itself lives in
+// the store (UpsertFedModelGated holds the proposal pending and disables
+// serving); the admin's decision set is ACCEPT (apply + enable, with an
+// optional #51 notice announcing it) or leave it gated — "leave it gated"
+// IS the no (Decision 3: the hub admin does not decide provider costs, so
+// the reject door is gone, not hidden). Accept audits what it decided on.
 package api
 
 import (
@@ -34,15 +34,28 @@ func pricePerM(micro int64) string {
 }
 
 // priceNoticeDefault builds the default title/body for the accept-time
-// announcement: names the model and every old→new price pair. The UI
-// prefills these into editable fields before saving; scripted callers get
-// them by simply sending {"notify": true}.
+// announcement. Two arms (#124): a CHANGE accept names every old→new pair
+// ("changed its prices"); a BIRTH accept (old == new — the proposal was
+// already in the active columns) says the provider now shares the model at
+// these prices, with no misleading arrows. The UI prefills these into
+// editable fields before saving; scripted callers get them by simply
+// sending {"notify": true}.
 func priceNoticeDefault(name, currency string, old, nw [4]int64) (string, string) {
 	unit := "per 1M tokens"
 	if currency != "" {
 		unit = currency + " per 1M tokens"
 	}
 	labels := [4]string{"input", "output", "cache read", "cache write"}
+	if old == nw {
+		// Birth-gate accept: the row arrives at these prices, nothing changed.
+		var b strings.Builder
+		fmt.Fprintf(&b, "The provider of %s now shares it on this relay; the accepted prices are now in effect (%s):\n",
+			name, unit)
+		for i, label := range labels {
+			fmt.Fprintf(&b, "  %s: %s\n", label, pricePerM(nw[i]))
+		}
+		return "Now serving: " + name, strings.TrimRight(b.String(), "\n")
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "The provider of %s changed its prices and the new prices are now in effect (%s):\n",
 		name, unit)
@@ -52,14 +65,14 @@ func priceNoticeDefault(name, currency string, old, nw [4]int64) (string, string
 	return "Price change: " + name, strings.TrimRight(b.String(), "\n")
 }
 
-// priceAuditDetail renders the accepted/rejected change for the audit line
+// priceAuditDetail renders the accepted change for the audit line
 // (micro-units, the same shape the machine-side gate audit uses).
 func priceAuditDetail(pc *store.PriceChange) string {
 	return fmt.Sprintf("in:%d->%d out:%d->%d cache_read:%d->%d cache_write:%d->%d",
 		pc.Old[0], pc.New[0], pc.Old[1], pc.New[1], pc.Old[2], pc.New[2], pc.Old[3], pc.New[3])
 }
 
-// writeGateError maps the accept/reject store errors to responses.
+// writeGateError maps the accept store errors to responses.
 func writeGateError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
@@ -72,16 +85,17 @@ func writeGateError(w http.ResponseWriter, err error) {
 }
 
 // AdminAcceptModelPrice serves POST /api/admin/models/{id}/price/accept
-// (#59): applies the gated row's pending prices and restores serving.
+// (#59, #124): applies the gated row's pending prices and restores serving
+// — the admin's only decision (leaving the row gated is the other one).
 // Body is optional: {"notify":true,"title"?,"body"?} additionally creates a
-// #51 notice announcing the change (title/body override the generated
+// #51 notice announcing the acceptance (title/body override the generated
 // defaults; the accept UI prefills them editable). A row with no pending
-// proposal — never gated, already decided, or rejected — answers 409; the
-// row itself answers 404. The response carries the updated model; when
-// notify was requested it also carries "notice" (and "retired" per the #51
-// cap rule). A notice that fails to create after the accept landed is
-// logged and reported as "notice_error" — the price decision itself is
-// already durable and must not be re-sent.
+// proposal — never gated, already accepted, or a legacy pre-#124 rejected
+// row — answers 409; the row itself answers 404. The response carries the
+// updated model; when notify was requested it also carries "notice" (and
+// "retired" per the #51 cap rule). A notice that fails to create after the
+// accept landed is logged and reported as "notice_error" — the price
+// decision itself is already durable and must not be re-sent.
 func (s *Server) AdminAcceptModelPrice(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	id, err := pathID(r)
 	if err != nil {
@@ -153,32 +167,6 @@ func (s *Server) AdminAcceptModelPrice(w http.ResponseWriter, r *http.Request, c
 				out["retired"] = map[string]any{"id": retired.ID, "title": retired.Title}
 			}
 		}
-	}
-	writeJSON(w, http.StatusOK, out)
-}
-
-// AdminRejectModelPrice serves POST /api/admin/models/{id}/price/reject
-// (#59): discards the pending proposal and KEEPS the row gated — the lean
-// reject means "keep the old price", and serving stays off while the
-// mismatch persists (the provider must re-push the stored prices to resume
-// serving; the admin can remove the row via the normal peer teardown).
-// Same error contract as accept; the response carries the updated model.
-func (s *Server) AdminRejectModelPrice(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
-	id, err := pathID(r)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "bad id")
-		return
-	}
-	pc, err := store.RejectFedModelPrice(s.DB, id)
-	if err != nil {
-		writeGateError(w, err)
-		return
-	}
-	s.audit(c, "model.price_reject", pc.Name,
-		priceAuditDetail(pc)+" (proposal discarded; row stays disabled until the provider restores the stored prices)")
-	out := map[string]any{}
-	if m, err := store.ModelByID(s.DB, id); err == nil {
-		out["model"] = m
 	}
 	writeJSON(w, http.StatusOK, out)
 }

@@ -44,10 +44,11 @@ func TestAdminAliasOnFederatedRow(t *testing.T) {
 	}
 	// First frame: the #24 auto-fill lands as before — alias = the frame's
 	// plain name, and fed_wire_name records the same value as the row's
-	// serving name.
+	// serving name. (#124: the row is born gated — accept so it serves.)
 	if err := store.UpsertFedModel(d, b.ID, frame("hub1/alice/open", "open")); err != nil {
 		t.Fatal(err)
 	}
+	acceptBirthGate(t, d, "hub1/alice/open")
 	row, _, err := store.ModelByName(d, "hub1/alice/open")
 	if err != nil {
 		t.Fatal(err)
@@ -137,6 +138,7 @@ func TestMaterializerAutoFillUnchanged(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	acceptBirthGate(t, d, "alpha") // #124: born gated
 	row, _, err := store.ModelByName(d, "alpha")
 	if err != nil {
 		t.Fatal(err)

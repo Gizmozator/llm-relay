@@ -64,6 +64,7 @@ func TestSpokeGroupOneRow(t *testing.T) {
 	pollLog(t, spoke, hub)("group published as one row", func() bool {
 		return hubHasAlias(hub, peer.ID, "coder") == 1
 	})
+	hub.acceptAllPrices(t) // #124: the group row is born gated — accept so it serves
 
 	// Transparency: no group row of any kind on the hub for this, and the
 	// member names never crossed the wire.

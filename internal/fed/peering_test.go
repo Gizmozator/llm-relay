@@ -124,9 +124,16 @@ func newPeerPair(t *testing.T) (a, b *relay, linkA, linkB *store.PeerLink) {
 
 // waitMaterialized waits for `name` to appear on b, and returns once the
 // link's share push has fully landed (the model resolves AND is enabled).
+// #124: a materialized row is BORN gated and resolution refuses it until
+// acceptance, so convergence is three steps: the row arrives, the admin
+// accepts its prices, the name resolves.
 func waitMaterialized(t *testing.T, b *relay, name string) {
 	t.Helper()
-	waitUntil(t, "materialization of "+name, func() bool { return b.seesModel(name) })
+	waitUntil(t, "materialization of "+name, func() bool {
+		return countRows(b.db, `SELECT COUNT(*) FROM models WHERE name=?`, name) == 1
+	})
+	b.acceptAllPrices(t)
+	waitUntil(t, "resolution of "+name, func() bool { return b.seesModel(name) })
 }
 
 // ------------------------------------------------------------ link up, share, revoke

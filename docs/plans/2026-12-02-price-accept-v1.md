@@ -71,12 +71,12 @@ the admin on EVERY page, not only the catalog.
 
 | # | task | blocked by | done |
 |---|---|---|---|
-| 1 | materializer: INSERT born gated; refresh/clear rules; audit on birth | — | ☐ |
-| 2 | accept-only: reject door + UI + docs removed; accept unchanged | — | ☐ |
-| 3 | global banner (Layout slot, count carrier, link to catalog) | — | ☐ |
-| 4 | re-advertisement audit + filters + pins | 1 | ☐ |
-| 5 | tests: birth-gate matrix (new row not resolvable/listed/group-eligible/re-advertised; accept enables; refresh stays gated; clear rule), reject 404, banner pin (JS), existing #59 gate tests updated to the new semantics | all | ☐ |
-| 6 | docs: userguide pricing section rewrite (accept-only, gate-from-birth, no-retro-gate), api-contract (reject removed), CHANGELOG, plan ticks | all | ☐ |
+| 1 | materializer: INSERT born gated; refresh/clear rules; audit on birth | — | ☑ |
+| 2 | accept-only: reject door + UI + docs removed; accept unchanged | — | ☑ |
+| 3 | global banner (Layout slot, count carrier, link to catalog) | — | ☑ |
+| 4 | re-advertisement audit + filters + pins | 1 | ☑ |
+| 5 | tests: birth-gate matrix (new row not resolvable/listed/group-eligible/re-advertised; accept enables; refresh stays gated; clear rule), reject 404, banner pin (JS), existing #59 gate tests updated to the new semantics | all | ☑ |
+| 6 | docs: userguide pricing section rewrite (accept-only, gate-from-birth, no-retro-gate), api-contract (reject removed), CHANGELOG, plan ticks | all | ☑ |
 
 ## Verification
 
@@ -98,8 +98,24 @@ the admin on EVERY page, not only the catalog.
 ## Open questions
 
 - Exact clear-rule vs pending values — builder pins + documents (Approach).
+  **Pinned:** the clear rule is UNCHANGED from #59 — a re-push whose prices
+  equal the STORED (active) columns clears the gate. Decision 2 makes a
+  birth-gated row's active columns equal the proposal, so the provider
+  confirming its own catalog (a plain unchanged re-push) is what clears the
+  birth gate; a different-price re-push refreshes the pending columns and
+  stays gated. Pinned behaviorally in `TestPriceGateBirthConfirmClear` and
+  documented in the store docs + userguide.
 
 ## Changelog
 
 - 2026-12-02 — plan created (owner report is the scope law: gate from birth,
   global warning, accept-only).
+- 2026-12-02 — shipped: birth gate in the `UpsertFedModelGated` INSERT arm
+  (+ `PriceGateBirth` outcome, birth audit line); reject deleted (store fn,
+  handler, route, API client, drawer button); global banner via
+  `price_pending_count` on `/api/admin/live` + `PriceGateProvider`/
+  `PriceGateBanner` in the Layout banner slot; re-advertisement filters
+  (`ListHubGroups` member filter, `FedRowAdmin.WithheldFor` gate, relay
+  SELECT carries `price_pending`); no-retro-gate pinned (behavioral +
+  migration-scan test); fed e2e harness accepts birth gates
+  (`acceptAllPrices`, `federationUp`, `waitMaterialized`); docs rewritten.

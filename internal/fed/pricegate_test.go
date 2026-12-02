@@ -1,10 +1,12 @@
-// Price-change approval gate over a live federation (#59): a spoke re-pushes
+// Price-acceptance gate over a live federation (#59, #124): a spoke re-pushes
 // its catalog with a raised price and the hub must NOT apply it silently —
 // the row parks pending, stops serving (the existing disabled-model 404, no
 // new error shape), contributes nothing to any ledger, and resumes only
-// when the hub admin accepts. The provider restoring the old price clears
-// the gate by itself. End-to-end on the two-relay harness: real catalog
-// frames, real proxy serving, real audit rows.
+// when the hub admin accepts. The provider restoring the stored price clears
+// the gate by itself. #124 adds the BIRTH gate: the first materialization is
+// born gated too (federationUp accepts it to reach the serving baseline; the
+// birth audit line proves it). End-to-end on the two-relay harness: real
+// catalog frames, real proxy serving, real audit rows.
 package fed_test
 
 import (
@@ -17,7 +19,8 @@ import (
 func TestPriceGateEndToEnd(t *testing.T) {
 	hub, spoke, peer := federationUp(t)
 
-	// Locate the materialized row (first share: ungated, serving).
+	// Locate the materialized row (born gated per #124 — federationUp
+	// accepted it, so it serves).
 	var rowID int64
 	var canonical string
 	poll(t, "alpha materialized", func() bool {
@@ -47,9 +50,18 @@ func TestPriceGateEndToEnd(t *testing.T) {
 		return countRows(hub.db, `SELECT COUNT(*) FROM models WHERE id=?
 			AND price_pending=1 AND price_in=0 AND pending_price_in=100000`, rowID) == 1
 	})
+	// The audit trail names both price events: the #124 birth line (first
+	// materialization) and this change line — same action, different detail
+	// shape ("in:old->new…" only on a change).
 	if n := countRows(hub.db, `SELECT COUNT(*) FROM audit_log
-		WHERE action='model.price_pending' AND actor='system' AND target=?`, canonical); n != 1 {
-		t.Fatalf("hub audit rows = %d, want 1", n)
+		WHERE action='model.price_pending' AND actor='system' AND target=?
+		AND detail LIKE 'in:%'`, canonical); n != 1 {
+		t.Fatalf("change audit rows = %d, want 1", n)
+	}
+	if n := countRows(hub.db, `SELECT COUNT(*) FROM audit_log
+		WHERE action='model.price_pending' AND actor='system' AND target=?
+		AND detail LIKE 'first materialization%'`, canonical); n != 1 {
+		t.Fatalf("birth audit rows = %d, want 1", n)
 	}
 
 	// Serving while pending: the existing disabled-model 404, and nothing
@@ -85,7 +97,7 @@ func TestPriceGateEndToEnd(t *testing.T) {
 
 	// A second gouge, this time walked back BEFORE the admin acts: the
 	// provider re-pushes the now-stored price and the gate clears by itself
-	// (this is also the reject recovery path).
+	// (the provider-confirmation clear — the only recovery there is).
 	if _, err := store.UpdateModelPatch(spoke.db, spokeModel,
 		store.ModelPatch{Prices: [4]*int64{ptrI6452(555)}}); err != nil {
 		t.Fatal(err)

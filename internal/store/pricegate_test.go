@@ -1,15 +1,20 @@
-// Price-change approval gate (#59), store layer: the trigger matrix (each
-// price field individually + multi-field), the gate's non-effects (name-only
-// changes, non-price fields, first materialization), the auto-clear on a
-// compliant re-push, the accept/reject flows, and the serving/catalog
-// exclusion of a gated row. The gate lives in UpsertFedModelGated — the one
-// choke point every materialization path (fed spoke, fed hub, peering link,
+// Price-acceptance gate (#59, reworked by #124), store layer: the BIRTH gate
+// (a first materialization is born gated, invisible until accepted), the
+// CHANGE-gate trigger matrix (each price field individually + multi-field),
+// the gate's non-effects (name-only changes, non-price fields), the
+// auto-clear on a compliant re-push, the accept flow, the serving/catalog/
+// group/re-advertisement exclusion of a gated row, and the no-retro-gate
+// rule (Decision 1). The gate lives in UpsertFedModelGated — the one choke
+// point every materialization path (fed spoke, fed hub, peering link,
 // relayed link) funnels through — so these store tests cover all of them.
 package store_test
 
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"regexp"
 	"testing"
 
 	"database/sql"
@@ -23,8 +28,9 @@ type gateEnv struct {
 	rowID     int64
 }
 
-// newGateEnv: a synthetic backend + one materialized row at known prices
-// (first materialization — the ungated baseline every case starts from).
+// newGateEnv: a synthetic backend + one materialized row at known prices.
+// Since #124 the first materialization is BORN gated — the env accepts that
+// gate so the change-gate cases start from the accepted, serving baseline.
 func newGateEnv(t *testing.T) *gateEnv {
 	t.Helper()
 	d := migratedDB(t)
@@ -38,6 +44,9 @@ func newGateEnv(t *testing.T) *gateEnv {
 	var id int64
 	if err := d.QueryRow(`SELECT id FROM models WHERE name='hub/alice/model'`).Scan(&id); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := store.AcceptFedModelPrice(d, id); err != nil {
+		t.Fatalf("accepting the birth gate: %v", err)
 	}
 	return &gateEnv{d: d, backendID: b.ID, rowID: id}
 }
@@ -100,18 +109,232 @@ func auditCount(t *testing.T, d *sql.DB, action, target string) int {
 	return n
 }
 
-func TestPriceGateFirstShareUngated(t *testing.T) {
-	e := newGateEnv(t)
-	m := e.model(t)
-	if m.PricePending || m.PendingPriceIn != nil {
-		t.Fatalf("first materialization gated: %+v", m)
+// auditCountChange counts gate audit lines for one target carrying the
+// CHANGE shape ("in:old->new …"). The #124 birth line shares the action
+// (model.price_pending) but not the shape ("first materialization …"), so
+// the change-gate pins stay exact without ignoring the birth trail.
+func auditCountChange(t *testing.T, d *sql.DB, target string) int {
+	t.Helper()
+	var n int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM audit_log
+		WHERE action='model.price_pending' AND target=? AND detail LIKE 'in:%'`,
+		target).Scan(&n); err != nil {
+		t.Fatal(err)
 	}
+	return n
+}
+
+// TestPriceGateBirthGate (#124): a first materialization is BORN gated —
+// price_pending=1 with the proposal in BOTH the active and the pending
+// columns (Decision 2) — not resolvable for serving, not listed, not
+// group-eligible, not re-advertised, and the arrival is audited. Accept
+// clears the flag (the active values were already the proposal) and the
+// row serves.
+func TestPriceGateBirthGate(t *testing.T) {
+	e := newRawGateEnv(t)
+	m := e.model(t)
+	if !m.PricePending {
+		t.Fatalf("birth row not gated: %+v", m)
+	}
+	// Decision 2: the proposal rides BOTH column sets — accept is a
+	// flag-clear, never a half-priced limbo.
 	if got := e.storedPrices(t); got != [4]int64{100, 200, 300, 400} {
-		t.Fatalf("first-share prices = %v, want the frame's", got)
+		t.Fatalf("active prices = %v, want the frame's proposal", got)
+	}
+	pend, gated := e.pendingPrices(t)
+	if !gated {
+		t.Fatal("price_pending not set on birth")
+	}
+	want := [4]int64{100, 200, 300, 400}
+	for i, p := range pend {
+		if p == nil || *p != want[i] {
+			t.Fatalf("pending[%d] = %v, want %d", i, p, want[i])
+		}
+	}
+	// Not resolvable for serving (the disabled-model 404 shape).
+	if _, _, err := store.ModelByName(e.d, "hub/alice/model"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("birth-gated row resolvable: %v", err)
+	}
+	// Not listed on the public surfaces.
+	if names := listNames(t, e.d); names["hub/alice/model"] {
+		t.Fatal("birth-gated row on the public list")
+	}
+	// Not group-eligible: a group whose only member is this row cannot
+	// resolve (the member cannot even be attached while gated — the store's
+	// eligibility rule refuses ineligible members).
+	g, err := store.CreateGroup(e.d, "pool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateGroup(e.d, g.ID, nil, ptrTrue(),
+		[]store.GroupMemberInput{{ModelID: e.rowID, Weight: 1, Position: 0}}); err == nil {
+		if _, err := store.ResolveTarget(e.d, "pool"); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("group of a birth-gated-only member resolved: %v", err)
+		}
+	}
+	// Not re-advertised: the relay filter withholds it from every peer.
+	withheld := relayWithheld(t, e.d, "hub/alice/model", 99)
+	if !withheld {
+		t.Fatal("birth-gated row not withheld from the relay")
+	}
+	// The arrival is audited (machine-side, names the awaiting prices).
+	if n := auditCount(t, e.d, "model.price_pending", "hub/alice/model"); n != 1 {
+		t.Fatalf("birth audit rows = %d, want 1", n)
+	}
+	// ACCEPT: the flag clears, the values stand (old == new), serving
+	// resumes, and the re-advertisement ban lifts.
+	pc, err := store.AcceptFedModelPrice(e.d, e.rowID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pc.Old != pc.New {
+		t.Fatalf("birth accept must carry old == new: %+v", pc)
+	}
+	m = e.model(t)
+	if m.PricePending || m.PendingPriceIn != nil {
+		t.Fatalf("gate not cleared by accept: %+v", m)
 	}
 	if _, _, err := store.ModelByName(e.d, "hub/alice/model"); err != nil {
-		t.Fatalf("first share must serve: %v", err)
+		t.Fatalf("accept did not restore serving: %v", err)
 	}
+	if relayWithheld(t, e.d, "hub/alice/model", 99) {
+		t.Fatal("accepted row still withheld from the relay")
+	}
+}
+
+// newRawGateEnv: like newGateEnv but WITHOUT accepting the birth gate —
+// the birth-gate cases start from the raw first materialization.
+func newRawGateEnv(t *testing.T) *gateEnv {
+	t.Helper()
+	d := migratedDB(t)
+	b, err := store.EnsureSyntheticBackend(d, "peer-fed", store.PeerBackendURL(7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertFedModel(d, b.ID, gateInput(func(*store.FedModelInput) {})); err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	if err := d.QueryRow(`SELECT id FROM models WHERE name='hub/alice/model'`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	return &gateEnv{d: d, backendID: b.ID, rowID: id}
+}
+
+func listNames(t *testing.T, d *sql.DB) map[string]bool {
+	t.Helper()
+	ms, err := store.ListPublicModels(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]bool{}
+	for _, m := range ms {
+		out[m.Name] = true
+	}
+	return out
+}
+
+// acceptBirthGate (#124): accepts a birth-gated materialized row (by name
+// or alias) so tests about OTHER behavior start from a serving row. Every
+// materialization is born gated now; these tests are not about the gate.
+func acceptBirthGate(t *testing.T, d *sql.DB, name string) {
+	t.Helper()
+	var id int64
+	if err := d.QueryRow(`SELECT id FROM models WHERE name=? OR alias=?`, name, name).
+		Scan(&id); err != nil {
+		t.Fatalf("acceptBirthGate(%q): %v", name, err)
+	}
+	if _, err := store.AcceptFedModelPrice(d, id); err != nil {
+		t.Fatalf("acceptBirthGate(%q): %v", name, err)
+	}
+}
+
+// relayWithheld asks the relay filter (the hoisted FedBorrowedAdmin read +
+// WithheldFor) whether the row named name must be dropped from a frame
+// headed to destPeer.
+func relayWithheld(t *testing.T, d *sql.DB, name string, destPeer int64) bool {
+	t.Helper()
+	admin, err := store.FedBorrowedAdmin(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, byName := range admin {
+		if f := byName[name]; f != nil {
+			return f.WithheldFor(destPeer)
+		}
+	}
+	t.Fatalf("no borrowed-row admin entry for %q (relay would relay it unfiltered)", name)
+	return false
+}
+
+// TestPriceGateBirthRefresh: a provider re-push with DIFFERENT prices while
+// birth-gated refreshes the pending columns and stays gated (active keeps
+// the original proposal); ACCEPT then applies the LATEST proposal.
+func TestPriceGateBirthRefresh(t *testing.T) {
+	e := newRawGateEnv(t)
+	in := gateInput(func(in *store.FedModelInput) { in.PriceIn = 777 })
+	if out := e.push(t, in); out != store.PriceGatePending {
+		t.Fatalf("re-push while birth-gated = %v, want pending", out)
+	}
+	m := e.model(t)
+	if !m.PricePending {
+		t.Fatal("refresh lifted the gate")
+	}
+	if got := e.storedPrices(t); got != [4]int64{100, 200, 300, 400} {
+		t.Fatalf("active moved while gated: %v", got)
+	}
+	if m.PendingPriceIn == nil || *m.PendingPriceIn != 777 {
+		t.Fatalf("proposal not refreshed: %+v", m)
+	}
+	pc, err := store.AcceptFedModelPrice(e.d, e.rowID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pc.New[0] != 777 {
+		t.Fatalf("accept applied %+v, want the latest proposal", pc)
+	}
+	if _, _, err := store.ModelByName(e.d, "hub/alice/model"); err != nil {
+		t.Fatalf("accept did not restore serving: %v", err)
+	}
+}
+
+// TestPriceGateBirthConfirmClear: the pinned CLEAR RULE (#124 open
+// question) — a re-push whose prices equal the STORED (active) columns
+// clears the gate in the same statement. On a birth-gated row the stored
+// columns ARE the proposal (Decision 2), so the provider confirming its
+// own prices — the plain re-push of an unchanged catalog, a rename frame
+// included — clears the birth gate and serving resumes (audited
+// model.price_cleared). A change-gated row is unchanged: only restoring the
+// agreed (old) prices clears it; re-pushing the proposal keeps it gated.
+func TestPriceGateBirthConfirmClear(t *testing.T) {
+	t.Run("birth gate clears on an equal re-push", func(t *testing.T) {
+		e := newRawGateEnv(t)
+		if out := e.push(t, gateInput(func(*store.FedModelInput) {})); out != store.PriceGateCleared {
+			t.Fatalf("equal re-push = %v, want cleared", out)
+		}
+		m := e.model(t)
+		if m.PricePending || m.PendingPriceIn != nil {
+			t.Fatalf("gate not cleared: %+v", m)
+		}
+		if _, _, err := store.ModelByName(e.d, "hub/alice/model"); err != nil {
+			t.Fatalf("serving not restored: %v", err)
+		}
+		if n := auditCount(t, e.d, "model.price_cleared", "hub/alice/model"); n != 1 {
+			t.Fatalf("clear audit rows = %d, want 1", n)
+		}
+	})
+	t.Run("change gate ignores the proposal re-push", func(t *testing.T) {
+		e := newGateEnv(t) // accepted baseline
+		e.push(t, gateInput(func(in *store.FedModelInput) { in.PriceIn = 100000 }))
+		// Provider insists on its proposal (≠ stored): re-proposed, gated.
+		if out := e.push(t, gateInput(func(in *store.FedModelInput) { in.PriceIn = 100000 })); out != store.PriceGatePending {
+			t.Fatalf("proposal re-push = %v, want still pending", out)
+		}
+		// Provider restores the stored price: cleared (the #59 path).
+		if out := e.push(t, gateInput(func(*store.FedModelInput) {})); out != store.PriceGateCleared {
+			t.Fatalf("stored-price re-push = %v, want cleared", out)
+		}
+	})
 }
 
 // TestPriceGateTriggerMatrix: each price field on its own, then all four.
@@ -158,7 +381,7 @@ func TestPriceGateTriggerMatrix(t *testing.T) {
 			if _, _, err := store.ModelByName(e.d, "hub/alice/model"); !errors.Is(err, store.ErrNotFound) {
 				t.Fatalf("gated row resolvable for serving: %v", err)
 			}
-			if n := auditCount(t, e.d, "model.price_pending", "hub/alice/model"); n != 1 {
+			if n := auditCountChange(t, e.d, "hub/alice/model"); n != 1 {
 				t.Fatalf("audit rows = %d, want 1", n)
 			}
 		})
@@ -167,7 +390,9 @@ func TestPriceGateTriggerMatrix(t *testing.T) {
 
 // TestPriceGateNameOnlyChangeIgnored: a re-push that renames the row (slug
 // change through the alias arm) with UNCHANGED prices is not a price event
-// — the rename applies and no gate fires.
+// — the rename applies and no gate fires. (On a still-BIRTH-GATED row the
+// same equal-price re-push clears the birth gate — pinned in
+// TestPriceGateBirthConfirmClear; here the row starts accepted.)
 func TestPriceGateNameOnlyChangeIgnored(t *testing.T) {
 	d := migratedDB(t)
 	b, err := store.EnsureSyntheticBackend(d, "peer-fed", store.PeerBackendURL(7))
@@ -182,6 +407,9 @@ func TestPriceGateNameOnlyChangeIgnored(t *testing.T) {
 	var rowID int64
 	if err := d.QueryRow(`SELECT id FROM models WHERE name='hub1/gamma'`).Scan(&rowID); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := store.AcceptFedModelPrice(d, rowID); err != nil {
+		t.Fatalf("accepting the birth gate: %v", err)
 	}
 	renamed := store.FedModelInput{Name: "hub2/gamma", UpstreamModel: "up",
 		PriceIn: 100, Alias: "gamma"}
@@ -214,8 +442,8 @@ func TestPriceGateNonPriceChangeNotGated(t *testing.T) {
 	if m := e.model(t); m.ContextLength != 4242 || m.PricePending {
 		t.Fatalf("row = %+v", m)
 	}
-	if n := auditCount(t, e.d, "model.price_pending", "hub/alice/model"); n != 0 {
-		t.Fatalf("audit rows = %d, want 0", n)
+	if n := auditCountChange(t, e.d, "hub/alice/model"); n != 0 {
+		t.Fatalf("change audit rows = %d, want 0", n)
 	}
 }
 
@@ -274,50 +502,6 @@ func TestPriceGateAccept(t *testing.T) {
 	}
 	if _, err := store.AcceptFedModelPrice(e.d, 999999); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("accept missing row = %v, want ErrNotFound", err)
-	}
-}
-
-// TestPriceGateReject: reject keeps the OLD price and KEEPS the row gated
-// (the mismatch persists — the provider must comply); the proposal is
-// discarded, so a re-push of the rejected prices re-proposes, and a re-push
-// of the stored prices is the recovery path.
-func TestPriceGateReject(t *testing.T) {
-	e := newGateEnv(t)
-	e.push(t, gateInput(func(in *store.FedModelInput) { in.PriceOut = 777 }))
-	pc, err := store.RejectFedModelPrice(e.d, e.rowID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if pc.New[1] != 777 {
-		t.Fatalf("reject returned %+v", pc)
-	}
-	if got := e.storedPrices(t); got != [4]int64{100, 200, 300, 400} {
-		t.Fatalf("reject changed stored prices: %v", got)
-	}
-	m := e.model(t)
-	if !m.PricePending {
-		t.Fatal("row must stay gated after reject")
-	}
-	if m.PendingPriceOut != nil {
-		t.Fatalf("proposal not discarded: %+v", m)
-	}
-	if _, _, err := store.ModelByName(e.d, "hub/alice/model"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("rejected row serves: %v", err)
-	}
-	// Rejecting twice has nothing to discard the second time.
-	if _, err := store.RejectFedModelPrice(e.d, e.rowID); !errors.Is(err, store.ErrInvalid) {
-		t.Fatalf("second reject = %v, want ErrInvalid", err)
-	}
-	// Provider insists on the rejected price → re-proposed, still gated.
-	if out := e.push(t, gateInput(func(in *store.FedModelInput) { in.PriceOut = 777 })); out != store.PriceGatePending {
-		t.Fatalf("re-push of rejected price = %v, want pending", out)
-	}
-	// Provider complies → auto-clear, serving back.
-	if out := e.push(t, gateInput(func(*store.FedModelInput) {})); out != store.PriceGateCleared {
-		t.Fatalf("compliant re-push = %v, want cleared", out)
-	}
-	if _, _, err := store.ModelByName(e.d, "hub/alice/model"); err != nil {
-		t.Fatalf("serving not restored after compliance: %v", err)
 	}
 }
 
@@ -425,5 +609,133 @@ func TestPriceGateAuditTrail(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("gate audit line missing/wrong: %+v", entries)
+	}
+}
+
+// TestPriceGateGroupPushExcludesGated (#124 re-advertisement audit): a
+// gated borrowed member of a hub group must not be named in the group
+// frames pushed to peers — ListHubGroups drops the member, and with it a
+// group that has nothing left to publish. Accept restores the member.
+func TestPriceGateGroupPushExcludesGated(t *testing.T) {
+	e := newGateEnv(t)
+	g, err := store.CreateGroup(e.d, "pool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateGroup(e.d, g.ID, nil, nil,
+		[]store.GroupMemberInput{{ModelID: e.rowID, Weight: 1, Position: 0}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateGroup(e.d, g.ID, nil, ptrTrue(), nil); err != nil {
+		t.Fatal(err)
+	}
+	listed := func() bool {
+		t.Helper()
+		groups, err := store.ListHubGroups(e.d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, cg := range groups {
+			for _, mem := range cg.Members {
+				if mem.ModelName == "hub/alice/model" {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if !listed() {
+		t.Fatal("baseline: accepted member missing from the hub group push")
+	}
+	e.push(t, gateInput(func(in *store.FedModelInput) { in.PriceIn = 1 }))
+	if listed() {
+		t.Fatal("gated member still named in the hub group push")
+	}
+	if _, err := store.AcceptFedModelPrice(e.d, e.rowID); err != nil {
+		t.Fatal(err)
+	}
+	if !listed() {
+		t.Fatal("accepted member not restored to the group push")
+	}
+}
+
+// TestPricePendingCount: the banner's number counts gated MATERIALIZED
+// rows only — born-gated rows count, accepts drop the count, and local
+// rows never enter it.
+func TestPricePendingCount(t *testing.T) {
+	e := newRawGateEnv(t)
+	n, err := store.PricePendingCount(e.d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("count = %d, want the one birth-gated row", n)
+	}
+	plain, err := store.CreateBackend(e.d, "local", "http://local:1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateModel(e.d, plain.ID, "up2", "local2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AcceptFedModelPrice(e.d, e.rowID); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := store.PricePendingCount(e.d); err != nil || n != 0 {
+		t.Fatalf("count after accept = %d (%v), want 0", n, err)
+	}
+}
+
+// TestPriceGateNoRetroGate (#124 Decision 1): the upgrade must not darken
+// a working hub. A row that sits in the table with price_pending=0 — the
+// pre-#124 materialization shape, every migration already applied — keeps
+// serving and listing, and the banner count ignores it.
+func TestPriceGateNoRetroGate(t *testing.T) {
+	d := migratedDB(t)
+	b, err := store.EnsureSyntheticBackend(d, "peer-fed", store.PeerBackendURL(7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.CreateModel(d, b.ID, "up", "legacy/row")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.PricePending {
+		t.Fatal("pre-existing row born gated — the upgrade retro-gated it")
+	}
+	if _, _, err := store.ModelByName(d, "legacy/row"); err != nil {
+		t.Fatalf("pre-existing row darkened: %v", err)
+	}
+	if !listNames(t, d)["legacy/row"] {
+		t.Fatal("pre-existing row missing from the public list")
+	}
+	if n, err := store.PricePendingCount(d); err != nil || n != 0 {
+		t.Fatalf("count = %d (%v), want 0 for pre-existing rows", n, err)
+	}
+}
+
+// TestNoMigrationRetroGatesPrices: Decision 1 is permanent — no migration
+// may ever UPDATE existing rows' price_pending (retro-gating would
+// silently darken every existing hub on upgrade, the #119 backfill trap
+// pointed the other way). The gate is written ONLY by UpsertFedModelGated
+// at materialization time.
+func TestNoMigrationRetroGatesPrices(t *testing.T) {
+	files, err := filepath.Glob(filepath.Join("..", "db", "migrations", "*.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) == 0 {
+		t.Fatal("no migration files found (wrong working directory?)")
+	}
+	retro := regexp.MustCompile(`(?i)UPDATE\s+models\s+SET[^;]*price_pending`)
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if retro.Match(b) {
+			t.Errorf("%s mutates price_pending on existing rows — retroactive gating is forbidden (#124 Decision 1)",
+				filepath.Base(f))
+		}
 	}
 }
