@@ -87,6 +87,15 @@ type Server struct {
 	// endpoints answer 404 and /api/info omits the flag, so the dashboard
 	// hides the page.
 	ChatPage bool
+	// Features lists the generation features THIS relay serves (ticket
+	// #122): wired from the proxy's own mux table (registered ⇒
+	// advertised — main.go assigns proxyHandler.Features()). /api/info
+	// emits it ALWAYS (the enum is the relay's identity, not a flag): a
+	// spoke or SDK can see whether its relay actually has images/audio/
+	// moderations before trying, instead of probing-and-guessing. nil =
+	// not wired (a struct-literal Server in tests): the field answers the
+	// empty set, never null.
+	Features []string
 
 	limitsOnce        sync.Once
 	loginLimit        *ratelimit.Store
@@ -507,6 +516,17 @@ func (s *Server) Info(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		"relay_url":     s.RelayURL,
 		"dashboard_url": s.DashboardURL,
 		"currency":      currency,
+	}
+	// The feature enum (#122): what THIS relay serves, derived from the
+	// proxy's own mux table (registered ⇒ advertised). Emitted ALWAYS —
+	// unlike the ON-only flags below, the enum is the relay's identity,
+	// not a feature flag, and clients branch on absence = old relay (plan
+	// Decision 2). A Server built without the wiring answers the empty
+	// set, never null. Additive: no existing field changes.
+	if s.Features != nil {
+		out["features"] = s.Features
+	} else {
+		out["features"] = []string{}
 	}
 	// Self-service backends (ticket #35): the flag the dashboard gates the
 	// "My backends" nav entry on (the settings pair itself is admin-only).

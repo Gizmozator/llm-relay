@@ -47,6 +47,10 @@ NAT dial *in*. One static binary and one SQLite file run the whole thing.
   (`text`/`image`/`video`/`audio`); discovery auto-detects new rows, your override is
   final, and a request carrying content the model does not declare is refused before
   the relay dials the engine → [models](docs/userguide/models.md#modalities)
+- **Self-describing surface**: the relay advertises the generation features **this
+  build** serves (`GET /api/info` → `features`: chat, completions, responses, messages,
+  embeddings, images, audio, moderations) — derived from its own route registrations, so
+  a spoke or SDK can see what its relay has before trying it → [upstreams](docs/userguide/upstreams.md)
 - **Self-service backends**: friends contribute their own machines and manage their own
   models — same probe, sync and pricing surface → [backends](docs/userguide/backends.md)
 - **Remote backends**: an engine box behind NAT dials *in* over a WebSocket and behaves
@@ -64,7 +68,7 @@ NAT dial *in*. One static binary and one SQLite file run the whole thing.
 **Metering, pricing and fairness — supported, not the headline**
 
 Every request is metered — input / output / cached / cache-write tokens, per key, session
-and client IP — across OpenAI chat/text/Responses/embeddings/images/audio **and** Anthropic
+and client IP — across OpenAI chat/text/Responses/embeddings/images/audio/moderations **and** Anthropic
 Messages, streaming included ([upstreams](docs/userguide/upstreams.md)). Pricing is optional:
 per-model prices with a **cost-recovery calculator** (benchmark a model, enter power draw
 and electricity price, get defensible numbers — [models](docs/userguide/models.md)), a
