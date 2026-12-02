@@ -126,10 +126,6 @@ func TestHubBorrowedDoor(t *testing.T) {
 	}{
 		// 'owner' is user-derived: never on a borrowed row.
 		{`{"fed_visibility":"owner"}`, "must be off, all or allowlist"},
-		// allowlist never arrives without a non-empty list (an empty list
-		// would silently withhold the row from everyone — 'off' says that).
-		{`{"fed_visibility":"allowlist"}`, "non-empty fed_peer_ids"},
-		{`{"fed_visibility":"allowlist","fed_peer_ids":[]}`, "non-empty fed_peer_ids"},
 		// peers without the mode are meaningless.
 		{`{"fed_peer_ids":[` + itoa64(dest) + `]}`, "fed_peer_ids requires fed_visibility=allowlist"},
 		{`{"fed_visibility":"all","fed_peer_ids":[` + itoa64(dest) + `]}`, "fed_peer_ids requires fed_visibility=allowlist"},
@@ -166,6 +162,20 @@ func TestHubBorrowedDoor(t *testing.T) {
 	}
 	if got.FedVisibility != "allowlist" || len(got.FedPeerIDs) != 1 || got.FedPeerIDs[0] != dest {
 		t.Errorf("refused patches mutated the row: %s %v", got.FedVisibility, got.FedPeerIDs)
+	}
+	// #116 ocr: 'allowlist' with NO list is legal — "nobody yet" is the
+	// state the UI needs while ticking the first peer (a bare mode PATCH
+	// must not 400), and it is fail-closed: no peer may see or use the row.
+	for _, body := range []string{`{"fed_visibility":"all"}`, `{"fed_visibility":"allowlist"}`, `{"fed_visibility":"allowlist","fed_peer_ids":[]}`} {
+		resp := e.do(t, "PATCH", pathf("/api/admin/models/%d", m.ID), body, tok)
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("PATCH %s = %d, want 200 (%s)", body, resp.StatusCode, errMessage(t, resp))
+			continue
+		}
+		resp.Body.Close()
+	}
+	if vis, err := store.FedBorrowVisible(e.db, m.ID, dest); err != nil || vis {
+		t.Errorf("empty allowlist visible to peer = %v (err %v), want false", vis, err)
 	}
 }
 

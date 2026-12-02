@@ -328,15 +328,14 @@ type FedBorrowedPatch struct {
 // the generic UpdateModelPatch machinery. fed_visibility transitions mirror
 // the user-side semantics: switching to off/all clears the peer list on
 // purpose (a stale list under a mode that ignores it is a lie the UI could
-// re-apply); 'allowlist' requires a non-empty list (the door pairs them).
+// re-apply); 'allowlist' may carry an EMPTY list (#116 ocr): "nobody yet"
+// is the state the UI needs while ticking the first peer, and it is
+// fail-closed — fedBorrowVisible admits no one.
 func UpdateFedBorrowedPatch(db *sql.DB, id int64, p FedBorrowedPatch) (*Model, error) {
 	switch p.FedVisibility {
 	case "", FedVisOff, FedVisAll, FedVisAllowlist:
 	default:
 		return nil, fmt.Errorf("%w: fed_visibility on a borrowed model must be off, all or allowlist", ErrFedConfig)
-	}
-	if p.FedVisibility == FedVisAllowlist && (p.FedPeerIDs == nil || len(*p.FedPeerIDs) == 0) {
-		return nil, fmt.Errorf("%w: allowlist requires at least one peer", ErrFedConfig)
 	}
 	if p.Visibility != nil && *p.Visibility != "public" && *p.Visibility != "internal" {
 		return nil, fmt.Errorf("%w: visibility must be public or internal", ErrInvalid)

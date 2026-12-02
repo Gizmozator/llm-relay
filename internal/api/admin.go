@@ -846,7 +846,14 @@ func (s *Server) checkPeerIDs(w http.ResponseWriter, field string, ids []int64) 
 // reconciled from it. A missing key is the standalone default.
 func (s *Server) fedRoleFromSettings() string {
 	role, err := store.GetSetting(s.DB, store.SettingFedRole)
-	if err != nil || role == "" {
+	if errors.Is(err, store.ErrNotFound) || role == "" {
+		return store.FedRoleStandalone // absent key = the standalone default
+	}
+	if err != nil {
+		// A real read failure answers standalone too (fail-closed: the
+		// borrowed door stays shut), but out loud — silence would hide an
+		// outage behind a mysterious refusal (ocr #116).
+		log.Printf("api: fed role setting read failed: %v (treating as standalone)", err)
 		return store.FedRoleStandalone
 	}
 	return role
@@ -1103,9 +1110,11 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 	// 'owner' is user-derived and never valid on a borrowed row (the select
 	// is off/all/allowlist). fed_peer_ids is the borrowed allowlist: only
 	// meaningful on such a row, paired with fed_visibility=allowlist exactly
-	// like fed_user_ids, and the allowlist mode must arrive WITH a non-empty
-	// list — an empty allowlist silently withholding the row from everyone
-	// is what 'off' says out loud.
+	// like fed_user_ids — and like fed_user_ids, an allowlist may be EMPTY
+	// (#116 ocr): "nobody yet" is the state the UI needs while the admin
+	// ticks the first peer, and it is fail-closed (fedBorrowVisible admits
+	// no one), not a lie. Requiring a non-empty list made 'allowlist'
+	// unselectable from the UI — a bare mode PATCH was a guaranteed 400.
 	if hubBorrowed && fedVis == store.FedVisOwner {
 		writeErr(w, http.StatusBadRequest, "fed_visibility on a borrowed model must be off, all or allowlist")
 		return
@@ -1116,11 +1125,6 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 	}
 	if in.FedPeerIDs != nil && fedVis != store.FedVisAllowlist {
 		writeErr(w, http.StatusBadRequest, "fed_peer_ids requires fed_visibility=allowlist")
-		return
-	}
-	if hubBorrowed && fedVis == store.FedVisAllowlist &&
-		(in.FedPeerIDs == nil || len(*in.FedPeerIDs) == 0) {
-		writeErr(w, http.StatusBadRequest, "fed_visibility=allowlist requires a non-empty fed_peer_ids")
 		return
 	}
 	if in.FedPeerIDs != nil && !s.checkPeerIDs(w, "fed_peer_ids", *in.FedPeerIDs) {
@@ -1272,11 +1276,12 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 		writeErr(w, http.StatusConflict, "model name already in use")
 	case errors.Is(err, store.ErrFedConfig):
 		if hubBorrowed {
-			// The borrowed door's enum is off/all/allowlist-with-peers; the
-			// handler pre-checks both rules, this is the store-backstop
-			// phrasing for that narrower contract (#116).
+			// The borrowed door's enum is off/all/allowlist (an empty peer
+			// list is a legal "nobody yet" — #116 ocr); the handler
+			// pre-checks both rules, this is the store-backstop phrasing
+			// for that narrower contract (#116).
 			writeErr(w, http.StatusBadRequest,
-				"fed_visibility on a borrowed model must be off, all or allowlist with a non-empty peer list")
+				"fed_visibility on a borrowed model must be off, all or allowlist")
 		} else {
 			writeErr(w, http.StatusBadRequest, "fed_visibility must be off, all, allowlist or owner")
 		}

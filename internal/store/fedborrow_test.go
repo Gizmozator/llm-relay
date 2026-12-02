@@ -256,10 +256,11 @@ func TestUpdateFedBorrowedPatch(t *testing.T) {
 		store.FedBorrowedPatch{FedVisibility: "sideways"}); !errors.Is(err, store.ErrFedConfig) {
 		t.Errorf("unknown vis = %v, want ErrFedConfig", err)
 	}
-	// allowlist requires a non-empty list (paired at the door, re-checked here).
+	// #116 ocr: 'allowlist' with no list is legal at the store too — the
+	// door no longer pairs them (empty = "nobody yet", fail-closed).
 	if _, err := store.UpdateFedBorrowedPatch(d, m.ID,
-		store.FedBorrowedPatch{FedVisibility: "allowlist"}); !errors.Is(err, store.ErrFedConfig) {
-		t.Errorf("allowlist without peers = %v, want ErrFedConfig", err)
+		store.FedBorrowedPatch{FedVisibility: "allowlist"}); err != nil {
+		t.Errorf("allowlist without peers = %v, want ok (empty list = nobody yet)", err)
 	}
 	peers := []int64{p1}
 	got, err := store.UpdateFedBorrowedPatch(d, m.ID, store.FedBorrowedPatch{

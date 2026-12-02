@@ -240,3 +240,87 @@ func TestTransitRefusesWithheldRow(t *testing.T) {
 		t.Errorf("unparseable body refused by the gate: %q", msg)
 	}
 }
+
+// N1 (review #116), two halves: the hoisted admin-flag read must fail CLOSED
+// end to end. Half one: a failed read marks adminOK=false and nothing else.
+// Half two: with adminOK=false, pushHubCatalog must skip every relay frame —
+// relaying unfiltered could leak a withheld row — while the hub's own frame
+// still goes out, and the push reports failure so the debounce re-arm heals.
+// The healthy path is pinned by TestRelayFrameDropsWithheldRows; these pin
+// the failure branch that survived the builder's mutation round.
+func TestRelayHoistFailureFlags(t *testing.T) {
+	d := t39DB(t)
+	mgr := NewManager(d, &Options{Log: log.New(io.Discard, "", 0),
+		PingInterval: time.Hour, PongTimeout: time.Hour})
+	defer mgr.Close()
+	// Break ONLY the hoisted admin read: fed_peer_allowlist is read by
+	// nothing else inside hubPushData itself.
+	if _, err := d.Exec(`DROP TABLE fed_peer_allowlist`); err != nil {
+		t.Fatal(err)
+	}
+	pre := mgr.cats.hubPushData()
+	if pre.adminOK {
+		t.Fatal("adminOK true with the admin read's table gone")
+	}
+	if !pre.groupsOK {
+		t.Fatal("the groups read must be unaffected by the admin failure")
+	}
+}
+
+func TestRelayHoistFailureSkipsRelayFrames(t *testing.T) {
+	d := t39DB(t)
+	alice, err := store.CreateUser(d, "alice", "", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerA, _, err := store.CreatePeer(d, "peerA", alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob, err := store.CreateUser(d, "bob", "", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerB, _, err := store.CreatePeer(d, "peerB", bob.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(d, &Options{Log: log.New(io.Discard, "", 0),
+		PingInterval: time.Hour, PongTimeout: time.Hour})
+	defer mgr.Close()
+
+	ws, client := wsPair(t)
+	client.SetReadLimit(ReadLimit)
+	conn := NewConn(ws, Options{Log: log.New(io.Discard, "", 0),
+		PingInterval: time.Hour, PongTimeout: time.Hour})
+	go conn.Serve(context.Background())
+	defer conn.Close(websocket.StatusNormalClosure, "done")
+	mgr.hub.register(&entry{conn: conn, info: PeerInfo{PeerID: peerB.ID, Name: "peerB"}})
+	// A live relay source: without the skip, a frame for THIS origin would
+	// go out (m-any has no materialized row, so no flag could withhold it).
+	mgr.cats.set(peerA.ID, []CatalogModel{{Name: "m-any"}})
+
+	pre := mgr.cats.hubPushData()
+	if !pre.adminOK {
+		t.Fatal("healthy db must read admin flags")
+	}
+	pre.adminOK = false // the state half one proves a failed read produces
+	if mgr.cats.pushHubCatalog(peerB.ID, pre) {
+		t.Fatal("push reported success despite the failed admin read")
+	}
+	// The hub's own frame must still arrive, and NO frame may carry peerA's
+	// origin (relay frames lead when sent, so the first frame is the test).
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, data, err := client.Read(ctx)
+	if err != nil {
+		t.Fatalf("own frame never arrived: %v", err)
+	}
+	f, err := Decode(data)
+	if err != nil {
+		t.Fatalf("frame %s: %v", data, err)
+	}
+	if cat, isCat := f.(*Catalog); isCat && cat.Origin == peerA.ID {
+		t.Fatalf("relay frame pushed despite the failed admin read: %v", names(cat))
+	}
+}
