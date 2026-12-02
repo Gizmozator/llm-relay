@@ -389,15 +389,16 @@ func (m *Manager) runServed(c *Conn, fs *proxy.FedServe, req *Req) {
 		_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: "path not served over the federation"})
 		return
 	}
-	// #118: image generation is explicitly OUT of the federation. Image
-	// replies are multi-MB and unbudgeted for tunnel bandwidth, and the
-	// transit meter never names the endpoint (fedEndpointFor answers "" —
-	// no fairness row), so serving them would move large unbilled bodies
-	// between relays. The proxy mux now routes this path locally, so
-	// without this gate a peer could push image traffic through the
-	// tunnel on any both-sides-new federation: refuse it here, before the
-	// local handler is reached, with the same answer as the gate above.
-	if fedImageRefused(req.Path) {
+	// #118/#120: image and audio traffic is explicitly OUT of the
+	// federation. Media replies are multi-MB and unbudgeted for tunnel
+	// bandwidth, and the transit meter never names these endpoints
+	// (fedEndpointFor answers "" — no fairness row), so serving them would
+	// move large unbilled bodies between relays. The proxy mux now routes
+	// these paths locally, so without this gate a peer could push media
+	// traffic through the tunnel on any both-sides-new federation: refuse
+	// it here, before the local handler is reached, with the same answer as
+	// the gate above.
+	if fedMediaRefused(req.Path) {
 		_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: "path not served over the federation"})
 		return
 	}
@@ -529,12 +530,12 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 			Error: "loop guard: request returned to its origin"})
 		return
 	}
-	// #118: image frames are refused at transit too — the hub must not
-	// relay multi-MB unbudgeted bodies toward the target only for the
-	// target's serve gate to refuse them (same refusal, same idiom as the
-	// loop guard; placed BEFORE registerTransit so there is no route to
-	// unwind and no target slot to release).
-	if fedImageRefused(req.Path) {
+	// #118/#120: image and audio frames are refused at transit too — the
+	// hub must not relay multi-MB unbudgeted bodies toward the target only
+	// for the target's serve gate to refuse them (same refusal, same idiom
+	// as the loop guard; placed BEFORE registerTransit so there is no route
+	// to unwind and no target slot to release).
+	if fedMediaRefused(req.Path) {
 		_ = m.hub.Send(fromPeer, &ResEnd{T: TResEnd, ID: req.ID,
 			Error: "path not served over the federation"})
 		return
@@ -1041,18 +1042,20 @@ func (m *Manager) meterTransitLink(fromPeer, linkID int64, mt *transitMeter) {
 	}
 }
 
-// fedImageRefused reports whether a tunneled path names the image
-// generation endpoint (#118): image traffic is EXPLICITLY refused over the
-// federation — on the serve gate (runServed) and on hub transit
-// (transitFrame) — not accidentally unmetered. Query and fragment are
-// stripped with the same rule as fedEndpointFor: the mux routes on the
-// path alone and parks the rest, so a sender hiding the path behind
-// "?x=1" must not slip past the refusal.
-func fedImageRefused(path string) bool {
-	if i := strings.IndexAny(path, "?#"); i >= 0 {
-		path = path[:i]
-	}
-	return path == "/v1/images/generations"
+// fedMediaRefused reports whether a tunneled path names a MEDIA endpoint —
+// image generation (#118) or the audio trio (#120). Media traffic is
+// EXPLICITLY refused over the federation — on the serve gate (runServed)
+// and on hub transit (transitFrame) — not accidentally unmetered: bodies
+// are multi-MB and unbudgeted for tunnel bandwidth, and the transit meter
+// never names these endpoints (fedEndpointFor answers "" — no fairness
+// row), so serving them would move large unbilled bodies between relays.
+// The path set lives in ONE place — proxy.MediaPaths, the mux's own
+// registration list (#120 ocr: a duplicated literal here would drift the
+// moment another media endpoint lands) — and proxy.IsMediaPath applies
+// the same ?/# strip rule as fedEndpointFor, so a sender hiding the path
+// behind "?x=1" cannot slip past the refusal.
+func fedMediaRefused(path string) bool {
+	return proxy.IsMediaPath(path)
 }
 
 // fedEndpointFor maps a served path to the usage_log endpoint name

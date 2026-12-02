@@ -64,7 +64,7 @@ NAT dial *in*. One static binary and one SQLite file run the whole thing.
 **Metering, pricing and fairness — supported, not the headline**
 
 Every request is metered — input / output / cached / cache-write tokens, per key, session
-and client IP — across OpenAI chat/text/Responses/embeddings/images **and** Anthropic
+and client IP — across OpenAI chat/text/Responses/embeddings/images/audio **and** Anthropic
 Messages, streaming included ([upstreams](docs/userguide/upstreams.md)). Pricing is optional:
 per-model prices with a **cost-recovery calculator** (benchmark a model, enter power draw
 and electricity price, get defensible numbers — [models](docs/userguide/models.md)), a

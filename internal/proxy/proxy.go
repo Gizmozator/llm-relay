@@ -129,6 +129,9 @@ func (h *Handler) Mux() http.Handler {
 	mux.HandleFunc("POST /v1/messages", h.Messages)
 	mux.HandleFunc("POST /v1/embeddings", h.Embeddings)
 	mux.HandleFunc("POST /v1/images/generations", h.Images)
+	mux.HandleFunc("POST /v1/audio/speech", h.Speech)
+	mux.HandleFunc("POST /v1/audio/transcriptions", h.Transcriptions)
+	mux.HandleFunc("POST /v1/audio/translations", h.Translations)
 	mux.HandleFunc("GET /v1/models", h.Models)
 	mux.HandleFunc("GET /v1/notices", h.Notices)
 	mux.HandleFunc("GET /v1/agent-guide", h.AgentGuide)
@@ -164,6 +167,53 @@ func (h *Handler) Embeddings(w http.ResponseWriter, r *http.Request) {
 // buckets, red limit, selection and usage recording all ride handle().
 func (h *Handler) Images(w http.ResponseWriter, r *http.Request) {
 	h.handle(w, r, EpImages, true)
+}
+
+// The OpenAI audio passthrough (#120): speech is JSON in / binary audio
+// out, transcriptions and translations are multipart in / JSON {text} out.
+// Same pipeline as Images (auth, buckets, red limit, selection, recording);
+// the bool is the metered flag. The multipart plumbing — form-aware peek,
+// byte-surgical model splice, original-Content-Type forwarding — lives in
+// handle() and multipart.go.
+func (h *Handler) Speech(w http.ResponseWriter, r *http.Request) {
+	h.handle(w, r, EpSpeech, true)
+}
+func (h *Handler) Transcriptions(w http.ResponseWriter, r *http.Request) {
+	h.handle(w, r, EpTranscriptions, true)
+}
+func (h *Handler) Translations(w http.ResponseWriter, r *http.Request) {
+	h.handle(w, r, EpTranslations, true)
+}
+
+// MediaPaths lists the media endpoints the mux routes locally (#118 image
+// generation, #120 the audio trio). The federation refusal consults THIS
+// list (fed/serve.go via IsMediaPath) instead of a duplicated literal:
+// one honest "media is not federated" statement that cannot drift from
+// what the relay actually serves (#120 ocr: two hand-maintained lists
+// drift the moment another media endpoint — image edits, #121 — lands,
+// and a missed entry silently federates multi-MB unbilled bodies).
+// TestMediaPathsLockStep pins both directions.
+var MediaPaths = []string{
+	"/v1/images/generations",
+	"/v1/audio/speech",
+	"/v1/audio/transcriptions",
+	"/v1/audio/translations",
+}
+
+// IsMediaPath reports whether a path names a media endpoint. Query and
+// fragment are stripped first (same rule as fedEndpointFor): the mux
+// routes on the path alone and parks the rest, so a sender hiding the
+// path behind "?x=1" must not slip past the federation refusal.
+func IsMediaPath(path string) bool {
+	if i := strings.IndexAny(path, "?#"); i >= 0 {
+		path = path[:i]
+	}
+	for _, p := range MediaPaths {
+		if p == path {
+			return true
+		}
+	}
+	return false
 }
 
 // Models lists the public catalog under the OpenAI /v1/models shape:
@@ -337,11 +387,28 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 		return
 	}
 
+	// Model-resolution peek. A multipart/form-data request (the STT
+	// endpoints, #120) carries `model` as a FORM FIELD — the JSON peek
+	// would answer 400 on a perfectly valid upload. The boundary decides
+	// both the peek and the splice below; an unparseable multipart header
+	// falls into the JSON peek and answers the same 400 envelope (malformed
+	// multipart is a 400 either way). peek.Stream stays false for audio:
+	// these endpoints are non-streaming.
+	reqCT := r.Header.Get("Content-Type")
+	mpBoundary, isMultipart := multipartBoundary(reqCT)
+
 	var peek struct {
 		Model  string `json:"model"`
 		Stream bool   `json:"stream"`
 	}
-	if err := json.Unmarshal(body, &peek); err != nil || peek.Model == "" {
+	if isMultipart {
+		model, perr := peekMultipartModel(body, mpBoundary)
+		if perr != nil || model == "" {
+			writeError(w, http.StatusBadRequest, "missing or invalid 'model' field")
+			return
+		}
+		peek.Model = model
+	} else if err := json.Unmarshal(body, &peek); err != nil || peek.Model == "" {
 		writeError(w, http.StatusBadRequest, "missing or invalid 'model' field")
 		return
 	}
@@ -657,14 +724,28 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 			}
 			releaseSlot = rel
 		}
-		fwdBody := rewriteBody(body, upstreamFor(cand), endpoint, peek.Stream)
+		// Upstream body + Content-Type. JSON endpoints: rewriteBody swaps
+		// the model name (as always). Multipart (#120, Decision 1): the
+		// ORIGINAL bytes with ONLY the model-field value spliced to the
+		// candidate's upstream name — re-encoding would risk corrupting the
+		// file bytes — and the client's original Content-Type rides verbatim
+		// because the boundary lives there (the hardcoded application/json
+		// below would kill the upload).
+		var fwdBody []byte
+		upCT := "application/json"
+		if isMultipart {
+			fwdBody = spliceMultipartModel(body, mpBoundary, upstreamFor(cand))
+			upCT = reqCT
+		} else {
+			fwdBody = rewriteBody(body, upstreamFor(cand), endpoint, peek.Stream)
+		}
 		url := joinBackendURL(cand.Backend.BaseURL, r.URL.Path, r.URL.RawQuery)
 		var derr error
 		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, url, bytes.NewReader(fwdBody))
 		if err != nil {
 			derr = err // build failure fans out like a dial failure
 		} else {
-			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Content-Type", upCT)
 			if cand.Backend.APIKey != "" {
 				if endpoint == EpMessages {
 					req.Header.Set("x-api-key", cand.Backend.APIKey)
@@ -791,6 +872,16 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 					// rule: 0 tokens, image count from the request n (the
 					// data length of a stream is unknowable here).
 					tok = pricing.Tokens{Images: ImageCount(endpoint, body, nil)}
+				} else if endpoint == EpSpeech || endpoint == EpTranscriptions || endpoint == EpTranslations {
+					// #120, stream side (same discipline as #118 above): an
+					// upstream that streams at an audio request is broken or
+					// hostile — it still gets the per-endpoint rule, never
+					// the SSE text stats (chars/4 over a TTS stream's base64
+					// chunks would bill tokens the engine never spent).
+					// Speech bills the request's input text; STT can know
+					// nothing from a stream → 0.
+					tok = audioFallbackTokens(endpoint, body, nil)
+					estimated = true
 				} else {
 					tok = EstimateTokens(int64(len(body)), acc.textChars, acc.textWords)
 					estimated = true
@@ -835,14 +926,24 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 				w.WriteHeader(status)
 				_, _ = w.Write(clientBody)
 				if tok, found = ExtractUsage(endpoint, respBody); !found {
-					if endpoint == EpImages {
+					switch endpoint {
+					case EpImages:
 						// #118 decision 3: an image reply without a usage
 						// block (DALL-E 3) is a real 0-token billable image
 						// event — the chars/4 estimate would invent tokens
 						// the engine never spent. The image line carries
 						// the bill; estimated stays false.
 						tok = pricing.Tokens{}
-					} else {
+					case EpSpeech, EpTranscriptions, EpTranslations:
+						// #120 decisions 2-3: per-direction honesty. A
+						// speech reply is BINARY audio — running the text
+						// estimator over MP3 bytes would be a lie, so the
+						// row bills the request's input text as prompt and
+						// 0 completion. An STT reply bills its `text` field
+						// as completion, prompt 0 (duration not measured).
+						tok = audioFallbackTokens(endpoint, body, respBody)
+						estimated = true
+					default:
 						chars, words := completionTextStats(endpoint, respBody)
 						tok = EstimateTokens(int64(len(body)), chars, words)
 						estimated = true
