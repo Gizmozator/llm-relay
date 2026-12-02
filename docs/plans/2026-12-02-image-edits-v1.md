@@ -73,11 +73,11 @@ with a drift test behind it.
 
 | # | task | blocked by | done |
 |---|---|---|---|
-| 1 | constants + routes + handlers + MediaPaths entries | — | ☐ |
-| 2 | metering: EpImages branches extended + ImageCount multipart n-fallback | 1 | ☐ |
-| 3 | gate endpoint-level image claim | 1 | ☐ |
-| 4 | tests: e2e stub per endpoint (multipart byte-identity incl. mask part, model from form field, reply byte-faithful, images metered + priced, usage wins when present, n-fallback via form field incl. hostile n), fed pins per path (serve + transit, ?x=1), gate zero-dial matrix; mutation-check all new pins | all | ☐ |
-| 5 | docs: userguide extend #118 section (edits/variations + billing note + modalities note: rows need image input declared), api-contract 2 endpoints, README, CHANGELOG, plan ticks | all | ☐ |
+| 1 | constants + routes + handlers + MediaPaths entries | — | ☑ |
+| 2 | metering: EpImages branches extended + ImageCount multipart n-fallback | 1 | ☑ |
+| 3 | gate endpoint-level image claim | 1 | ☑ |
+| 4 | tests: e2e stub per endpoint (multipart byte-identity incl. mask part, model from form field, reply byte-faithful, images metered + priced, usage wins when present, n-fallback via form field incl. hostile n), fed pins per path (serve + transit, ?x=1), gate zero-dial matrix; mutation-check all new pins | all | ☑ |
+| 5 | docs: userguide extend #118 section (edits/variations + billing note + modalities note: rows need image input declared), api-contract 2 endpoints, README, CHANGELOG, plan ticks | all | ☑ |
 
 ## Verification
 
@@ -106,6 +106,14 @@ with a drift test behind it.
 
 ## Changelog
 
+- 2026-12-02 — shipped: constants/routes/handlers + `MediaPaths` entries, `ImageCount`
+  takes the request boundary ("" = JSON path unchanged; multipart reads `n` from the
+  form field via a new shared bounded reader `peekMultipartField`, `peekMultipartModel`
+  now delegates to it), gate endpoint-level `{image}` claim, ExtractUsage + buffered +
+  stream metering branches extended to both endpoints; tests in `image121_test.go`,
+  `images_dialect_test.go` (multipart matrix) and `fed/image121_internal_test.go`
+  (serve + transit pins, ?x=1); docs updated (upstreams, models, api-contract,
+  README, CHANGELOG)
 - 2026-12-02 — plan created (ticket body is the scope law; the two real
   deltas over "just reuse everything" are the multipart-aware n-fallback
   and the endpoint-level image claim).

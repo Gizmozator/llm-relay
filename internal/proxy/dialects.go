@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -26,6 +27,10 @@ const (
 	EpSpeech         = "speech"
 	EpTranscriptions = "transcriptions"
 	EpTranslations   = "translations"
+	// Image edits and variations (#121): multipart in (image file +
+	// prompt / mask), reply shape identical to generations.
+	EpImageEdits      = "image_edits"
+	EpImageVariations = "image_variations"
 )
 
 // ExtractUsage parses the usage block of a non-streaming response body for
@@ -103,12 +108,13 @@ func ExtractUsage(endpoint string, body []byte) (tok pricing.Tokens, ok bool) {
 		}
 		return tok, true
 
-	case EpImages:
+	case EpImages, EpImageEdits, EpImageVariations:
 		// gpt-image-1 reports token usage on image replies; DALL-E 3 does
 		// not report any (the caller's no-estimate rule then meters a real
 		// 0-token image event). Same authority rules as the responses
 		// branch: all-zero is "no usage reported", any negative field
-		// makes the block untrustworthy.
+		// makes the block untrustworthy. The #121 endpoints answer the same
+		// reply shape, so the same reader serves them.
 		var v struct {
 			Usage *struct {
 				Input  int64 `json:"input_tokens"`
@@ -172,16 +178,26 @@ func addSat(a, b int64) int64 {
 	return a + b
 }
 
-// ImageCount returns how many images an image-generation reply delivered
-// (#118 decision 2): the length of the reply's data array when the body is
-// a parseable image reply with a non-empty data array — the reply is what
-// the client actually got, and request n lies when the engine returns
-// fewer. Otherwise it falls back to the request's n (default 1). Never
-// negative: a hostile n (negative, or a non-number that fails the parse)
-// lands on the default. Returns 1 for any other endpoint (defensive: the
-// recording path only calls this for EpImages).
-func ImageCount(endpoint string, reqBody, respBody []byte) int64 {
-	if endpoint != EpImages {
+// maxNField bounds the multipart `n` form-field read (#121). A count that
+// needs more digits than an int64 is not a real request; refusing it at the
+// read lands on the default instead of parsing garbage.
+const maxNField = 24
+
+// ImageCount returns how many images an image reply delivered (#118
+// decision 2, #121 for the multipart endpoints): the length of the reply's
+// data array when the body is a parseable image reply with a non-empty
+// data array — the reply is what the client actually got, and request n
+// lies when the engine returns fewer. Otherwise it falls back to the
+// request's n (default 1). The request boundary selects the fallback path:
+// "" is the JSON body (byte-for-byte the #118 behavior); a non-empty
+// boundary reads `n` from the multipart FORM FIELD (#121 decision 2 — on
+// a multipart request the JSON parse would never see n and silently bill 1
+// where the client asked for n>1). Never negative: a hostile n (negative,
+// a non-number that fails the parse, oversized, or a broken body) lands on
+// the default. Returns 1 for any other endpoint (defensive: the recording
+// path only calls this for the image endpoints).
+func ImageCount(endpoint string, reqBody, respBody []byte, boundary string) int64 {
+	if endpoint != EpImages && endpoint != EpImageEdits && endpoint != EpImageVariations {
 		return 1
 	}
 	var v struct {
@@ -193,6 +209,17 @@ func ImageCount(endpoint string, reqBody, respBody []byte) int64 {
 	}
 	if json.Unmarshal(respBody, &v) == nil && len(v.Data) > 0 {
 		return int64(len(v.Data))
+	}
+	if boundary != "" {
+		// Multipart request: n is a FORM FIELD. Same hostility rules as
+		// the JSON path: absent, empty, non-numeric, zero, negative or an
+		// unreadable body all land on the default 1.
+		if s, err := peekMultipartField(reqBody, boundary, "n", maxNField); err == nil {
+			if n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil && n > 0 {
+				return n
+			}
+		}
+		return 1
 	}
 	var req struct {
 		// RawMessage, not int64: a request whose n is absent, null, or a

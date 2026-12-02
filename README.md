@@ -68,7 +68,7 @@ and client IP — across OpenAI chat/text/Responses/embeddings/images/audio **an
 Messages, streaming included ([upstreams](docs/userguide/upstreams.md)). Pricing is optional:
 per-model prices with a **cost-recovery calculator** (benchmark a model, enter power draw
 and electricity price, get defensible numbers — [models](docs/userguide/models.md)), a
-**per-image price** for image generation (micro-units per image —
+**per-image price** for image generation, edits and variations (micro-units per image —
 [upstreams](docs/userguide/upstreams.md#image-generation)) and per-user cost pages. For shared federations that want give-and-take to stay honest, a
 **fairness ledger** tracks what each account serves vs consumes — measured in **cost or
 total tokens**, whichever fits the group — with an optional **red limit** that pauses

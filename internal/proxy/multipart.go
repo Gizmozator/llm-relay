@@ -56,6 +56,17 @@ func multipartBoundary(contentType string) (string, bool) {
 // calls the structure ambiguous and forwards the original bytes, so the
 // engine still sees what the client sent.
 func peekMultipartModel(body []byte, boundary string) (string, error) {
+	return peekMultipartField(body, boundary, "model", maxModelField)
+}
+
+// peekMultipartField is the shared bounded form-field reader behind
+// peekMultipartModel (#120) and the multipart `n` fallback (#121): it reads
+// ONLY the non-file field named `name` from an already-buffered multipart
+// body, consuming at most maxLen+1 bytes of that field (file parts are
+// skipped without being buffered — NextPart drains them). No such field →
+// ("", nil); a value longer than maxLen or a structurally broken body →
+// error. The FIRST matching field decides, same rule as the model peek.
+func peekMultipartField(body []byte, boundary, name string, maxLen int) (string, error) {
 	if boundary == "" {
 		return "", errors.New("multipart: missing boundary")
 	}
@@ -68,15 +79,15 @@ func peekMultipartModel(body []byte, boundary string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if p.FormName() != "model" || p.FileName() != "" {
+		if p.FormName() != name || p.FileName() != "" {
 			continue
 		}
-		b, err := io.ReadAll(io.LimitReader(p, maxModelField+1))
+		b, err := io.ReadAll(io.LimitReader(p, int64(maxLen)+1))
 		if err != nil {
 			return "", err
 		}
-		if len(b) > maxModelField {
-			return "", errors.New("multipart: model field too long")
+		if len(b) > maxLen {
+			return "", errors.New("multipart: " + name + " field too long")
 		}
 		return string(b), nil
 	}
