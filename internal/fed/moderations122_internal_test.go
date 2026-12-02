@@ -123,24 +123,22 @@ func TestTransitFrameRefusesModerations(t *testing.T) {
 // generation route that is neither would be served tunneled with NO
 // fairness row — the unmetered hole this whole mechanism exists to close.
 //
-// Two documented PRE-EXISTING exceptions (both predate #122; #122's scope
-// is the moderations refusal, and Decision 3's own logic says metering a
-// new endpoint over fed is its own design — neither is silently fixed
-// here, both are flagged to the owner):
+// One documented PRE-EXISTING exception (predates #122; #122's scope is
+// the moderations refusal, and Decision 3's own logic says metering a new
+// endpoint over fed is its own design — it is not silently fixed here):
 //   - /v1/messages/count_tokens: pure pass-through (record=false — no
 //     generation happens, nothing is billed locally either), so it has no
 //     fairness row to miss.
-//   - /v1/responses: a real generation endpoint the transit meter never
-//     named (fedEndpointFor answers "" — spoke→spoke transit through a hub
-//     writes no fairness pair on the hub). A genuine gap, NOT a refusal
-//     candidate (Responses-over-fed is a feature); closing it means adding
-//     EpResponses to the transit meter — filed as #125.
+//
+// /v1/responses was the second exception until #125 named it in the
+// transit meter; the pin now covers it, and TestSpokeToSpokeTransitResponses
+// pins that the named endpoint actually produces the fairness pair.
 func TestEveryGenerationRouteMeteredOrRefused(t *testing.T) {
 	ph := proxy.New(nil, nil, false)
 	for _, rt := range ph.GenerationRoutes() {
 		switch rt.Pattern {
-		case "POST /v1/messages/count_tokens", "POST /v1/responses":
-			continue // documented pre-existing exceptions (see above)
+		case "POST /v1/messages/count_tokens":
+			continue // documented pre-existing exception (see above)
 		}
 		path := strings.TrimPrefix(rt.Pattern, "POST ")
 		if ep := fedEndpointFor(path); ep != "" {

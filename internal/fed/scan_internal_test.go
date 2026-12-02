@@ -63,6 +63,8 @@ func TestFedEndpointForStripsQuery(t *testing.T) {
 		"/v1/messages?a=1#frag":     proxy.EpMessages,
 		"/v1/completions?":          proxy.EpCompletions,
 		"/v1/embeddings":            proxy.EpEmbeddings,
+		"/v1/responses":             proxy.EpResponses,
+		"/v1/responses?x=1":         proxy.EpResponses, // #125
 		"/v1/nope?x=1":              "",
 		"/v1/chat/completionsx?a=1": "",
 	}
