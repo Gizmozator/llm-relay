@@ -99,6 +99,10 @@ func TestImageCountMultipart(t *testing.T) {
 		{"data wins variations", EpImageVariations, mpForm121([][2]string{{"n", "5"}}), `{"data":[{"b64_json":"a"}]}`, 1},
 		{"form n fallback edits", EpImageEdits, mpForm121([][2]string{{"n", "3"}}), `{"created":1}`, 3},
 		{"form n fallback variations", EpImageVariations, mpForm121([][2]string{{"n", "3"}}), `{}`, 3},
+		// Reviewer gap (#121): duplicate DIFFERING fields resolve to the
+		// FIRST (same first-match law as the model peek — #120's ambiguity
+		// pin used identical values, so it could not tell first from last).
+		{"duplicate n fields first wins", EpImageEdits, mpForm121([][2]string{{"n", "3"}, {"n", "5"}}), `{}`, 3},
 		{"empty data falls to form n", EpImageEdits, mpForm121([][2]string{{"n", "4"}}), `{"data":[]}`, 4},
 		{"negative n floors to 1", EpImageEdits, mpForm121([][2]string{{"n", "-4"}}), `{}`, 1},
 		{"string n floors to 1", EpImageEdits, mpForm121([][2]string{{"n", "three"}}), `{}`, 1},
