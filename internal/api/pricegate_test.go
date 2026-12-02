@@ -1,9 +1,10 @@
-// Price-change approval gate API (#59): the admin accept/reject endpoints.
-// The gate itself is store-side (the store tests hold the trigger matrix);
-// these cover the HTTP contract: accept applies + restores serving + can
-// announce via a #51 notice (default and custom text), reject keeps the old
-// price and the gate, and every no-proposal case answers 409 (404 for a
-// missing row) without touching anything.
+// Price-acceptance gate API (#59, reworked by #124): the admin accept
+// endpoint. The gate itself is store-side (the store tests hold the trigger
+// matrix); these cover the HTTP contract: accept applies + restores serving
+// + can announce via a #51 notice (default and custom text, and the birth
+// arm's "now serving" text), the reject door is GONE (404, nothing moves),
+// and every no-proposal case answers 409 (404 for a missing row) without
+// touching anything.
 package api_test
 
 import (
@@ -222,28 +223,70 @@ func TestPriceGateAcceptBodyOptional(t *testing.T) {
 	}
 }
 
-func TestPriceGateRejectFlow(t *testing.T) {
+// TestPriceGateRejectGone (#124 Decision 3): the reject door is deleted,
+// not hidden — the route 404s and the row is untouched (still gated with
+// its proposal intact; "leave it gated" IS the no).
+func TestPriceGateRejectGone(t *testing.T) {
 	e := newTestEnv(t, http.NotFoundHandler())
 	tok := login(t, e)
 	m := seedGatedModel(t, e, "hub/alice/model")
 
-	status, out := doGate(t, e, tok, m.ID, "reject", ``)
+	status, _ := doGate(t, e, tok, m.ID, "reject", ``)
+	if status != 404 {
+		t.Fatalf("reject = %d, want 404 (endpoint removed)", status)
+	}
+	cur, err := store.ModelByID(e.db, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cur.PricePending || cur.PendingPriceIn == nil || *cur.PendingPriceIn != 100000 {
+		t.Fatalf("404 must not touch the gate: %+v", cur)
+	}
+	if auditHas(t, e, "model.price_reject", "hub/alice/model") {
+		t.Fatal("reject audit line must not exist")
+	}
+}
+
+// TestPriceGateBirthAccept (#124): a row born gated (first materialization,
+// no re-push) accepts with the BIRTH notice text — "now serving", no
+// old→new arrows (old == new: the proposal was already in the active
+// columns).
+func TestPriceGateBirthAccept(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	tok := login(t, e)
+	be, err := store.CreateBackend(e.db, "peer-birth", store.PeerBackendURL(7), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertFedModel(e.db, be.ID, store.FedModelInput{
+		Name: "hub/alice/new", UpstreamModel: "up",
+		PriceIn: 100, PriceOut: 200, PriceCacheRead: 300, PriceCacheWrite: 400}); err != nil {
+		t.Fatal(err)
+	}
+	id := mustRowID(t, e, "hub/alice/new")
+
+	status, out := doGate(t, e, tok, id, "accept", `{"notify":true}`)
 	if status != 200 {
-		t.Fatalf("reject status = %d", status)
+		t.Fatalf("birth accept = %d", status)
 	}
-	// Lean reject: old price kept, gate STAYS (row disabled while the
-	// mismatch persists), proposal discarded.
-	if !out.Model.PricePending || out.Model.PriceIn != 100 || out.Model.PendingIn != nil {
-		t.Fatalf("reject shape: %+v", out.Model)
+	if out.Model.PricePending || out.Model.PriceIn != 100 || out.Model.PendingIn != nil {
+		t.Fatalf("birth accept did not clear: %+v", out.Model)
 	}
-	if !auditHas(t, e, "model.price_reject", "hub/alice/model") {
-		t.Fatal("reject audit line missing")
+	if out.Notice == nil {
+		t.Fatal("no notice created")
 	}
-	// Nothing to reject/accept any more — the row waits for the provider.
-	if status, _ := doGate(t, e, tok, m.ID, "reject", ``); status != 409 {
-		t.Fatalf("second reject = %d, want 409", status)
+	if out.Notice.Title != "Now serving: hub/alice/new" {
+		t.Fatalf("birth notice title = %q", out.Notice.Title)
 	}
-	if status, _ := doGate(t, e, tok, m.ID, "accept", `{}`); status != 409 {
-		t.Fatalf("accept after reject = %d, want 409", status)
+	if strings.Contains(out.Notice.Body, "->") {
+		t.Fatalf("birth notice must not show arrows: %q", out.Notice.Body)
+	}
+	for _, want := range []string{"now shares it on this relay", "0.0001", "input"} {
+		if !strings.Contains(out.Notice.Body, want) {
+			t.Fatalf("birth notice body %q missing %q", out.Notice.Body, want)
+		}
+	}
+	if !auditHas(t, e, "model.price_accept", "hub/alice/new") {
+		t.Fatal("accept audit line missing")
 	}
 }

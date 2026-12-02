@@ -5,6 +5,7 @@ import { AuthProvider } from './auth';
 import { FedRoleProvider } from './fedrole';
 import { UserBackendsProvider } from './userbackends';
 import { ChatPageProvider } from './chatpage';
+import { PriceGateProvider } from './pricegate';
 import { ToastProvider } from './components/Toast';
 import Layout, { RequireAdmin, RequireAuth } from './Layout';
 import { Loading } from './components/ui';
@@ -81,46 +82,48 @@ export default function App() {
         <FedRoleProvider>
           <UserBackendsProvider>
             <ChatPageProvider>
-              <Suspense fallback={<Loading label="Loading…" />}>
-                <Routes>
-                  <Route path={ROUTES.login} element={<LoginPage />} />
-                  <Route
-                    element={
-                      <RequireAuth>
-                        <Layout />
-                      </RequireAuth>
-                    }
-                  >
-                    <Route index element={<DashboardPage />} />
-                    <Route path={childPath(ROUTES.usage)} element={<UsagePage admin={false} />} />
-                    <Route path={childPath(ROUTES.history)} element={<HistoryPage admin={false} />} />
-                    <Route path={childPath(ROUTES.fairness)} element={<FairnessPage />} />
-                    <Route path={childPath(ROUTES.keys)} element={<KeysPage />} />
-                    <Route path={childPath(ROUTES.chat)} element={<ChatPage />} />
-                    <Route path={childPath(ROUTES.servers)} element={<MyServersPage />} />
-                    <Route path={childPath(ROUTES.agents)} element={<AgentGuidePage />} />
-                    <Route path={childPath(ROUTES.setup)} element={<SetupGuidePage />} />
-                    <Route path={childPath(ROUTES.models)} element={<ModelsPage />} />
-                    {ADMIN_ROUTES.map((r) => (
-                      <Route
-                        key={r.path}
-                        path={childPath(r.path)}
-                        element={<RequireAdmin>{ADMIN_ELEMENTS[r.path]}</RequireAdmin>}
-                      />
-                    ))}
-                    {/* Merged pages keep their old URLs as redirects
-                        (semantics per LEGACY_REDIRECTS above). */}
-                    {LEGACY_REDIRECTS.map((r) => (
-                      <Route
-                        key={r.from}
-                        path={childPath(r.from)}
-                        element={<Navigate to={r.to} replace />}
-                      />
-                    ))}
-                  </Route>
-                  <Route path="*" element={<Navigate to={ROUTES.dashboard} replace />} />
-                </Routes>
-              </Suspense>
+              <PriceGateProvider>
+                <Suspense fallback={<Loading label="Loading…" />}>
+                  <Routes>
+                    <Route path={ROUTES.login} element={<LoginPage />} />
+                    <Route
+                      element={
+                        <RequireAuth>
+                          <Layout />
+                        </RequireAuth>
+                      }
+                    >
+                      <Route index element={<DashboardPage />} />
+                      <Route path={childPath(ROUTES.usage)} element={<UsagePage admin={false} />} />
+                      <Route path={childPath(ROUTES.history)} element={<HistoryPage admin={false} />} />
+                      <Route path={childPath(ROUTES.fairness)} element={<FairnessPage />} />
+                      <Route path={childPath(ROUTES.keys)} element={<KeysPage />} />
+                      <Route path={childPath(ROUTES.chat)} element={<ChatPage />} />
+                      <Route path={childPath(ROUTES.servers)} element={<MyServersPage />} />
+                      <Route path={childPath(ROUTES.agents)} element={<AgentGuidePage />} />
+                      <Route path={childPath(ROUTES.setup)} element={<SetupGuidePage />} />
+                      <Route path={childPath(ROUTES.models)} element={<ModelsPage />} />
+                      {ADMIN_ROUTES.map((r) => (
+                        <Route
+                          key={r.path}
+                          path={childPath(r.path)}
+                          element={<RequireAdmin>{ADMIN_ELEMENTS[r.path]}</RequireAdmin>}
+                        />
+                      ))}
+                      {/* Merged pages keep their old URLs as redirects
+                          (semantics per LEGACY_REDIRECTS above). */}
+                      {LEGACY_REDIRECTS.map((r) => (
+                        <Route
+                          key={r.from}
+                          path={childPath(r.from)}
+                          element={<Navigate to={r.to} replace />}
+                        />
+                      ))}
+                    </Route>
+                    <Route path="*" element={<Navigate to={ROUTES.dashboard} replace />} />
+                  </Routes>
+                </Suspense>
+              </PriceGateProvider>
             </ChatPageProvider>
           </UserBackendsProvider>
         </FedRoleProvider>

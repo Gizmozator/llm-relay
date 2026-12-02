@@ -572,14 +572,17 @@ type FedModelInput struct {
 type PriceGateOutcome int
 
 const (
-	// PriceGateNone: no gate involved (first insert, or prices unchanged).
+	// PriceGateNone: no gate involved (prices unchanged on an accepted row).
 	PriceGateNone PriceGateOutcome = iota
 	// PriceGatePending: the frame repriced an existing row; the new prices
 	// are stored pending and serving is disabled until the admin acts.
 	PriceGatePending
 	// PriceGateCleared: the provider re-pushed the stored prices, so a
-	// previous gate (or rejection) is lifted and serving resumed.
+	// previous gate is lifted and serving resumed.
 	PriceGateCleared
+	// PriceGateBirth (#124): a first materialization — the row is born
+	// gated, awaiting the admin's acceptance before it serves or is shared.
+	PriceGateBirth
 )
 
 func (o PriceGateOutcome) String() string {
@@ -588,15 +591,18 @@ func (o PriceGateOutcome) String() string {
 		return "pending"
 	case PriceGateCleared:
 		return "cleared"
+	case PriceGateBirth:
+		return "birth"
 	default:
 		return "none"
 	}
 }
 
 // PriceChange is one gated price proposal on a materialized row, as read by
-// Accept/RejectFedModelPrice: Old is what the row carries (the price users
-// are committed to), New is the provider's proposal. Field order matches
-// the price columns: in, out, cache_read, cache_write (micro-units).
+// AcceptFedModelPrice: Old is what the row carries (the price users are
+// committed to, or the proposal itself on a birth-gated row), New is the
+// provider's proposal. Field order matches the price columns: in, out,
+// cache_read, cache_write (micro-units).
 type PriceChange struct {
 	ModelID int64    `json:"model_id"`
 	Name    string   `json:"name"`
@@ -610,6 +616,15 @@ type PriceChange struct {
 func priceChangeDetail(old, nw [4]int64) string {
 	return fmt.Sprintf("in:%d->%d out:%d->%d cache_read:%d->%d cache_write:%d->%d",
 		old[0], nw[0], old[1], nw[1], old[2], nw[2], old[3], nw[3])
+}
+
+// PriceSet renders one price quadruple for audit details (#124): there is
+// no old→new on a first materialization — the frame's proposal is the whole
+// fact ("in:100 out:200 cache_read:300 cache_write:400"). Exported so the
+// accept endpoint's audit line renders a BIRTH accept with the same shape
+// instead of a misleading "100->100" arrow (#124 ocr).
+func PriceSet(p [4]int64) string {
+	return fmt.Sprintf("in:%d out:%d cache_read:%d cache_write:%d", p[0], p[1], p[2], p[3])
 }
 
 // UpsertFedModel inserts or updates one materialized model row. With no
@@ -627,16 +642,18 @@ func priceChangeDetail(old, nw [4]int64) string {
 // recorded in fed_wire_name: it is the row's wire name at its upstream, not
 // a claim on the plain name globally (see the migration 0022 note).
 //
-// A re-push that CHANGES the prices of an existing row is gated (#59) —
-// see UpsertFedModelGated.
+// A re-push that CHANGES the prices of an existing row is gated (#59), and
+// a first materialization is born gated (#124) — see UpsertFedModelGated.
 func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
 	_, err := UpsertFedModelGated(db, backendID, in)
 	return err
 }
 
-// UpsertFedModelGated is UpsertFedModel reporting what the #59 price gate
-// did. The gate: when the frame refers to an EXISTING materialized row and
-// any of the four prices differs from the stored one, the new prices are
+// UpsertFedModelGated is UpsertFedModel reporting what the #59/#124 price
+// gate did. The gate has two arms.
+//
+// CHANGE GATE (#59): when the frame refers to an EXISTING materialized row
+// and any of the four prices differs from the stored one, the new prices are
 // NOT applied. They move to the pending columns, price_pending=1 disables
 // serving (ModelByName/ListPublicModels/group eligibility all refuse the
 // row — the same 404 shape as a disabled model), and an audit line names
@@ -645,13 +662,34 @@ func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
 // the admin's disable of a borrowed row is durable across re-pushes (the
 // gate lives on price_pending, never on the admin's enable flag), and the
 // UPDATE arms never touch visibility or fed_visibility either — the hub
-// admin's overrides survive every provider push. Only the INSERT takes the
-// defaults (enabled=1, visibility public, fed_visibility 'all' = inherit
-// provider intent). A first-time materialization is never gated (nothing is
-// committed to yet). When the provider re-pushes prices equal to the stored
-// ones, the gate clears in the same statement (pending NULL, price_pending=0)
-// and serving resumes — that is also the recovery path after a REJECT, which
-// keeps the row gated with no proposal until the provider complies.
+// admin's overrides survive every provider push.
+//
+// BIRTH GATE (#124): a first-time materialization is born price_pending=1
+// with the frame's proposal in BOTH the active and the pending columns
+// (Decision 2: no half-priced limbo — ACCEPT is exactly "clear the flag",
+// and the active copy is unobservable anyway because the price_pending=0
+// filters refuse the row until then). Every provider price, first included,
+// needs the local admin's acceptance before the row serves or is shared;
+// a re-push with DIFFERENT prices while gated refreshes the pending columns
+// and stays gated. The audit line names the arrival awaiting acceptance.
+//
+// CLEAR RULE (#124): a re-push whose prices equal the STORED (active)
+// columns clears the gate in the same statement (pending NULL,
+// price_pending=0) and serving resumes — for a CHANGE-gated row that means
+// the provider restored the agreed (old) prices (re-pushing the proposal
+// keeps the row gated), and for a legacy pre-#124 rejected row (gated with
+// no proposal) it is the provider-compliance recovery path. A BIRTH-gated
+// row is the exception: its stored columns ARE the proposal, so an equal
+// re-push is the provider's routine post-connect catalog, NOT a clear —
+// clearing there would lift the gate on the next reconnect without the
+// admin ever deciding. Only ACCEPT clears a birth gate.
+//
+// The gate is receiver-side and role-agnostic: it lands on every materialized
+// row, on a hub (peer://) and on a spoke (hub://) alike — the local admin of
+// whichever box borrows the row decides whether to carry it. Pre-existing
+// rows materialized before the #124 upgrade keep serving: there is NO
+// retroactive gating (Decision 1 — an upgrade must never silently darken a
+// working hub).
 func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGateOutcome, error) {
 	tx, err := db.Begin()
 	if err != nil {
@@ -669,8 +707,10 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 	var rowName string
 	var curPrice [4]int64
 	var curPending int
+	var curPendingPrice [4]sql.NullInt64
 	q := `SELECT id, alias, name, fed_wire_name, price_in, price_out, price_cache_read,
-		price_cache_write, price_pending FROM models WHERE backend_id=? AND (name=?`
+		price_cache_write, price_pending, pending_price_in, pending_price_out,
+		pending_price_cache_read, pending_price_cache_write FROM models WHERE backend_id=? AND (name=?`
 	args := []any{backendID, in.Name}
 	if in.Alias != "" {
 		q += ` OR alias=?`
@@ -683,7 +723,8 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 	q += `) ORDER BY CASE WHEN name=? THEN 0 WHEN alias=? THEN 1 ELSE 2 END LIMIT 1`
 	args = append(args, in.Name, in.Alias)
 	err = tx.QueryRow(q, args...).Scan(&rowID, &curAlias, &rowName, &curWire,
-		&curPrice[0], &curPrice[1], &curPrice[2], &curPrice[3], &curPending)
+		&curPrice[0], &curPrice[1], &curPrice[2], &curPrice[3], &curPending,
+		&curPendingPrice[0], &curPendingPrice[1], &curPendingPrice[2], &curPendingPrice[3])
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return PriceGateNone, err
 	}
@@ -780,12 +821,47 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 		}
 		// Prices match the stored row: apply everything as before, and clear
 		// any gate this row carries — the provider restoring the agreed
-		// prices resumes serving with no admin round-trip (this is also the
-		// recovery path after a reject, which keeps the row gated with no
-		// proposal). The clear columns ride the same UPDATE so "prices back"
-		// and "gate lifted" are one atomic fact. #116: enabled/visibility/
-		// fed_visibility are NOT in this SET list — the admin's flags on a
-		// borrowed row are durable across re-pushes.
+		// prices resumes serving with no admin round-trip. #124 BIRTH-GATE
+		// EXCEPTION: on a birth-gated row the stored columns ARE the
+		// proposal (Decision 2), so an equal re-push is just the provider's
+		// routine post-connect catalog push — clearing here would silently
+		// lift the gate on the next reconnect (hub restart, network blip)
+		// without the admin ever accepting, which is exactly what the gate
+		// exists to prevent. Only ACCEPT clears a birth gate. The gated
+		// states are distinguishable in the row: BIRTH = pending columns
+		// equal the active ones; CHANGE-GATED = pending differs (its
+		// restore-clear keeps clearing — the provider walking back is what
+		// un-sticks it); LEGACY pre-#124 reject = gated with NO proposal
+		// (pending NULL) — also keeps clearing, the provider complying is
+		// its recovery path. The clear columns ride the same UPDATE so
+		// "prices back" and "gate lifted" are one atomic fact. #116:
+		// enabled/visibility/fed_visibility are NOT in this SET list — the
+		// admin's flags on a borrowed row are durable across re-pushes.
+		birthGated := curPending == 1 && curPendingPrice == [4]sql.NullInt64{
+			{Int64: curPrice[0], Valid: true}, {Int64: curPrice[1], Valid: true},
+			{Int64: curPrice[2], Valid: true}, {Int64: curPrice[3], Valid: true},
+		}
+		if birthGated {
+			// Routine re-push of a birth-gated row: the non-price fields
+			// still apply (the provider owns those), the gate and the
+			// proposal stay exactly as they are. No audit line: the arrival
+			// was audited at birth, and reconnects are routine — auditing
+			// each one would bury the log.
+			if _, err := tx.Exec(`UPDATE models SET name=?, upstream_model=?,
+				context_length=?, bench_tok_per_s=?,
+				concurrency_limit=?, busy_threshold_pct=?, max_tokens_cap=?, max_tokens_default=?,
+				alias=?, fed_wire_name=?,
+				fastpass_mode=?, fastpass_schedule=?, fastpass_limit=?, fastpass_slots=?,
+				server_owned=?, fed_provider_online=? WHERE id=?`,
+				in.Name, in.UpstreamModel,
+				in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit, in.BusyThresholdPct,
+				capV, defV,
+				nullable(wantAlias), wire, fpMode, fpSchedule, fpLimit, fpSlots,
+				b2i(in.ServerOwned), provOnline, rowID); err != nil {
+				return PriceGatePending, err
+			}
+			return PriceGatePending, tx.Commit()
+		}
 		if _, err := tx.Exec(`UPDATE models SET name=?, upstream_model=?, price_in=?, price_out=?,
 			price_cache_read=?, price_cache_write=?, context_length=?, bench_tok_per_s=?,
 			concurrency_limit=?, busy_threshold_pct=?, max_tokens_cap=?, max_tokens_default=?,
@@ -814,27 +890,46 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 	// row exists only while the provider shares it, so re-sharing it is the
 	// provider's intent by construction; the hub admin's door (and migration
 	// 0034 for pre-#116 rows) makes 'all' the default, not 'off'.
+	//
+	// #124 birth gate: the row is born price_pending=1 with the proposal in
+	// BOTH the active and the pending columns (Decision 2). The active copy
+	// is unobservable while gated (every serving/listing filter requires
+	// price_pending=0), but it means ACCEPT is one flag-clear with no
+	// half-priced limbo, and an equal-price re-push clears through the same
+	// auto-clear the change gate has always had. The audit line is part of
+	// this transaction: a new borrowed row awaiting acceptance with no trail
+	// is the silent arrival the gate exists to make loud.
+	birth := [4]int64{in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite}
 	_, err = tx.Exec(`INSERT INTO models(backend_id, upstream_model, name, visibility,
 		enabled, price_in, price_out, price_cache_read, price_cache_write, context_length,
 		bench_tok_per_s, concurrency_limit, busy_threshold_pct, max_tokens_cap, max_tokens_default,
 		alias, fed_wire_name, fastpass_mode, fastpass_schedule, fastpass_limit, fastpass_slots, server_owned,
-		fed_provider_online, fed_visibility)
-		VALUES(?,?,?,'public',1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'all')`,
+		fed_provider_online, fed_visibility, price_pending,
+		pending_price_in, pending_price_out, pending_price_cache_read, pending_price_cache_write)
+		VALUES(?,?,?,'public',1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'all',1,?,?,?,?)`,
 		backendID, in.UpstreamModel, in.Name, in.PriceIn, in.PriceOut, in.PriceCacheRead,
 		in.PriceCacheWrite, in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit,
 		orDefault(in.BusyThresholdPct, 80), capV, defV,
 		nullable(wantAlias), wire,
-		fpMode, fpSchedule, fpLimit, fpSlots, b2i(in.ServerOwned), provOnline)
+		fpMode, fpSchedule, fpLimit, fpSlots, b2i(in.ServerOwned), provOnline,
+		in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite)
 	if err != nil {
+		// No row was created: no gate was set either, so the outcome is
+		// None — a caller must never switch on Birth for a failed upsert
+		// (#124 ocr: Birth+error would log/keep a row that does not exist).
 		return PriceGateNone, err
 	}
-	return PriceGateNone, tx.Commit()
+	if err := insertAuditTx(tx, AuditSystem, "model.price_pending", in.Name,
+		"first materialization awaits price acceptance ("+PriceSet(birth)+")"); err != nil {
+		return PriceGateNone, err
+	}
+	return PriceGateBirth, tx.Commit()
 }
 
-// readPriceProposal loads one row's gate state for Accept/Reject: the
-// stored prices, whether the gate is on, and the pending proposal (any
-// pending column NULL = no proposal, e.g. after a reject). rowQuerier is
-// the shared DB/Tx QueryRow shape (hubconns.go).
+// readPriceProposal loads one row's gate state for Accept: the stored
+// prices, whether the gate is on, and the pending proposal (any pending
+// column NULL = no proposal — the legacy state a pre-#124 reject left behind).
+// rowQuerier is the shared DB/Tx QueryRow shape (hubconns.go).
 func readPriceProposal(q rowQuerier, id int64) (*PriceChange, bool, error) {
 	var pc PriceChange
 	var pending int
@@ -867,9 +962,11 @@ func readPriceProposal(q rowQuerier, id int64) (*PriceChange, bool, error) {
 // serving: the proposal moves into the price columns, the gate and the
 // pending columns clear, all in one transaction. The returned PriceChange
 // carries old→new so the caller can audit (and announce) exactly what was
-// accepted. ErrNotFound for a missing row; ErrInvalid when the row carries
-// no proposal (never gated, already accepted, or rejected — a reject leaves
-// the row gated with NO proposal, and there is nothing to apply then).
+// accepted. On a birth-gated row (#124) old == new — the proposal was already
+// in the active columns, so accepting is just lifting the flag. ErrNotFound
+// for a missing row; ErrInvalid when the row carries no proposal (never
+// gated, already accepted, or a legacy pre-#124 rejected row — there is
+// nothing to apply then).
 func AcceptFedModelPrice(db *sql.DB, id int64) (*PriceChange, error) {
 	tx, err := db.Begin()
 	if err != nil {
@@ -887,37 +984,6 @@ func AcceptFedModelPrice(db *sql.DB, id int64) (*PriceChange, error) {
 		price_cache_write=?, price_pending=0, pending_price_in=NULL, pending_price_out=NULL,
 		pending_price_cache_read=NULL, pending_price_cache_write=NULL WHERE id=?`,
 		pc.New[0], pc.New[1], pc.New[2], pc.New[3], id); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return pc, nil
-}
-
-// RejectFedModelPrice keeps the stored price and the gate: the provider's
-// proposal is discarded (pending columns NULL again) but price_pending stays
-// 1 — the row remains disabled while the mismatch persists, because the
-// lean reject semantics refuse to silently serve the row at either price.
-// The provider restores serving by re-pushing the stored prices (the
-// auto-clear path); the admin's escape hatch is removing the row via the
-// normal peer/backend teardown. Returns the discarded proposal for the
-// audit line. Same error contract as AcceptFedModelPrice.
-func RejectFedModelPrice(db *sql.DB, id int64) (*PriceChange, error) {
-	tx, err := db.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	pc, hasProposal, err := readPriceProposal(tx, id)
-	if err != nil {
-		return nil, err
-	}
-	if !hasProposal {
-		return nil, fmt.Errorf("%w: no pending price change on model %q", ErrInvalid, pc.Name)
-	}
-	if _, err := tx.Exec(`UPDATE models SET pending_price_in=NULL, pending_price_out=NULL,
-		pending_price_cache_read=NULL, pending_price_cache_write=NULL WHERE id=?`, id); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1567,6 +1633,22 @@ func ListHubShareable(db *sql.DB, peerID int64) ([]CatalogShareableModel, error)
 	return out, rows.Err()
 }
 
+// PricePendingCount (#124) counts the materialized rows awaiting price
+// acceptance — the global banner's number, riding the admin live poll.
+// "Materialized" = rows on synthetic (peer:// or hub://) backends: the gate
+// only ever lands there, but the join keeps the count honest about what it
+// counts (local rows must never carry price_pending). The pending-proposal
+// filter keeps the banner's promise true — every counted row is ACCEPTABLE:
+// a legacy pre-#124 rejected row is gated with NO proposal, accept answers
+// 409 for it, and counting it would show the admin a warning they cannot
+// act on (the provider's equal re-push is that row's recovery path).
+func PricePendingCount(db *sql.DB) (int, error) {
+	var n int
+	err := db.QueryRow(`SELECT COUNT(*) FROM models m JOIN backends b ON b.id=m.backend_id
+		WHERE m.price_pending=1 AND m.pending_price_in IS NOT NULL AND (` + syntheticWhereB + `)`).Scan(&n)
+	return n, err
+}
+
 // CatalogGroup is one enabled group with its members as model NAMES (the
 // hub's federated-group push; the spoke maps names to its own rows).
 type CatalogGroup struct {
@@ -1579,7 +1661,10 @@ type CatalogGroup struct {
 // visibility in memory (local rows need SharedWithPeer semantics;
 // materialized rows are visible to everyone but their origin). Federated
 // groups are excluded: this instance is a hub, any federated rows are
-// stale leftovers.
+// stale leftovers. #124: price-gated members are excluded — a borrowed row
+// awaiting price acceptance must not be named in a group frame to any peer
+// (local rows never carry price_pending, so the filter only ever trims
+// gated borrowed members).
 func ListHubGroups(db *sql.DB) ([]CatalogGroup, error) {
 	rows, err := db.Query(`SELECT g.name, m.name, gm.weight, m.id, b.base_url, m.fed_visibility, b.owner_user_id, COALESCE(o.username,'')
 		FROM model_groups g
@@ -1587,7 +1672,7 @@ func ListHubGroups(db *sql.DB) ([]CatalogGroup, error) {
 		JOIN models m ON m.id=gm.model_id
 		JOIN backends b ON b.id=m.backend_id
 		LEFT JOIN users o ON o.id=b.owner_user_id
-		WHERE g.enabled=1 AND m.enabled=1 AND b.enabled=1 AND g.federated=0
+		WHERE g.enabled=1 AND m.enabled=1 AND b.enabled=1 AND m.price_pending=0 AND g.federated=0
 		ORDER BY g.name, gm.position, gm.model_id`)
 	if err != nil {
 		return nil, err

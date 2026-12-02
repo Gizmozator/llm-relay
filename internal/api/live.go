@@ -632,6 +632,16 @@ func (s *Server) Live(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 			return
 		}
 		resp["last_used"] = lastUsed
+		// #124: the global pending-prices banner's count rides THIS poll the
+		// dashboard already runs (Decision 4: no new endpoint, no new poll
+		// loop) — materialized rows awaiting price acceptance. Admin route
+		// only, like connections: the personal route omits the key.
+		pendingCount, err := store.PricePendingCount(s.DB)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		resp["price_pending_count"] = pendingCount
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

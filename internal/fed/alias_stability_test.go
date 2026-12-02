@@ -126,6 +126,7 @@ func TestAdminAliasKeepsRelayGlobalNameStamp(t *testing.T) {
 		return countRows(hub.db, `SELECT COUNT(*) FROM models
 			WHERE name='ranta/alice/llama-2' AND alias='llama'`) == 1
 	})
+	hub.acceptAllPrices(t) // #124: both hub rows born gated — accept so they route
 
 	// The admin claims B's alias locally — the map lookup key for B's
 	// frames is the wire name "llama", which must now come from
@@ -148,6 +149,7 @@ func TestAdminAliasKeepsRelayGlobalNameStamp(t *testing.T) {
 		return countRows(spokeC.db, `SELECT COUNT(*) FROM models WHERE name='ranta/alice/llama'`) == 1 &&
 			countRows(spokeC.db, `SELECT COUNT(*) FROM models WHERE name='ranta/alice/llama-2'`) == 1
 	})
+	spokeC.acceptAllPrices(t) // #124: born gated on C too
 	// The suffixed name routes end-to-end: C → hub → B, the hub rewriting
 	// the last hop to B's wire name — never the admin nickname.
 	if resp, body := spokeC.chat("ranta/alice/llama-2", ""); resp.StatusCode != 200 ||

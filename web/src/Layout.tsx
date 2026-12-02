@@ -7,12 +7,14 @@ import { brandName } from './brand';
 import { useFedRole } from './fedrole';
 import { useUserBackends } from './userbackends';
 import { useChatPage } from './chatpage';
+import { usePriceGate } from './pricegate';
 import { ADMIN_ROUTES, ROUTES } from './routes';
 import { Loading } from './components/ui';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import AccountModal from './components/AccountModal';
 import NoticeStack from './components/NoticeStack';
 import VersionBanner from './components/VersionBanner';
+import PriceGateBanner from './components/PriceGateBanner';
 import type { ReactNode } from 'react';
 
 export function RequireAuth({ children }: { children: ReactNode }) {
@@ -100,6 +102,10 @@ export default function Layout() {
   useEffect(() => {
     if (fed.error) console.warn('federation role unavailable:', fed.error);
   }, [fed.error]);
+  // #124: the pending-prices count for the global banner. The provider
+  // reads it off the admin live poll (no poll of its own) and only for an
+  // admin session; a non-admin gets null and the banner renders nothing.
+  const priceGate = usePriceGate();
   if (!user) return <Navigate to={ROUTES.login} replace />;
   const isAdmin = user.role === 'admin';
 
@@ -214,10 +220,13 @@ export default function Layout() {
             sees what is active at load time). The version side is ONE
             combined banner (#99): the red outdated alert and the blue
             GitHub-release notice escalate into a single banner and can
-            never stack. */}
+            never stack. The price-gate banner (#124) joins the same slot:
+            every admin page, only while materialized rows await price
+            acceptance, linking to the catalog where the accept doors are. */}
         <div className="banner-slot">
           <NoticeStack />
           <VersionBanner ver={ver} />
+          <PriceGateBanner count={priceGate.count} />
         </div>
         <div className="content">
           {/* Route-level boundary (ticket #41): one page's render crash

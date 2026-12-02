@@ -213,20 +213,29 @@ func FedNameWithheldForPeer(db *sql.DB, name string, peerID int64) (found, withh
 
 // FedRowAdmin is the hub admin's control state of one materialized row, as
 // the relay filter reads it per push: the enabled flag, the fed_visibility
-// override, and the peer allowlist membership set (only consulted for
-// 'allowlist').
+// override, the peer allowlist membership set (only consulted for
+// 'allowlist'), and the #124 price gate — a row awaiting price acceptance
+// is never re-advertised downstream, whatever the admin flags say.
 type FedRowAdmin struct {
-	Enabled bool
-	Vis     string
-	Peers   map[int64]bool
+	Enabled      bool
+	Vis          string
+	Peers        map[int64]bool
+	PricePending bool
 }
 
 // WithheldFor reports whether the row must be dropped from the relay frame
 // headed to destination peer destPeer. Exported method so the fed layer
 // shares the ONE verdict (fedBorrowVisible) instead of re-deriving it.
+// #124: a price-gated row is withheld from EVERY destination — the gate
+// means "this box has not agreed to carry these prices", and relaying the
+// row onward would hand other spokes a model this admin has not accepted
+// (and that does not even serve here).
 func (f *FedRowAdmin) WithheldFor(destPeer int64) bool {
 	if f == nil {
 		return false // no materialized row (frame raced materialization): relay as today
+	}
+	if f.PricePending {
+		return true
 	}
 	return !fedBorrowVisible(f.Enabled, f.Vis, f.Peers[destPeer])
 }
@@ -242,7 +251,7 @@ func (f *FedRowAdmin) WithheldFor(destPeer int64) bool {
 func FedBorrowedAdmin(db *sql.DB) (map[int64]map[string]*FedRowAdmin, error) {
 	rows, err := db.Query(`SELECT m.id, b.base_url,
 			COALESCE(NULLIF(m.fed_wire_name,''), m.alias, m.name), m.name,
-			m.enabled, m.fed_visibility
+			m.enabled, m.fed_visibility, m.price_pending
 		FROM models m JOIN backends b ON b.id=m.backend_id
 		WHERE b.base_url LIKE 'peer://%' AND b.base_url NOT LIKE 'peer://c%'`)
 	if err != nil {
@@ -254,9 +263,9 @@ func FedBorrowedAdmin(db *sql.DB) (map[int64]map[string]*FedRowAdmin, error) {
 	for rows.Next() {
 		var modelID int64
 		var base, wire, name string
-		var enabled int
+		var enabled, pending int
 		var vis string
-		if err := rows.Scan(&modelID, &base, &wire, &name, &enabled, &vis); err != nil {
+		if err := rows.Scan(&modelID, &base, &wire, &name, &enabled, &vis, &pending); err != nil {
 			return nil, err
 		}
 		ref, ok := ParseSynthetic(base)
@@ -267,7 +276,8 @@ func FedBorrowedAdmin(db *sql.DB) (map[int64]map[string]*FedRowAdmin, error) {
 		if ref.LinkID != 0 {
 			origin = -ref.LinkID
 		}
-		f := &FedRowAdmin{Enabled: enabled != 0, Vis: vis, Peers: map[int64]bool{}}
+		f := &FedRowAdmin{Enabled: enabled != 0, Vis: vis, Peers: map[int64]bool{},
+			PricePending: pending != 0}
 		if out[origin] == nil {
 			out[origin] = map[string]*FedRowAdmin{}
 		}

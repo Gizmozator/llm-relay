@@ -79,7 +79,6 @@ func newTestEnv(t *testing.T, upstream http.Handler) *testEnv {
 	mux.Handle("POST /api/admin/users/{id}/sign-out-all", s.Admin(s.AdminSignOutAll))
 	mux.Handle("PATCH /api/admin/models/{id}", s.Admin(s.AdminUpdateModel))
 	mux.Handle("POST /api/admin/models/{id}/price/accept", s.Admin(s.AdminAcceptModelPrice))
-	mux.Handle("POST /api/admin/models/{id}/price/reject", s.Admin(s.AdminRejectModelPrice))
 	mux.Handle("GET /api/admin/models", s.Admin(s.AdminListModels))
 	mux.Handle("DELETE /api/admin/models/{id}", s.Admin(s.AdminDeleteModel))
 	mux.Handle("POST /api/admin/models/{id}/benchmark", s.Admin(s.AdminBenchmarkModel))

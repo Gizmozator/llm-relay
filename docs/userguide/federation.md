@@ -231,21 +231,40 @@ through this hub** group; what the spoke shares **out** is spoke-global —
 every connection receives the same publish set — so it lives in the
 **Shared models** card and the per-channel Publish badge, not per row.
 
-## Price changes need your approval
+## Provider prices need your approval
 
-(**#59**) A borrowed row mirrors its
-provider's catalog — but a provider re-pushing it with **changed prices** does
-not silently reprice a model your users are already committed to (the gouging
-shape: undercut, then flip the price 100×). The new prices park **pending** and
-the row stops serving (clients see the normal disabled/404 path) until the
-relay's admin accepts. Gated rows carry a **price review** badge on the
-**Models** page plus a count banner; the model's drawer shows the old→new price
-table with **Accept** — applies the prices, restores serving, and can also post
-a user-facing announcement notice whose default text (model + old→new per
-field) is prefilled editable — or **Reject**, which keeps the old price and
-leaves the row disabled until the provider restores the agreed prices. A
-provider that re-pushes the stored prices clears the gate by itself; first
-shares and name-only changes are never gated.
+(**#59**, reworked by **#124**) A borrowed row mirrors its
+provider's catalog — but **no provider price serves or is shared on your relay
+before you accept it**, the first materialization included. A provider cannot
+silently price a model your users see (the gouging shape: undercut to attract
+users, then flip the price 100×), and it cannot even introduce itself that way.
+
+A materialized row is **born gated**: it does not serve (clients see the normal
+disabled/404 path), is not listed, is not group-eligible, and is not
+re-advertised to your other spokes or peering partners until accepted. The
+same gate catches a later **price change**: the new prices park pending, the
+row stops serving, and the proposal waits for you. This applies on a hub and on
+a spoke alike — whichever box borrows the row decides whether to carry it.
+
+**Accept is your only decision** (#124): the **Models** page shows gated rows
+with a **price review** badge, and the model's drawer shows the price table
+with **Accept** — applies the prices, restores serving, and can also post a
+user-facing announcement notice whose default text is prefilled editable (a
+birth accept announces the arrival; a change accept names every old→new pair).
+There is no reject: **leaving a row gated IS the no** — the row simply never
+starts serving, and you can remove the peer that shares it if you want it gone.
+While gated, a provider re-push with **different** prices just refreshes the
+proposal (still gated). A re-push **equal** to the stored prices clears a
+CHANGE gate by itself — the provider walked back to the price you were
+committed to, so serving resumes with no admin round-trip. A **birth** gate
+is never cleared this way: the provider re-sending its unchanged catalog is a
+routine reconnect, not your acceptance — only **Accept** unlocks a
+newly-arrived row.
+
+The count of rows awaiting acceptance shows as a **warning banner on every
+admin page** (linking to the Models page), so the work can't hide on a page
+you never open. Rows that existed before your relay was upgraded to #124 keep
+serving untouched — the gate is for arrivals from then on.
 
 ## Groups on a spoke
 

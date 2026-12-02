@@ -64,6 +64,8 @@ func TestHubPerPeerRateBuckets(t *testing.T) {
 		return countRows(spokeB.db, `SELECT COUNT(*) FROM models m JOIN backends b ON b.id=m.backend_id
 			WHERE m.alias='open' AND b.base_url LIKE 'hub://c%'`) == 1
 	})
+	spokeA.acceptAllPrices(t) // #124: born gated — accept so both peers can spend
+	spokeB.acceptAllPrices(t)
 
 	st := wireTier3b(hub, 3)
 
@@ -137,6 +139,8 @@ func TestSpokePerConnectionRateBuckets(t *testing.T) {
 	pollLog(t, hub2, spoke)("hub2 materializes the spoke row", func() bool {
 		return countRows(hub2.db, `SELECT COUNT(*) FROM models WHERE name='beta/hub2/mine'`) == 1
 	})
+	hub1.acceptAllPrices(t) // #124: born gated — accept so both hubs can spend
+	hub2.acceptAllPrices(t)
 
 	st := wireTier3b(spoke, 3)
 

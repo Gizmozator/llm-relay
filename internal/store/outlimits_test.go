@@ -162,6 +162,7 @@ func TestFedMaterializeOutLimitsRoundTrip(t *testing.T) {
 	if err := store.UpsertFedModel(d, syn.ID, in); err != nil {
 		t.Fatal(err)
 	}
+	acceptBirthGate(t, d, "hub/alpha") // #124: born gated
 	row, _, err := store.ModelByName(d, "hub/alpha")
 	if err != nil {
 		t.Fatal(err)
