@@ -36,7 +36,13 @@ of date*). When the update check (below) also knows a newer GitHub release,
 that release rides the same red banner as its releases link — the two
 version notices escalate into one banner and never stack (#99). Instances
 whose versions don't parse as semver (`dev`, bare
-shas from untagged builds) are never compared or flagged. To cut a release:
+shas from untagged builds) are never compared or flagged. Each peer the banner
+names carries its **kind** (`hub`/`spoke`/`remote`) beside its name, so a
+machine name reads as a machine, not a version hash (#123). That name is
+`INSTANCE_NAME` when set; otherwise the hostname, and a Docker short container
+ID (a bare 12-hex hostname) falls back to `llm-relay` rather than the
+meaningless hex — set `INSTANCE_NAME` on a containerised relay so its peers
+show a real name. To cut a release:
 `git tag v0.2.0 && git push origin v0.2.0 && make docker-release` — the
 Gitea-registry image lands as `:v0.2.0` and `:latest`, and every connected
 relay learns the new stamp from the next handshake. Pushing the same tag to

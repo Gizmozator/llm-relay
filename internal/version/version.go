@@ -17,6 +17,28 @@ import (
 // either form.
 var describeRe = regexp.MustCompile(`^[vV]?(\d+)\.(\d+)\.(\d+)(?:-(\d+)-g[0-9a-fA-F]+)?(?:-dirty)?$`)
 
+// containerIDRe matches a Docker short container ID exactly: 12 lowercase
+// hex chars. `docker run` assigns this as the container's hostname, so
+// os.Hostname() inside a container returns it — a meaningless peer name that
+// reads like a version hash in the version banner (#123). Anchored on both
+// ends: only this exact shape is a container ID; a real hostname, a compose
+// service name, or a longer/uppercase hex string is left alone.
+var containerIDRe = regexp.MustCompile(`^[0-9a-f]{12}$`)
+
+// DisplayInstance turns a hostname into a display name for this instance.
+// A hostname that is exactly a Docker short container ID is not a name a
+// human can read (it looks like a version id), so it falls back to the
+// generic "llm-relay". Every other hostname — a real machine name, a compose
+// service name — passes through untouched. Pure: it does not read the
+// environment; callers pass os.Hostname()'s result and keep their own
+// "hostname lookup failed" fallback.
+func DisplayInstance(hostname string) string {
+	if containerIDRe.MatchString(hostname) {
+		return "llm-relay"
+	}
+	return hostname
+}
+
 // States of a remote version relative to this build.
 const (
 	Older   = "older"

@@ -59,11 +59,13 @@ func buildVersion() string {
 }
 
 // fedOptions builds the federation manager options. The version is the
-// only field derived from the build; PeerInflight comes from the env
-// (RELAY_PEER_MAX_INFLIGHT, ticket #46); everything else takes the
-// production defaults.
+// only field derived from the build; PeerInflight and InstanceName come from
+// the env (RELAY_PEER_MAX_INFLIGHT, ticket #46; INSTANCE_NAME, ticket #123);
+// everything else takes the production defaults. An empty InstanceName lets
+// fed.NewManager fall back to the hostname (container-ID-safe).
 func fedOptions(cfg *config.Config) *fed.Options {
-	return &fed.Options{Version: buildVersion(), PeerInflight: cfg.PeerMaxInflight}
+	return &fed.Options{Version: buildVersion(), PeerInflight: cfg.PeerMaxInflight,
+		InstanceName: cfg.InstanceName}
 }
 
 // assertProductionBcryptCost returns an error unless auth.BcryptCost is the
@@ -164,8 +166,10 @@ func run() error {
 	// WebSocket channels for remote:// backends, accepted on any role.
 	// The proxy tunnels remote:// traffic through it, the health cache
 	// answers "online = live channel" from it, and the admin API mints
-	// its connect tokens.
-	remoteReg := remote.NewRegistry(d, nil, "", buildVersion())
+	// its connect tokens. The name is the same INSTANCE_NAME the federation
+	// uses (#123); empty lets NewRegistry fall back to the hostname
+	// (container-ID-safe).
+	remoteReg := remote.NewRegistry(d, nil, cfg.InstanceName, buildVersion())
 	defer remoteReg.CloseAll("shutdown")
 
 	apiSrv := &api.Server{DB: d, JWTSecret: cfg.JWTSecret, JWTTTL: 12 * time.Hour,
