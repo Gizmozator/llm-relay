@@ -32,6 +32,15 @@ var containerIDRe = regexp.MustCompile(`^[0-9a-f]{12}$`)
 // service name — passes through untouched. Pure: it does not read the
 // environment; callers pass os.Hostname()'s result and keep their own
 // "hostname lookup failed" fallback.
+//
+// DISPLAY-ONLY by contract: the result feeds hello/hello_ack names, version
+// warnings and audit labels — identity is keyed by ids and link rows (peer
+// ids, backend ids, connect tokens), never by this name, so two instances
+// MAY legitimately share a display name (N containers all "llm-relay", or
+// two machines both named "localhost" — true before this helper too). Code
+// that starts keying anything on InstanceName is wrong; the collapse to a
+// generic name makes that trap explicit rather than hiding it behind
+// per-container hex (#123 review: the name is not an identifier).
 func DisplayInstance(hostname string) string {
 	if containerIDRe.MatchString(hostname) {
 		return "llm-relay"
