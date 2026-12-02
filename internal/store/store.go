@@ -1385,9 +1385,22 @@ func updateModelTx(tx *sql.Tx, id int64, name *string, enabled *bool, prices [4]
 // fold's), and price_image rides a different UNIT (micro-units per image,
 // not per 1M), so it travels as its own patch field rather than a fifth
 // array slot that would invite the 10^6 unit mix-up.
+// Consequence (review #118): the federation fold never carries
+// price_image — materialized rows keep 0. That is sound while image
+// traffic is explicitly refused over the federation (fedImageRefused,
+// #118): a borrowed row has no image price to fold because no peer can
+// bill one here. A future image-federation ticket must extend the fold
+// AND remove the refusal together, or borrowed image rows bill free.
 func updateModelPriceImageTx(tx *sql.Tx, id int64, price *int64) error {
 	if price == nil {
 		return nil
+	}
+	// #118 ocr: the [4]-array token path's non-negativity is validated
+	// upstream at the door; this separate door validates HERE — a negative
+	// per-image price would bill negative cost (free images plus a
+	// growing credit) straight into the ledger sum.
+	if *price < 0 {
+		return fmt.Errorf("%w: price_image must be >= 0", ErrInvalid)
 	}
 	_, err := tx.Exec(`UPDATE models SET price_image=? WHERE id=?`, *price, id)
 	return err

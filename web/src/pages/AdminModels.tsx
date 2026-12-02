@@ -1233,20 +1233,21 @@ function ModelDrawer({
       </DrawerRow>
 
       {/* #118: the per-image price rides its own row because its unit is
-          different — micro-units PER IMAGE, not per 1M like the token
-          prices above. The copy spells the unit out: mixing the two units
-          puts the ledger out by 10^6. */}
+          different — PER IMAGE, not per 1M like the token prices above —
+          but it DISPLAYS and COMMITS in currency like its neighbours
+          (#118 ocr): a raw micro-units box beside currency boxes is a
+          trap where typing "0.04" rounds to 0 and makes images free. */}
       <DrawerRow
-        label="Price per image"
-        help="Charged in micro-units per image — a different unit from the per-1M token prices above. 0 = free."
+        label={`Price per image${currency ? ` (${currency})` : ''}`}
+        help="Charged per image — one image, one unit, unlike the per-1M token prices above. 0 = free."
       >
         {locked ? (
-          <span className="mono">{m.price_image} micro-units per image</span>
+          <span className="mono">{microToPerM(m.price_image)} per image</span>
         ) : (
           <EditableNumber
-            display={String(m.price_image)}
+            display={microToPerM(m.price_image)}
             ariaLabel={`Price per image of ${m.name}`}
-            onCommit={(n) => patch(m.id, { price_image: Math.round(n) })}
+            onCommit={(n) => patch(m.id, { price_image: Math.round(n * 1e6) })}
           />
         )}
       </DrawerRow>

@@ -367,18 +367,17 @@ test('#53 the drawer is a focus-trapped dialog with a responsive scrim', () => {
 test('#118 the drawer carries the per-image price with the unit spelled out', () => {
   const am = src('./pages/AdminModels.tsx');
   const drawer = am.slice(am.indexOf('function ModelDrawer'), am.indexOf('function GroupDrawer'));
-  // Its own row, not a fifth cell in "Prices per 1M": the unit is
-  // micro-units PER IMAGE, not per 1M — the copy must say it out loud
-  // (mixing the two units puts the ledger out by 10^6).
-  assert.match(drawer, /label="Price per image"/);
-  assert.match(drawer, /micro-units per image/);
+  // Its own row, not a fifth cell in "Prices per 1M": the unit is PER
+  // IMAGE, not per 1M — but the box displays/commits in CURRENCY like its
+  // token-price neighbours (#118 ocr: raw micro-units beside currency
+  // boxes is the trap where typing "0.04" rounds to 0 and images go free).
+  assert.match(drawer, /label=\{`Price per image\$\{currency/);
+  assert.match(drawer, /Charged per image/);
   assert.match(drawer, /Price per image of \$\{m\.name\}/);
-  // Raw micro-units commit — NO ×1e6 (that is the token-price idiom and
-  // would bill images 10^6 too cheap).
-  assert.match(drawer, /price_image: Math\.round\(n\)/);
-  assert.doesNotMatch(drawer, /price_image: Math\.round\(n \* 1e6\)/);
-  // The locked (synthetic) shape prints the stored value WITH the unit.
-  assert.match(drawer, /\{m\.price_image\} micro-units per image/);
+  assert.match(drawer, /price_image: Math\.round\(n \* 1e6\)/);
+  assert.doesNotMatch(drawer, /price_image: Math\.round\(n\)/);
+  // The locked (synthetic) shape prints the converted value WITH the unit.
+  assert.match(drawer, /\{microToPerM\(m\.price_image\)\} per image/);
 });
 
 test('#118 the client types carry price_image', () => {

@@ -60,7 +60,7 @@ type UsageEvent struct {
 }
 
 // maxRowCostMicro bounds one stored cost column (#40). pricing.mulDiv
-// saturates each line item at MaxInt64/4 so Costs.Total cannot overflow
+// saturates each line item at MaxInt64/8 so Costs.Total cannot overflow
 // within one row — but a single crafted row (hostile upstream reporting
 // near-int64-max token counts, or an absurd admin price) can still carry
 // a cost_total near MaxInt64, and ONE such row poisons every
