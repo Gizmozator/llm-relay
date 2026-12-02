@@ -94,9 +94,12 @@ test('#108 spoke-side hub://c rows get the synthetic treatment (#105)', () => {
   assert.match(am, /\.filter\(\(b\) => isSyntheticBackendUrl\(b\.base_url\)\)/);
   assert.match(am, /const isSynthetic = \(m: CatalogModel\) => syntheticBackendIds\.has\(m\.backend_id\)/);
   // 2. the table share-tag guard and the speed formatter take that flag;
-  assert.match(am, /\{!isSynthetic\(m\) && \(/);
+  // #116: the guard exempts hub-side borrowed rows (there the stored value is
+  // real); a spoke-side hub://c row still fails both guards → no share tag.
+  assert.match(am, /\{\(!isSynthetic\(m\) \|\| hubBorrowed\(m\)\) && \(/);
   assert.match(am, /\{speedLabel\(m, isSynthetic\(m\)\)\}/);
   // 3. the drawer receives it, and the lock copy is keyed on it.
   assert.match(am, /synthetic=\{isSynthetic\(drawerModel\)\}/);
-  assert.match(am, /isSynthetic\(m\)\s*\n\s*\? 'Managed by the peer/);
+  assert.match(am, /if \(hubBorrowed\(m\)\) \{\n\s*return 'Borrowed from a peer/);
+  assert.match(am, /return 'Managed by the peer/);
 });

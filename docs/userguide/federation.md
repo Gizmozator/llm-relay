@@ -162,16 +162,47 @@ the relays owned by the selected **users** (a spoke may use the model when its
 owner is listed), and `owner only` shares it with the backend owner's relays
 only (see the backend Owner field). On a spoke, `allowlist` and `owner only` are
 effectively local — only `all` is pushed. Borrowed (materialized) rows are the
-exception: their sharing is managed by the peer that provides them. The hub
-re-advertises them to its other spokes and serves their requests (the merged
-pool) while the provider shares them; a spoke only consumes them locally —
-neither re-advertises nor serves them onward. So the drawer shows their
-effective value — *all · via relay* on a hub, *off · local only* on a spoke
-(the stored flag is `off` by design — materialization never writes it, and
-editing here does nothing) — and the table carries no share tag for them. Nothing leaves the box until
+exception on a hub — see **Your say on borrowed rows** below; on a spoke a
+borrowed row stays read-only at *off · local only* (a spoke never
+re-advertises a borrowed row and never serves it onward — the stored flag is
+`off` by design there and editing it does nothing). Nothing leaves the box until
 you opt a model in. Quickstart: hub → *My keys →
 Server token* → spoke → *Admin → Federation → spoke + hub URL + token* → spoke
 *Models* → set the models to share to `all`.
+
+## Your say on borrowed rows (hub, #116)
+
+A hub normally re-shares what its spokes share *as-is* — while the provider
+keeps sharing a model, the hub re-advertises it to its other spokes and serves
+their requests. **You decide whether that is what you want.** On a hub, every
+borrowed row (the rows that came from a spoke) opens three controls in its
+drawer — and the same Enabled switch and share tag sit in the table row:
+
+- **Enabled** — off takes the model off your hub completely: local users can't
+  use it, and the hub neither advertises it to the other spokes nor forwards
+  requests for it. The provider's re-pushes will **not** turn it back on.
+- **Share** — `all` (the default, *inherit*): re-share to every other spoke
+  while the provider shares it. `local` (stored `off`): this hub keeps it to
+  itself — local use is unaffected, that is Visibility. `allowlist`: only the
+  spokes you tick. The allowlist names **your spokes**, not users — usernames
+  never cross between relays.
+- **Visibility** — public/internal, like any local row (hide a borrowed row
+  from the catalog while you expose it through a group name).
+
+Everything else on the row (name, prices, limits) stays owned by the provider.
+
+**Worked recipe** — spoke *dev-box* shares `llama-70b`; its provider asks you
+to keep it to their own testing while it is beta. On the hub's **Models** page
+open `llama-70b` → set **Share** to `allowlist` → tick only **dev-box** in the
+**Peer allowlist** that appears. From the next push on, no other spoke sees the
+model and requests for it from other spokes are refused with *"model is not
+shared with this peer"* — while dev-box keeps using it and your own users are
+untouched. Switch Share back to `all` when beta ends.
+
+The three switches are durable: a provider re-push updates the model's data
+but never re-enables a row you disabled or undoes your share choice. Disabling
+a borrowed row is per model; to stop everything a spoke shares, disable or
+remove the peer on the **Federation** page.
 
 ## Who shares what with whom
 

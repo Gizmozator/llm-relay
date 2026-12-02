@@ -227,6 +227,10 @@ export type ModelPatch = Partial<{
   /** Replaces the allowlist wholesale; only accepted together with
    *  fed_visibility 'allowlist' (server rule). */
   fed_user_ids: number[];
+  /** Borrowed-row allowlist (#116): replaces the peer allowlist wholesale;
+   *  only accepted together with fed_visibility 'allowlist' on a hub-side
+   *  borrowed row (server rule). */
+  fed_peer_ids: number[];
   /** Admission fast-pass (ticket #33): 'off' | 'owner' | 'allowlist'. */
   fastpass_mode: FastpassMode;
   /** Replaces the fast-pass user allowlist wholesale; only accepted
@@ -276,6 +280,10 @@ export interface CatalogModel {
    *  fed_visibility is 'allowlist'). */
   fed_visibility: FedVisibility;
   fed_user_ids: number[];
+  /** Borrowed-row allowlist side (#116): peer ids when fed_visibility is
+   *  'allowlist' on a materialized row ('' row absent = []), empty otherwise.
+   *  Peer-based on purpose — usernames never cross spokes. */
+  fed_peer_ids: number[];
   /** Local alias (#52): the second, globally unique name this model answers
    *  to ('' = none). On federation rows this starts as the peer wire name. */
   alias: string;

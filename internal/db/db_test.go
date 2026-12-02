@@ -404,3 +404,78 @@ func TestMigrateConcurrentIsNoOp(t *testing.T) {
 		t.Errorf("schema unusable after concurrent migrate: %v", err)
 	}
 }
+
+// 0034 (#116): the borrowed-row admin flags become real on a hub, and the
+// default share mode is 'all' (inherit the provider). Rows materialized
+// before #116 carry 'off' — the value the materializer never wrote and no
+// gate ever read — so the migration flips every synthetic-backend row
+// ('peer://…' borrowed-from-spokes AND 'hub://…' spoke-side) to 'all',
+// matching what the INSERT default becomes. Spoke-side flags are inert, so
+// flipping them is harmless; a deliberate 'allowlist'/'owner' is left alone.
+func TestMigrate0034FlipsBorrowedRows(t *testing.T) {
+	d, err := Open(filepath.Join(t.TempDir(), "b34.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	applyUpTo(t, d, "0033_fed_provider_online.sql")
+	insert := func(beName, beURL, model, vis string) {
+		t.Helper()
+		if _, err := d.Exec(`INSERT INTO backends(name, base_url, created_at) VALUES(?,?, 'now')`,
+			beName, beURL); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Exec(`INSERT INTO models(backend_id, upstream_model, name, fed_visibility)
+			SELECT id, 'up', ?, ? FROM backends WHERE name=?`, model, vis, beName); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert("local", "http://engine:8080", "local-off", "off")
+	insert("peer5", "peer://5", "borrowed-off", "off")
+	insert("peerp9", "peer://p9", "link-off", "off")
+	insert("hubc1", "hub://c1", "spokeside-off", "off")
+	insert("peer6", "peer://6", "borrowed-list", "allowlist")
+
+	if err := Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	visOf := func(model string) string {
+		t.Helper()
+		var v string
+		if err := d.QueryRow(`SELECT fed_visibility FROM models WHERE name=?`, model).Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	for _, model := range []string{"borrowed-off", "link-off", "spokeside-off"} {
+		if v := visOf(model); v != "all" {
+			t.Errorf("%s fed_visibility = %q, want all (flipped by 0034)", model, v)
+		}
+	}
+	if v := visOf("local-off"); v != "off" {
+		t.Errorf("local row = %q, want off (local rows are not borrowed)", v)
+	}
+	if v := visOf("borrowed-list"); v != "allowlist" {
+		t.Errorf("deliberate allowlist row = %q, want allowlist (only 'off' flips)", v)
+	}
+	// The new table exists and cascades with the model row.
+	if _, err := d.Exec(`INSERT INTO users(username, pass_hash, role, created_at) VALUES('o','h','user','now')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO peers(name, owner_user_id, key_hash, created_at) VALUES('p',1,'h1','now')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO fed_peer_allowlist(model_id, peer_id) VALUES(1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`DELETE FROM models WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM fed_peer_allowlist`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("allowlist rows survived the model delete: %d", n)
+	}
+}

@@ -32,6 +32,25 @@ Settings keys `federation_role` (`standalone` default | `hub` | `spoke`), `fed_n
 
 Names: hub canonical `<hub-slug>/<owner>/<model>` (2-seg ownerless; hub slug = sanitize(`fed_name`) fallback "hub"); spoke keeps frame `global_name` verbatim else builds `<slug>/<owner>/<model>`; spoke's plain name stored as `models.alias` AND `models.fed_wire_name` — forwarding rewrites to the WIRE name (`upstreamFor`, `rewriteWireName`), so since #52 an admin may re-claim a materialized row's alias for a local nickname: the upsert only rewrites the alias while it still equals the row's previous wire name (admin-set aliases survive re-pushes; clearing hands the alias back to the materializer). Federated groups → `<slug>/<group>`, `model_groups.federated=1`, members forced internal (`prev_visibility` saved). Collisions with local group/public model → skip+log. Lifecycle: channel death → rows **disabled, kept** (model-id stability); peer delete → cascade; conn delete → `DeleteConnSynthetic`; startup/role-change → `PurgeSynthetic`. `nil` catalog = no data (don't prune), `[]` = shares nothing (prune all).
 
+## Admin controls on borrowed rows (ticket #116)
+
+On a HUB, materialized rows (`peer://<peerID>` backends — spoke-sourced) are not fully frozen: the admin owns exactly four knobs, and the store function that writes them (`store.UpdateFedBorrowedPatch`) can write nothing else. The API door (`AdminUpdateModel`, `hubBorrowed` branch) opens only when role=`hub` (read from settings, `SettingFedRole`) AND the row's backend parses as `peer://` with no connection segment — spoke-side forms (`hub://c…`, `peer://c…`) stay frozen everywhere (a spoke never re-advertises; editing there would lie), and standalone has no peers so nothing a share flag could mean.
+
+Editable: `enabled` (the "I do not want this model on my hub" switch), `visibility` (public/internal — the group-member case), `fed_visibility` (`off` | `all` | `allowlist` — **never `owner`**: it is user-derived and usernames never cross spokes) and the peer allowlist `fed_peer_ids` (join table `fed_peer_allowlist(model_id, peer_id)`, migration 0034; the `fed_user_ids` idiom but PEER-based by owner decision). `allowlist` requires a non-empty list (an empty list that silently withholds from everyone is what `off` says out loud); switching back to `off`/`all` clears the list on purpose.
+
+**Persistence rule**: the materializer's UPDATE arms (both the plain and the #59 gated one) never write `enabled`, `visibility` or `fed_visibility` — only the INSERT takes defaults (`enabled=1`, `public`, `fed_visibility='all'` = inherit: the row exists only while the provider shares it, so re-sharing IS the provider's intent). A provider re-push can never resurrect a disabled row or undo a share override. Migration 0034 flipped pre-#116 synthetic rows `off`→`all` to match the new INSERT default (spoke-side flags are inert, so flipping them is harmless).
+
+**The gates** all share ONE verdict (`store.fedBorrowVisible`: enabled AND fed_visibility admits the peer; unknown values fail closed):
+
+| gate | where | effect when withheld |
+|---|---|---|
+| relay frame filter | `catalog.go pushHubCatalog` — flags hoisted once per push (`FedBorrowedAdmin`; a failed read skips ALL relay frames, the failure re-arm heals) | row absent from the frame to that destination (empty frame still sent → prune) |
+| serve-here gate | `proxy/fedserving.go fedShareVisible` syn branch → `FedBorrowVisible` | 403 `model %q is not shared with this peer` |
+| forward gate | `fed/serve.go transitFrame` → `FedNameWithheldForPeer` (name-based, **sees disabled rows** — ResolveTarget would not) | ResEnd error, same phrase |
+| group-member filter | `catalog.go memberVisible` + `PeerSharedModelIDs` borrowed arm | member hidden from that peer's group frame |
+
+Precedence: `enabled=0` → dead locally AND toward every peer AND never forwarded; `off` → never relayed, local use unaffected (that is `visibility`); `allowlist` w/o P → withheld from P; `allowlist` w/ P → relayed if enabled; `all` → relayed if enabled (inherit). Provider gone → the row is pruned by the materializer; channel death disables the BACKENDS (never model rows).
+
 ## What "online" means for a borrowed row (ticket #113)
 
 A borrowed row's badge folds TWO independent facts, each with exactly one source: the **channel** (the WS tunnel to the provider — the only liveness the Status frame ever carried) and the **provider's own probe verdict** for the backend behind the model. The catalog frame gained an additive per-model stamp for the second: `CatalogModel.online` (`*bool`, omitempty) — the provider stamps it from its health cache when the frame is built, and a health transition in either direction re-arms the debounced catalog push, so the stamp follows an engine death AND its recovery (the reload case: 502s then 200s). The consumer persists it per row (`models.fed_provider_online`, migration 0033); the effective online is **channel alive AND provider says online** — the live-view badge folds both, and the Federation Servers chips show a provider-offline row visibly as `(offline)`.

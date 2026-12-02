@@ -279,7 +279,7 @@ func (cc *catalogCtl) pushAll() {
 		// push (peers × origins owner lookups + one group-list query per
 		// peer); one N-peer push now costs O(N) queries total.
 		pre := cc.hubPushData()
-		failed := !pre.groupsOK // logged once at hubPushData
+		failed := !pre.groupsOK || !pre.adminOK // each logged once at hubPushData
 		for _, p := range peers {
 			if !cc.pushHubCatalog(p.PeerID, pre) {
 				failed = true
@@ -338,6 +338,17 @@ type hubPushData struct {
 	globals  map[int64]map[string]string
 	groups   []store.CatalogGroup
 	groupsOK bool
+	// admin (ticket #116): the hub admin's per-row control flags for every
+	// materialized row, keyed by relay origin and lookup name — the relay
+	// filter's switch (enabled / fed_visibility / peer allowlist). Read
+	// ONCE per push here (pushes are debounced and rare; two queries beat a
+	// cached map with two invalidation points), consulted per destination.
+	// adminOK=false means the read failed: relaying unfiltered could leak a
+	// withheld row, so the relay frames are skipped for this push (the
+	// failure re-arm heals) while the hub's own frame — which never reads
+	// these flags — still goes out.
+	admin   map[int64]map[string]*store.FedRowAdmin
+	adminOK bool
 }
 
 func (cc *catalogCtl) hubPushData() hubPushData {
@@ -360,9 +371,18 @@ func (cc *catalogCtl) hubPushData() hubPushData {
 	groups, err := store.ListHubGroups(cc.db)
 	if err != nil {
 		cc.mgr.opts.Log.Printf("fed: hub group list: %v (own frame skipped for every peer this push)", err)
+		pre.groupsOK = false
+	} else {
+		pre.groups, pre.groupsOK = groups, true
+	}
+	// #116: the borrowed-row admin flags for the relay filter (see the
+	// hubPushData field comment for why one hoisted read beats a cache).
+	admin, aerr := store.FedBorrowedAdmin(cc.db)
+	if aerr != nil {
+		cc.mgr.opts.Log.Printf("fed: borrowed-row admin flags: %v (relay frames skipped for every peer this push)", aerr)
 		return pre
 	}
-	pre.groups, pre.groupsOK = groups, true
+	pre.admin, pre.adminOK = admin, true
 	return pre
 }
 
@@ -443,46 +463,72 @@ func (cc *catalogCtl) pushHubCatalog(peerID int64, pre hubPushData) bool {
 		return false
 	}
 	ok := true
-	for origin, models := range cc.others(peerID) {
-		// Stamp each relayed model's Owner with the advertising peer's
-		// hub-side owner name (ticket #24): the spoke sent no owner (its
-		// local usernames stay home), and the namespaced name a receiving
-		// spoke builds must describe the provider by the identity the HUB
-		// knows — the peer registration owner. Echo ban: `others` already
-		// excluded peerID's own catalog, so nothing a peer shares is echoed
-		// back to it. GlobalName carries the hub's canonical name for the
-		// row (hub-side global naming): the receiving spoke uses it verbatim
-		// so the string — uniquify suffixes included — is identical on the
-		// hub and on every spoke. Read from the materialized rows (the DB is
-		// the naming authority); a frame that raced materialization relays
-		// without it and the next push corrects.
-		relayed := make([]CatalogModel, 0, len(models))
-		// NOTE: the lookup flag must NOT be named `ok` — an earlier `owner,
-		// ok :=` re-declared ok in the loop body (owner was new), shadowing
-		// pushHubCatalog's accumulator, so a failed relay Send below wrote
-		// to the dead inner copy and pushAll skipped the failure re-arm
-		// (ocr #48-high).
-		owner, known := pre.owners[origin]
-		if !known {
-			// The origin landed AFTER the snapshot (a catalog frame from a
-			// peer that connected mid-push — cc.others is re-read per
-			// destination, the snapshot is not): lazy-fill its entry with
-			// the same reads so this frame carries proper attribution
-			// instead of relaying the new spoke ownerless until the next
-			// push (ticket #39 review).
-			owner = cc.fillOrigin(&pre, origin)
-		}
-		globals := pre.globals[origin]
-		for _, mdl := range models {
-			mdl.Owner = owner
-			if g, ok := globals[mdl.Name]; ok {
-				mdl.GlobalName = g
+	// #116: with the admin-flag read failed, every relay frame this push
+	// would send is unfiltered — and an unfiltered relay can leak a row the
+	// admin withheld (off / disabled / foreign allowlist), the exact lie
+	// this ticket exists to kill. Skip the relay frames (the failure re-arm
+	// heals next push); the hub's own frame below does not read these flags
+	// and still goes out.
+	if !pre.adminOK {
+		ok = false
+	} else {
+		for origin, models := range cc.others(peerID) {
+			// Stamp each relayed model's Owner with the advertising peer's
+			// hub-side owner name (ticket #24): the spoke sent no owner (its
+			// local usernames stay home), and the namespaced name a receiving
+			// spoke builds must describe the provider by the identity the HUB
+			// knows — the peer registration owner. Echo ban: `others` already
+			// excluded peerID's own catalog, so nothing a peer shares is echoed
+			// back to it. GlobalName carries the hub's canonical name for the
+			// row (hub-side global naming): the receiving spoke uses it verbatim
+			// so the string — uniquify suffixes included — is identical on the
+			// hub and on every spoke. Read from the materialized rows (the DB is
+			// the naming authority); a frame that raced materialization relays
+			// without it and the next push corrects.
+			relayed := make([]CatalogModel, 0, len(models))
+			// NOTE: the lookup flag must NOT be named `ok` — an earlier `owner,
+			// ok :=` re-declared ok in the loop body (owner was new), shadowing
+			// pushHubCatalog's accumulator, so a failed relay Send below wrote
+			// to the dead inner copy and pushAll skipped the failure re-arm
+			// (ocr #48-high).
+			owner, known := pre.owners[origin]
+			if !known {
+				// The origin landed AFTER the snapshot (a catalog frame from a
+				// peer that connected mid-push — cc.others is re-read per
+				// destination, the snapshot is not): lazy-fill its entry with
+				// the same reads so this frame carries proper attribution
+				// instead of relaying the new spoke ownerless until the next
+				// push (ticket #39 review).
+				owner = cc.fillOrigin(&pre, origin)
 			}
-			relayed = append(relayed, mdl)
-		}
-		if err := conn.SendTimeout(&Catalog{T: TCatalog, Origin: origin, Models: relayed}, cc.sendBudget); err != nil {
-			cc.mgr.opts.Log.Printf("fed: relay catalog origin %d → peer %d: %v", origin, peerID, err)
-			ok = false
+			globals := pre.globals[origin]
+			flags := pre.admin[origin]
+			for _, mdl := range models {
+				mdl.Owner = owner
+				gname := ""
+				if g, ok := globals[mdl.Name]; ok {
+					mdl.GlobalName = g
+					gname = g
+				}
+				// #116 relay filter: drop what the hub admin withholds from
+				// THIS destination — row disabled, fed_visibility 'off', or
+				// 'allowlist' without the destination peer. A frame entry
+				// with no materialized row yet (raced materialization) has
+				// no admin state to consult and relays as today; the next
+				// push sees the row.
+				if relayWithheldFor(flags, gname, mdl.Name, peerID) {
+					continue
+				}
+				relayed = append(relayed, mdl)
+			}
+			// An all-withheld origin still sends its (empty) frame: a missing
+			// frame reads as "no data" on the spoke (prune skipped) while []
+			// legitimately prunes — and prune is what removes the borrowed
+			// rows from the destination's catalog.
+			if err := conn.SendTimeout(&Catalog{T: TCatalog, Origin: origin, Models: relayed}, cc.sendBudget); err != nil {
+				cc.mgr.opts.Log.Printf("fed: relay catalog origin %d → peer %d: %v", origin, peerID, err)
+				ok = false
+			}
 		}
 	}
 	models, err := store.ListHubShareable(cc.db, peerID)
@@ -508,6 +554,22 @@ func (cc *catalogCtl) pushHubCatalog(peerID int64, pre hubPushData) bool {
 		ok = false
 	}
 	return ok
+}
+
+// relayWithheldFor resolves one relayed frame entry to its materialized
+// row's admin flags and asks the shared verdict (FedRowAdmin.WithheldFor →
+// store.fedBorrowVisible — one rule for relay, serve and forward). The
+// canonical (global) name is tried first: it is what the hub's own naming
+// authority stamped for this wire name; the plain frame name is the fallback
+// for a frame that raced materialization (row still named plain). A miss on
+// both means no row exists to withhold anything → relay as today.
+func relayWithheldFor(flags map[string]*store.FedRowAdmin, canonical, plain string, destPeer int64) bool {
+	if canonical != "" {
+		if f := flags[canonical]; f != nil {
+			return f.WithheldFor(destPeer)
+		}
+	}
+	return flags[plain].WithheldFor(destPeer)
 }
 
 // groupVisibility preloads what the group filter needs for one peer (the
@@ -543,13 +605,26 @@ func visibleGroups(groups []store.CatalogGroup, peerID int64, allow map[int64]bo
 
 // memberVisible answers whether the group member is visible to peerID from
 // the data ListHubGroups already carried: a materialized row (synthetic
-// backend) is visible to everyone but its origin; a local row needs the
-// sharing rules, with the allowlist and owner resolutions preloaded in the
-// shared set (both were resolved by PeerSharedModelIDs through the peer's
-// owner).
+// backend) is visible to everyone but its origin AND subject to the hub
+// admin's #116 flags (off hides, allowlist admits only the peers on
+// fed_peer_allowlist — resolved into `allow` by PeerSharedModelIDs's
+// borrowed arm, all = inherit = today); a local row needs the sharing rules,
+// with the allowlist and owner resolutions preloaded in the shared set (both
+// were resolved by PeerSharedModelIDs through the peer's owner). A disabled
+// borrowed member never reaches this filter at all: ListHubGroups only lists
+// enabled rows, so the group frame cannot name a row the admin disabled.
 func memberVisible(mem store.FedGroupMember, peerID int64, allow map[int64]bool) bool {
 	if kind, origin, syn := store.SyntheticBaseURL(mem.BaseURL); syn {
-		return kind == store.FedSchemePeer && origin != peerID
+		if kind != store.FedSchemePeer || origin == peerID {
+			return false
+		}
+		switch mem.FedVisibility {
+		case store.FedVisAll:
+			return true
+		case store.FedVisAllowlist:
+			return allow[mem.ModelID]
+		}
+		return false // 'off' (and 'owner', never set on a borrowed row): fail closed
 	}
 	switch mem.FedVisibility {
 	case store.FedVisAll:
