@@ -29,11 +29,24 @@ func TestSpokeToSpokeTransitResponses(t *testing.T) {
 	spokeA := newRelay(t, "spoke-a")
 	spokeA.becomeSpoke(hub, tokA)
 	poll(t, "A online", func() bool { return hub.mgr.Online(pa.ID) })
+	// #124: the hub's copy of gamma is BORN GATED and a gated row is
+	// withheld from every downstream push — the hub must accept before A
+	// can materialize the row at all (same ordering as the chat transit).
+	poll(t, "gamma materialized on the hub", func() bool {
+		var n int
+		if err := hub.db.QueryRow(`SELECT COUNT(*) FROM models m JOIN backends b ON b.id=m.backend_id
+			WHERE b.base_url LIKE 'peer://%' AND m.name LIKE '%gamma'`).Scan(&n); err != nil {
+			return false
+		}
+		return n > 0
+	})
+	hub.acceptAllPrices(t)
 	var global string
 	poll(t, "gamma relayed to A under the hub's global name", func() bool {
 		return spokeA.db.QueryRow(`SELECT m.name FROM models m JOIN backends b ON b.id=m.backend_id
 			WHERE b.base_url=? AND m.alias IS NULL`, relayedBase(t, spokeA, pb.ID)).Scan(&global) == nil
 	})
+	spokeA.acceptAllPrices(t)
 
 	resp, body := spokeA.responses(global)
 	if resp.StatusCode != 200 || !strings.Contains(string(body), "from-spoke-b") {
