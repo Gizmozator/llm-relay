@@ -42,23 +42,6 @@ export function Empty({ label = 'Nothing here yet.' }: { label?: string }) {
   return <div className="empty">{label}</div>;
 }
 
-/**
- * Persistent dim note for a failing background refresh over retained data
- * (#115). The in-flight blink is gone repo-wide — a poll that is merely
- * running shows nothing, the rows update in place — but the #41 honesty it
- * was meant to provide belongs to the FAILED poll: data is retained and the
- * refresh is erroring, so what is on screen may be out of date. This note
- * appears once and stays until the next successful poll: no blink, no
- * layout jump. One shared component so the wording cannot
- * drift page by page (the repo's no-hand-copy idiom); pages that already
- * carry their own stale&&error Banner (Fairness, Usage, AdminModels,
- * AdminFedPerf — the audit's honest four) keep it instead.
- */
-export function StaleNote({ stale, error }: { stale: boolean; error?: string | null }) {
-  if (!stale || !error) return null;
-  return <p className="dim">Auto-refresh failing — data may be out of date.</p>;
-}
-
 export function Modal({
   title,
   onClose,

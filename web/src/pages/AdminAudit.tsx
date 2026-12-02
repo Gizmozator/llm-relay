@@ -87,13 +87,12 @@ export default function AdminAuditPage() {
 
   // One copy of the failed-refresh banner, rendered in both the empty and
   // the table branch — a wording change must not fix one and miss the
-  // other (scan2 ocr round).
+  // other (scan2 ocr round). It is also the page's ONLY failure message:
+  // the in-flight blink line is gone (#115) and a shared note on top of
+  // this banner would double-message the same condition (#115 ocr round).
   const refreshFailed = data.error ? (
     <Banner>Refresh failed — showing the last loaded page. {data.error}</Banner>
   ) : null;
-  // #115: the in-flight blink line is gone — this banner is the page's
-  // ONLY failure message (it already covered retained + failing, so
-  // the shared StaleNote would have double-messaged it).
 
   return (
     <div className="page">

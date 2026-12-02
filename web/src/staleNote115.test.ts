@@ -27,33 +27,27 @@ test('#115 no in-flight "Refreshing…" render survives anywhere in pages/ or co
   }
 });
 
-test('#115 the shared note is one component with one wording, gated on stale && error', () => {
-  const ui = src('./components/ui.tsx');
-  assert.match(ui, /export function StaleNote\(\{ stale, error \}/);
-  assert.match(ui, /if \(!stale \|\| !error\) return null/);
-  assert.match(ui, /<p className="dim">Auto-refresh failing — data may be out of date\.<\/p>/);
-  // The wording lives exactly once: pages call the component, they never
-  // hand-copy the sentence (the repo's no-hand-copy idiom).
-  for (const f of pageSources()) {
-    if (f === './components/ui.tsx') continue;
-    assert.ok(!src(f).includes('Auto-refresh failing'), `${f} hand-copies the note wording`);
+test('#115 the shared note never shipped: every page already had its Banner, so the component is dead code', () => {
+  // ocr round 2: the peering drawer ALSO had a retained-branch Banner
+  // (pre-existing since #41/#50) - the last place the note lived. With it
+  // gone the component has zero consumers, and dead code is deleted, not
+  // guarded. The wording must not survive anywhere either.
+  for (const f of [...pageSources(), './components/ui.tsx']) {
+    assert.ok(!src(f).includes('StaleNote'), `${f} still references StaleNote`);
+    assert.ok(!src(f).includes('Auto-refresh failing'), `${f} still carries the note wording`);
   }
 });
 
-test('#115 the failure message is SINGLE per page: Banner where one exists, shared note only where none does', () => {
-  // ocr-round correction (builder-flagged): the audit's "blink-only" pages
-  // each ALREADY had a retained-branch 'Refresh failed' Banner covering the
-  // exact stale && error case - rendering the shared note beside it would
-  // double-message. So: those pages keep ONLY their Banner...
-  const bannered = ['./pages/Backends.tsx', './pages/AdminAudit.tsx', './pages/AdminNotices.tsx', './pages/History.tsx', './pages/AdminFederation.tsx'];
+test('#115 the failure message is SINGLE per page: the retained-branch Banner is it', () => {
+  // Every polling surface already carried a retained-branch 'Refresh
+  // failed' Banner covering the exact stale && error case - the blink
+  // removal adds nothing to them, and a second note would double-message
+  // (builder-flagged for five pages, ocr round caught the sixth).
+  const bannered = ['./pages/Backends.tsx', './pages/AdminAudit.tsx', './pages/AdminNotices.tsx', './pages/History.tsx', './pages/AdminFederation.tsx', './components/PeeringSection.tsx'];
   for (const f of bannered) {
     assert.ok(!src(f).includes('<StaleNote'), `${f} must not double-message`);
     assert.match(src(f), /Refresh failed/, `${f} keeps its failure Banner`);
   }
-  // ...and the one surface with no retained-branch Banner (the peering
-  // drawer: its error branch is an early return, no retained state) carries
-  // the shared note as its sole failure message.
-  assert.match(src('./components/PeeringSection.tsx'), /<StaleNote stale=\{state\.stale\} error=\{state\.error\} \/>/);
 });
 
 test('#115 the honest four keep their own stale&&error Banners', () => {

@@ -21,7 +21,7 @@ import { awaitsPartnerToken, linkStatus, toggleId } from '../peering';
 import { useLoad } from '../useLoad';
 import type { LoadState } from '../useLoad';
 import { useToast, staleRefresh } from './Toast';
-import { Banner, ConfirmButton, CopyField, Empty, Field, Loading, Modal, StaleNote } from './ui';
+import { Banner, ConfirmButton, CopyField, Empty, Field, Loading, Modal } from './ui';
 
 export default function PeeringSection() {
   const toast = useToast();
@@ -165,9 +165,9 @@ function LinkPanel({
   return (
     <>
       {/* An in-flight refetch says nothing (#115): the rows update in place.
-          A failing one keeps the rows and says so — the shared note plus the
-          banner naming the error. */}
-      <StaleNote stale={state.stale} error={state.error} />
+          A failing one keeps the rows and says so — the banner naming the
+          error is the single message (ocr #115: the shared note would have
+          double-messaged exactly this page too). */}
       {state.error && <Banner>Refresh failed — showing the last loaded values. {state.error}</Banner>}
       <div className="table-scroll">
         <table>
