@@ -153,3 +153,14 @@ request carrying content the model does not declare is refused with a clear
   endpoint (Decision 6); the heuristics table lives in
   `internal/store/modalities.go` (`modalityHeuristics`), every entry
   test-pinned in `internal/store/modalities_test.go`.
+- 2026-12-03 — follow-up **#129** (scope of this plan's detection step, not a
+  new plan): the engine-field read was hardcoded to three TOP-LEVEL fields, so
+  halogen (`architecture.input_modalities`) and Lemonade (labels / recipe /
+  checkpoint keys, no arrays at all) fell through to the name heuristics. The
+  read is now an embedded, data-driven table — PATH rules (dot-path +
+  direction) and KEYWORD rules (fields + match + modality + direction) in
+  `internal/store/modalities_config.go`, compiled in by owner decision (no
+  settings key, no UI: extension is a PR with a real engine to test). Owner
+  refinement carried as a hard rule: **direction is mandatory** — every cue
+  names `in` or `out`, a bare ambiguous word is a cue nowhere. Runbook:
+  `docs/workflows/modality-detection.md`.

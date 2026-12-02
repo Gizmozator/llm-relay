@@ -9,6 +9,10 @@
 // every door (admin PATCH, owner PATCH, discovery seed, re-detect) goes
 // through them, so sorted+deduped storage and the unknown-token rule hold
 // everywhere at once.
+//
+// The detection pipeline is here; the ENGINE-SHAPE table it reads (the
+// embedded path + keyword rules of #129) and its entry crawler live in
+// modalities_config.go.
 package store
 
 import (
@@ -132,44 +136,86 @@ var modalityHeuristics = []struct {
 	{"imagen", "out", ModalityImage},
 }
 
-// DetectModalities is the full detection pipeline for one model id, used by
-// discovery (seeding new rows) and by the drawer's re-detect action:
-// engine-declared fields win (filtered to the enum; a list that filters to
-// nothing is "the engine said garbage", which is not a declaration), then
-// the pinned name heuristics, then the text default — per direction, so an
-// engine that declares only input still gets its output guessed.
+// DetectModalities is the detection pipeline for one model id when the caller
+// has already read the engine-declared lists off the entry: engine-declared
+// fields win (filtered to the enum; a list that filters to nothing is "the
+// engine said garbage", which is not a declaration), then the pinned name
+// heuristics, then the text default — per direction, so an engine that
+// declares only input still gets its output guessed.
 // engineIn/engineOut arrive raw (any tokens); unknown ones are dropped.
+//
+// Discovery (#129) uses DetectEntryModalities instead: it has the whole entry
+// JSON and needs the path/keyword tiers.
 func DetectModalities(name string, engineIn, engineOut []string) (in, out []string) {
-	detect := func(engine []string, direction string) []string {
-		if filtered, _ := ParseModalities(strings.Join(engine, ",")); len(filtered) > 0 {
-			return filtered
-		}
+	return detectModalityPair(name, engineIn, engineOut, nil, nil)
+}
+
+// DetectEntryModalities is the full pipeline for one raw /v1/models entry
+// (#129), used by discovery when it seeds new rows and by the drawer's
+// re-detect. Per direction, in order:
+//
+//  1. engine-declared PATH tokens (modalityDetection.Paths) — verbatim;
+//  2. KEYWORD rules over the entry (modalityDetection.Keywords) — extend
+//     the text floor, like any other heuristic;
+//  3. the pinned name heuristics;
+//  4. the text default.
+//
+// `entry` is the entry's raw JSON; anything unparseable reads as "nothing
+// declared" and the pipeline falls through to 3. Detection is a PROPOSAL made
+// during a probe, so it can never fail one: no input makes it panic, and a
+// surprise anywhere in the crawler degrades to "the engine said nothing".
+func DetectEntryModalities(name string, entry []byte) (in, out []string) {
+	var pathIn, pathOut, kwIn, kwOut []string
+	func() {
+		defer func() { _ = recover() }()
+		decoded := parseModalityEntry(entry)
+		pathIn, pathOut = declaredModalityPaths(decoded)
+		kwIn, kwOut = keywordModalityHits(decoded)
+	}()
+	return detectModalityPair(name, pathIn, pathOut, kwIn, kwOut)
+}
+
+// detectModalityPair runs the per-direction chain for both directions.
+func detectModalityPair(name string, pathIn, pathOut, kwIn, kwOut []string) (in, out []string) {
+	return detectOneDirection(name, dirIn, pathIn, kwIn), detectOneDirection(name, dirOut, pathOut, kwOut)
+}
+
+// detectOneDirection resolves one direction: explicit engine tokens verbatim,
+// else the keyword tier, else the name heuristics, else text.
+func detectOneDirection(name, direction string, engine, keyword []string) []string {
+	if filtered, _ := ParseModalities(strings.Join(engine, ",")); len(filtered) > 0 {
+		return filtered
+	}
+	hits := keyword
+	if len(hits) == 0 {
 		lower := strings.ToLower(name)
-		var hits []string
 		for _, h := range modalityHeuristics {
 			if h.direction == direction && strings.Contains(lower, h.marker) {
 				hits = append(hits, h.modality)
 			}
 		}
-		if len(hits) > 0 {
-			// Heuristics EXTEND the text default (#119 ocr): a name-matched
-			// model still takes text — llava-vl is text+image in, not
-			// image-only. Only engine-declared lists are taken verbatim:
-			// the engine knows, a substring match does not.
-			set := map[string]bool{ModalityText: true}
-			for _, h := range hits {
+	}
+	if len(hits) > 0 {
+		// Heuristic hits EXTEND the text default (#119 ocr): a match proves
+		// the extra modality, never that text went away — llava-vl is
+		// text+image in, a whisper still answers in text. Only engine-declared
+		// lists are taken verbatim: the engine knows, a substring match does
+		// not. This is also why a keyword rule never needs a "both" direction:
+		// text is the floor on both sides.
+		set := map[string]bool{ModalityText: true}
+		for _, h := range hits {
+			if isKnownModality(h) {
 				set[h] = true
 			}
-			hits = hits[:0]
-			for v := range set {
-				hits = append(hits, v)
-			}
-			sort.Strings(hits)
-			return hits
 		}
-		return []string{ModalityText}
+		out := make([]string, 0, len(set))
+		for v := range set {
+			out = append(out, v)
+		}
+		sort.Strings(out)
+		return out
 	}
-	return detect(engineIn, "in"), detect(engineOut, "out")
+	return []string{ModalityText}
 }
 
 // UnionModalities folds a group's declared modalities: the union over the

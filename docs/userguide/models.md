@@ -64,11 +64,37 @@ re-detect and manual edit remain the override paths. Everything else keeps the
 `text` / `text` default.
 
 **Discovery seeds, you decide.** When models are synced from a backend, the relay
-detects the pair for each NEW row: engine-declared fields first (an engine's
-`/v1/models` entry may carry `input_modalities` / `output_modalities` /
-`supported_modalities`), a small pinned name-heuristics table second (`whisper` →
-audio in, `-vision`/`vl` → image in, `tts`/`-audio`/`speech` → audio out,
-`sd`/`flux`/`dall-e`/`imagen` → image out), `text`/`text` otherwise. The sync
+detects the pair for each NEW row by reading the engine's whole `/v1/models`
+entry through a detection table compiled into the build (**#129**). Per
+direction, in order:
+
+1. **engine-declared lists**, wherever that engine puts them — OpenAI-aligned
+   engines carry `input_modalities` / `output_modalities` /
+   `supported_modalities` on the entry, a llama.cpp-style (halogen) server
+   nests them under `architecture.input_modalities`, and any other path an
+   engine is known to use is in the table;
+2. **direction cues** for engines that declare no arrays at all — Lemonade
+   implies modality from `labels`, a `recipe` name and its checkpoint keys, so
+   `vision`/`vl`/`mmproj` means image **in**, `sd`/`flux`/`dall-e`/`imagen`
+   (or recipe `sd-cpp`) image **out**, `whisper`/`whispercpp`/`transcription`
+   audio **in**, `tts`/`kokoro`/`text-to-speech` audio **out**;
+3. the pinned **name heuristics** on the model id (`whisper` → audio in,
+   `-vision`/`vl` → image in, `tts`/`-audio`/`speech` → audio out,
+   `sd`/`flux`/`dall-e`/`imagen` → image out);
+4. `text` / `text`.
+
+A cue always names ONE direction (**#129**): a vision LLM is
+`in{text,image}` / `out{text}` — its image input never becomes image output —
+a generator is `in{text}` / `out{image}`, a whisper takes audio and answers
+text, a TTS takes text and answers audio. A bare ambiguous word (`image`,
+`audio`) is a cue nowhere. Engine-declared lists are taken verbatim; every
+heuristic only ever *adds* to the `text` floor. Junk in an entry (a string
+where an array belongs, a megabyte blob, JSON nested 500 deep) reads as
+"nothing declared" and never fails the probe. The table is compiled in, so
+teaching the relay a new engine shape is a code change with a test — see
+[`docs/workflows/modality-detection.md`](../workflows/modality-detection.md).
+
+The sync
 modal shows what was guessed before you accept. A **re-scan never touches** a
 row's modalities after creation — whatever you set (or accept) in the drawer is
 final, and any edit marks the pair **manual**. The drawer shows the source

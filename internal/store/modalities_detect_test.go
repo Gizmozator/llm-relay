@@ -1,0 +1,240 @@
+// The #129 detection matrix: what one /v1/models entry says, per engine SHAPE.
+// The pipeline itself (explicit → keyword → name heuristics → text) is pinned
+// in modalities_test.go; this file pins the EMBEDDED CONFIG — the three real
+// engine shapes it is seeded with, the direction rule the owner made hard
+// (#129 comment: every discovered modality lands on a NAMED side, a bare
+// ambiguous word never fills both), and the tolerance the crawler owes a
+// hostile engine (garbage, oversized, deeply nested fields read as unset and
+// never fail the probe).
+package store_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+
+	"llm-relay/internal/store"
+)
+
+// detectEntry runs the entry pipeline on a literal entry JSON.
+func detectEntry(t *testing.T, entry string) (in, out []string) {
+	t.Helper()
+	if !json.Valid([]byte(entry)) {
+		t.Fatalf("test entry is not valid JSON: %s", entry)
+	}
+	in, out = store.DetectEntryModalities(entryID(t, entry), []byte(entry))
+	return in, out
+}
+
+func entryID(t *testing.T, entry string) string {
+	t.Helper()
+	var e struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(entry), &e); err != nil {
+		t.Fatal(err)
+	}
+	return e.ID
+}
+
+// The seeded engine shapes. Every case is a real engine's JSON: OpenAI-aligned
+// (the #119 shape, unchanged), the halogen / llama.cpp model card (nested
+// under "architecture"), and Lemonade v11.9 (no arrays at all — labels, a
+// recipe name and a vision-projector checkpoint are the whole declaration).
+func TestDetectEntryModalitiesEngineShapes(t *testing.T) {
+	cases := []struct {
+		name    string
+		entry   string
+		wantIn  string
+		wantOut string
+	}{
+		// --- OpenAI-aligned (regression: #119 behaviour must not move) ---
+		{"openai explicit fields win over heuristics",
+			`{"id":"llava-vl","input_modalities":["text","image"],"output_modalities":["text"]}`,
+			"image,text", "text"},
+		{"openai supported_modalities feeds both",
+			`{"id":"omni","supported_modalities":["text","audio"]}`,
+			"audio,text", "audio,text"},
+		{"openai specific field outranks supported",
+			`{"id":"x","input_modalities":["text"],"supported_modalities":["text","image"]}`,
+			"text", "image,text"},
+		{"openai unknown tokens filtered",
+			`{"id":"x","input_modalities":["text","holo"],"output_modalities":["holo"]}`,
+			"text", "text"},
+		// --- halogen / llama.cpp model card: nested one level ---
+		{"halogen architecture both directions",
+			`{"id":"llama-3.2-3b-vision","architecture":{"input_modalities":["text","image"],"output_modalities":["text"]}}`,
+			"image,text", "text"},
+		{"halogen input only, output still guessed",
+			`{"id":"qwen2-vl-7b","architecture":{"input_modalities":["text","image"]}}`,
+			"image,text", "text"},
+		{"halogen garbage architecture is not a declaration",
+			`{"id":"whisper-large-v3","architecture":{"input_modalities":"yes"}}`,
+			"audio,text", "text"},
+		{"halogen top level wins over architecture",
+			`{"id":"m","input_modalities":["text"],"architecture":{"input_modalities":["text","video"]}}`,
+			"text", "text"},
+		// --- Lemonade v11.9: labels + recipe + checkpoint keys, no arrays ---
+		{"lemonade vision llm",
+			`{"id":"Llama-3.2-3B-Instruct","owned_by":"lemonade","labels":["chat","vision","tool-calling"],` +
+				`"recipe":"llamacpp","checkpoints":{"gguf":"llama-3.2-3b-Q4.gguf","mmproj":"mmproj-F16.bin"}}`,
+			"image,text", "text"},
+		{"lemonade whisper",
+			`{"id":"whisper-base.en","labels":["transcription"],"recipe":"whispercpp",` +
+				`"checkpoints":{"gguf":"ggml-base.en.bin"}}`,
+			"audio,text", "text"},
+		{"lemonade kokoro tts",
+			`{"id":"kokoro-js-1x","labels":["chat","tts"],"recipe":"kokoro","checkpoints":{"onnx":"model.onnx"}}`,
+			"text", "audio,text"},
+		{"lemonade sd-cpp image generation",
+			`{"id":"stable-diffusion-v1-5","labels":["text-to-image"],"recipe":"sd-cpp",` +
+				`"checkpoints":{"gguf":"sd-v1-5-Q4.gguf"}}`,
+			"text", "image,text"},
+		// --- direction pins: a cue names ONE side ---
+		{"bare ambiguous tokens fill neither side",
+			`{"id":"mystery","labels":["image","audio","video"]}`,
+			"text", "text"},
+		{"vision cue does not leak into output",
+			`{"id":"mmproj-helper","labels":["vision"]}`,
+			"image,text", "text"},
+		{"generation cue does not leak into input",
+			`{"id":"flux.1-dev","recipe":"sd-cpp"}`,
+			"text", "image,text"},
+		// --- garbage: reads as unset, never a failure ---
+		{"garbage everywhere",
+			`{"id":"m","architecture":"nope","labels":"nope","recipe":42,` +
+				`"checkpoints":[1,2,{"a":1}],"input_modalities":{"a":1},"output_modalities":[1,"text"]}`,
+			"text", "text"},
+		{"nulls and empties",
+			`{"id":"m","architecture":null,"labels":[],"recipe":"","checkpoints":{},"input_modalities":null}`,
+			"text", "text"},
+		{"not an object at all",
+			`{"id":"m"}`,
+			"text", "text"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in, out := detectEntry(t, tc.entry)
+			if strings.Join(in, ",") != tc.wantIn || strings.Join(out, ",") != tc.wantOut {
+				t.Errorf("detect = %v/%v, want %q/%q", in, out, tc.wantIn, tc.wantOut)
+			}
+		})
+	}
+}
+
+// The owner's hard rule on #129, asserted as presence/absence rather than as
+// an exact set, so a future modality added to the enum cannot quietly satisfy
+// it: a vision LLM never claims image OUTPUT, a generator never claims image
+// INPUT, and a bare ambiguous word claims nothing on either side.
+func TestDetectEntryModalitiesDirectionPins(t *testing.T) {
+	has := func(vals []string, want string) bool {
+		for _, v := range vals {
+			if v == want {
+				return true
+			}
+		}
+		return false
+	}
+	t.Run("vision llm: image in, never out", func(t *testing.T) {
+		in, out := detectEntry(t, `{"id":"Llama-3.2-3B","labels":["chat","vision","tool-calling"],`+
+			`"checkpoints":{"gguf":"a.gguf","mmproj":"mmproj.bin"}}`)
+		if !has(in, "image") {
+			t.Errorf("vision input = %v, want image in", in)
+		}
+		if has(out, "image") {
+			t.Errorf("vision output = %v, must NOT contain image", out)
+		}
+	})
+	t.Run("image generation: image out, never in", func(t *testing.T) {
+		in, out := detectEntry(t, `{"id":"sd-turbo","recipe":"sd-cpp"}`)
+		if !has(out, "image") {
+			t.Errorf("generation output = %v, want image out", out)
+		}
+		if has(in, "image") {
+			t.Errorf("generation input = %v, must NOT contain image", in)
+		}
+	})
+	t.Run("whisper: audio in, text out", func(t *testing.T) {
+		in, out := detectEntry(t, `{"id":"whisper-large-v3","recipe":"whispercpp"}`)
+		if !has(in, "audio") || has(out, "audio") {
+			t.Errorf("whisper = %v/%v, want audio in and text out", in, out)
+		}
+	})
+	t.Run("tts: audio out, text in", func(t *testing.T) {
+		in, out := detectEntry(t, `{"id":"kokoro-v1","labels":["text-to-speech"]}`)
+		if !has(out, "audio") || has(in, "audio") {
+			t.Errorf("tts = %v/%v, want audio out and text in", in, out)
+		}
+	})
+	t.Run("bare ambiguous token fills neither side", func(t *testing.T) {
+		for _, label := range []string{"image", "audio", "video"} {
+			in, out := detectEntry(t, `{"id":"m","labels":[`+fmt.Sprintf("%q", label)+`],"recipe":"plain"}`)
+			if has(in, label) || has(out, label) {
+				t.Errorf("bare label %q leaked: %v/%v, want text/text", label, in, out)
+			}
+		}
+	})
+}
+
+// A hostile entry must read as unset, not as a probe failure: an oversized
+// array in a path field (past the crawler's cap), a megabyte-scale string in
+// a scanned field, and JSON nested far past the crawler's depth bound.
+func TestDetectEntryModalitiesGarbageIsBounded(t *testing.T) {
+	t.Run("oversized declared array is not a declaration", func(t *testing.T) {
+		vals := make([]string, 0, 5000)
+		for i := range 5000 {
+			vals = append(vals, fmt.Sprintf("junk-%d", i))
+		}
+		raw, err := json.Marshal(map[string]any{
+			"id":               "m",
+			"input_modalities": vals,
+			"architecture":     map[string]any{"output_modalities": vals},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		in, out := store.DetectEntryModalities("m", raw)
+		if strings.Join(in, ",") != "text" || strings.Join(out, ",") != "text" {
+			t.Errorf("oversized lists = %v/%v, want text/text (past the crawler cap)", in, out)
+		}
+	})
+	t.Run("oversized scanned strings and arrays are skipped", func(t *testing.T) {
+		labels := make([]string, 0, 5000)
+		for i := range 5000 {
+			labels = append(labels, fmt.Sprintf("label-%d", i))
+		}
+		labels = append(labels, strings.Repeat("x", 1<<20))
+		raw, err := json.Marshal(map[string]any{"id": "m", "labels": labels, "recipe": strings.Repeat("y", 1<<20)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		in, out := store.DetectEntryModalities("m", raw)
+		if strings.Join(in, ",") != "text" || strings.Join(out, ",") != "text" {
+			t.Errorf("oversized scan = %v/%v, want text/text", in, out)
+		}
+	})
+	t.Run("deep nesting is not walked", func(t *testing.T) {
+		junk := `1`
+		for range 500 {
+			junk = `{"a":` + junk + `}`
+		}
+		entry := `{"id":"m","architecture":{"input_modalities":` + junk + `}}`
+		in, out := store.DetectEntryModalities("m", []byte(entry))
+		if strings.Join(in, ",") != "text" || strings.Join(out, ",") != "text" {
+			t.Errorf("deep junk = %v/%v, want text/text", in, out)
+		}
+	})
+	t.Run("unparseable and oversized entries fall through to the name heuristics", func(t *testing.T) {
+		// The id still counts: a whisper whose JSON is junk is still a whisper.
+		in, out := store.DetectEntryModalities("whisper-large", []byte(`{"id":"whisper-large",`))
+		if strings.Join(in, ",") != "audio,text" || strings.Join(out, ",") != "text" {
+			t.Errorf("broken entry = %v/%v, want heuristics [audio,text]/[text]", in, out)
+		}
+		huge := `{"id":"m","blob":"` + strings.Repeat("a", (1<<20)+8) + `"}`
+		in, out = store.DetectEntryModalities("m", []byte(huge))
+		if strings.Join(in, ",") != "text" || strings.Join(out, ",") != "text" {
+			t.Errorf("oversized entry = %v/%v, want text/text", in, out)
+		}
+	})
+}

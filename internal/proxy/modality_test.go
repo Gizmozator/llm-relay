@@ -349,6 +349,44 @@ func TestProbeDetectsModalities(t *testing.T) {
 		{"no fields, no markers: default",
 			`{"id":"qwen3-coder"}`,
 			"text", "text"},
+		// #129: the entry is read by the embedded detection table, so an
+		// engine that declares modalities ANYWHERE ELSE is understood too.
+		{"halogen model card (nested under architecture)",
+			`{"id":"llama-3.2-3b-vision","architecture":{"input_modalities":["text","image"],"output_modalities":["text"]}}`,
+			"image,text", "text"},
+		{"halogen declares input only: output still guessed",
+			`{"id":"qwen2-vl-7b","architecture":{"input_modalities":["text","image"]}}`,
+			"image,text", "text"},
+		{"lemonade vision llm (labels + mmproj checkpoint)",
+			`{"id":"Llama-3.2-3B-Instruct","labels":["chat","vision","tool-calling"],"recipe":"llamacpp",` +
+				`"checkpoints":{"gguf":"llama-3.2-3b-Q4.gguf","mmproj":"mmproj-F16.bin"}}`,
+			"image,text", "text"},
+		{"lemonade whisper (recipe whispercpp)",
+			`{"id":"whisper-base.en","labels":["transcription"],"recipe":"whispercpp"}`,
+			"audio,text", "text"},
+		{"lemonade kokoro tts (recipe kokoro)",
+			`{"id":"kokoro-js-1x","labels":["chat","tts"],"recipe":"kokoro"}`,
+			"text", "audio,text"},
+		{"lemonade sd-cpp generation",
+			`{"id":"stable-diffusion-v1-5","labels":["text-to-image"],"recipe":"sd-cpp"}`,
+			"text", "image,text"},
+		// Direction pins (#129 owner): a cue names ONE side. The exact values
+		// above already pin these; they are repeated here by name so the rule
+		// is visible in the probe's own matrix.
+		{"vision cue never leaks into output",
+			`{"id":"Llama-3.2-3B","labels":["vision"],"checkpoints":{"mmproj":"mmproj.bin"}}`,
+			"image,text", "text"},
+		{"generation cue never leaks into input",
+			`{"id":"flux.1-dev","recipe":"sd-cpp"}`,
+			"text", "image,text"},
+		{"a bare ambiguous word claims nothing",
+			`{"id":"mystery","labels":["image","audio","video"]}`,
+			"text", "text"},
+		// Junk in any crawled field reads as unset; the probe still answers.
+		{"garbage in every crawled field",
+			`{"id":"m","architecture":[1,2],"labels":{"a":1},"recipe":99,` +
+				`"checkpoints":[{"mmproj":true}],"input_modalities":"yes"}`,
+			"text", "text"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -368,6 +406,53 @@ func TestProbeDetectsModalities(t *testing.T) {
 					m.InputModalities, m.OutputModalities, tc.wantIn, tc.wantOut)
 			}
 		})
+	}
+}
+
+// #129: detection crawls the whole entry, so a hostile entry must not be able
+// to fail the probe. Junk entries (a bare string, a number, a megabyte of
+// blob, JSON nested 500 deep) are skipped or read as "nothing declared" while
+// the well-formed siblings in the SAME body still land — before #129 the entry
+// decode was one struct over the whole list, so one non-object entry in
+// `data` failed the entire probe with "unexpected JSON".
+func TestProbeSurvivesHostileEntries(t *testing.T) {
+	deep := `1`
+	for range 500 {
+		deep = `{"a":` + deep + `}`
+	}
+	body := `{"data":[` +
+		`{"id":"good","labels":["vision"]},` +
+		`"not-an-entry",` +
+		`42,` +
+		`{"id":"blob","blob":"` + strings.Repeat("a", 1<<20) + `"},` +
+		`{"id":"deep","architecture":` + deep + `},` +
+		`{"id":""}` +
+		`]}`
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			io.WriteString(w, body)
+		}
+	}))
+	defer up.Close()
+	res := proxy.Probe(context.Background(), up.URL, "")
+	if !res.OK || res.Error != "" {
+		t.Fatalf("hostile entries failed the probe: %+v", res)
+	}
+	got := map[string][2]string{}
+	for _, m := range res.Models {
+		got[m.ID] = [2]string{strings.Join(m.InputModalities, ","), strings.Join(m.OutputModalities, ",")}
+	}
+	if len(got) != 3 {
+		t.Fatalf("models = %v, want good/blob/deep (junk and empty-id entries skipped)", got)
+	}
+	if got["good"] != [2]string{"image,text", "text"} {
+		t.Errorf("good entry = %v, want [image,text]/[text]", got["good"])
+	}
+	if got["blob"] != [2]string{"text", "text"} {
+		t.Errorf("oversized entry = %v, want text/text", got["blob"])
+	}
+	if got["deep"] != [2]string{"text", "text"} {
+		t.Errorf("deeply nested entry = %v, want text/text", got["deep"])
 	}
 }
 
