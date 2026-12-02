@@ -53,12 +53,17 @@ type QueueSource interface {
 // wins, through the same Once healthStatus uses: main injects before any
 // handler can run, so the injection always lands; a Server built as a
 // struct literal (tests) keeps the lazy private cache and today's
-// ungated behaviour (a fresh cache has no verdicts: all-online).
-func (s *Server) SetHealth(hc *proxy.HealthCache) {
+// ungated behaviour (a fresh cache has no verdicts: all-online). Returns
+// false when the injection did NOT land — something touched healthStatus()
+// first — so main can make the silent-drop loud instead of trusting the
+// call-order invariant (ocr #113).
+func (s *Server) SetHealth(hc *proxy.HealthCache) bool {
 	if hc == nil {
-		return
+		return false
 	}
-	s.healthOnce.Do(func() { s.health = hc })
+	loaded := false
+	s.healthOnce.Do(func() { s.health = hc; loaded = true })
+	return loaded
 }
 
 // healthStatus returns the shared health cache — the one main injected via

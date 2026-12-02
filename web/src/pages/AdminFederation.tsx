@@ -1088,8 +1088,14 @@ function ShareChip({ m, inbound }: { m: CatalogModel; inbound: boolean }) {
       ? `their name: ${m.alias}`
       : undefined
     : `federation: ${m.fed_visibility}`;
+  // #113 ocr: the offline note COMPOSES with the base tooltip instead of
+  // replacing it — an operator investigating an offline engine is exactly the
+  // one who still needs to see what the model is called upstream.
+  const offlineNote = 'the provider reports this engine offline';
   const title = providerOffline
-    ? 'the provider reports this engine offline'
+    ? aliasTitle
+      ? `${aliasTitle} — ${offlineNote}`
+      : offlineNote
     : aliasTitle;
   return (
     <span className="tag" title={title}>

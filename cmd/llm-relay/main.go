@@ -241,7 +241,9 @@ func run() error {
 	// steadiest prober on a quiet box) drive the same verdict set.
 	ph.Health.Changed = fedMgr.BackendHealthChanged
 	fedMgr.SetBackendHealthy(ph.Health.CachedOnline)
-	apiSrv.SetHealth(ph.Health)
+	if !apiSrv.SetHealth(ph.Health) {
+		log.Print("WARN: health cache injected after the api had already built its own — dashboard probes and the publish gate may disagree")
+	}
 	// Dashboard chat dispatch (#87): the admin listener's chat endpoint
 	// runs requests through this same pipeline in-process with a
 	// pre-resolved key identity — no token minting, no loopback. CHAT_PAGE

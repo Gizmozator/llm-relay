@@ -299,8 +299,11 @@ func (hc *HealthCache) probe(ctx context.Context, b store.Backend) HealthEntry {
 	// listing — so the gate's view flips only when the EFFECTIVE verdict
 	// moves: a first probe that says "offline" is a flip (the optimistic
 	// default gave way to a real failure), a first probe that says "online"
-	// is not. The panic stamp above carries a zero At, so it never reads as
-	// a flip either — a degraded answer is not a verdict.
+	// is not. The panic stamp above carries a zero At — a degraded answer is
+	// not itself a verdict and never fires from this line; it reads as the
+	// optimistic default, so the real verdict that later replaces it fires
+	// only when it says offline (optimism giving way), and stays silent when
+	// it says online.
 	flip := hc.Changed != nil && (prev.At.IsZero() || prev.Online) != e.Online
 	hc.mu.Unlock()
 	if flip {
