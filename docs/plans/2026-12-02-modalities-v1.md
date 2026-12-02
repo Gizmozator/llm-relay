@@ -128,6 +128,8 @@ request carrying content the model does not declare is refused with a clear
 | 3 | text never blocked even if absent from the set | fail-open on text: a corrupt/empty set must not silence a working text model | strict (rejected: silent outage on bad data) |
 | 4 | document blocks are NOT a modality claim | Anthropic documents are usually PDF-as-text pipelines, not vision | map to image (rejected: false gate hits) |
 | 5 | modalities_source flips manual on ANY admin/owner PATCH | "auto" must mean nobody chose | per-field source (rejected: overkill for 2 fields) |
+| 6 | heuristic hits EXTEND the text default (never replace) | a name match proves the extra modality, never that text went away — llava-vl is text+image in; only engine-declared lists are taken verbatim | replace (rejected: builder's original; would have made every heuristic hit text-intolerant) |
+| 7 | migration 0036 backfills pre-existing rows via the same name heuristics (SQL CASE mirroring the Go table, pinned consistent by a db_test) | the input gate ships in the same release: a pre-existing whisper/-vision row born text/text would get its real traffic 400'd on upgrade | leave text/text + operator fixes manually (rejected: silent outage on upgrade for exactly the models the feature is about) |
 | 6 | re-detect is a NEW endpoint (`POST /api/admin/models/{id}/redetect`), not an extension of the backend probe | the probe must never write (#37 invariant) — re-detect is an explicit human action, so the write rides the explicit door; the drawer button calls it and reloads | extend the probe response (rejected: blurs propose-vs-write, the one line #37 drew) |
 
 ## Open questions
@@ -140,6 +142,13 @@ request carrying content the model does not declare is refused with a clear
 - 2026-12-02 — plan created (ticket body + owner clarification comment are
   the scope law: auto-detect seeds, owner overrides final, input gating
   in-scope, output side not enforced).
+- 2026-12-02 — gate round (ocr + reviewer): two real gate bypasses fixed
+  (Responses bare content items; nested `tool_result` content — Decision 4's
+  table now walks nested block lists), heuristics changed to EXTEND text
+  (Decision 6), migration backfills pre-existing multimodal rows (Decision 7),
+  `SetModelModalitiesAuto` refuses empty pairs, `ErrBadModality` separates
+  enum refusals from other create failures, proposal arrays always emitted,
+  reviewer's three test gaps closed with dedicated pins.
 - 2026-12-02 — shipped: all tasks done; re-detect chose the dedicated
   endpoint (Decision 6); the heuristics table lives in
   `internal/store/modalities.go` (`modalityHeuristics`), every entry

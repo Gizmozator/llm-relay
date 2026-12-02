@@ -55,8 +55,12 @@ and `/v1/models` plus the agent utilization view surface them so clients size
 
 Every model declares what it **eats** and what it **produces** — `input_modalities`
 and `output_modalities` over the fixed set `text`, `image`, `video`, `audio`
-(**#119**). The defaults are `text` / `text`: honest for every plain chat model, and
-every row predating the feature keeps them.
+(**#119**). The defaults are `text` / `text`. On upgrade, rows that already
+existed are seeded with the same name heuristics discovery uses — a pre-existing
+`whisper` or `*-vision` row is not born `text`/`text` while the same release's
+input gate would block its real traffic — and stay source **detected**, so
+re-detect and manual edit remain the override paths. Everything else keeps the
+`text` / `text` default.
 
 **Discovery seeds, you decide.** When models are synced from a backend, the relay
 detects the pair for each NEW row: engine-declared fields first (an engine's
@@ -76,9 +80,12 @@ condition, not a silent lie.
 model does not declare is refused with `400` (`code: unsupported_modality`,
 message `model does not accept image input`) **before the relay dials the
 engine** — no queue slot, no metered row. The scan is per dialect: chat
-`image_url`/`input_audio` parts, Responses `input_image`/`input_audio`,
-Anthropic `image`/`audio` blocks (a `document` block is NOT an image claim), and
-a `{"type":"video"}` part anywhere. **Text is never blocked** — even a model with
+`image_url`/`input_audio` parts, Responses `input_image`/`input_audio` (message
+items *and* bare content items), Anthropic `image`/`audio` blocks — nested
+inside `tool_result` content too — (a `document` block is NOT an image claim),
+and a `{"type":"video"}` part anywhere. A body the scanner cannot parse claims
+nothing and rides to the engine's own validation (fail-open, never an invented
+refusal). **Text is never blocked** — even a model with
 an empty input set still gets plain text through (bad data must not silence a
 working model). **Groups gate on the union** of their enabled members: a pool
 that routes a vision member accepts image (which member serves stays the
