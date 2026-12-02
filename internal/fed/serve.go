@@ -1083,6 +1083,12 @@ func fedEndpointFor(path string) string {
 		return proxy.EpMessages
 	case "/v1/embeddings":
 		return proxy.EpEmbeddings
+	case "/v1/responses":
+		// #125: responses was the meter's blind spot — a real generation
+		// dialect the serve gate happily served, so a spoke→spoke transit
+		// through a hub wrote NO fairness pair. Named now: it meters like
+		// every other text dialect.
+		return proxy.EpResponses
 	}
 	return ""
 }

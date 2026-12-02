@@ -76,6 +76,22 @@ func newEngine(t *testing.T, marker string, delay time.Duration) *engine {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"created":1,"data":[{"b64_json":"aGk="}]}`)
 	})
+	// #125: the Responses dialect is plain JSON too — the transit fairness
+	// pin speaks it through this same stub (usage in the Responses shape:
+	// input_tokens/output_tokens).
+	mux.HandleFunc("POST /v1/responses", func(w http.ResponseWriter, r *http.Request) {
+		e.hits.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		var in struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(body, &in)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"id":"r1","object":"response","status":"completed","model":%q,`+
+			`"output":[{"type":"message","role":"assistant","content":`+
+			`[{"type":"output_text","text":"from-%s"}]}],"output_text":"from-%s",`+
+			`"usage":{"input_tokens":10,"output_tokens":5}}`, in.Model, e.marker, e.marker)
+	})
 	e.srv = httptest.NewServer(mux)
 	t.Cleanup(e.srv.Close)
 	return e
@@ -173,6 +189,9 @@ func newRelayOpts(t *testing.T, name string, tune func(*fed.Options)) *relay {
 	mgr.SetRedGate(ph.RedCheckUser)
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", ph.Chat)
+	// #125: the relay's own mux carries the responses route (as production
+	// does) so the transit fairness pin exercises the real serve path.
+	mux.HandleFunc("POST /v1/responses", ph.Responses)
 	// #118: the relay's own mux carries the image route (as production
 	// does) so the fed refusal test proves the tunnel gate fires even when
 	// the local mux would serve the path.
@@ -363,6 +382,23 @@ func (r *relay) get(path string) (*http.Response, []byte) {
 
 func (r *relay) chat(model, session string) (*http.Response, []byte) {
 	return r.chatCtx(context.Background(), model, session)
+}
+
+// responses POSTs one Responses-dialect request ({"model","input"}) — the
+// shape a Codex-style client sends (#125).
+func (r *relay) responses(model string) (*http.Response, []byte) {
+	r.t.Helper()
+	body := fmt.Sprintf(`{"model":%q,"input":"hello there friend"}`, model)
+	req, _ := http.NewRequest("POST", r.srv.URL+"/v1/responses", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+r.key)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := r.client.Do(req)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	out, _ := io.ReadAll(resp.Body)
+	return resp, out
 }
 
 func (r *relay) chatCtx(ctx context.Context, model, session string) (*http.Response, []byte) {
