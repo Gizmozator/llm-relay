@@ -20,7 +20,7 @@ import {
 } from './usageKey';
 import { loadKeyOptions } from './keyOptions';
 import { useToast } from '../components/Toast';
-import { Banner, Empty, Loading, StaleNote } from '../components/ui';
+import { Banner, Empty, Loading } from '../components/ui';
 
 const PAGE_SIZE = 100;
 
@@ -367,7 +367,6 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
             {rows.error && (
               <Banner>Refresh failed — this empty result may be stale. {rows.error}</Banner>
             )}
-            <StaleNote stale={rows.stale} error={rows.error} />
             <Empty label="No requests in this range." />
           </>
         ) : (
@@ -379,7 +378,6 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
             {rows.error && (
               <Banner>Refresh failed — showing the last loaded rows. {rows.error}</Banner>
             )}
-            <StaleNote stale={rows.stale} error={rows.error} />
             <div className="table-scroll">
             <table>
               <thead>

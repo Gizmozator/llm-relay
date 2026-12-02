@@ -29,7 +29,6 @@ import {
   Field,
   Loading,
   Modal,
-  StaleNote,
   StatsWindowSelect,
   Toggle,
   windowLabel,
@@ -791,7 +790,6 @@ export default function AdminFederationPage() {
                       Refresh failed — the server list may be incomplete. {peers.error}
                     </Banner>
                   )}
-                  <StaleNote stale={peers.stale} error={peers.error} />
                   <Empty label="No servers enrolled yet. Users create server tokens on their My keys page." />
                 </>
               ) : (
@@ -802,7 +800,6 @@ export default function AdminFederationPage() {
                   {peers.error && (
                     <Banner>Refresh failed — showing the last loaded list. {peers.error}</Banner>
                   )}
-                  <StaleNote stale={peers.stale} error={peers.error} />
                   <div className="table-scroll">
                   <table>
                     <thead>

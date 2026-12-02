@@ -40,23 +40,20 @@ test('#115 the shared note is one component with one wording, gated on stale && 
   }
 });
 
-test('#115 the blink-only pages render the shared failure note', () => {
-  const calls: Array<[string, RegExp]> = [
-    ['./pages/Backends.tsx', /<StaleNote stale=\{backends\.stale\} error=\{backends\.error\} \/>/],
-    ['./pages/AdminAudit.tsx', /<StaleNote stale=\{data\.stale\} error=\{data\.error\} \/>/],
-    ['./pages/AdminNotices.tsx', /<StaleNote stale=\{state\.stale\} error=\{state\.error\} \/>/],
-    ['./pages/History.tsx', /<StaleNote stale=\{rows\.stale\} error=\{rows\.error\} \/>/],
-    ['./pages/AdminFederation.tsx', /<StaleNote stale=\{peers\.stale\} error=\{peers\.error\} \/>/],
-    ['./components/PeeringSection.tsx', /<StaleNote stale=\{state\.stale\} error=\{state\.error\} \/>/],
-  ];
-  for (const [f, re] of calls) {
-    assert.match(src(f), re, `${f} renders the shared failure note`);
+test('#115 the failure message is SINGLE per page: Banner where one exists, shared note only where none does', () => {
+  // ocr-round correction (builder-flagged): the audit's "blink-only" pages
+  // each ALREADY had a retained-branch 'Refresh failed' Banner covering the
+  // exact stale && error case - rendering the shared note beside it would
+  // double-message. So: those pages keep ONLY their Banner...
+  const bannered = ['./pages/Backends.tsx', './pages/AdminAudit.tsx', './pages/AdminNotices.tsx', './pages/History.tsx', './pages/AdminFederation.tsx'];
+  for (const f of bannered) {
+    assert.ok(!src(f).includes('<StaleNote'), `${f} must not double-message`);
+    assert.match(src(f), /Refresh failed/, `${f} keeps its failure Banner`);
   }
-  // The pages with two retained branches (empty + table) carry it in both.
-  const fed = src('./pages/AdminFederation.tsx');
-  assert.equal((fed.match(/<StaleNote /g) ?? []).length, 2, 'both AdminFederation branches carry the note');
-  const hist = src('./pages/History.tsx');
-  assert.equal((hist.match(/<StaleNote /g) ?? []).length, 2, 'both History branches carry the note');
+  // ...and the one surface with no retained-branch Banner (the peering
+  // drawer: its error branch is an early return, no retained state) carries
+  // the shared note as its sole failure message.
+  assert.match(src('./components/PeeringSection.tsx'), /<StaleNote stale=\{state\.stale\} error=\{state\.error\} \/>/);
 });
 
 test('#115 the honest four keep their own stale&&error Banners', () => {

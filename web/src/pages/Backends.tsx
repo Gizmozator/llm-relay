@@ -16,7 +16,7 @@ import { fmtDateTime } from '../format';
 import { ROUTES } from '../routes';
 import { useLoad } from '../useLoad';
 import { useToast } from '../components/Toast';
-import { Banner, ConfirmButton, EditableText, Empty, Field, Loading, Modal, StaleNote, Toggle } from '../components/ui';
+import { Banner, ConfirmButton, EditableText, Empty, Field, Loading, Modal, Toggle } from '../components/ui';
 import { Drawer, DrawerRow } from '../components/Drawer';
 import {
   addModelsToastText,
@@ -233,7 +233,6 @@ export default function BackendsPage() {
               jumped the table down for a blink every 10 s. The #41
               honesty lives in the failed-poll state instead: the shared
               note below stays up while the poll is failing. */}
-          <StaleNote stale={backends.stale} error={backends.error} />
           {/* A failed poll must not replace the table (ticket #41): the
               rows shown are the last successful load — say so beside them
               instead of swapping the whole table for a banner for ≤10 s. */}

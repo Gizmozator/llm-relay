@@ -5,7 +5,7 @@ import { fmtDateTime } from '../format';
 import { useLoad } from '../useLoad';
 import { debounce } from '../debounce';
 import { clampPage, pageCount } from '../pagination';
-import { Banner, Empty, Loading, StaleNote } from '../components/ui';
+import { Banner, Empty, Loading } from '../components/ui';
 
 const PAGE_SIZE = 50;
 
@@ -91,12 +91,9 @@ export default function AdminAuditPage() {
   const refreshFailed = data.error ? (
     <Banner>Refresh failed — showing the last loaded page. {data.error}</Banner>
   ) : null;
-  // The in-flight blink is gone (#115 — it jumped the table down for a
-  // blink every 10 s and hid exactly when the refresh failed). The honesty
-  // is now the persistent shared note: retained rows + a failing refresh
-  // say so once and stay until recovery. One copy, rendered in both the
-  // empty and the table branch like the banner above it.
-  const staleNote = <StaleNote stale={data.stale} error={data.error} />;
+  // #115: the in-flight blink line is gone — this banner is the page's
+  // ONLY failure message (it already covered retained + failing, so
+  // the shared StaleNote would have double-messaged it).
 
   return (
     <div className="page">
@@ -155,13 +152,11 @@ export default function AdminAuditPage() {
                 "Nothing matches" while the endpoint is down (scan2 #37): the
                 error banner lives here too, not only in the table branch. */}
             {refreshFailed}
-            {staleNote}
             <Empty label="Nothing matches — the log only grows; every account, settings, backend, model or connection change lands here." />
           </>
         ) : (
           <>
             {refreshFailed}
-            {staleNote}
             <div className="table-scroll">
               <table>
                 <thead>

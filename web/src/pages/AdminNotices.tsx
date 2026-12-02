@@ -7,7 +7,7 @@ import { useLoad } from '../useLoad';
 import type { LoadState } from '../useLoad';
 import { expirySubmitValue, expiryUnreadable } from '../notices';
 import { useToast, staleRefresh } from '../components/Toast';
-import { Banner, ConfirmButton, Empty, Field, Loading, Modal, StaleNote } from '../components/ui';
+import { Banner, ConfirmButton, Empty, Field, Loading, Modal } from '../components/ui';
 
 const SEVERITY_CLASS: Record<Notice['severity'], string> = {
   info: 'badge',
@@ -121,7 +121,6 @@ function NoticePanel({
       {/* An in-flight refetch says nothing (#115): the rows update in place.
           A failing one keeps the rows and says so — the shared note plus the
           banner naming the error. */}
-      <StaleNote stale={state.stale} error={state.error} />
       {state.error && (
         <Banner>Refresh failed — showing the last loaded values. {state.error}</Banner>
       )}

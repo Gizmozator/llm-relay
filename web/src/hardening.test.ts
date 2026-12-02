@@ -39,10 +39,12 @@ test('#2 every request carries an abort deadline; long endpoints declare their o
 
 test('#3 the central stale flag has real consumers (no dead API)', () => {
   // #115: the in-flight hint is gone (it blinked every poll); the flag's
-  // consumers are now the persistent failed-refresh notes — Fairness keeps
-  // its own Banner, Backends renders the shared StaleNote (#41 honesty).
+  // consumers are the persistent failed-refresh messages — Fairness keeps
+  // its own Banner, Backends keeps ITS Banner as the single failure message
+  // (no shared-note double-message; #41 honesty) (#115 ocr round).
   assert.match(src('./pages/Fairness.tsx'), /stats\.stale && stats\.error/);
-  assert.match(src('./pages/Backends.tsx'), /<StaleNote stale=\{backends\.stale\} error=\{backends\.error\}/);
+  assert.match(src('./pages/Backends.tsx'), /Refresh failed — showing the last loaded list/);
+  assert.ok(!src('./pages/Backends.tsx').includes('<StaleNote'));
 });
 
 test('#4/#5 Backends keeps the table on a failed poll and surfaces the users feed', () => {
@@ -349,10 +351,11 @@ test('#50[35]/[62]/[64]/[65]/[78]/[79] shared provider machinery and useLoad pat
 });
 
 test('#50[36]/[38]/[39]/[40]/[48]/[rev-fx] admin page honesty', () => {
-  // Audit: a failed refresh over retained rows says so persistently (#115 —
-  // the shared note, one copy riding both branches; the in-flight blink is
-  // gone).
-  assert.match(src('./pages/AdminAudit.tsx'), /<StaleNote stale=\{data\.stale\} error=\{data\.error\}/);
+  // Audit: a failed refresh over retained rows says so persistently — its
+  // own Banner is the single message (#115 ocr round: no shared-note
+  // double-message; the in-flight blink is gone).
+  assert.match(src('./pages/AdminAudit.tsx'), /Refresh failed — showing the last loaded page/);
+  assert.ok(!src('./pages/AdminAudit.tsx').includes('<StaleNote'));
   // FedPerf copy no longer asserts server-side constants.
   const perf = src('./pages/AdminFedPerf.tsx');
   assert.doesNotMatch(perf, /tier-3b default/);
@@ -409,7 +412,8 @@ test('#50[44]/[45]/[51]/[52]/[68]/[72]/[73]/[74]/[75]/[76]/[77] list pages', () 
   const hist = src('./pages/History.tsx');
   assert.match(hist, /rows\.error && !rows\.data/);
   assert.match(hist, /Refresh failed — showing the last loaded rows/);
-  assert.match(hist, /<StaleNote stale=\{rows\.stale\} error=\{rows\.error\}/);
+  // #115 ocr round: the Banner is the single failure message — no note on top.
+  assert.ok(!hist.includes('<StaleNote'));
   assert.match(hist, /collectErrors\(users\.error, keys\.error, modelSummary\.error\)/);
   assert.match(hist, /diffErrorFeed\(seen\.current, auxErrors\)/);
   assert.match(hist, /JSON\.stringify\(queryRef\.current\) !== askedFor/);
