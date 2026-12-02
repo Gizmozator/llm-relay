@@ -1049,23 +1049,13 @@ func (m *Manager) meterTransitLink(fromPeer, linkID int64, mt *transitMeter) {
 // are multi-MB and unbudgeted for tunnel bandwidth, and the transit meter
 // never names these endpoints (fedEndpointFor answers "" — no fairness
 // row), so serving them would move large unbilled bodies between relays.
-// One predicate for both families on purpose (Decision 6): one honest
-// "media is not federated" statement instead of two drifting functions.
-// Query and fragment are stripped with the same rule as fedEndpointFor:
-// the mux routes on the path alone and parks the rest, so a sender hiding
-// the path behind "?x=1" must not slip past the refusal.
+// The path set lives in ONE place — proxy.MediaPaths, the mux's own
+// registration list (#120 ocr: a duplicated literal here would drift the
+// moment another media endpoint lands) — and proxy.IsMediaPath applies
+// the same ?/# strip rule as fedEndpointFor, so a sender hiding the path
+// behind "?x=1" cannot slip past the refusal.
 func fedMediaRefused(path string) bool {
-	if i := strings.IndexAny(path, "?#"); i >= 0 {
-		path = path[:i]
-	}
-	switch path {
-	case "/v1/images/generations",
-		"/v1/audio/speech",
-		"/v1/audio/transcriptions",
-		"/v1/audio/translations":
-		return true
-	}
-	return false
+	return proxy.IsMediaPath(path)
 }
 
 // fedEndpointFor maps a served path to the usage_log endpoint name

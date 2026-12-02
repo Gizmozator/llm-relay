@@ -185,6 +185,37 @@ func (h *Handler) Translations(w http.ResponseWriter, r *http.Request) {
 	h.handle(w, r, EpTranslations, true)
 }
 
+// MediaPaths lists the media endpoints the mux routes locally (#118 image
+// generation, #120 the audio trio). The federation refusal consults THIS
+// list (fed/serve.go via IsMediaPath) instead of a duplicated literal:
+// one honest "media is not federated" statement that cannot drift from
+// what the relay actually serves (#120 ocr: two hand-maintained lists
+// drift the moment another media endpoint — image edits, #121 — lands,
+// and a missed entry silently federates multi-MB unbilled bodies).
+// TestMediaPathsLockStep pins both directions.
+var MediaPaths = []string{
+	"/v1/images/generations",
+	"/v1/audio/speech",
+	"/v1/audio/transcriptions",
+	"/v1/audio/translations",
+}
+
+// IsMediaPath reports whether a path names a media endpoint. Query and
+// fragment are stripped first (same rule as fedEndpointFor): the mux
+// routes on the path alone and parks the rest, so a sender hiding the
+// path behind "?x=1" must not slip past the federation refusal.
+func IsMediaPath(path string) bool {
+	if i := strings.IndexAny(path, "?#"); i >= 0 {
+		path = path[:i]
+	}
+	for _, p := range MediaPaths {
+		if p == path {
+			return true
+		}
+	}
+	return false
+}
+
 // Models lists the public catalog under the OpenAI /v1/models shape:
 // enabled groups plus enabled public models — internal members hidden,
 // name shadowing and dedupe resolved store-side (ListPublicCatalog).

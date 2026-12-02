@@ -17,11 +17,13 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
+	"llm-relay/internal/proxy"
 	"llm-relay/internal/store"
 )
 
@@ -553,5 +555,103 @@ func TestAudioBinaryAttributionNoRewrite(t *testing.T) {
 	}
 	if !bytes.Equal(got, binary) {
 		t.Errorf("binary reply was rewritten by the attribution pass: got %v, want %v", got, binary)
+	}
+}
+
+// Reviewer gap (a) (#120): the PRECEDED-BY-LF half of the delimiter rule,
+// pinned on its own. The builder's wavBytes decoys are each defeated by at
+// least one of the two rules; this shape is defeated ONLY by the
+// preceded-by-LF check — a boundary string preceded by a non-LF byte but
+// followed by a real CRLF, in front of a model-shaped header block. If the
+// splice counted it as a delimiter, the fake part would read as a second
+// model field, the splice would call the structure ambiguous and forward
+// the ORIGINAL bytes — this pin demands the correct SPLICE instead.
+func TestAudioSpliceDecoyPrecededByNonLF(t *testing.T) {
+	stub := jsonAudioUpstream()
+	h := newHarness(t, stub)
+	declareRowAudio(t, h)
+	var file bytes.Buffer
+	file.Write([]byte{0x00, 0x41}) // NUL + 'A': NOT a line break
+	file.WriteString("--t120bnd\r\n")
+	file.WriteString("Content-Disposition: form-data; name=\"model\"\r\n\r\n")
+	file.WriteString("decoy\r\n")
+	file.Write([]byte{0xFF, 0xFE})
+	orig := multipartBody("t120bnd", "pub-model", file.Bytes())
+	resp := h.postRaw(t, "/v1/audio/transcriptions", orig, `multipart/form-data; boundary=t120bnd`)
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	want := bytes.Replace(orig, []byte("pub-model"), []byte("up-id"), 1)
+	if !bytes.Equal(stub.body(), want) {
+		t.Errorf("preceded-by-LF rule not enforced: forwarded body is not the correct splice "+
+			"(got %d B, want %d B — ambiguous fallback means the decoy counted as a delimiter)",
+			len(stub.body()), len(want))
+	}
+	assertMultipartFields(t, stub.body(), "t120bnd", "up-id", file.Bytes())
+}
+
+// Reviewer gap (g) (#120): the bounded model-field read. A model name
+// longer than maxModelField (256 B) is in no catalog; the peek must refuse
+// it with the standard 400 envelope and zero dials, not resolve or forward
+// the garbage.
+func TestAudioPeekModelFieldTooLong(t *testing.T) {
+	stub := jsonAudioUpstream()
+	h := newHarness(t, stub)
+	body := multipartBody("t120bnd", strings.Repeat("m", 300), wavBytes("t120bnd"))
+	resp := h.postRaw(t, "/v1/audio/transcriptions", body, `multipart/form-data; boundary=t120bnd`)
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 400 || !strings.Contains(string(raw), "missing or invalid 'model' field") {
+		t.Fatalf("status = %d body = %s, want 400 missing-or-invalid-model", resp.StatusCode, raw)
+	}
+	if stub.count() != 0 {
+		t.Errorf("oversized model field dialed %d times, want 0", stub.count())
+	}
+}
+
+// ocr finding (#120): the fed refusal set and the mux's media routes are
+// ONE set now (proxy.MediaPaths) — pinned in both directions so #121
+// (image edits/variations) cannot drift one side without a red test:
+//  1. every MediaPaths entry is actually routed by the mux (behavior);
+//  2. every media route the mux registers is IN MediaPaths (source pin).
+//
+// A missed entry on the fed side would silently federate multi-MB media
+// bodies with no fairness row — the exact invariant fedMediaRefused
+// exists to hold.
+func TestMediaPathsLockStep(t *testing.T) {
+	h := newHarness(t, jsonAudioUpstream())
+	for _, p := range proxy.MediaPaths {
+		resp := h.post(t, p, `{"model":"pub-model"}`, nil)
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound {
+			t.Errorf("MediaPaths entry %s is not routed by the mux (refusal list without a local route)", p)
+		}
+	}
+	src, err := os.ReadFile("proxy.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inList := func(path string) bool {
+		for _, p := range proxy.MediaPaths {
+			if p == path {
+				return true
+			}
+		}
+		return false
+	}
+	for _, line := range strings.Split(string(src), "\n") {
+		for _, prefix := range []string{`mux.HandleFunc("POST /v1/images/`, `mux.HandleFunc("POST /v1/audio/`} {
+			i := strings.Index(line, prefix)
+			if i < 0 {
+				continue
+			}
+			rest := line[i+len(`mux.HandleFunc("POST `):]
+			path := rest[:strings.Index(rest, `"`)]
+			if !inList(path) {
+				t.Errorf("mux registers media route %s but MediaPaths does not list it (fed would federate it unmetered)", path)
+			}
+		}
 	}
 }
