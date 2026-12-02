@@ -530,7 +530,7 @@ func TestAddModelsAcrossBackends(t *testing.T) {
 	}
 	// The second backend imports the same name without collision (0010);
 	// only a repeat on the same backend is skipped.
-	created, skipped, err := store.AddModels(d, b2.ID, []string{"qwen3-coder", "fresh", "fresh"})
+	created, skipped, err := store.AddModels(d, b2.ID, []string{"qwen3-coder", "fresh", "fresh"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -608,7 +608,7 @@ func TestAddModelsImportsGroupNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	created, skipped, err := store.AddModels(d, b2.ID, []string{"qwen3-coder", "other"})
+	created, skipped, err := store.AddModels(d, b2.ID, []string{"qwen3-coder", "other"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1232,7 +1232,7 @@ func TestIneligibleGroupEditsPassOverPublicName(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Public same-name row via the import path.
-	if _, _, err := store.AddModels(d, b2.ID, []string{"gname"}); err != nil {
+	if _, _, err := store.AddModels(d, b2.ID, []string{"gname"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	// Disable the member's model: the group is enabled but cannot serve,
@@ -1350,7 +1350,7 @@ func TestEnablePastReexposedMemberName(t *testing.T) {
 		t.Errorf("kind = %v, want the group to win its own name", tgt.Kind)
 	}
 	// An EXTERNAL public same-name row still blocks the enable transition.
-	if _, _, err := store.AddModels(d, b2.ID, []string{"gname"}); err != nil {
+	if _, _, err := store.AddModels(d, b2.ID, []string{"gname"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.UpdateGroup(d, g.ID, nil, ptr(false), nil); err != nil {

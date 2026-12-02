@@ -13,12 +13,16 @@ import (
 	"llm-relay/internal/store"
 )
 
-// The exact pre-#37 payload for a model that carries no values: an unset
-// model must answer byte-identically (field order included), so clients
-// that parse the old shape keep parsing the new one.
-const v1ModelsUnsetBytes = `{"data":[{"id":"pub-model","object":"model","owned_by":"llm-relay"}],"object":"list"}` + "\n"
+// The exact /v1/models payload for a model that carries no sizing values.
+// #37 pinned this byte-identical to the pre-#37 shape; #119 deliberately
+// widened it: input_modalities/output_modalities are ALWAYS emitted (the
+// text/text default is a statement, not an absence — unlike the omitempty
+// sizing trio). Everything before the two arrays keeps its exact #37
+// bytes and field order.
+const v1ModelsUnsetBytes = `{"data":[{"id":"pub-model","object":"model","owned_by":"llm-relay",` +
+	`"input_modalities":["text"],"output_modalities":["text"]}],"object":"list"}` + "\n"
 
-func TestV1ModelsByteIdenticalWhenUnset(t *testing.T) {
+func TestV1ModelsExactShapeWhenUnset(t *testing.T) {
 	h := newHarness(t, agentUpstream())
 	resp := agentGet(t, h.server.URL+"/v1/models", h.key)
 	if resp.StatusCode != 200 {
@@ -27,7 +31,7 @@ func TestV1ModelsByteIdenticalWhenUnset(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if string(body) != v1ModelsUnsetBytes {
-		t.Errorf("unset /v1/models = %q, want byte-identical %q", body, v1ModelsUnsetBytes)
+		t.Errorf("unset /v1/models = %q, want exact %q", body, v1ModelsUnsetBytes)
 	}
 }
 
@@ -43,7 +47,8 @@ func TestV1ModelsCarriesSizingFields(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	want := `{"data":[{"id":"pub-model","object":"model","owned_by":"llm-relay",` +
-		`"max_tokens_cap":8192,"max_tokens_default":1024}],"object":"list"}` + "\n"
+		`"max_tokens_cap":8192,"max_tokens_default":1024,` +
+		`"input_modalities":["text"],"output_modalities":["text"]}],"object":"list"}` + "\n"
 	if string(body) != want {
 		t.Errorf("set /v1/models = %q, want %q", body, want)
 	}

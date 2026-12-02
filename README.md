@@ -43,6 +43,10 @@ NAT dial *in*. One static binary and one SQLite file run the whole thing.
 - **Model groups**: one public name over several machines, session-pinned weighted routing
   that keeps prompt caches warm; **provider pools** expose members so users can pick a
   provider → [model groups](docs/userguide/model-groups.md)
+- **Declared modalities**: every model says what it eats and what it produces
+  (`text`/`image`/`video`/`audio`); discovery auto-detects new rows, your override is
+  final, and a request carrying content the model does not declare is refused before
+  the relay dials the engine → [models](docs/userguide/models.md#modalities)
 - **Self-service backends**: friends contribute their own machines and manage their own
   models — same probe, sync and pricing surface → [backends](docs/userguide/backends.md)
 - **Remote backends**: an engine box behind NAT dials *in* over a WebSocket and behaves

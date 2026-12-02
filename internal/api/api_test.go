@@ -83,6 +83,7 @@ func newTestEnv(t *testing.T, upstream http.Handler) *testEnv {
 	mux.Handle("GET /api/admin/models", s.Admin(s.AdminListModels))
 	mux.Handle("DELETE /api/admin/models/{id}", s.Admin(s.AdminDeleteModel))
 	mux.Handle("POST /api/admin/models/{id}/benchmark", s.Admin(s.AdminBenchmarkModel))
+	mux.Handle("POST /api/admin/models/{id}/redetect", s.Admin(s.AdminRedetectModel))
 	mux.Handle("POST /api/admin/users", s.Admin(s.AdminCreateUser))
 	mux.Handle("GET /api/admin/invites", s.Admin(s.AdminListInvites))
 	mux.Handle("POST /api/admin/invites", s.Admin(s.AdminCreateInvite))

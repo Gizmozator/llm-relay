@@ -26,6 +26,11 @@ var (
 	// shape) — the caller's request was malformed, nothing clashed.
 	// Handlers map it to 400.
 	ErrInvalid = errors.New("invalid input")
+	// ErrBadModality (#119) marks an ErrInvalid whose cause is specifically
+	// a value outside the modality enum, so a door can answer "invalid
+	// modality" without mislabeling every other ErrInvalid (bad backend id,
+	// duplicate row) as a modality problem.
+	ErrBadModality = errors.New("invalid modality")
 	// ErrLastAdmin marks a user update that would leave the system with no
 	// enabled admin (UpdateUser). Handlers map it to 400.
 	ErrLastAdmin = errors.New("last enabled admin")
@@ -898,6 +903,20 @@ type Model struct {
 	PendingPriceOut        *int64 `json:"pending_price_out,omitempty"`
 	PendingPriceCacheRead  *int64 `json:"pending_price_cache_read,omitempty"`
 	PendingPriceCacheWrite *int64 `json:"pending_price_cache_write,omitempty"`
+	// InputModalities / OutputModalities (#119): what this model eats and
+	// produces, over the fixed enum text|image|video|audio (stored CSV,
+	// parsed to a sorted deduped set here; unknown stored tokens parse out
+	// and never match). The proxy's input gate reads InputModalities as
+	// the EFFECTIVE truth — engine claims are never consulted at request
+	// time — and /v1/models always emits both arrays. Text is never
+	// blocked even if absent (fail-open on text, Decision 3).
+	InputModalities  []string `json:"input_modalities"`
+	OutputModalities []string `json:"output_modalities"`
+	// ModalitiesSource (#119): 'auto' = nobody chose (discovery seeded or
+	// plain default), 'manual' = an admin/owner set the pair. Any admin or
+	// owner PATCH flips it to manual; a re-scan never touches modalities;
+	// the drawer's re-detect re-seeds and resets to auto.
+	ModalitiesSource string `json:"modalities_source"`
 }
 
 const modelCols = `m.id, m.backend_id, b.name, m.name, m.upstream_model, m.visibility, m.enabled,
@@ -911,7 +930,8 @@ const modelCols = `m.id, m.backend_id, b.name, m.name, m.upstream_model, m.visib
 	m.fastpass_schedule, m.fastpass_limit, m.fastpass_slots,
 	m.price_pending, m.pending_price_in, m.pending_price_out,
 	m.pending_price_cache_read, m.pending_price_cache_write,
-	m.fed_provider_online`
+	m.fed_provider_online, m.input_modalities, m.output_modalities,
+	m.modalities_source`
 
 // backendJoinCols is backendCols qualified for joins where backends is b.
 const backendJoinCols = `b.id, b.name, b.base_url, COALESCE(b.api_key,''), b.enabled, b.draining,
@@ -937,6 +957,7 @@ func modelScanTargets(m *Model) (targets []any, finalize func()) {
 	var pricePending int
 	var providerOnline int
 	var pIn, pOut, pCR, pCW sql.NullInt64
+	var inCSV, outCSV string
 	targets = []any{
 		&m.ID, &m.BackendID, &m.BackendName, &m.Name, &m.UpstreamModel, &m.Visibility, &en,
 		&m.PriceIn, &m.PriceOut, &m.PriceCacheRead, &m.PriceCacheWrite, &m.PriceImage,
@@ -946,7 +967,7 @@ func modelScanTargets(m *Model) (targets []any, finalize func()) {
 		&m.FedWireName,
 		&m.FastpassMode, &fpUsers, &m.FastpassSchedule, &m.FastpassLimit, &m.FastpassSlots,
 		&pricePending, &pIn, &pOut, &pCR, &pCW,
-		&providerOnline,
+		&providerOnline, &inCSV, &outCSV, &m.ModalitiesSource,
 	}
 	finalize = func() {
 		m.Enabled = en != 0
@@ -959,6 +980,17 @@ func modelScanTargets(m *Model) (targets []any, finalize func()) {
 		m.PendingPriceOut = nullInt64Ptr(pOut)
 		m.PendingPriceCacheRead = nullInt64Ptr(pCR)
 		m.PendingPriceCacheWrite = nullInt64Ptr(pCW)
+		// Unknown stored tokens parse out of the set (displayed raw is the
+		// door's problem to refuse on write; a legacy surprise here must
+		// never match or gate — ParseModalities drops it).
+		m.InputModalities, _ = ParseModalities(inCSV)
+		m.OutputModalities, _ = ParseModalities(outCSV)
+		if m.InputModalities == nil {
+			m.InputModalities = []string{}
+		}
+		if m.OutputModalities == nil {
+			m.OutputModalities = []string{}
+		}
 	}
 	return targets, finalize
 }
@@ -1232,6 +1264,15 @@ func UpdateModelBench(db *sql.DB, id int64, tokPerS float64, ppTokPerS *float64,
 	return err
 }
 
+// ModalitySeed (#119): the detected modality values a discovery proposal
+// carries for one upstream id. Creation-from-proposal stores them with
+// source 'auto' (the seed is a guess, not a choice); rows created without
+// a seed keep the column defaults (text/text, auto).
+type ModalitySeed struct {
+	InputModalities  []string `json:"input_modalities"`
+	OutputModalities []string `json:"output_modalities"`
+}
+
 // AddModels bulk-inserts discovered upstream ids for one backend in a single
 // transaction. A name already taken on this backend is skipped and reported,
 // never silently swallowed — as is a name owned by another row's ALIAS
@@ -1243,7 +1284,40 @@ func UpdateModelBench(db *sql.DB, id int64, tokPerS float64, ppTokPerS *float64,
 // catalog is exactly the row meant to join that group, so the row is created
 // and sits shadowed by the group (resolution and the public catalog prefer
 // the group) until an admin claims it as a member.
-func AddModels(db *sql.DB, backendID int64, upstreamIDs []string) ([]Model, []string, error) {
+//
+// seeds (optional, #119) carries the probe's detected modalities per
+// upstream id: a NEW row is born with them (source stays 'auto'). A skipped
+// (already-existing) row is never touched — a re-scan does not overwrite
+// modalities on existing rows, whether auto-seeded or admin-set.
+func AddModels(db *sql.DB, backendID int64, upstreamIDs []string, seeds map[string]ModalitySeed) ([]Model, []string, error) {
+	// Validate every seed before the first write (validate-then-mutate):
+	// one bogus token must not abort the batch after half of it landed.
+	// A seed with both lists empty is no seed at all (the column defaults
+	// text/text are the honest birth value); an empty direction keeps the
+	// 'text' default too — detection never yields an empty set, and a
+	// silently empty CSV here would mean "accepts nothing but text".
+	type seedCSV struct{ in, out string }
+	compiled := map[string]seedCSV{}
+	for mid, s := range seeds {
+		if len(s.InputModalities) == 0 && len(s.OutputModalities) == 0 {
+			continue
+		}
+		inCSV, err := ModalitiesCSV(s.InputModalities)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w: %w: %s: %s", ErrInvalid, ErrBadModality, mid, err.Error())
+		}
+		if inCSV == "" {
+			inCSV = ModalityText
+		}
+		outCSV, err := ModalitiesCSV(s.OutputModalities)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w: %w: %s: %s", ErrInvalid, ErrBadModality, mid, err.Error())
+		}
+		if outCSV == "" {
+			outCSV = ModalityText
+		}
+		compiled[mid] = seedCSV{inCSV, outCSV}
+	}
 	tx, err := db.Begin()
 	if err != nil {
 		return nil, nil, err
@@ -1267,9 +1341,21 @@ func AddModels(db *sql.DB, backendID int64, upstreamIDs []string) ([]Model, []st
 		}
 		// busy_threshold_pct=80 explicitly: the column default is 0
 		// (SQLite cannot ALTER defaults), and synced models must show the
-		// real default like everything else.
-		res, err := tx.Exec(`INSERT INTO models(backend_id, upstream_model, name, busy_threshold_pct) VALUES(?,?,?,80)`,
-			backendID, mid, mid)
+		// real default like everything else. A detected-modality seed
+		// (#119) rides the same INSERT — the row is BORN with its detected
+		// values and source 'auto' (the column default), so creation from
+		// a proposal never passes through the PATCH door and never flips
+		// the source to manual.
+		var res sql.Result
+		var err error
+		if sc, ok := compiled[mid]; ok {
+			res, err = tx.Exec(`INSERT INTO models(backend_id, upstream_model, name,
+				busy_threshold_pct, input_modalities, output_modalities) VALUES(?,?,?,80,?,?)`,
+				backendID, mid, mid, sc.in, sc.out)
+		} else {
+			res, err = tx.Exec(`INSERT INTO models(backend_id, upstream_model, name, busy_threshold_pct) VALUES(?,?,?,80)`,
+				backendID, mid, mid)
+		}
 		if err != nil {
 			if isUniqueErr(err) {
 				skipped = append(skipped, mid)
@@ -1649,6 +1735,12 @@ type ModelPatch struct {
 	FastpassSchedule *string
 	FastpassLimit    *int64
 	FastpassSlots    *int64
+	// InputModalities / OutputModalities (#119): the declared capability
+	// arrays (JSON string arrays on the wire). nil = leave alone. Setting
+	// EITHER one flips modalities_source to 'manual' — "auto" must mean
+	// nobody chose (Decision 5). Unknown enum values are ErrInvalid (→400).
+	InputModalities  *[]string
+	OutputModalities *[]string
 }
 
 // UpdateModelPatch applies a whole admin PATCH in ONE transaction: the
@@ -1741,6 +1833,9 @@ func updateModelPatchTx(tx *sql.Tx, id int64, p ModelPatch) error {
 	if err := updateModelFastpassTx(tx, id, p); err != nil {
 		return err
 	}
+	if err := updateModelModalitiesTx(tx, id, p); err != nil {
+		return err
+	}
 	if p.FedVisibility != "" {
 		// PATCH semantics for the allowlist pair: an unmentioned list does
 		// not change, so switching to allowlist without naming one keeps the
@@ -1763,6 +1858,109 @@ func updateModelPatchTx(tx *sql.Tx, id int64, p ModelPatch) error {
 		}
 	}
 	return nil
+}
+
+// updateModelModalitiesTx applies the declared modality arrays (#119)
+// inside the PATCH tx — the shared admin/owner door. Setting either array
+// writes it (validated CSV) AND flips modalities_source to 'manual': the
+// pair shares one source flag on purpose (Decision 5 — per-field source is
+// overkill for two fields, and "auto" must mean nobody chose). A PATCH
+// that mentions neither leaves all three columns alone, so a re-scan or an
+// unrelated edit can never disturb a row's declared modalities.
+func updateModelModalitiesTx(tx *sql.Tx, id int64, p ModelPatch) error {
+	if p.InputModalities == nil && p.OutputModalities == nil {
+		return nil
+	}
+	// Read the stored pair first: the direction this PATCH does NOT
+	// mention is rewritten unchanged, so one UPDATE carries the whole
+	// post-PATCH state (and a missing row answers ErrNotFound here,
+	// before any write, whichever direction was mentioned).
+	var inCSV, outCSV string
+	if err := tx.QueryRow(`SELECT input_modalities, output_modalities FROM models WHERE id=?`, id).
+		Scan(&inCSV, &outCSV); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if p.InputModalities != nil {
+		if err := ValidateModalities("input_modalities", *p.InputModalities); err != nil {
+			return err
+		}
+		csv, err := ModalitiesCSV(*p.InputModalities)
+		if err != nil {
+			return err
+		}
+		inCSV = csv
+	}
+	if p.OutputModalities != nil {
+		if err := ValidateModalities("output_modalities", *p.OutputModalities); err != nil {
+			return err
+		}
+		csv, err := ModalitiesCSV(*p.OutputModalities)
+		if err != nil {
+			return err
+		}
+		outCSV = csv
+	}
+	res, err := tx.Exec(`UPDATE models SET input_modalities=?, output_modalities=?,
+		modalities_source=? WHERE id=?`, inCSV, outCSV, ModalitiesManual, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetModelModalitiesAuto writes a freshly detected modality pair and stamps
+// the source back to 'auto' (the drawer's re-detect action, #119): the
+// values are the engine's/heuristics' again, so "nobody chose" is the truth
+// until the next manual edit. Validation is the door's (ErrInvalid on an
+// unknown token) so a caller can never seed garbage past the enum.
+func SetModelModalitiesAuto(db *sql.DB, id int64, in, out []string) (*Model, error) {
+	// #119 ocr: re-detect must never persist an empty pair — an empty
+	// input set would (via the fail-open rule) admit everything while
+	// advertising nothing, and an empty output set is a silent lie on
+	// /v1/models. Detection always produces >= [text]; this is the
+	// backstop for any other caller.
+	if len(in) == 0 || len(out) == 0 {
+		return nil, fmt.Errorf("%w: modalities must carry at least one value per direction", ErrInvalid)
+	}
+	inCSV, err := ModalitiesCSV(in)
+	if err != nil {
+		return nil, err
+	}
+	outCSV, err := ModalitiesCSV(out)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE models SET input_modalities=?, output_modalities=?,
+		modalities_source=? WHERE id=?`, inCSV, outCSV, ModalitiesAuto, id)
+	if err != nil {
+		return nil, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return ModelByID(db, id)
 }
 
 func DeleteModel(db *sql.DB, id int64) error {

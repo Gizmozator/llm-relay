@@ -177,6 +177,13 @@ func (h *Handler) Images(w http.ResponseWriter, r *http.Request) {
 // byte-identical JSON to the pre-#37 shape, and OpenAI-compatible clients
 // ignore the unknown fields when present. Field order keeps the trio first,
 // so the unset bytes match the old map-shaped output exactly.
+//
+// Every entry ALWAYS carries input_modalities / output_modalities (#119) —
+// unlike the sizing trio, the defaults are meaningful (text/text says the
+// model is honestly text↔text, silence would make every client guess).
+// Group entries carry the union over their ELIGIBLE members (a group that
+// routes a vision member is vision-capable; a disabled member's
+// capabilities are not on offer); an empty fold is text/text.
 func (h *Handler) Models(w http.ResponseWriter, r *http.Request) {
 	if _, _, err := h.authKey(r); err != nil {
 		authError(w, err)
@@ -187,6 +194,25 @@ func (h *Handler) Models(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	// Group modality unions (#119): ONE batched members read for every
+	// group row (same constant-query shape as /api/models), folded over
+	// the eligible members only. A failed read degrades to the text/text
+	// default with a log line — display data, never a gate.
+	var groupIDs []int64
+	for _, e := range entries {
+		if e.Kind == store.TargetGroup {
+			groupIDs = append(groupIDs, e.GroupID)
+		}
+	}
+	membersByGroup := map[int64][]store.GroupMember{}
+	if len(groupIDs) > 0 {
+		mems, err := store.GroupMembersByIDs(h.DB, groupIDs)
+		if err != nil {
+			log.Printf("models: group members lookup failed: %v", err)
+		} else {
+			membersByGroup = mems
+		}
+	}
 	type entry struct {
 		ID               string `json:"id"`
 		Object           string `json:"object"`
@@ -194,6 +220,9 @@ func (h *Handler) Models(w http.ResponseWriter, r *http.Request) {
 		ContextLength    int64  `json:"context_length,omitempty"`
 		MaxTokensCap     int64  `json:"max_tokens_cap,omitempty"`
 		MaxTokensDefault int64  `json:"max_tokens_default,omitempty"`
+		// Always emitted (#119) — no omitempty: the default is a statement.
+		InputModalities  []string `json:"input_modalities"`
+		OutputModalities []string `json:"output_modalities"`
 	}
 	data := []entry{}
 	for _, e := range entries {
@@ -202,6 +231,13 @@ func (h *Handler) Models(w http.ResponseWriter, r *http.Request) {
 			row.ContextLength = e.Model.ContextLength
 			row.MaxTokensCap = e.Model.MaxTokensCap
 			row.MaxTokensDefault = e.Model.MaxTokensDefault
+			row.InputModalities = e.Model.InputModalities
+			row.OutputModalities = e.Model.OutputModalities
+		} else {
+			in, out := store.UnionModalities(membersByGroup[e.GroupID],
+				func(mem store.GroupMember) bool { return store.MemberEligible(mem.Model, mem.Backend) })
+			row.InputModalities = in
+			row.OutputModalities = out
 		}
 		data = append(data, row)
 	}
@@ -413,6 +449,16 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 				return
 			}
 		}
+	}
+	// Input modality gate (#119): a request carrying content the resolved
+	// row does not declare is refused HERE — after model resolution,
+	// BEFORE any upstream dial, queue admission or metering. The gate
+	// reads the stored row (engine claims are never consulted at request
+	// time); text is never blocked; groups gate on their eligible-member
+	// union. See modality.go for the per-dialect scanners.
+	if blocked := modalityGate(endpoint, body, tgt); blocked != "" {
+		writeModalityError(w, blocked)
+		return
 	}
 	// The session key uses the REQUESTED name: for a group that is the group
 	// name, so affinity (and metering) stays stable across membership edits.

@@ -295,7 +295,7 @@ func TestUtilizationAdvertisedCatalogEdges(t *testing.T) {
 		[]store.GroupMemberInput{{ModelID: m4.ID, Position: 0}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := store.AddModels(h.db, 1, []string{"shadowed"}); err != nil {
+	if _, _, err := store.AddModels(h.db, 1, []string{"shadowed"}, nil); err != nil {
 		t.Fatal(err)
 	}
 

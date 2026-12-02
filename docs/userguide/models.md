@@ -51,6 +51,55 @@ and `/v1/models` plus the agent utilization view surface them so clients size
 `max_tokens` correctly. They are informational — the relay passes request
 `max_tokens` through untouched.
 
+## Modalities
+
+Every model declares what it **eats** and what it **produces** — `input_modalities`
+and `output_modalities` over the fixed set `text`, `image`, `video`, `audio`
+(**#119**). The defaults are `text` / `text`. On upgrade, rows that already
+existed are seeded with the same name heuristics discovery uses — a pre-existing
+`whisper` or `*-vision` row is not born `text`/`text` while the same release's
+input gate would block its real traffic — and stay source **detected**, so
+re-detect and manual edit remain the override paths. Everything else keeps the
+`text` / `text` default.
+
+**Discovery seeds, you decide.** When models are synced from a backend, the relay
+detects the pair for each NEW row: engine-declared fields first (an engine's
+`/v1/models` entry may carry `input_modalities` / `output_modalities` /
+`supported_modalities`), a small pinned name-heuristics table second (`whisper` →
+audio in, `-vision`/`vl` → image in, `tts`/`-audio`/`speech` → audio out,
+`sd`/`flux`/`dall-e`/`imagen` → image out), `text`/`text` otherwise. The sync
+modal shows what was guessed before you accept. A **re-scan never touches** a
+row's modalities after creation — whatever you set (or accept) in the drawer is
+final, and any edit marks the pair **manual**. The drawer shows the source
+(**detected** vs **manual**) and offers **Re-detect from engine**: one click
+re-seeds from what the engine advertises right now and resets the source to
+detected — an engine that advertises wrong is a visible, one-click-fixable
+condition, not a silent lie.
+
+**The input side is a real control.** A request that carries content the resolved
+model does not declare is refused with `400` (`code: unsupported_modality`,
+message `model does not accept image input`) **before the relay dials the
+engine** — no queue slot, no metered row. The scan is per dialect: chat
+`image_url`/`input_audio` parts, Responses `input_image`/`input_audio` (message
+items *and* bare content items), Anthropic `image`/`audio` blocks — nested
+inside `tool_result` content too — (a `document` block is NOT an image claim),
+and a `{"type":"video"}` part anywhere. A body the scanner cannot parse claims
+nothing and rides to the engine's own validation (fail-open, never an invented
+refusal). **Text is never blocked** — even a model with
+an empty input set still gets plain text through (bad data must not silence a
+working model). **Groups gate on the union** of their enabled members: a pool
+that routes a vision member accepts image (which member serves stays the
+relay's routing decision). The gate reads the STORED row — the engine's live
+claims are never consulted at request time, so what the drawer shows is exactly
+what the relay means.
+
+**The output side is advertising, not a wall.** Declared `output_modalities`
+tell clients what to expect; the relay does not verify what the engine returns
+(cheaply verifying generated media is out of scope). `/v1/models` and
+`/api/models` always carry both arrays on every entry (OpenAI-aligned field
+names — aligned clients read them for free); group entries carry the union
+over their enabled members.
+
 ## Aliases
 
 Every model can carry an **alias** — a second name it answers to (**#52**, all

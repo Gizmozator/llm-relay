@@ -572,11 +572,18 @@ func (s *Server) PublicModels(w http.ResponseWriter, r *http.Request, c *auth.Cl
 		// Output-token limits (#37), 0 = unset — same rule as
 		// context_length; group rows carry zeros (their numbers live in
 		// `ranges`, which folds only the price/speed columns).
-		MaxTokensCap     int64   `json:"max_tokens_cap"`
-		MaxTokensDefault int64   `json:"max_tokens_default"`
-		BenchTokPerS     float64 `json:"bench_tok_per_s"`
-		BenchPPTokPerS   float64 `json:"bench_pp_tok_per_s"`
-		BenchAt          string  `json:"bench_at"`
+		MaxTokensCap     int64 `json:"max_tokens_cap"`
+		MaxTokensDefault int64 `json:"max_tokens_default"`
+		// Declared modalities (#119): ALWAYS emitted — the text/text
+		// default is a statement, not an absence. Group rows carry the
+		// union over their eligible members (a pool routing a vision
+		// member IS vision-capable; a disabled member contributes nothing,
+		// and an empty fold is text/text).
+		InputModalities  []string `json:"input_modalities"`
+		OutputModalities []string `json:"output_modalities"`
+		BenchTokPerS     float64  `json:"bench_tok_per_s"`
+		BenchPPTokPerS   float64  `json:"bench_pp_tok_per_s"`
+		BenchAt          string   `json:"bench_at"`
 		// Fed marks a federated entry (#87): a materialized row (its
 		// backend is a synthetic peer://…/hub://… location), or a group
 		// with at least one federated member. Additive field — clients
@@ -651,6 +658,9 @@ func (s *Server) PublicModels(w http.ResponseWriter, r *http.Request, c *auth.Cl
 	for _, en := range entries {
 		if en.Kind == store.TargetGroup {
 			p := pubModel{Kind: "group", Name: en.Name}
+			p.InputModalities, p.OutputModalities = store.UnionModalities(
+				membersByGroup[en.GroupID],
+				func(mem store.GroupMember) bool { return store.MemberEligible(mem.Model, mem.Backend) })
 			r := store.ComputeGroupRanges(membersByGroup[en.GroupID], func(mem store.GroupMember) bool {
 				return memberBillable(mem, online)
 			})
@@ -689,6 +699,7 @@ func (s *Server) PublicModels(w http.ResponseWriter, r *http.Request, c *auth.Cl
 			PriceCacheRead: m.PriceCacheRead, PriceCacheWrite: m.PriceCacheWrite,
 			ContextLength: m.ContextLength, ConcurrencyLimit: m.ConcurrencyLimit,
 			MaxTokensCap: m.MaxTokensCap, MaxTokensDefault: m.MaxTokensDefault,
+			InputModalities: m.InputModalities, OutputModalities: m.OutputModalities,
 			BenchTokPerS: m.BenchTokPerS, BenchPPTokPerS: m.BenchPPTokPerS, BenchAt: m.BenchAt,
 			Fed:    synth[m.BackendID],
 			Online: &on, Draining: &dr,

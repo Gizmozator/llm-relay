@@ -400,7 +400,15 @@ export function BackendSyncModal({
    *  empty list (#50). */
   catalogError?: string | null;
   probe: (id: number) => Promise<ProbeResult>;
-  addModels: (id: number, ids: string[]) => Promise<AddModelsResult>;
+  addModels: (
+    id: number,
+    ids: string[],
+    /** Detected modality seeds (#119) keyed by upstream id: the probe's
+     *  detection for the rows being added, stored on the NEW rows at
+     *  creation (source 'auto'). Rows already in the catalog are skipped
+     *  server-side — a re-scan never rewrites declared modalities. */
+    modalities?: Record<string, { input_modalities: string[]; output_modalities: string[] }>,
+  ) => Promise<AddModelsResult>;
   /** PATCH fn used to adopt the engine's proposed meta (#37) onto the rows
    *  the admin adds — admin page passes the admin PATCH, the user page the
    *  owner PATCH (the proposal fields are in both field sets). Omitted =
@@ -477,9 +485,22 @@ export function BackendSyncModal({
     const ids = [...checked];
     if (ids.length === 0) return;
     setAdding(true);
+    // #119: carry the probe's detected modalities for the rows being added
+    // — new rows are BORN with them (source 'auto', the seed is a guess).
+    // Only detected rows contribute a seed; text/text is the column
+    // default anyway. Rows already in the catalog are skipped server-side.
+    const seeds: Record<string, { input_modalities: string[]; output_modalities: string[] }> = {};
+    for (const m of discovered) {
+      if (m.detected && m.input_modalities && m.output_modalities) {
+        seeds[m.id] = {
+          input_modalities: m.input_modalities,
+          output_modalities: m.output_modalities,
+        };
+      }
+    }
     let res: AddModelsResult;
     try {
-      res = await addModels(backend.id, ids);
+      res = await addModels(backend.id, ids, seeds);
     } catch (e: unknown) {
       setError(errMsg(e));
       setAdding(false);
@@ -605,6 +626,23 @@ export function BackendSyncModal({
                               .filter(Boolean)
                               .join(' · ')}
                           </span>
+                        )}
+                        {/* Detected modalities (#119): shown the same way the
+                            sizing proposal is — only when detection says more
+                            than the text/text default. Adopted by NEW rows at
+                            creation (source 'auto'); an in-catalog row keeps
+                            whatever it declares (a re-scan never touches it). */}
+                        {m.detected && (
+                          <div
+                            className="modality-detected"
+                            title={
+                              m.in_catalog
+                                ? 'Detected from the engine; this row is already in the catalog, so its declared modalities stand (edit them in its drawer).'
+                                : 'Detected from the engine (declared fields, else name heuristics); the new row is born with these and the admin can override them any time.'
+                            }
+                          >
+                            in {m.input_modalities?.join(',')} · out {m.output_modalities?.join(',')}
+                          </div>
                         )}
                       </td>
                     </tr>

@@ -520,3 +520,63 @@ func TestMigrate0035ImageDefaults(t *testing.T) {
 		t.Errorf("usage defaults = %d/%d, want 0/0", images, costImages)
 	}
 }
+
+// 0036 (#119): rows predating the migration are SEEDED with the discovery
+// name heuristics — a pre-existing whisper/-vision/sd row must not be born
+// text/text while the same release's input gate blocks its real traffic.
+// This test is the SQL-vs-Go-table consistency pin: every marker in
+// store.modalityHeuristics gets a row here, and the expected CSVs are the
+// Go pipeline's outputs (heuristics extend text, sorted+deduped).
+func TestMigrate0036ModalityBackfill(t *testing.T) {
+	d, err := Open(filepath.Join(t.TempDir(), "b36.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	applyUpTo(t, d, "0035_image_pricing.sql")
+	if _, err := d.Exec(`INSERT INTO backends(name, base_url, created_at) VALUES('b','http://e:1','now')`); err != nil {
+		t.Fatal(err)
+	}
+	names := []string{"whisper-large", "llava-vl", "llava-vision", "mytts",
+		"voice-audio-x", "speech-synth", "sd-xl", "sdxl", "flux-dev",
+		"dall-e-3", "imagen-2", "plain-chat", "Whisper-CAPITALS"}
+	for _, n := range names {
+		if _, err := d.Exec(`INSERT INTO models(backend_id, upstream_model, name) VALUES(1,?,?)`, n, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][2]string{
+		"whisper-large":    {"audio,text", "text"},
+		"llava-vl":         {"image,text", "text"},
+		"llava-vision":     {"image,text", "text"},
+		"mytts":            {"text", "audio,text"},
+		"voice-audio-x":    {"text", "audio,text"},
+		"speech-synth":     {"text", "audio,text"},
+		"sd-xl":            {"text", "image,text"},
+		"sdxl":             {"text", "image,text"},
+		"flux-dev":         {"text", "image,text"},
+		"dall-e-3":         {"text", "image,text"},
+		"imagen-2":         {"text", "image,text"},
+		"plain-chat":       {"text", "text"},
+		"Whisper-CAPITALS": {"audio,text", "text"}, // LIKE is ASCII case-insensitive
+	}
+	for name, w := range want {
+		var in, out string
+		if err := d.QueryRow(`SELECT input_modalities, output_modalities FROM models WHERE name=?`, name).Scan(&in, &out); err != nil {
+			t.Fatal(err)
+		}
+		if in != w[0] || out != w[1] {
+			t.Errorf("%s backfill = (%q,%q), want (%q,%q)", name, in, out, w[0], w[1])
+		}
+		var src string
+		if err := d.QueryRow(`SELECT modalities_source FROM models WHERE name=?`, name).Scan(&src); err != nil {
+			t.Fatal(err)
+		}
+		if src != "auto" {
+			t.Errorf("%s source = %q, want auto (nobody chose the backfill)", name, src)
+		}
+	}
+}

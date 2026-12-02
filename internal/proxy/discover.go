@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"llm-relay/internal/store"
 )
 
 // DiscoveredModel is one engine-advertised model id plus the optional meta
@@ -25,11 +27,19 @@ import (
 // garbage — see parseEngineMetaNum): a probe only ever PROPOSES these,
 // nothing is written, so admin-set catalog values can never be overwritten
 // by a later probe.
+//
+// InputModalities/OutputModalities (#119) are the DETECTED modality pair
+// for this id — engine-declared fields first (input_modalities /
+// output_modalities, else supported_modalities for both, filtered to the
+// store enum), pinned name heuristics second, text/text default. Always
+// non-empty; a proposal only, seeded onto rows at creation.
 type DiscoveredModel struct {
 	ID               string
 	ContextLength    int64
 	MaxTokensCap     int64
 	MaxTokensDefault int64
+	InputModalities  []string
+	OutputModalities []string
 }
 
 // ProbeResult is the outcome of one backend probe.
@@ -168,10 +178,13 @@ func ProbeWith(ctx context.Context, client *http.Client, baseURL, apiKey string)
 	// probe — the entry keeps its id and the garbage reads as unset.
 	var parsed struct {
 		Data []struct {
-			ID               string          `json:"id"`
-			ContextLength    json.RawMessage `json:"context_length"`
-			MaxTokensCap     json.RawMessage `json:"max_tokens_cap"`
-			MaxTokensDefault json.RawMessage `json:"max_tokens_default"`
+			ID                  string          `json:"id"`
+			ContextLength       json.RawMessage `json:"context_length"`
+			MaxTokensCap        json.RawMessage `json:"max_tokens_cap"`
+			MaxTokensDefault    json.RawMessage `json:"max_tokens_default"`
+			InputModalities     json.RawMessage `json:"input_modalities"`
+			OutputModalities    json.RawMessage `json:"output_modalities"`
+			SupportedModalities json.RawMessage `json:"supported_modalities"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
@@ -180,11 +193,27 @@ func ProbeWith(ctx context.Context, client *http.Client, baseURL, apiKey string)
 	}
 	for _, m := range parsed.Data {
 		if m.ID != "" {
+			// Modality detection (#119): engine-declared fields win —
+			// input_modalities/output_modalities, else supported_modalities
+			// for both directions (OpenAI-aligned engines ship these).
+			// store.DetectModalities filters to the enum, falls back to
+			// the pinned name heuristics, then to text/text.
+			engineIn := engineModalityList(m.InputModalities)
+			if len(engineIn) == 0 {
+				engineIn = engineModalityList(m.SupportedModalities)
+			}
+			engineOut := engineModalityList(m.OutputModalities)
+			if len(engineOut) == 0 {
+				engineOut = engineModalityList(m.SupportedModalities)
+			}
+			in, out := store.DetectModalities(m.ID, engineIn, engineOut)
 			res.Models = append(res.Models, DiscoveredModel{
 				ID:               m.ID,
 				ContextLength:    parseEngineMetaNum(m.ContextLength),
 				MaxTokensCap:     parseEngineMetaNum(m.MaxTokensCap),
 				MaxTokensDefault: parseEngineMetaNum(m.MaxTokensDefault),
+				InputModalities:  in,
+				OutputModalities: out,
 			})
 		}
 	}
@@ -221,6 +250,24 @@ func parseEngineMetaNum(raw json.RawMessage) int64 {
 		return 0
 	}
 	return int64(f)
+}
+
+// engineModalityList reads one optional modality-array field off an engine
+// /v1/models entry (#119): a JSON array of strings. Absent, null, not an
+// array, or not an array of strings all read as nil ("the engine said
+// nothing") — garbage is the engine's problem, not the probe's, and the
+// detection pipeline falls through to heuristics. Individual unknown tokens
+// survive here and are filtered by the store's enum, so a partial list
+// ("text, holo") still contributes its known part.
+func engineModalityList(raw json.RawMessage) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var vals []string
+	if err := json.Unmarshal(raw, &vals); err != nil {
+		return nil
+	}
+	return vals
 }
 
 // healthVersion pulls a server version out of a backend /health body.

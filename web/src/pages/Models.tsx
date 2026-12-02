@@ -9,6 +9,32 @@ import { Banner, Empty, Loading } from '../components/ui';
 // with the dashboard for the same reason (#112) — one badge, one semantics.
 import { PRICE_FIELDS, ModelStatusBadges, PoolStatusCell } from '../components/ModelCells';
 
+// ModalityBadges (#119): the small chips beside a model name. A chip per
+// NON-text declared modality, prefixed by direction (in:image, out:audio);
+// text is every model's baseline here, so a text chip would be noise. An
+// all-text pair renders nothing. Absent arrays (old server bundle skew)
+// render nothing too — absence is unknown, not a claim.
+function ModalityBadges({ input, output }: { input?: string[]; output?: string[] }) {
+  const chips: { key: string; label: string }[] = [];
+  for (const mod of input ?? []) {
+    if (mod !== 'text') chips.push({ key: `in-${mod}`, label: `in:${mod}` });
+  }
+  for (const mod of output ?? []) {
+    if (mod !== 'text') chips.push({ key: `out-${mod}`, label: `out:${mod}` });
+  }
+  if (chips.length === 0) return null;
+  const title = `declared modalities — in: ${(input ?? []).join(', ')} · out: ${(output ?? []).join(', ')}`;
+  return (
+    <>
+      {chips.map((c) => (
+        <span key={c.key} className="badge modality" title={title}>
+          {c.label}
+        </span>
+      ))}
+    </>
+  );
+}
+
 export default function ModelsPage() {
   const models = useLoad(() => api.getModels().then((r) => r.models), []);
   const info = useLoad(() => api.info(), []);
@@ -98,6 +124,16 @@ export default function ModelsPage() {
                             group
                           </span>
                         )}
+                        {/* #119: modality chips beside the name so users see
+                            what they are picking. Only NON-text modalities
+                            get a chip (every model here speaks text — a text
+                            chip on every row is noise); the tooltip carries
+                            the full declared pair. Group rows show the pool
+                            union the server folds over eligible members. */}
+                        <ModalityBadges
+                          input={m.input_modalities}
+                          output={m.output_modalities}
+                        />
                       </td>
                       {/* Health badge (#112): the server folds the dashboard's exact
                           verdict (shared health cache, and the provider's stamp for

@@ -692,6 +692,17 @@ func (s *Server) serveProbeBackend(w http.ResponseWriter, r *http.Request, id in
 		ContextLength    int64 `json:"context_length,omitempty"`
 		MaxTokensCap     int64 `json:"max_tokens_cap,omitempty"`
 		MaxTokensDefault int64 `json:"max_tokens_default,omitempty"`
+		// Detected modalities (#119): engine-declared fields first, pinned
+		// name heuristics second, text/text default. ALWAYS emitted (no
+		// omitempty — #119 ocr: an omitempty'd nil would drop the arrays
+		// while "detected" still rendered, leaving a chip with nothing
+		// under it); the marker says detection said something beyond the
+		// default, the same "show what was guessed" idiom as the sizing
+		// chips above. A proposal only: the probe never writes; the values
+		// reach a row through the add call (source 'auto').
+		InputModalities  []string `json:"input_modalities"`
+		OutputModalities []string `json:"output_modalities"`
+		Detected         bool     `json:"detected,omitempty"`
 	}
 	out := struct {
 		OK      bool   `json:"ok"`
@@ -708,7 +719,17 @@ func (s *Server) serveProbeBackend(w http.ResponseWriter, r *http.Request, id in
 		}
 		for _, dm := range res.Models {
 			d := disc{ID: dm.ID, ContextLength: dm.ContextLength,
-				MaxTokensCap: dm.MaxTokensCap, MaxTokensDefault: dm.MaxTokensDefault}
+				MaxTokensCap: dm.MaxTokensCap, MaxTokensDefault: dm.MaxTokensDefault,
+				// Detection always yields >= [text] per direction, so the
+				// arrays are always real values now that omitempty is gone.
+				InputModalities:  dm.InputModalities,
+				OutputModalities: dm.OutputModalities}
+			// detected = the pair says more than text/text (the default
+			// needs no chip: nothing was guessed).
+			if !(len(dm.InputModalities) == 1 && dm.InputModalities[0] == store.ModalityText &&
+				len(dm.OutputModalities) == 1 && dm.OutputModalities[0] == store.ModalityText) {
+				d.Detected = true
+			}
 			if id, ok := inCatalog[dm.ID]; ok {
 				d.InCatalog = true
 				d.ModelID = &id
@@ -745,6 +766,12 @@ func (s *Server) serveAddBackendModels(w http.ResponseWriter, r *http.Request, i
 	}
 	var in struct {
 		ModelIDs []string `json:"model_ids"`
+		// Modalities (#119): the probe's detected values per upstream id,
+		// sent back by the sync UI with the rows the admin chose to add.
+		// A NEW row is born with them (source 'auto'); rows already in the
+		// catalog are never touched — a re-scan cannot overwrite declared
+		// modalities any more than it can overwrite prices.
+		Modalities map[string]store.ModalitySeed `json:"modalities"`
 	}
 	if err := decode(r, &in); err != nil || len(in.ModelIDs) == 0 {
 		writeErr(w, http.StatusBadRequest, "model_ids required")
@@ -754,8 +781,18 @@ func (s *Server) serveAddBackendModels(w http.ResponseWriter, r *http.Request, i
 		writeErr(w, http.StatusBadRequest, "too many model_ids in one batch (max 200)")
 		return
 	}
-	created, skipped, err := store.AddModels(s.DB, id, in.ModelIDs)
+	created, skipped, err := store.AddModels(s.DB, id, in.ModelIDs, in.Modalities)
 	if err != nil {
+		if errors.Is(err, store.ErrBadModality) {
+			// A seed carried a value outside the modality enum — a client
+			// mistake, not a create failure (same split as every other
+			// door's enum refusal). ErrBadModality, NOT plain ErrInvalid:
+			// AddModels can fail ErrInvalid for other reasons (bad backend,
+			// duplicate row) and this message must not mislabel those
+			// (#119 ocr).
+			writeErr(w, http.StatusBadRequest, "invalid modality in modalities")
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, "model create failed")
 		return
 	}
@@ -839,6 +876,29 @@ func (s *Server) checkPeerIDs(w http.ResponseWriter, field string, ids []int64) 
 	return true
 }
 
+// validateModalityFields checks the #119 modality arrays against the closed
+// enum before either door writes them (shared by the admin and owner PATCH
+// handlers so both answer the same precise message; the store re-validates
+// inside the tx as the backstop for non-API callers).
+func validateModalityFields(in, out *[]string) error {
+	for _, f := range []struct {
+		name string
+		val  *[]string
+	}{{"input_modalities", in}, {"output_modalities", out}} {
+		if f.val == nil {
+			continue
+		}
+		if err := store.ValidateModalities(f.name, *f.val); err != nil {
+			// Unwrap to the client-facing phrase: the ErrInvalid marker
+			// is for store callers, the handler writes a plain 400.
+			// errors.New states "a plain client-facing phrase" — no
+			// re-formatting of an already-formatted string (#119 ocr).
+			return errors.New(strings.TrimPrefix(err.Error(), store.ErrInvalid.Error()+": "))
+		}
+	}
+	return nil
+}
+
 // fedRoleFromSettings reads the configured federation role straight from the
 // settings table (the same source the store gates read, e.g. the peering
 // guard in store/groups.go): the door must judge the role this instance is
@@ -917,6 +977,13 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 		FastpassSchedule *string  `json:"fastpass_schedule"`
 		FastpassLimit    *int64   `json:"fastpass_limit"`
 		FastpassSlots    *int64   `json:"fastpass_slots"`
+		// Declared modalities (#119): JSON string arrays over the fixed
+		// enum text|image|video|audio. Setting either flips the row's
+		// modalities_source to 'manual' (store rule) — and on a federated
+		// row the reflection freeze below refuses them automatically,
+		// like every non-alias pointer field.
+		InputModalities  *[]string `json:"input_modalities"`
+		OutputModalities *[]string `json:"output_modalities"`
 	}
 	if err := decode(r, &in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
@@ -1214,6 +1281,13 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 			}
 		}
 	}
+	// Declared modalities (#119): the enum is closed, so an unknown value
+	// is a client mistake with a precise message (the store re-validates
+	// inside the tx as the non-API-caller backstop).
+	if err := validateModalityFields(in.InputModalities, in.OutputModalities); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	// One store transaction for the whole PATCH: the four independent calls
 	// this replaces could commit the early fields and fail on a later one,
 	// leaving a half-applied edit behind a "failed" response. On a borrowed
@@ -1264,6 +1338,10 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 			FastpassSchedule: in.FastpassSchedule,
 			FastpassLimit:    in.FastpassLimit,
 			FastpassSlots:    in.FastpassSlots,
+			// Modalities (#119): validated up front; the store writes the
+			// mentioned direction(s) and flips the source to manual.
+			InputModalities:  in.InputModalities,
+			OutputModalities: in.OutputModalities,
 		})
 	}
 	switch {
@@ -1370,10 +1448,101 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 		if in.BenchTokPerS != nil || in.BenchPPTokPerS != nil {
 			changed = append(changed, "bench speeds")
 		}
+		if in.InputModalities != nil {
+			changed = append(changed, "input_modalities="+strings.Join(*in.InputModalities, ","))
+		}
+		if in.OutputModalities != nil {
+			changed = append(changed, "output_modalities="+strings.Join(*in.OutputModalities, ","))
+		}
 		s.audit(c, "model.update", m.Name, strings.Join(changed, " "))
 		s.catalogChanged()
 		writeJSON(w, http.StatusOK, m)
 	}
+}
+
+// AdminRedetectModel is the drawer's re-detect action (#119): re-run
+// discovery detection for ONE catalog row against its engine's current
+// /v1/models entry and write the result with source 'auto'. This is the
+// one-click fix for "the engine advertises wrong": the drawer shows the
+// stored pair next to what the engine says, and this applies what the
+// engine says. It rides a dedicated endpoint rather than the backend probe
+// because the probe must NEVER write (#37 invariant — a probe result that
+// silently overwrote catalog values would break admin edits); a re-detect
+// is an explicit human action, so the write belongs here, not there.
+//
+// The dial choice mirrors serveProbeBackend (remote:// rides the
+// connector's channel, synthetic backends have no engine to ask). If the
+// engine no longer offers this row's upstream id there is nothing to
+// re-seed from — refuse honestly instead of silently flattening a
+// hand-tuned row to text/text.
+func (s *Server) AdminRedetectModel(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
+	id, err := pathID(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad id")
+		return
+	}
+	m, err := store.ModelByID(s.DB, id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "model not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	b, err := store.BackendByID(s.DB, m.BackendID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "backend not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if _, _, syn := store.SyntheticBaseURL(b.BaseURL); syn {
+		writeErr(w, http.StatusBadRequest, "federation backends are served over the peer channel, not HTTP")
+		return
+	}
+	var res proxy.ProbeResult
+	if _, ok := store.RemoteBackendID(b.BaseURL); ok {
+		res = s.probeRemote(r, b)
+	} else {
+		res = proxy.Probe(r.Context(), b.BaseURL, b.APIKey)
+	}
+	if !res.OK {
+		// The engine did not answer: the stored row stays exactly as it
+		// was — a failed re-detect must never degrade a good row.
+		writeErr(w, http.StatusBadGateway, "backend probe failed: "+res.Error)
+		return
+	}
+	var found *proxy.DiscoveredModel
+	for i := range res.Models {
+		if res.Models[i].ID == m.UpstreamModel {
+			found = &res.Models[i]
+			break
+		}
+	}
+	if found == nil {
+		writeErr(w, http.StatusBadRequest, "backend does not offer this model any more - nothing to re-detect")
+		return
+	}
+	upd, err := store.SetModelModalitiesAuto(s.DB, id, found.InputModalities, found.OutputModalities)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeErr(w, http.StatusNotFound, "model not found")
+		case errors.Is(err, store.ErrInvalid):
+			writeErr(w, http.StatusBadRequest, "invalid model configuration")
+		default:
+			writeErr(w, http.StatusInternalServerError, "model update failed")
+		}
+		return
+	}
+	s.audit(c, "model.redetect", m.Name,
+		fmt.Sprintf("input_modalities=%s output_modalities=%s",
+			strings.Join(upd.InputModalities, ","), strings.Join(upd.OutputModalities, ",")))
+	s.catalogChanged()
+	writeJSON(w, http.StatusOK, upd)
 }
 
 // AdminBenchmarkModel runs two timed streaming calls against the model's

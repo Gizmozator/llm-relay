@@ -852,6 +852,20 @@ tr.row-click {
   margin-left: 6px;
 }
 
+/* #119: modality chips on the user Models page (non-text modalities only)
+   and the sync modal's detected-modality line. Amber — capability, not
+   status: never rides on ok/new/group/fed semantics. */
+.badge.modality {
+  color: #fbbf24;
+  border-color: rgba(251, 191, 36, 0.4);
+  background: rgba(251, 191, 36, 0.08);
+  margin-left: 6px;
+}
+
+.modality-detected {
+  margin-top: 2px;
+}
+
 /* User allowlist picker (#53): a checkbox list replaced the ctrl+click
    multi-select — compact, scrollable, one row per user. */
 .user-check-list {
@@ -1468,6 +1482,28 @@ tr.row-click {
   grid-column: 1 / -1;
   font-size: 11px;
   color: var(--muted);
+}
+
+/* #119: the drawer's modality chip toggles (one row per direction) and the
+   source line under them. Chips are buttons reusing the base .chip skin;
+   the pressed state is .chip-highlight. */
+.modality-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.modality-chip {
+  cursor: pointer;
+  font: inherit;
+  padding: 0.2rem 0.7rem;
+}
+
+.modality-source-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 12px;
 }
 
 .group-members {

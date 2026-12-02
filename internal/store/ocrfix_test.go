@@ -95,7 +95,7 @@ func TestAddModelsSkipsAliasShadow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	created, skipped, err := store.AddModels(d, b2.ID, []string{"ghost", "fresh"})
+	created, skipped, err := store.AddModels(d, b2.ID, []string{"ghost", "fresh"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
