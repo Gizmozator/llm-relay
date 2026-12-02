@@ -360,6 +360,12 @@ export default function AdminFederationPage() {
     () => new Map<number, Backend>((backends.data ?? []).map((b) => [b.id, b])),
     [backends.data],
   );
+  // #109: the relayed-to-them chips name their SOURCE peer, so the join's
+  // origin ids need display names — same memo idiom as backendById.
+  const peerNameById = useMemo(
+    () => new Map<number, string>((peers.data ?? []).map((p) => [p.id, p.name])),
+    [peers.data],
+  );
 
   // #107 (ocr round): the inbound join, indexed in ONE pass per catalog/
   // backends change. The page re-renders on every keystroke in the role form
@@ -825,13 +831,29 @@ export default function AdminFederationPage() {
                         // zero.
                         const inboundKnown = !!models.data && !!backends.data;
                         const inbound = inboundIndex.fromPeer(p.id);
+                        // #109: what this hub relays TO this peer from the other
+                        // spokes' catalogs — the union of every OTHER peer's
+                        // materialized rows. Self-exclusion mirrors the server's
+                        // relay set (catalogCtl.others, internal/fed/catalog.go:
+                        // the destination is the only spoke excluded). Honest
+                        // caveat: the live relay set is the hub's in-memory spoke
+                        // cache; these materialized rows are the client-visible
+                        // proxy — they persist while the provider shares. Only the
+                        // open row pays the union; the Shared column stays the
+                        // share-list →/← counts (relayed rows are not folded in).
+                        const relayedTo =
+                          expanded === p.id
+                            ? inboundIndex.relayedTo(
+                                (peers.data ?? []).filter((o) => o.id !== p.id).map((o) => o.id),
+                              )
+                            : [];
                         return (
                           <Fragment key={p.id}>
                             <tr>
                               <td>
                                 <button
                                   className="btn small"
-                                  title="Show which models this peer may see and which it shares with you"
+                                  title="Show which models this peer may see, which it shares with you and what this hub relays to it"
                                   aria-expanded={expanded === p.id}
                                   aria-label={`Show shared models for ${p.name}`}
                                   onClick={() => setExpanded(expanded === p.id ? null : p.id)}
@@ -910,6 +932,22 @@ export default function AdminFederationPage() {
                                           ))
                                         )}
                                       </div>
+                                      {/* #109: hidden when empty — unlike the two
+                                          share directions there is nothing to say
+                                          about a peer the hub relays nothing to. */}
+                                      {relayedTo.length > 0 && (
+                                        <div className="share-group">
+                                          <span className="share-group-label">Relayed to them:</span>{' '}
+                                          {relayedTo.map(({ model: m, originPeerId }) => (
+                                            <ShareChip
+                                              key={m.id}
+                                              m={m}
+                                              inbound
+                                              title={`relayed from ${peerNameById.get(originPeerId) ?? `peer ${originPeerId}`}`}
+                                            />
+                                          ))}
+                                        </div>
+                                      )}
                                     </>
                                   )}
                                 </td>
@@ -1075,17 +1113,29 @@ function connLabel(c: { label: string; slug: string }): string {
  * names what the provider calls the model at home — a materialized row's
  * alias is its wire name upstream, and on a hub the canonical name is the
  * namespaced one, so the alias is what the peer's own catalog shows.
+ * #109: the relayed-to-them group passes an explicit title naming the SOURCE
+ * peer — an override wins over both defaults.
  */
-function ShareChip({ m, inbound }: { m: CatalogModel; inbound: boolean }) {
+function ShareChip({
+  m,
+  inbound,
+  title,
+}: {
+  m: CatalogModel;
+  inbound: boolean;
+  title?: string;
+}) {
   // Truthiness first, not `!== ''`: a row whose alias is missing on the wire
   // (older payload) must fall back to no tooltip, never "their name: undefined".
-  const title = inbound
-    ? m.alias && m.alias !== m.name
-      ? `their name: ${m.alias}`
-      : undefined
-    : `federation: ${m.fed_visibility}`;
+  const tip =
+    title ??
+    (inbound
+      ? m.alias && m.alias !== m.name
+        ? `their name: ${m.alias}`
+        : undefined
+      : `federation: ${m.fed_visibility}`);
   return (
-    <span className="tag" title={title}>
+    <span className="tag" title={tip}>
       {m.name}
     </span>
   );

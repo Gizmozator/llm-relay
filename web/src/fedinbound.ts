@@ -41,6 +41,27 @@ export interface FedInboundIndex {
    *  The dot after the connection segment is load-bearing: without it c1
    *  would swallow c12. */
   relayedVia(connId: number): CatalogModel[];
+  /** Hub side (#109): what this hub relays TO a peer from the OTHER spokes'
+   *  catalogs — the union of the fromPeer buckets of the given peer ids,
+   *  each row tagged with the peer it materializes from. The caller passes
+   *  every peer EXCEPT the destination: the server's relay set
+   *  (catalogCtl.others, internal/fed/catalog.go) excludes exactly the
+   *  destination spoke and nothing else from the spoke catalogs, so this
+   *  union mirrors it (peering-link catalogs are relayed too but materialize
+   *  on peer://p<link>, attributed to no FedPeer row). Honest caveat: the
+   *  live relay set is the hub's in-memory spoke cache; the materialized
+   *  rows are the client-visible proxy — they persist while the provider
+   *  shares. Buckets are disjoint (one backend per row), so the union never
+   *  duplicates a model; per-id map reads, no rescan. */
+  relayedTo(peerIds: number[]): RelayedRow[];
+}
+
+/** One row of the hub-side relayed-to-them union (#109): the materialized
+ *  model plus the FedPeer.id of the spoke whose catalog it rides — the row
+ *  it materializes from, which the chip tooltip names as the source. */
+export interface RelayedRow {
+  model: CatalogModel;
+  originPeerId: number;
 }
 
 const EMPTY: CatalogModel[] = [];
@@ -75,6 +96,15 @@ export function fedInboundIndex(
     fromPeer: (peerId) => byUrl.get(`peer://${peerId}`) ?? EMPTY,
     fromHub: (connId) => byUrl.get(`hub://c${connId}`) ?? EMPTY,
     relayedVia: (connId) => relayed.get(connId) ?? EMPTY,
+    relayedTo: (peerIds) => {
+      const out: RelayedRow[] = [];
+      for (const id of peerIds) {
+        const bucket = byUrl.get(`peer://${id}`);
+        if (!bucket) continue;
+        for (const m of bucket) out.push({ model: m, originPeerId: id });
+      }
+      return out;
+    },
   };
 }
 
@@ -118,4 +148,16 @@ export function relayedViaConn(
   backends: Backend[],
 ): CatalogModel[] {
   return fedInboundIndex(models, backends).relayedVia(connId);
+}
+
+/** Hub-side single lookup (see FedInboundIndex.relayedTo): the union of the
+ *  inbound rows of every peer in peerIds — pass all peers except the
+ *  destination. Builds the index per call like the other wrappers; the
+ *  table reads the memoized index instead. */
+export function relayedToPeers(
+  peerIds: number[],
+  models: CatalogModel[],
+  backends: Backend[],
+): RelayedRow[] {
+  return fedInboundIndex(models, backends).relayedTo(peerIds);
 }
