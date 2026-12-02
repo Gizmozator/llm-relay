@@ -232,6 +232,18 @@ func run() error {
 	ph.Health.Synthetic = fedMgr.SyntheticOnline
 	ph.Remote = remoteReg
 	ph.Health.Remote = remoteReg.BackendOnline
+	// #113: the reverse federation seam. A real backend's health flip
+	// re-pushes the catalog, and every frame entry carries the provider's
+	// own probe verdict for its backend (offline engines' models stay
+	// VISIBLE, flagged offline on the consumer). The publish stamp reads
+	// the same cached verdicts the proxy routes on — never a fresh probe.
+	// The api shares this one cache so the dashboard's probes (the
+	// steadiest prober on a quiet box) drive the same verdict set.
+	ph.Health.Changed = fedMgr.BackendHealthChanged
+	fedMgr.SetBackendHealthy(ph.Health.CachedOnline)
+	if !apiSrv.SetHealth(ph.Health) {
+		log.Print("WARN: health cache injected after the api had already built its own — dashboard probes and the publish gate may disagree")
+	}
 	// Dashboard chat dispatch (#87): the admin listener's chat endpoint
 	// runs requests through this same pipeline in-process with a
 	// pre-resolved key identity — no token minting, no loopback. CHAT_PAGE

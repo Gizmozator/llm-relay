@@ -183,6 +183,21 @@ type CatalogModel struct {
 	// the state it would protect is "old billing persists", not corruption;
 	// the complexity is not bought for that.)
 	ServerOwned bool `json:"server_owned,omitempty"`
+	// Online is the PROVIDER's own health verdict for the backend behind
+	// this model (ticket #113): the provider stamps it from its health
+	// cache when the frame is built, and a health transition re-pushes the
+	// catalog so the flag stays honest. A receiving relay persists it on
+	// the borrowed row (models.fed_provider_online), and the row's
+	// effective online is "channel alive AND provider says online" —
+	// without this a borrowed row shows online while the provider's engine
+	// is down (the terom case: 502s behind a live tunnel). Pointer +
+	// omitempty so explicit false survives the wire, and ABSENT means
+	// "assume online": an old sender (pre-#113) never sets it and its rows
+	// keep today's behaviour — old receivers ignore unknown fields, so
+	// this is patch-compatible with no version pairing. Honest caveat: the
+	// stamp is probe-granularity (at most one probe per backend per
+	// minute), so a just-died engine can stay flagged online briefly.
+	Online *bool `json:"online,omitempty"`
 }
 
 // CatalogGroupMember is one group member by MODEL NAME (ids are local to

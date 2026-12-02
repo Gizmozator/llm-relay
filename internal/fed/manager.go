@@ -62,6 +62,16 @@ type Manager struct {
 	// startup via SetRedGate (nil = transit ungated).
 	redGate func(userID int64) (retry time.Duration, blocked bool)
 
+	// backendHealthy is the health-cache predicate that stamps the
+	// outbound catalog (ticket #113): "does this backend answer right
+	// now", answered from CACHED probe verdicts (never probes — a catalog
+	// push must not dial every engine). Each single-backend frame entry
+	// carries the verdict so consumers can flag borrowed rows offline;
+	// nothing is withheld. Wired once at startup via SetBackendHealthy;
+	// nil = frames unstamped = the pre-#113 behaviour (what old relays
+	// effectively send). Guarded by m.mu like redGate.
+	backendHealthy func(backendID int64) bool
+
 	// spokes is the per-connection live-channel registry (ticket #24): a
 	// spoke dials N hubs, each with its own channel + hub identity + slug.
 	// Reads are lock-free (health cache, frame handlers) off an immutable
@@ -170,6 +180,54 @@ func (m *Manager) SetRedGate(fn func(userID int64) (retry time.Duration, blocked
 	m.mu.Lock()
 	m.redGate = fn
 	m.mu.Unlock()
+}
+
+// SetBackendHealthy wires the health-cache predicate that stamps the
+// outbound catalog (ticket #113): every single-backend entry of a push
+// carries the provider's own verdict for its backend, so a consumer can
+// show a borrowed row offline while the provider's engine is down (the
+// tunnel alone kept saying "online" through the terom 502s). Models are
+// NEVER withheld — an offline model stays visible, flagged. Called once at
+// startup; nil = unstamped frames — every receiver reads absent as
+// "assume online", i.e. today's behaviour (what a relay predating #113
+// effectively sends; no compat break).
+func (m *Manager) SetBackendHealthy(fn func(backendID int64) bool) {
+	m.mu.Lock()
+	m.backendHealthy = fn
+	m.mu.Unlock()
+}
+
+// publishGate reads the predicate once per push (the value is stable after
+// boot; the frame builder stamps rows against the captured function
+// without touching m.mu per row). Lock order pushMu → m.mu is safe: no
+// path holds m.mu while waiting for pushMu (Reload/Close stop dialers
+// outside m.mu).
+func (m *Manager) publishGate() func(int64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.backendHealthy
+}
+
+// BackendHealthChanged is the health cache's transition hook (ticket #113,
+// the reverse seam of SyntheticOnline): a REAL backend's cached probe
+// verdict flipped offline<->online, so the stamps this relay owes its
+// peers moved. Reuses the debounced catalog push — the debounce coalesces
+// a TTL-expiry wave (an engine host reboot takes a whole fleet offline at
+// once) into one push, and the failure re-arm heals a push that could not
+// deliver.
+//
+// Honest caveat: the verdict is probe-granularity (at most one probe per
+// backend per HealthTTL, <=1/min), so an engine that just died can stay
+// stamped online until its next probe — a borrowed row's badge means "the
+// provider's last probe answered", not a live guarantee. Recovery
+// re-stamps through the same seam (the engine-reload case: 502s then 200s).
+func (m *Manager) BackendHealthChanged(b store.Backend, online bool) {
+	why := "went offline"
+	if online {
+		why = "recovered"
+	}
+	m.opts.Log.Printf("fed: backend %d %s: catalog re-push", b.ID, why)
+	m.cats.changed()
 }
 
 func (m *Manager) serveHandler() http.Handler {

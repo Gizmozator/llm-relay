@@ -1104,6 +1104,11 @@ function connLabel(c: { label: string; slug: string }): string {
  * namespaced one, so the alias is what the peer's own catalog shows.
  * #109: the relayed-to-them group passes an explicit title naming the SOURCE
  * peer — an override wins over both defaults.
+ * #113: an inbound chip whose provider stamp says offline renders a visible
+ * “(offline)” — the tunnel is up but the provider's engine is not answering
+ * (strict `=== false`: absent = old provider payload = assume online). The
+ * note COMPOSES with the base tooltip (ocr #113): an operator investigating
+ * an offline engine still needs the upstream name / source peer.
  */
 function ShareChip({
   m,
@@ -1114,18 +1119,22 @@ function ShareChip({
   inbound: boolean;
   title?: string;
 }) {
+  const providerOffline = inbound && m.fed_provider_online === false;
   // Truthiness first, not `!== ''`: a row whose alias is missing on the wire
   // (older payload) must fall back to no tooltip, never "their name: undefined".
-  const tip =
+  const base =
     title ??
     (inbound
       ? m.alias && m.alias !== m.name
         ? `their name: ${m.alias}`
         : undefined
       : `federation: ${m.fed_visibility}`);
+  const offlineNote = 'the provider reports this engine offline';
+  const tip = providerOffline ? (base ? `${base} — ${offlineNote}` : offlineNote) : base;
   return (
     <span className="tag" title={tip}>
       {m.name}
+      {providerOffline && <span className="dim"> (offline)</span>}
     </span>
   );
 }

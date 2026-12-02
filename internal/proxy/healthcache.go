@@ -56,6 +56,15 @@ type HealthCache struct {
 	// box behind a WebSocket channel): the remote.Registry wires it, and
 	// online = live channel. nil = treat them as online.
 	Remote func(b store.Backend) bool
+	// Changed, when set, runs after a real probe FLIPS the cached verdict
+	// for a backend (ticket #113): main wires it to the fed.Manager so the
+	// catalog is re-pushed with fresh provider-health stamps — a dead
+	// engine's models stay published but flagged offline, a recovered
+	// engine's flag flips back. Called OUTSIDE hc.mu with the backend and
+	// the new verdict; like Synthetic/Remote it is wired once at boot and
+	// never mutated, so unlocked reads are race-free. nil = health never
+	// touches the catalog (the pre-#113 behaviour).
+	Changed func(b store.Backend, online bool)
 }
 
 func NewHealthCache() *HealthCache {
@@ -278,12 +287,45 @@ func (hc *HealthCache) probe(ctx context.Context, b store.Backend) HealthEntry {
 	err := Reachable(context.WithoutCancel(ctx), b.BaseURL)
 
 	hc.mu.Lock()
+	prev := hc.entries[b.ID]
 	e := HealthEntry{Online: err == nil, At: time.Now()}
 	if err != nil {
 		e.Err = err.Error()
 	}
 	hc.entries[b.ID] = e
 	done = true // the real answer landed: the defer must not overwrite it (#76)
+	// #113 transition detection: the publish gate (CachedOnline) treats a
+	// never-probed entry as online — the same optimism StatusCached shows a
+	// listing — so the gate's view flips only when the EFFECTIVE verdict
+	// moves: a first probe that says "offline" is a flip (the optimistic
+	// default gave way to a real failure), a first probe that says "online"
+	// is not. The panic stamp above carries a zero At — a degraded answer is
+	// not itself a verdict and never fires from this line; it reads as the
+	// optimistic default, so the real verdict that later replaces it fires
+	// only when it says offline (optimism giving way), and stays silent when
+	// it says online.
+	flip := hc.Changed != nil && (prev.At.IsZero() || prev.Online) != e.Online
 	hc.mu.Unlock()
+	if flip {
+		// Outside hc.mu (the scan2 #50 rule Synthetic/Remote follow): the
+		// fed hook takes cc.mu to arm the catalog debounce.
+		hc.Changed(b, e.Online)
+	}
 	return e
+}
+
+// CachedOnline reports the cached verdict for one backend WITHOUT probing
+// (ticket #113): the catalog stamp's predicate, so a push never dials
+// engines. A backend never probed since boot (or left with a degraded
+// zero-At stamp) answers online — exactly the optimism StatusCached shows
+// a listing, and the reason a relay whose cache never got a probe keeps
+// stamping everything online: absence of a real verdict keeps the pre-#113
+// optimistic behaviour. Disabled/synthetic/remote backends have no probe
+// entries and never appear in an outbound frame, so the stamp only ever
+// sees real backends.
+func (hc *HealthCache) CachedOnline(id int64) bool {
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+	e := hc.entries[id]
+	return e.At.IsZero() || e.Online
 }

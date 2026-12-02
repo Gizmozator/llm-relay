@@ -160,7 +160,7 @@ func (cc *catalogCtl) pushPeerLinkLocked(linkID int64) bool {
 		cc.mgr.opts.Log.Printf("fed peering: share groups for link %d: %v", linkID, err)
 		return false
 	}
-	frame := &Catalog{T: TCatalog, Models: catalogModels(models),
+	frame := &Catalog{T: TCatalog, Models: catalogModels(models, nil),
 		Groups: peerLinkGroups(groups)}
 	if err := conn.SendTimeout(frame, cc.sendBudget); err != nil {
 		cc.mgr.opts.Log.Printf("fed peering: share push → link %d: %v", linkID, err)
@@ -498,7 +498,10 @@ func (cc *catalogCtl) pushHubCatalog(peerID int64, pre hubPushData) bool {
 		cc.mgr.opts.Log.Printf("fed: hub group visibility for peer %d: %v", peerID, err)
 		return false
 	}
-	frame := &Catalog{T: TCatalog, Models: catalogModels(models),
+	// The hub's own frame carries the #113 provider-health stamp (the hub
+	// is the provider for its own models — same gate, same re-push).
+	own := catalogModels(models, cc.mgr.publishGate())
+	frame := &Catalog{T: TCatalog, Models: own,
 		Groups: visibleGroups(pre.groups, peerID, vis)}
 	if err := conn.SendTimeout(frame, cc.sendBudget); err != nil {
 		cc.mgr.opts.Log.Printf("fed: hub catalog → peer %d: %v", peerID, err)
@@ -605,7 +608,7 @@ func (cc *catalogCtl) pushSpokeLocked() bool {
 	for _, p := range problems {
 		cc.mgr.opts.Log.Printf("fed: spoke publish held back: %s", p)
 	}
-	frame := spokeFrame(models)
+	frame := cc.spokeFrame(models)
 	ok := true
 	for _, connID := range conns {
 		if err := cc.sendSpokeCatalog(connID, frame); err != nil {
@@ -635,22 +638,23 @@ func (cc *catalogCtl) pushSpokeConn(connID int64) bool {
 	for _, p := range problems {
 		cc.mgr.opts.Log.Printf("fed: spoke publish (conn %d) held back: %s", connID, p)
 	}
-	if err := cc.sendSpokeCatalog(connID, spokeFrame(models)); err != nil {
+	if err := cc.sendSpokeCatalog(connID, cc.spokeFrame(models)); err != nil {
 		cc.mgr.opts.Log.Printf("fed: spoke catalog push (conn %d): %v", connID, err)
 		return false
 	}
 	return true
 }
 
-// spokeFrame builds the wire frame from a publish set. The owner segment a
-// spoke's models get is the hub-side PEER-OWNER identity, which only the hub
-// knows — a spoke never sends its local usernames (they must not leave the
-// box). The hub stamps the relayed frame with the advertising peer's owner
+// spokeFrame builds the spoke's wire frame from a publish set. The owner
+// segment a spoke's models get is the hub-side PEER-OWNER identity, which only the
+// hub knows — a spoke never sends its local usernames (they must not leave
+// the box). The hub stamps the relayed frame with the advertising peer's owner
 // name (pushHubCatalog), so the spoke clears Owner here rather than leaking
 // a local username. (catalogModels copies Owner through for the hub's own
-// frame — this loop is what keeps the SPOKE's frame ownerless.)
-func spokeFrame(models []store.CatalogShareableModel) []CatalogModel {
-	frame := catalogModels(models)
+// frame — this loop is what keeps the SPOKE's frame ownerless.) The #113
+// health stamp rides each single-backend entry (see catalogModels).
+func (cc *catalogCtl) spokeFrame(models []store.CatalogShareableModel) []CatalogModel {
+	frame := catalogModels(models, cc.mgr.publishGate())
 	for i := range frame {
 		frame[i].Owner = ""
 	}
@@ -670,10 +674,21 @@ func (cc *catalogCtl) sendSpokeCatalog(connID int64, frame []CatalogModel) error
 	return conn.SendTimeout(&Catalog{T: TCatalog, Models: frame}, cc.sendBudget)
 }
 
-func catalogModels(rows []store.CatalogShareableModel) []CatalogModel {
+// catalogModels converts store rows to the wire shape. healthy is the
+// #113 provider-health predicate (the Manager's publish gate): when wired,
+// every single-backend entry gets its Online stamp — the provider's own
+// verdict for the backend behind the model, so consumers can show a
+// borrowed row offline while its engine is down. healthy == nil (no health
+// cache wired: standalone builds, old code paths, peering share pushes —
+// hub↔hub links are out of #113's scope) leaves the field absent, which
+// every receiver reads as "assume online" = the pre-#113 behaviour. Merged
+// spoke-group entries carry BackendID 0 (a pool spans backends; the
+// provider's own member walk skips dead members at request time) and stay
+// unstamped.
+func catalogModels(rows []store.CatalogShareableModel, healthy func(backendID int64) bool) []CatalogModel {
 	out := make([]CatalogModel, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, CatalogModel{
+		m := CatalogModel{
 			Name: r.Name, UpstreamModel: r.UpstreamModel,
 			PriceIn: r.PriceIn, PriceOut: r.PriceOut,
 			PriceCacheRead: r.PriceCacheRead, PriceCacheWrite: r.PriceCacheWrite,
@@ -696,7 +711,15 @@ func catalogModels(rows []store.CatalogShareableModel) []CatalogModel {
 			// fairness charge for hub-owned models (free within the hub's
 			// family). An old sender never sets it: absent = false = billed.
 			ServerOwned: r.ServerOwned,
-		})
+		}
+		if healthy != nil && r.BackendID != 0 {
+			// #113: the provider stamps its own probe verdict — the
+			// receiver persists it (models.fed_provider_online) so the
+			// borrowed row's badge can go offline before the tunnel does.
+			on := healthy(r.BackendID)
+			m.Online = &on
+		}
+		out = append(out, m)
 	}
 	return out
 }

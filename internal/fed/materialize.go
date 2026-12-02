@@ -340,6 +340,12 @@ func (m *materializer) applyModels(backendID int64, models []CatalogModel, slug 
 			// the local charge for hub-owned rows; the hub keeps it on
 			// peer:// rows for the relay path and display.
 			ServerOwned: cm.ServerOwned,
+			// The provider's health verdict persists on the row (#113):
+			// nil (pre-#113 sender, or a merged group entry) = no claim =
+			// online — the row keeps today's optimistic badge; false lands
+			// 0 and the badge shows the row offline while the tunnel stays
+			// up (the terom case: 502s behind a live channel).
+			ProviderOnline: cm.Online,
 		}
 		gate, err := store.UpsertFedModelGated(m.db, backendID, in)
 		if err != nil {

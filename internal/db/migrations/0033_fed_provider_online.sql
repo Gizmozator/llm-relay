@@ -1,0 +1,13 @@
+-- 0033: provider-side health on materialized rows (#113).
+-- A borrowed row's badge used to mean only "the provider's TUNNEL is alive",
+-- so it kept showing online while the provider's engine was down (502s behind
+-- a live channel). The catalog frame now carries the provider's own probe
+-- verdict per model (CatalogModel.online, *bool: absent = old sender = assume
+-- online) and it lands here: 1 = the provider says its backend answers.
+-- The effective online of a borrowed row is "channel alive AND this column",
+-- folded at the badge layer (live view) and shown on the federation Servers
+-- chips. Local rows never read this column (the health cache probes them
+-- directly), so the default 1 keeps every pre-#113 row byte-identical in
+-- behaviour — including rows materialized from old providers that never
+-- send the flag.
+ALTER TABLE models ADD COLUMN fed_provider_online INTEGER NOT NULL DEFAULT 1;
