@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Federation: a borrowed row's badge is honest about the provider's engine — the catalog frame carries a per-model provider-health stamp (`online`, pointer + omitempty: absent from an old sender = assume online, patch-compatible), a health transition re-pushes the catalog debounced, materialized rows persist `models.fed_provider_online`, the live badge folds "channel alive AND provider says online", and the Federation Servers chips render offline rows visibly as `(offline)` — offline models stay VISIBLE (never withheld); the stamp is probe-granularity (≤1/min), so a just-died engine shows online briefly (#113)
+
 ## v0.3.11 — 2026-12-02
 
 - Drawer: a drawer body that is focus-empty at mount — a lazy chunk still in flight (Peering, Fed performance, Users→Invites) or a control-less inline body (the fairness breakdown, fully locked model rows) — no longer parks focus on the head's × button; focus rests on the dialog container (a screen reader announces the drawer's title, not a bare "Close"; a `:focus-visible` outline shows sighted users where focus is) and moves into the body when its controls appear, including controls that arrive disabled and enable when their data lands; inline drawers whose bodies have controls at mount keep their exact previous mount focus (#104) The wait also resolves on attribute-only reveals (`disabled`/`hidden` flips, not just new nodes), focus only leaves the container when the move verifiably landed (a focus() no-op keeps the safety net attached), and the observer is bounded — it retires on the verified move, on give-up, and on unmount.

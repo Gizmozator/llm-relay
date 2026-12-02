@@ -871,6 +871,15 @@ type Model struct {
 	// every push, so gating on Enabled would let a re-push lift its own gate.
 	// Always false on local rows.
 	PricePending bool `json:"price_pending"`
+	// FedProviderOnline (#113): the PROVIDER's own health verdict for the
+	// backend behind a materialized row — "the provider says its engine
+	// answers", stamped from the provider's health cache and re-pushed on
+	// every health transition. The effective online of a borrowed row is
+	// "channel alive AND this flag" (the live view folds both; the
+	// federation Servers chips show the flag). Always true on local rows
+	// (the health cache probes them directly), and on rows materialized
+	// from a pre-#113 provider (absent flag = assume online).
+	FedProviderOnline bool `json:"fed_provider_online"`
 	// PendingPrice* are the provider's proposed prices while PricePending
 	// (micro-units, same shape as Price*). nil = no proposal: the state
 	// after a REJECT, where the row stays gated (the mismatch persists until
@@ -890,7 +899,8 @@ const modelCols = `m.id, m.backend_id, b.name, m.name, m.upstream_model, m.visib
 	COALESCE(m.alias,''), COALESCE(m.fed_wire_name,''), m.fastpass_mode, m.fastpass_user_ids,
 	m.fastpass_schedule, m.fastpass_limit, m.fastpass_slots,
 	m.price_pending, m.pending_price_in, m.pending_price_out,
-	m.pending_price_cache_read, m.pending_price_cache_write`
+	m.pending_price_cache_read, m.pending_price_cache_write,
+	m.fed_provider_online`
 
 // backendJoinCols is backendCols qualified for joins where backends is b.
 const backendJoinCols = `b.id, b.name, b.base_url, COALESCE(b.api_key,''), b.enabled, b.draining,
@@ -914,6 +924,7 @@ func modelScanTargets(m *Model) (targets []any, finalize func()) {
 	var en int
 	var fedUsers, fpUsers string
 	var pricePending int
+	var providerOnline int
 	var pIn, pOut, pCR, pCW sql.NullInt64
 	targets = []any{
 		&m.ID, &m.BackendID, &m.BackendName, &m.Name, &m.UpstreamModel, &m.Visibility, &en,
@@ -924,12 +935,14 @@ func modelScanTargets(m *Model) (targets []any, finalize func()) {
 		&m.FedWireName,
 		&m.FastpassMode, &fpUsers, &m.FastpassSchedule, &m.FastpassLimit, &m.FastpassSlots,
 		&pricePending, &pIn, &pOut, &pCR, &pCW,
+		&providerOnline,
 	}
 	finalize = func() {
 		m.Enabled = en != 0
 		m.FedUserIDs = parseIDList(fedUsers)
 		m.FastpassUserIDs = parseIDList(fpUsers)
 		m.PricePending = pricePending != 0
+		m.FedProviderOnline = providerOnline != 0
 		m.PendingPriceIn = nullInt64Ptr(pIn)
 		m.PendingPriceOut = nullInt64Ptr(pOut)
 		m.PendingPriceCacheRead = nullInt64Ptr(pCR)

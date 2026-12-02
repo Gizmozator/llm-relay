@@ -559,6 +559,12 @@ type FedModelInput struct {
 	// local consume charge for hub-owned rows. A frame from a pre-#47 peer
 	// carries no flag → false → today's billing, unchanged.
 	ServerOwned bool
+	// ProviderOnline (#113): the provider's health-cache verdict for the
+	// backend behind this model, stamped onto the frame when it was built.
+	// Persisted to models.fed_provider_online — the consumer's effective
+	// online for the row is "channel alive AND this flag". nil = the frame
+	// carries no claim (pre-#113 sender) → online (today's behaviour).
+	ProviderOnline *bool
 }
 
 // PriceGateOutcome is what one UpsertFedModel call did about #59's price
@@ -725,6 +731,14 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 	// and every other ingest path clamps — parseEngineMetaNum, both PATCH
 	// handlers). Same helper style as sanitizeFedFastpass.
 	capV, defV := sanitizeFedOutLimits(in.MaxTokensCap, in.MaxTokensDefault)
+	// #113 provider-health stamp: absent (nil) = the frame carries no claim
+	// (pre-#113 sender) = online, so old frames keep the row's optimistic
+	// default; an explicit false lands 0 and the badge folds it with the
+	// channel verdict.
+	provOnline := 1
+	if in.ProviderOnline != nil && !*in.ProviderOnline {
+		provOnline = 0
+	}
 	if err == nil { // existing row: update in place, keep its id
 		newPrice := [4]int64{in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite}
 		if newPrice != curPrice {
@@ -742,14 +756,14 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 				concurrency_limit=?, busy_threshold_pct=?, max_tokens_cap=?, max_tokens_default=?,
 				enabled=1, alias=?, fed_wire_name=?,
 				fastpass_mode=?, fastpass_schedule=?, fastpass_limit=?, fastpass_slots=?,
-				server_owned=?, price_pending=1,
+				server_owned=?, fed_provider_online=?, price_pending=1,
 				pending_price_in=?, pending_price_out=?, pending_price_cache_read=?,
 				pending_price_cache_write=? WHERE id=?`,
 				in.Name, in.UpstreamModel,
 				in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit, in.BusyThresholdPct,
 				capV, defV,
 				nullable(wantAlias), wire, fpMode, fpSchedule, fpLimit, fpSlots,
-				b2i(in.ServerOwned),
+				b2i(in.ServerOwned), provOnline,
 				in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite, rowID); err != nil {
 				return PriceGatePending, err
 			}
@@ -770,13 +784,13 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 			concurrency_limit=?, busy_threshold_pct=?, max_tokens_cap=?, max_tokens_default=?,
 			enabled=1, alias=?, fed_wire_name=?,
 			fastpass_mode=?, fastpass_schedule=?, fastpass_limit=?, fastpass_slots=?,
-			server_owned=?, price_pending=0, pending_price_in=NULL, pending_price_out=NULL,
+			server_owned=?, fed_provider_online=?, price_pending=0, pending_price_in=NULL, pending_price_out=NULL,
 			pending_price_cache_read=NULL, pending_price_cache_write=NULL WHERE id=?`,
 			in.Name, in.UpstreamModel, in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite,
 			in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit, in.BusyThresholdPct,
 			capV, defV,
 			nullable(wantAlias), wire, fpMode, fpSchedule, fpLimit, fpSlots,
-			b2i(in.ServerOwned), rowID); err != nil {
+			b2i(in.ServerOwned), provOnline, rowID); err != nil {
 			return PriceGateNone, err
 		}
 		if curPending == 0 {
@@ -792,13 +806,14 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 	_, err = tx.Exec(`INSERT INTO models(backend_id, upstream_model, name, visibility,
 		enabled, price_in, price_out, price_cache_read, price_cache_write, context_length,
 		bench_tok_per_s, concurrency_limit, busy_threshold_pct, max_tokens_cap, max_tokens_default,
-		alias, fed_wire_name, fastpass_mode, fastpass_schedule, fastpass_limit, fastpass_slots, server_owned)
-		VALUES(?,?,?,'public',1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		alias, fed_wire_name, fastpass_mode, fastpass_schedule, fastpass_limit, fastpass_slots, server_owned,
+		fed_provider_online)
+		VALUES(?,?,?,'public',1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		backendID, in.UpstreamModel, in.Name, in.PriceIn, in.PriceOut, in.PriceCacheRead,
 		in.PriceCacheWrite, in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit,
 		orDefault(in.BusyThresholdPct, 80), capV, defV,
 		nullable(wantAlias), wire,
-		fpMode, fpSchedule, fpLimit, fpSlots, b2i(in.ServerOwned))
+		fpMode, fpSchedule, fpLimit, fpSlots, b2i(in.ServerOwned), provOnline)
 	if err != nil {
 		return PriceGateNone, err
 	}

@@ -44,8 +44,27 @@ type QueueSource interface {
 	Snapshots(ids []int64, userID int64) map[int64]admission.QueueState
 }
 
-// healthStatus returns the lazily created shared health cache (the probe
-// rules live in internal/proxy so the agent endpoints use the same ones).
+// SetHealth injects the process-wide health cache (ticket #113): main
+// wires the proxy's cache so the dashboard's probes and the federation
+// publish gate read ONE verdict set — two caches on one box could disagree
+// about whether an engine is up, which is exactly the lie #113 removes
+// (the dashboard's polling is the steadiest prober on a quiet relay, so
+// its verdicts must be the ones the publish gate consults). First caller
+// wins, through the same Once healthStatus uses: main injects before any
+// handler can run, so the injection always lands; a Server built as a
+// struct literal (tests) keeps the lazy private cache and today's
+// ungated behaviour (a fresh cache has no verdicts: all-online).
+func (s *Server) SetHealth(hc *proxy.HealthCache) {
+	if hc == nil {
+		return
+	}
+	s.healthOnce.Do(func() { s.health = hc })
+}
+
+// healthStatus returns the shared health cache — the one main injected via
+// SetHealth, or (when nothing was injected: tests, standalone builds) a
+// lazily created private one. The probe rules live in internal/proxy so
+// the agent endpoints use the same ones.
 func (s *Server) healthStatus() *proxy.HealthCache {
 	s.healthOnce.Do(func() {
 		s.health = proxy.NewHealthCache()
@@ -105,6 +124,17 @@ type LiveModel struct {
 // (eligibleMemberSQL in the store) stays as-is by design.
 func modelServable(m store.Model, backendOn map[int64]bool) bool {
 	return m.Enabled && backendOn[m.BackendID]
+}
+
+// effectiveOnline folds the two facts behind a model row's online badge
+// (#113): the health cache's per-backend verdict (for a synthetic backend:
+// the live federation channel) AND the provider's per-row claim stamped
+// from the catalog (models.fed_provider_online). Each fact has exactly one
+// source; this is the single place they combine — a borrowed row reads
+// offline when the provider's engine is down even though the tunnel is
+// alive, and local rows (flag always true) are unaffected.
+func effectiveOnline(backendOnline, providerOnline bool) bool {
+	return backendOnline && providerOnline
 }
 
 // addBusy stacks src's per-minute busy values onto dst. Series are
@@ -366,6 +396,14 @@ func (s *Server) Live(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		if e, ok := status[m.BackendID]; ok {
 			lm.Online = e.Online
 		}
+		// #113: a borrowed row is online only when the provider ALSO says
+		// so — the health cache answers per-backend (for a synthetic
+		// backend that is the live channel), the provider's claim is
+		// per-row (models.fed_provider_online, stamped from the catalog
+		// frame). This fold is where the two facts meet; the column is the
+		// single source of truth for the provider's side. Local rows
+		// always carry true, so the fold is a no-op for them.
+		lm.Online = effectiveOnline(lm.Online, m.FedProviderOnline)
 		liveModels = append(liveModels, lm)
 	}
 	// Synthetic pool rows (personal route): one per enabled group with a

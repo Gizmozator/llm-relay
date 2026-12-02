@@ -297,6 +297,12 @@ export interface CatalogModel {
   pending_price_out?: number | null;
   pending_price_cache_read?: number | null;
   pending_price_cache_write?: number | null;
+  /** Provider health stamp (#113): on a materialized row, the PROVIDER's
+   *  own probe verdict for the backend behind it ('the provider says its
+   *  engine answers'), re-pushed on every health transition. Absent
+   *  (undefined) = no claim — an old provider or a local row — treat as
+   *  online. Only `=== false` renders offline. */
+  fed_provider_online?: boolean;
 }
 
 /** Minimal identity row from GET /api/users (ticket #36): id + names only —

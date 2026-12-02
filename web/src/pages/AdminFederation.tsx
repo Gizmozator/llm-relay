@@ -1075,18 +1075,26 @@ function connLabel(c: { label: string; slug: string }): string {
  * names what the provider calls the model at home — a materialized row's
  * alias is its wire name upstream, and on a hub the canonical name is the
  * namespaced one, so the alias is what the peer's own catalog shows.
+ * #113: an inbound chip whose provider stamp says offline renders a visible
+ * “(offline)” — the tunnel is up but the provider's engine is not answering
+ * (strict `=== false`: absent = old provider payload = assume online).
  */
 function ShareChip({ m, inbound }: { m: CatalogModel; inbound: boolean }) {
+  const providerOffline = inbound && m.fed_provider_online === false;
   // Truthiness first, not `!== ''`: a row whose alias is missing on the wire
   // (older payload) must fall back to no tooltip, never "their name: undefined".
-  const title = inbound
+  const aliasTitle = inbound
     ? m.alias && m.alias !== m.name
       ? `their name: ${m.alias}`
       : undefined
     : `federation: ${m.fed_visibility}`;
+  const title = providerOffline
+    ? 'the provider reports this engine offline'
+    : aliasTitle;
   return (
     <span className="tag" title={title}>
       {m.name}
+      {providerOffline && <span className="dim"> (offline)</span>}
     </span>
   );
 }

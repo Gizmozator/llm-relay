@@ -203,3 +203,14 @@ test('#107 chips: outbound names the sharing mode, inbound names the wire name',
   assert.match(fed, /m\.alias && m\.alias !== m\.name/);
   assert.match(fed, /`their name: \$\{m\.alias\}`/);
 });
+
+test('#113 the inbound chip renders a provider-offline row visibly', () => {
+  const fed = src('./pages/AdminFederation.tsx');
+  // Strict === false: absent (old provider payload, or a local row) must
+  // stay silent-online; only an explicit offline stamp renders.
+  assert.match(fed, /m\.fed_provider_online === false/);
+  assert.match(fed, /\{providerOffline && <span className="dim"> \(offline\)<\/span>\}/);
+  assert.match(fed, /the provider reports this engine offline/);
+  // The payload field is optional: undefined = no claim = assume online.
+  assert.match(src('./api.ts'), /fed_provider_online\?: boolean/);
+});
