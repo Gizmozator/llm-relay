@@ -86,9 +86,6 @@ export default function AdminFederationPage() {
     enabled: boolean;
   } | null>(null);
   const [connBusy, setConnBusy] = useState(false);
-  // The create response's once-shown token, kept only in this component's
-  // state: close the modal and it is gone for good (the server never repeats it).
-  const [issuedToken, setIssuedToken] = useState<{ label: string; token: string } | null>(null);
   const [win, setWin] = useState<StatsWindow>({ kind: 'days', days: 30 });
   // Peer-registry UI state (moved from the old Servers page).
   const [rotateToken, setRotateToken] = useState<{ name: string; token: string } | null>(null);
@@ -243,10 +240,12 @@ export default function AdminFederationPage() {
           hub_pin: connModal.hub_pin.trim(),
           enabled: connModal.enabled,
         });
-        setIssuedToken({ label: connLabel(r.connection), token: r.fed_token });
+        // No copy-once echo on this path (#110): the token was minted on the
+        // HUB and pasted in here — the spoke already holds it, so there is
+        // nothing to copy back. The row's token-set badge confirms the save.
         // Same contract as the settings PUT (#41): a committed create with a
         // failed reconcile rides the response as a warning, not a plain
-        // success. The token above is still valid — only the dial is late.
+        // success.
         if (r.warning) toast.push('error', r.warning);
         else toast.push('success', 'Hub connection added.');
       } else {
@@ -704,9 +703,10 @@ export default function AdminFederationPage() {
                   <p className="dim">
                     The <b>namespace</b> is the prefix every model this hub shares with you
                     carries here (<code className="mono">slug/owner/model</code>) — two hubs
-                    offering the same model never collide. The hub token is a secret: it is
-                    shown once when you add the connection and never again; edit the row to
-                    replace it.
+                    offering the same model never collide. The hub token is a secret: paste
+                    the <code className="mono">fed-…</code> token from the hub’s My keys page;
+                    it is stored on save and never shown again (the row’s token badge confirms
+                    it is set) — edit the row to replace it.
                   </p>
                   {spokeStatus && !spokeStatus.connected && (conns.data ?? []).some((c) => c.enabled) && (
                     <Banner kind="info">
@@ -948,21 +948,6 @@ export default function AdminFederationPage() {
         </Modal>
       )}
 
-      {issuedToken && (
-        <Modal title={`Hub token stored — ${issuedToken.label}`} onClose={() => setIssuedToken(null)}>
-          <Banner kind="info">
-            Copy this token now — it is shown exactly once and the server will never
-            repeat it. If it is lost, edit the connection and paste a replacement.
-          </Banner>
-          <CopyField value={issuedToken.token} hint="" label="Hub token" />
-          <div className="modal-actions">
-            <button className="btn primary" onClick={() => setIssuedToken(null)}>
-              Done
-            </button>
-          </div>
-        </Modal>
-      )}
-
       {connModal && (
         <Modal
           title={connModal.id === null ? 'Add hub connection' : 'Edit hub connection'}
@@ -983,6 +968,7 @@ export default function AdminFederationPage() {
               <input
                 className="input mono"
                 placeholder="https://hub.example.fi"
+                autoComplete="off"
                 value={connModal.hub_url}
                 onChange={(e) => setConnModal({ ...connModal, hub_url: e.target.value })}
               />
@@ -997,7 +983,7 @@ export default function AdminFederationPage() {
               <input
                 className="input mono"
                 type="password"
-                autoComplete="off"
+                autoComplete="new-password"
                 placeholder={connModal.id === null ? 'fed-…' : '•••• unchanged'}
                 value={connModal.fed_token}
                 onChange={(e) => setConnModal({ ...connModal, fed_token: e.target.value })}

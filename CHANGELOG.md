@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Federation (spoke): the Add-hub modal no longer baits password managers (the hub URL and the pasted `fed-` token now carry autocomplete hygiene — `new-password` on the secret, `off` on the URL), and adding a hub no longer pops a "copy this token now — shown once" modal (the token was minted on the hub and pasted in, so there is nothing to copy — the row's token-set badge confirms the save); the create API no longer echoes `fed_token` back in its response (#110)
+
 ## v0.3.11 — 2026-12-02
 
 - Drawer: a drawer body that is focus-empty at mount — a lazy chunk still in flight (Peering, Fed performance, Users→Invites) or a control-less inline body (the fairness breakdown, fully locked model rows) — no longer parks focus on the head's × button; focus rests on the dialog container (a screen reader announces the drawer's title, not a bare "Close"; a `:focus-visible` outline shows sighted users where focus is) and moves into the body when its controls appear, including controls that arrive disabled and enable when their data lands; inline drawers whose bodies have controls at mount keep their exact previous mount focus (#104) The wait also resolves on attribute-only reveals (`disabled`/`hidden` flips, not just new nodes), focus only leaves the container when the move verifiably landed (a focus() no-op keeps the safety net attached), and the observer is bounded — it retires on the verified move, on give-up, and on unmount.
