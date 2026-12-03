@@ -4,6 +4,7 @@ import { useAuth } from './auth';
 import { api, errMsg } from './api';
 import type { VersionInfo } from './api';
 import { brandName } from './brand';
+import { safeHttpsUrl } from './updatecheck';
 import { useFedRole } from './fedrole';
 import { useUserBackends } from './userbackends';
 import { useChatPage } from './chatpage';
@@ -108,6 +109,13 @@ export default function Layout() {
   const priceGate = usePriceGate();
   if (!user) return <Navigate to={ROUTES.login} replace />;
   const isAdmin = user.role === 'admin';
+  // #133: the topbar's "Report a bug" link. The address rides the SAME
+  // one-per-session /api/version load as the version chip (issues_url, #132),
+  // so the bundle carries no second copy of the repo path, and it reaches the
+  // href only through the ONE https-only guard (#97): a relay whose server
+  // serves nothing usable (older build, fetch not landed yet) shows no
+  // control at all — never a dead button.
+  const issuesUrl = safeHttpsUrl(ver?.issues_url);
 
   return (
     <div className="shell">
@@ -178,6 +186,22 @@ export default function Layout() {
       </aside>
       <div className="main">
         <header className="topbar">
+          {/* Left slot (#133): visible to every logged-in user, like the
+              version chip. A plain anchor, not scripted navigation — no
+              popup-blocker to fight. */}
+          {issuesUrl && (
+            <div className="topbar-left">
+              <a
+                className="btn small"
+                href={issuesUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                title="Open the project's issue tracker in a new tab"
+              >
+                🐛 Report a bug
+              </a>
+            </div>
+          )}
           <div className="topbar-user">
             {ver && (
               <span className="version-chip" title="This relay's build version">
