@@ -7,16 +7,31 @@
 #   ADMIN_USERNAME    first-run bootstrap admin
 #   ADMIN_PASSWORD    first-run bootstrap admin password
 # Optional: RELAY_PORT / DASHBOARD_PORT overrides if 8080/8081 are taken on the host.
+# Any other key from .env.example (INSTANCE_NAME, RATELIMIT_*, UPDATE_CHECK,
+# USER_BACKENDS_MAX, ...) may also live in this .env: env_file below passes
+# every key through to the container (#131).
 
 services:
   llm-relay:
     image: ghcr.io/gizmozator/llm-relay:latest
     container_name: llm-relay
     restart: unless-stopped
+    # Every key in .env reaches the container — compose's .env alone only
+    # feeds the ${...} substitution below and would silently drop the knobs
+    # documented in .env.example, e.g. INSTANCE_NAME (#131).
+    env_file: .env
     ports:
       - "${RELAY_PORT:-8080}:8080"      # relay API (/v1/*) — friends' apps point here
       - "${DASHBOARD_PORT:-8081}:8081"  # dashboard + admin API
     environment:
+      # Container-internal listen ports stay pinned: the published ports above
+      # forward to these fixed values, so a PORT/ADMIN_PORT sitting in .env
+      # (a copied .env.example carries them) must NOT move the listeners
+      # inside the container. environment: wins over env_file. TLS_PORT is
+      # deliberately NOT pinned — nothing maps to it here, and TLS_PORT=0 in
+      # .env is the documented reverse-proxy escape (no TLS listener).
+      PORT: "8080"
+      ADMIN_PORT: "8081"
       TZ: Europe/Helsinki
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required — openssl rand -hex 32}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-}

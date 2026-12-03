@@ -7,6 +7,12 @@ services:
     image: ${IMAGE:-ghcr.io/gizmozator/llm-relay:latest}
     container_name: llm-relay
     restart: unless-stopped
+    # Every key in .env reaches the container (compose's .env only feeds the
+    # ${...} substitution below — without this line the knobs documented in
+    # .env.example, e.g. INSTANCE_NAME, would be silently dropped (#131)).
+    # The environment: block below still WINS for the keys it lists, so the
+    # container-internal listen ports stay pinned no matter what .env says.
+    env_file: .env
     ports:
       - "${PORT:-8080}:8080"
       - "${ADMIN_PORT:-8081}:8081"

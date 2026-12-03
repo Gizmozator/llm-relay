@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- The shipped compose stacks (`docker-compose.yml`, `deploy/dockge-compose.yml`) now load `.env` into the container with `env_file:`, matching the `deploy/full-server` and `deploy/remote-backend` stacks: every knob documented in `.env.example` and `configuration.md` (INSTANCE_NAME, RATELIMIT_*, UPDATE_CHECK, USER_BACKENDS_MAX, JWT_TTL_REMEMBER, connector vars...) actually reaches the relay now — compose's `.env` substitution alone silently dropped every key the compose file did not interpolate, so e.g. `INSTANCE_NAME` set per the docs never changed the name peers saw (#131). The dockge stack pins the container-internal `PORT`/`ADMIN_PORT` so a copied `.env.example` cannot move the listeners its published ports forward to
+
 ## v0.4.1 — 2026-12-03
 
 - Model drawer MODALITIES editor: unselected modality chips are now legible in **both** light and dark themes. The drawer surface (`--panel`) is dark navy in every theme, but the base `.chip` skin colours its text from `--text-main`, which flips to dark navy under a light OS theme (the dashboard never pins `data-theme`) — so an unselected chip rendered dark-on-dark there and its outline vanished. The unselected chip is now scoped (`.modality-chip:not(.chip-highlight)`) to the dashboard's always-dark palette — a legible muted text plus a visible outline so an available-but-unselected option reads as clickable — while the selected (cyan) state is left untouched (#130)
