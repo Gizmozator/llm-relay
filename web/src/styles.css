@@ -1522,8 +1522,44 @@ tr.row-click {
 
 .modality-source-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 8px 12px;
+  font-size: 12px;
+}
+
+/* #132: the raw /v1/models entry inside the "Report wrong detection" dialog.
+   Scrollable rather than paginated — the operator reads it next to what the
+   drawer says the engine claimed, and a wrapped long string value beats
+   hunting for a horizontal scrollbar. */
+.raw-entry-json {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 40vh;
+  overflow: auto;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.raw-entry-actions {
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+/* The tracker link is an <a> wearing the button class: no underline. */
+.raw-entry-actions a.btn {
+  text-decoration: none;
+}
+
+/* Copy feedback sits at the far edge so the actions keep their order. */
+.raw-entry-note {
+  margin-right: auto;
   font-size: 12px;
 }
 

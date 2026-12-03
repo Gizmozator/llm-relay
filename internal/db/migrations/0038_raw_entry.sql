@@ -1,0 +1,24 @@
+-- 0038: the raw /v1/models entry behind a detection (#132).
+--
+-- models.raw_entry — the EXACT JSON the engine replied for this model's
+-- entry at its last detection (the bytes the #129 crawler read), kept so the
+-- drawer's "Report wrong detection" modal can show what the engine actually
+-- said even after the engine goes quiet or is reconfigured. A diagnostic
+-- copy, not a catalog value: nothing serves from it, nothing routes on it,
+-- and it never feeds detection (detection reads the live probe's bytes).
+--
+-- Bounded by the writer, not the column: store.SetModelRawEntry caps the
+-- stored copy (store.MaxRawEntryBytes) and marks a cut with a trailing
+-- marker, so one chatty engine cannot bloat the DB. One value per model row,
+-- OVERWRITTEN by every probe that sees the model and by re-detect — the
+-- table never grows because of this column.
+--
+-- NULL = nothing stored: the row predates this migration, was created before
+-- any probe saw it since, or is a federated row (the spoke never sees the
+-- origin engine's entry). The drawer hides the affordance there, and the
+-- endpoint reports "absent" rather than inventing an empty entry.
+--
+-- A manual PATCH never touches it: the PATCH door writes the columns it is
+-- given, and raw_entry is not a PATCHable field — an admin editing prices or
+-- modalities keeps the evidence of what the engine last said.
+ALTER TABLE models ADD COLUMN raw_entry TEXT;

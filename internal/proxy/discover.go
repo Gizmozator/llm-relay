@@ -33,6 +33,12 @@ import (
 // (#129): engine-declared lists wherever the engine puts them, then keyword
 // rules over the entry, then the pinned name heuristics, then the text/text
 // default. Always non-empty; a proposal only, seeded onto rows at creation.
+//
+// RawEntry (#132) is the entry's own JSON verbatim — the exact bytes the
+// detection above crawled. It is carried so the handler that owns the
+// catalog rows can persist it as diagnostic evidence ("what did the engine
+// actually say?"); the probe itself still writes no catalog value, and the
+// bound on the stored copy is the store's (store.MaxRawEntryBytes).
 type DiscoveredModel struct {
 	ID               string
 	ContextLength    int64
@@ -40,6 +46,7 @@ type DiscoveredModel struct {
 	MaxTokensDefault int64
 	InputModalities  []string
 	OutputModalities []string
+	RawEntry         json.RawMessage
 }
 
 // ProbeResult is the outcome of one backend probe.
@@ -228,6 +235,10 @@ func ProbeWith(ctx context.Context, client *http.Client, baseURL, apiKey string)
 			MaxTokensDefault: parseEngineMetaNum(m.MaxTokensDefault),
 			InputModalities:  in,
 			OutputModalities: out,
+			// The bytes the tiers just read, verbatim (#132). Copied, not
+			// aliased: `raw` is a slice of the response body and a stored
+			// entry must not keep a 4 MiB body alive.
+			RawEntry: json.RawMessage(append([]byte(nil), raw...)),
 		})
 	}
 	// #129 ocr 2: per-entry tolerance is right, but an engine whose entries are

@@ -917,6 +917,14 @@ type Model struct {
 	// owner PATCH flips it to manual; a re-scan never touches modalities;
 	// the drawer's re-detect re-seeds and resets to auto.
 	ModalitiesSource string `json:"modalities_source"`
+	// HasRawEntry (#132): a stored /v1/models entry exists for this row, so
+	// the drawer can offer "Report wrong detection" without fetching the
+	// body first. Deliberately a BOOLEAN, not the entry: the entry is up to
+	// 8 KiB and modelCols rides hot paths (the proxy's catalog scan, group
+	// member folds) that must not pay for a diagnostic blob. The body has
+	// its own endpoint (GET /api/admin/models/{id}/raw-entry). False on
+	// federated rows — the spoke never sees the origin engine's entry.
+	HasRawEntry bool `json:"has_raw_entry"`
 }
 
 const modelCols = `m.id, m.backend_id, b.name, m.name, m.upstream_model, m.visibility, m.enabled,
@@ -931,7 +939,7 @@ const modelCols = `m.id, m.backend_id, b.name, m.name, m.upstream_model, m.visib
 	m.price_pending, m.pending_price_in, m.pending_price_out,
 	m.pending_price_cache_read, m.pending_price_cache_write,
 	m.fed_provider_online, m.input_modalities, m.output_modalities,
-	m.modalities_source`
+	m.modalities_source, m.raw_entry IS NOT NULL`
 
 // backendJoinCols is backendCols qualified for joins where backends is b.
 const backendJoinCols = `b.id, b.name, b.base_url, COALESCE(b.api_key,''), b.enabled, b.draining,
@@ -956,6 +964,7 @@ func modelScanTargets(m *Model) (targets []any, finalize func()) {
 	var fedUsers, fedPeers, fpUsers string
 	var pricePending int
 	var providerOnline int
+	var hasRawEntry int
 	var pIn, pOut, pCR, pCW sql.NullInt64
 	var inCSV, outCSV string
 	targets = []any{
@@ -967,7 +976,7 @@ func modelScanTargets(m *Model) (targets []any, finalize func()) {
 		&m.FedWireName,
 		&m.FastpassMode, &fpUsers, &m.FastpassSchedule, &m.FastpassLimit, &m.FastpassSlots,
 		&pricePending, &pIn, &pOut, &pCR, &pCW,
-		&providerOnline, &inCSV, &outCSV, &m.ModalitiesSource,
+		&providerOnline, &inCSV, &outCSV, &m.ModalitiesSource, &hasRawEntry,
 	}
 	finalize = func() {
 		m.Enabled = en != 0
@@ -976,6 +985,7 @@ func modelScanTargets(m *Model) (targets []any, finalize func()) {
 		m.FastpassUserIDs = parseIDList(fpUsers)
 		m.PricePending = pricePending != 0
 		m.FedProviderOnline = providerOnline != 0
+		m.HasRawEntry = hasRawEntry != 0
 		m.PendingPriceIn = nullInt64Ptr(pIn)
 		m.PendingPriceOut = nullInt64Ptr(pOut)
 		m.PendingPriceCacheRead = nullInt64Ptr(pCR)
@@ -1923,7 +1933,21 @@ func updateModelModalitiesTx(tx *sql.Tx, id int64, p ModelPatch) error {
 // values are the engine's/heuristics' again, so "nobody chose" is the truth
 // until the next manual edit. Validation is the door's (ErrInvalid on an
 // unknown token) so a caller can never seed garbage past the enum.
+//
+// It is SetModelDetection with no raw entry: the stored evidence of what the
+// engine said (#132) is left exactly as it was.
 func SetModelModalitiesAuto(db *sql.DB, id int64, in, out []string) (*Model, error) {
+	return SetModelDetection(db, id, in, out, nil)
+}
+
+// SetModelDetection is SetModelModalitiesAuto plus the raw /v1/models entry
+// the pair was read from (#132): the drawer's re-detect writes the guess and
+// its evidence in ONE UPDATE, so a modal can never show a pair from one
+// probe and the JSON from another. `raw` is the engine's bytes verbatim; the
+// bound is the writer's (BoundRawEntry) — an oversized entry lands truncated
+// with a marker rather than failing the re-detect. raw == nil or empty means
+// "no entry to store, leave the column alone".
+func SetModelDetection(db *sql.DB, id int64, in, out []string, raw []byte) (*Model, error) {
 	// #119 ocr: re-detect must never persist an empty pair — an empty
 	// input set would (via the fail-open rule) admit everything while
 	// advertising nothing, and an empty output set is a silent lie on
@@ -1945,8 +1969,19 @@ func SetModelModalitiesAuto(db *sql.DB, id int64, in, out []string) (*Model, err
 		return nil, err
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec(`UPDATE models SET input_modalities=?, output_modalities=?,
-		modalities_source=? WHERE id=?`, inCSV, outCSV, ModalitiesAuto, id)
+	// The bound is the writer's, not the caller's: no caller can slip a
+	// 4 MiB engine blob past it into the DB (the marker inside the stored
+	// text is the trail — internal/store has no logger, and the modal shows
+	// the marker to whoever needs to see it).
+	stored, _ := BoundRawEntry(raw)
+	var res sql.Result
+	if stored == "" {
+		res, err = tx.Exec(`UPDATE models SET input_modalities=?, output_modalities=?,
+			modalities_source=? WHERE id=?`, inCSV, outCSV, ModalitiesAuto, id)
+	} else {
+		res, err = tx.Exec(`UPDATE models SET input_modalities=?, output_modalities=?,
+			modalities_source=?, raw_entry=? WHERE id=?`, inCSV, outCSV, ModalitiesAuto, stored, id)
+	}
 	if err != nil {
 		return nil, err
 	}

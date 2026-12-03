@@ -126,6 +126,65 @@ randomised, so the map walk sorts its keys first — otherwise the same entry
 could detect two different ways on two runs and a drawer re-detect would not be
 reproducible. Pinned by `TestModalityMapWalkCutIsDeterministic`.
 
+## When a detection is wrong — reporting it (#132)
+
+A wrong guess costs the operator a refused request (`400 unsupported_modality`)
+or a model that advertises something it cannot do. The fix is a table entry or a
+manual PATCH, but the maintainer cannot write either without the engine's actual
+entry — so the relay keeps it.
+
+**What is stored.** `models.raw_entry` (migration **0038**) holds the exact JSON
+the engine replied for that model's `/v1/models` entry. It is written wherever
+detection writes a pair, and nowhere else:
+
+* `POST /api/admin/backends/{id}/probe` — for every catalog row the probe saw
+  (`serveProbeBackend` → `store.SetModelRawEntries`, one transaction). The probe
+  still writes **no catalog value** (#37): the entry is diagnostic state, in the
+  same class as the probe verdict `RecordProbe` books.
+* `POST /api/admin/models/{id}/redetect` — `store.SetModelDetection` writes the
+  pair and the entry it was read from in one UPDATE, so a modal can never show a
+  pair from one probe and the JSON from another.
+* **Never** by a manual PATCH: the PATCH door writes the columns it is given, and
+  `raw_entry` is not a PATCHable field. Editing prices or modalities keeps the
+  evidence.
+
+One value per row, overwritten by each probe that sees the model — the column
+cannot grow. `store.BoundRawEntry` caps it at `store.MaxRawEntryBytes` (8 KiB)
+and replaces the cut with a visible marker, on a rune boundary; an oversized
+entry truncates and the probe that found it still succeeds
+(`TestOversizedRawEntryTruncatesWithoutBreakingProbe`). NULL means nothing was
+captured: the row predates 0038, has not been probed since, or is a federated row
+(the spoke never sees the origin engine's reply).
+
+**How the operator reports it.** Model drawer → MODALITIES → **Report wrong
+detection** (`web/src/components/RawEntryModal.tsx`): the stored entry formatted
+and scrollable, **Copy JSON**, the detected pair + source, and **File a report**
+opening the tracker with the model, backend and pair prefilled (the JSON rides
+the clipboard, never the URL). A row with no stored entry is told so and pointed
+at **Re-detect from engine**, which captures it. The row advertises the flag as
+`has_raw_entry` (a boolean on the catalog payload — the body has its own
+endpoint and rides no list).
+
+**The endpoint.** `GET /api/admin/models/{id}/raw-entry` (admin-gated) answers
+`{stored, raw, truncated}` — `stored:false` with no body is an honest answer, not
+an error, and a missing row is 404.
+
+**The tracker URL is one constant.** `updatecheck.repoPath` is the only place the
+project location is written; `IssuesPage` (and `ReleasesPage`, #97) derive from
+it, and `/api/version` serves it as `issues_url` — always, even when update
+checking is off, because it names the project rather than a fetch result. The
+bundle carries no copy: `TestVersionIssuesURLSingleSource` pins the served value
+to the literal, `TestReleasesURLsShareRepoPath` pins the derivation, and
+`#132 no web source names the repo` in `web/src/rawentry132.test.ts` sweeps every
+shipped web source for the repo path. Moving the repo is one Go line and turns
+those pins red together.
+
+**Filing one.** A useful report is the raw entry (Copy button), the model name,
+what the drawer detected, and what it should have been. A fix then follows
+[Adding a new engine's modality shape](#adding-a-new-engine39s-modality-shape)
+below — usually one PATH or KEYWORD entry plus the three tests it names, with the
+reported entry pasted in verbatim as the fixture.
+
 ## Adding a new engine's modality shape
 
 1. **Get the real JSON.** `curl -s <engine>/v1/models` and keep the entry.

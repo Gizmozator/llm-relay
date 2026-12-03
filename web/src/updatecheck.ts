@@ -37,6 +37,17 @@ import type { VersionInfo, VersionWarn } from './api.ts';
  *  reaches an href only through safeReleasesHref below. */
 export type UpdateInfo = Pick<VersionInfo, 'update_available' | 'latest_version' | 'releases_url'>;
 
+/** The ONE absolute-https-only guard for a URL that arrived as runtime data
+ *  (#132): a misconfigured or hostile upstream must never land a `javascript:`
+ *  (or any non-https) value in an href. Anything that is not an absolute https
+ *  URL — missing, null, relative, another protocol, leading whitespace — reads
+ *  as "no link". safeReleasesHref is the #97 name for it; the issues link
+ *  (#132) needs the identical rule, and one implementation cannot drift from
+ *  the other. */
+export function safeHttpsUrl(url: string | null | undefined): string | null {
+  return typeof url === 'string' && /^https:\/\//.test(url) ? url : null;
+}
+
 /** The banner's link target, hardened (#97 review round): releases_url is
  *  runtime data from /api/version, so a misconfigured or hostile upstream
  *  must never land a `javascript:` (or any non-https) value in an href. The
@@ -44,7 +55,7 @@ export type UpdateInfo = Pick<VersionInfo, 'update_available' | 'latest_version'
  *  relative, another protocol — reads as "no link", and the banner renders
  *  the version as plain text (the same fallback as a missing field). */
 export function safeReleasesHref(url: string | null | undefined): string | null {
-  return typeof url === 'string' && /^https:\/\//.test(url) ? url : null;
+  return safeHttpsUrl(url);
 }
 
 /** localStorage key holding the dismissed version. The `llm-relay.` prefix

@@ -55,6 +55,14 @@ func TestReleasesURLsShareRepoPath(t *testing.T) {
 	if !strings.Contains(ReleasesPage, repoPath) {
 		t.Errorf("ReleasesPage %q does not carry repoPath %q", ReleasesPage, repoPath)
 	}
+	// #132: the issues page the drawer links to is the same repo — one
+	// constant moves when the project location changes.
+	if !strings.Contains(IssuesPage, repoPath) {
+		t.Errorf("IssuesPage %q does not carry repoPath %q", IssuesPage, repoPath)
+	}
+	if got, want := IssuesPage, "https://github.com/"+repoPath+"/issues"; got != want {
+		t.Errorf("IssuesPage = %q, want %q", got, want)
+	}
 	if got := New("v0.1.0", time.Hour).ReleasesURL(); got != ReleasesPage {
 		t.Errorf("ReleasesURL() = %q, want the package constant %q", got, ReleasesPage)
 	}

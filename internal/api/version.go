@@ -17,6 +17,7 @@ import (
 
 	"llm-relay/internal/auth"
 	"llm-relay/internal/store"
+	"llm-relay/internal/updatecheck"
 	"llm-relay/internal/version"
 )
 
@@ -90,7 +91,10 @@ type UpdateSource interface {
 // release the dashboard can offer to update to, or null when none is known.
 // releases_url carries the human releases page of the checked source (#97)
 // so the banner link follows the server's configured repo path — the bundle
-// holds no second copy of it.
+// holds no second copy of it. issues_url carries the same repo's issues page
+// (#132) for the drawer's "Report wrong detection" link; it is served even
+// when the update checker is unwired, because it names the project, not a
+// fetch result.
 func (s *Server) ServeVersion(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	warns := s.versionWarnings()
 	newer := []version.Warn{}
@@ -123,5 +127,11 @@ func (s *Server) ServeVersion(w http.ResponseWriter, r *http.Request, c *auth.Cl
 		"latest_version":   latestVersion,
 		"checked_at":       checkedAt,
 		"releases_url":     releasesURL,
+		// issues_url (#132): the project's issues page, derived from the one
+		// repo-path constant internal/updatecheck owns. Served unconditionally
+		// — unlike releases_url it is not a fetch result and does not depend on
+		// the checker being wired, because the tracker is where a wrong modality
+		// detection gets reported whether or not this box checks for updates.
+		"issues_url": updatecheck.IssuesPage,
 	})
 }
