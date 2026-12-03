@@ -54,6 +54,14 @@ const (
 	// follows this build's configured source instead of a second hardcoded
 	// copy of the path in the bundle (#97).
 	ReleasesPage = "https://github.com/" + repoPath + "/releases"
+	// IssuesPage is the human issues page for repoPath — served on
+	// /api/version as issues_url (#132) so the drawer's "Report wrong
+	// detection" link points at THIS build's tracker. Same rule as
+	// ReleasesPage: it derives from repoPath, so a repo move or fork is
+	// still exactly one line, and the bundle carries no copy of the path.
+	// Unlike releases_url it is served even when update checking is off —
+	// the tracker exists whether or not this box polls GitHub.
+	IssuesPage = "https://github.com/" + repoPath + "/issues"
 	// userAgent is generic on purpose: no version, no instance data. The
 	// endpoint requires a UA header; anything honest and non-identifying
 	// works, and this one says only which software is asking.

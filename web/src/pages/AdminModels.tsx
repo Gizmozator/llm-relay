@@ -36,6 +36,7 @@ import {
   Toggle,
 } from '../components/ui';
 import { Drawer, DrawerRow } from '../components/Drawer';
+import { RawEntryModal } from '../components/RawEntryModal';
 import { UserAllowlistPicker } from '../components/UserAllowlistPicker';
 import { PeerAllowlistPicker } from '../components/PeerAllowlistPicker';
 import { FED_VISIBILITY_LABELS, fedShareTitle, safePatch } from '../components/ModelCells';
@@ -106,6 +107,12 @@ export default function AdminModelsPage() {
   // #119: model whose re-detect is in flight (the button shows the wait and
   // cannot double-fire; a re-detect probes the engine, so it can take seconds).
   const [redetecting, setRedetecting] = useState<number | null>(null);
+  // #132: the model whose "Report wrong detection" dialog is open — keyed by
+  // id like the drawer, so the dialog always reads the LIVE row (a re-detect
+  // that lands while it is open updates what it shows).
+  const [reportForId, setReportForId] = useState<number | null>(null);
+  const reportModel =
+    reportForId === null ? null : (rows ?? []).find((m) => m.id === reportForId) ?? null;
   // Model whose price calculator dialog is open.
   const [calcFor, setCalcFor] = useState<CatalogModel | null>(null);
   // #53: the expand-swap rows are gone — rows never change height. Editing
@@ -705,11 +712,16 @@ export default function AdminModelsPage() {
           patch={patch}
           onBenchmark={benchmark}
           onRedetect={redetect}
+          onReport={(m) => setReportForId(m.id)}
           onCalc={setCalcFor}
           onDelete={remove}
           onPriceDecided={() => models.reload()}
           onClose={() => setDrawerModelId(null)}
         />
+      )}
+
+      {reportModel && (
+        <RawEntryModal m={reportModel} onClose={() => setReportForId(null)} />
       )}
 
       {drawerGroup && (
@@ -1085,6 +1097,7 @@ function ModelDrawer({
   patch,
   onBenchmark,
   onRedetect,
+  onReport,
   onCalc,
   onDelete,
   onPriceDecided,
@@ -1116,6 +1129,8 @@ function ModelDrawer({
   patch: ModelPatchFn;
   onBenchmark: (m: CatalogModel) => void;
   onRedetect: (m: CatalogModel) => void;
+  /** #132: open the "Report wrong detection" dialog for this row. */
+  onReport: (m: CatalogModel) => void;
   onCalc: (m: CatalogModel) => void;
   onDelete: (m: CatalogModel) => void;
   /** #59: a price decision landed — the page reloads so the badge, the
@@ -1442,6 +1457,19 @@ function ModelDrawer({
                 onClick={() => onRedetect(m)}
               >
                 {redetecting === m.id ? 'Re-detecting…' : 'Re-detect from engine'}
+              </button>
+              {/* #132: the way OUT of a wrong guess. The dialog shows the raw
+                  /v1/models entry the detector read (stored at probe time, so
+                  it survives the engine moving on) and links to the tracker
+                  with the model and the pair prefilled. Only local rows get
+                  here at all — a federated row renders the read-only branch
+                  above, and the spoke has no origin entry to show anyway. */}
+              <button
+                className="btn small"
+                onClick={() => onReport(m)}
+                title="Show the raw /v1/models entry the engine replied, to report a wrong detection"
+              >
+                Report wrong detection
               </button>
             </div>
           </>

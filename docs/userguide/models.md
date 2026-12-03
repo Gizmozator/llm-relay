@@ -105,6 +105,22 @@ re-seeds from what the engine advertises right now and resets the source to
 detected — an engine that advertises wrong is a visible, one-click-fixable
 condition, not a silent lie.
 
+**Guess wrong? Show what the engine said.** Beside re-detect, the drawer offers
+**Report wrong detection** (**#132**). Every probe stores the raw `/v1/models`
+entry it read for the models already in your catalog (one bounded copy per row,
+overwritten by each probe that sees the model, never by a manual edit), so the
+dialog can show the exact JSON the detector crawled even when that engine is
+reconfigured or offline right now. It is formatted and scrollable, with **Copy
+JSON** to take it with you verbatim, and **File a report** opens the project's
+issue tracker in a new tab with the model, its backend and the detected pair
+already typed in — the JSON itself rides the clipboard, not the URL. If the row
+has no stored entry (it predates this release, or nothing has probed it since),
+the dialog says so and points you at **Re-detect from engine**, which captures
+it. Borrowed federation rows have no entry to show — the spoke never sees the
+origin engine's reply — so they get no affordance. The tracker address itself is
+not baked into the dashboard: the server serves it from the one place the
+project location is written (`/api/version` → `issues_url`).
+
 **The input side is a real control.** A request that carries content the resolved
 model does not declare is refused with `400` (`code: unsupported_modality`,
 message `model does not accept image input`) **before the relay dials the

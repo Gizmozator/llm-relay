@@ -340,6 +340,24 @@ export interface CatalogModel {
    *  an admin/owner set the pair (survives every re-scan). Re-detect
    *  re-seeds from the engine and resets to 'auto'. */
   modalities_source: string;
+  /** #132: a raw /v1/models entry is stored for this row (the exact JSON the
+   *  engine replied at its last detection), so the drawer can offer "Report
+   *  wrong detection". Deliberately a boolean and not the entry: the body has
+   *  its own endpoint (modelRawEntry) and rides no list payload. False on
+   *  federated rows — the spoke never sees the origin engine's entry. */
+  has_raw_entry: boolean;
+}
+
+/** GET /api/admin/models/{id}/raw-entry (#132): the stored engine entry for
+ *  one model — the bytes the #129 detector crawled — as the "Report wrong
+ *  detection" modal shows them. `stored` separates "nothing was ever
+ *  captured" (row predates #132, never probed since, or a federated row) from
+ *  a real body; `truncated` says the copy is a marked prefix, so the modal
+ *  shows it as text instead of failing to format it. */
+export interface ModelRawEntry {
+  stored: boolean;
+  raw: string;
+  truncated: boolean;
 }
 
 /** Minimal identity row from GET /api/users (ticket #36): id + names only —
@@ -547,6 +565,12 @@ export interface VersionInfo {
    *  internal/updatecheck so the bundle carries no repo path. Optional for
    *  drift: an older server omits it and the version renders without a link. */
   releases_url?: string | null;
+  /** The same repo's issues page (#132), derived from the ONE repo-path
+   *  constant in internal/updatecheck and served even when update checking is
+   *  off — it names the project, not a fetch result. The drawer's "Report
+   *  wrong detection" link is built from it, so the bundle holds no second
+   *  copy of the path. Optional for drift with an older server. */
+  issues_url?: string | null;
 }
 
 /** Active-notice cap the server enforces — mirrors store.NoticeCap (the
@@ -1482,6 +1506,10 @@ export const api = {
    *  backend that no longer offers the row answers 400 (nothing to
    *  re-detect) and the stored values stay untouched. */
   redetectModel: (id: number) => request<CatalogModel>('POST', `/api/admin/models/${id}/redetect`),
+  /** The stored raw /v1/models entry for one row (#132) — what the engine
+   *  actually replied, for reporting a wrong detection verbatim. Read-only;
+   *  answers stored=false rather than inventing an empty entry. */
+  modelRawEntry: (id: number) => request<ModelRawEntry>('GET', `/api/admin/models/${id}/raw-entry`),
   /** Price gate (#59, #124): ACCEPT applies the provider's pending prices
    *  (first materialization included — rows are born gated) and restores
    *  serving; with notify the server also posts a #51 notice (the UI

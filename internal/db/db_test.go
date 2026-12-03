@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -690,5 +691,93 @@ func TestMigrate0037BackfillsAcceptedPrices(t *testing.T) {
 	}
 	if n != 0 {
 		t.Errorf("backfilled %d rows that must stay out (gated synthetic / local) — a pending proposal is not an acceptance", n)
+	}
+}
+
+// 0038 (#132): models.raw_entry — the stored /v1/models entry behind a
+// detection. Nullable TEXT with NO default and no backfill: a row that predates
+// the migration has genuinely never had its entry captured, and inventing an
+// empty one would make "the engine replied nothing" indistinguishable from "we
+// never looked". The column must be writable and readable as plain text, and
+// every pre-existing row must come out NULL.
+func TestMigrate0038RawEntryColumn(t *testing.T) {
+	d, err := Open(filepath.Join(t.TempDir(), "old38.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	applyUpTo(t, d, "0037_fed_price_accepted.sql")
+	if _, err := d.Exec(`INSERT INTO backends(id,name,base_url,created_at)
+		VALUES(1,'local','http://local','t')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO models(backend_id,upstream_model,name)
+		VALUES(1,'up-a','a'),(1,'up-b','b')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+
+	// Column exists, is TEXT, and is nullable with no default.
+	var name, typ string
+	var notNull int
+	var dflt sql.NullString
+	if err := d.QueryRow(`SELECT name, type, "notnull", dflt_value FROM pragma_table_info('models')
+		WHERE name='raw_entry'`).Scan(&name, &typ, &notNull, &dflt); err != nil {
+		t.Fatalf("raw_entry column missing after 0038: %v", err)
+	}
+	if strings.ToLower(typ) != "text" {
+		t.Errorf("raw_entry type = %q, want TEXT", typ)
+	}
+	if notNull != 0 {
+		t.Error("raw_entry must be nullable — absent is the honest answer for a row never probed")
+	}
+	if dflt.Valid {
+		t.Errorf("raw_entry default = %v, want none (absent is NULL, not '')", dflt)
+	}
+
+	// Pre-existing rows read back NULL, not ''.
+	rows, err := d.Query(`SELECT raw_entry FROM models ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var v sql.NullString
+		if err := rows.Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		if v.Valid {
+			t.Errorf("row %d has raw_entry = %q after the upgrade, want NULL", n, v.String)
+		}
+		n++
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("saw %d rows, want the 2 pre-existing ones", n)
+	}
+
+	// Round-trip: the writer's bounded copy is stored verbatim, and an
+	// overwrite replaces it (one value per row — the column never grows).
+	if _, err := d.Exec(`UPDATE models SET raw_entry=? WHERE id=1`, `{"id":"up-a","v":1}`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE models SET raw_entry=? WHERE id=1`, `{"id":"up-a","v":2}`); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if err := d.QueryRow(`SELECT raw_entry FROM models WHERE id=1`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != `{"id":"up-a","v":2}` {
+		t.Errorf("raw_entry = %q, want the newest probe's entry", got)
+	}
+	// Re-running Migrate is a no-op: the ALTER must not fire twice.
+	if err := Migrate(d); err != nil {
+		t.Fatalf("second Migrate: %v", err)
 	}
 }
