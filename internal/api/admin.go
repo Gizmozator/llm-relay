@@ -639,6 +639,14 @@ func (s *Server) AdminProbeBackend(w http.ResponseWriter, r *http.Request, c *au
 	s.serveProbeBackend(w, r, id)
 }
 
+// setModelRawEntries is the probe's evidence write (#132) behind a var:
+// production behavior is identical to calling store.SetModelRawEntries (this
+// is its only reference), and a test can make it fail to prove the probe
+// VERDICT never depends on the diagnostic copy — the same reason RecordProbe's
+// error is ignored below. A failed write costs the operator a stale (or
+// absent) raw entry, never a wrong "backend is down" verdict.
+var setModelRawEntries = store.SetModelRawEntries
+
 // serveProbeBackend is the probe flow behind both the admin route and the
 // self-service surface (ticket #35): the caller has already resolved and
 // authorized the id; everything after that — synthetic refusal, remote
@@ -753,7 +761,7 @@ func (s *Server) serveProbeBackend(w http.ResponseWriter, r *http.Request, id in
 		// on, which is the whole point of "report a wrong detection". Rows the
 		// probe did not see keep their previous entry. A write failure is
 		// logged, never surfaced: the probe verdict stands on its own.
-		if _, err := store.SetModelRawEntries(s.DB, rawEntries); err != nil {
+		if _, err := setModelRawEntries(s.DB, rawEntries); err != nil {
 			log.Printf("admin: probe of backend %d could not store raw /v1/models entries: %v", id, err)
 		}
 	}

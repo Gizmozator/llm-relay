@@ -7,11 +7,14 @@
 -- copy, not a catalog value: nothing serves from it, nothing routes on it,
 -- and it never feeds detection (detection reads the live probe's bytes).
 --
--- Bounded by the writer, not the column: store.SetModelRawEntry caps the
--- stored copy (store.MaxRawEntryBytes) and marks a cut with a trailing
--- marker, so one chatty engine cannot bloat the DB. One value per model row,
--- OVERWRITTEN by every probe that sees the model and by re-detect — the
--- table never grows because of this column.
+-- Bounded by the writer, not the column: store.BoundRawEntry caps the stored
+-- copy at store.MaxRawEntryBytes and marks a cut with a trailing marker, so
+-- one chatty engine cannot bloat the DB. Its two callers are the write points
+-- — store.SetModelRawEntries (the backend probe: one transaction for every
+-- catalog row it saw) and store.SetModelDetection (the drawer's re-detect:
+-- pair and entry in one UPDATE). One value per model row, OVERWRITTEN by
+-- every probe that sees the model — the table never grows because of this
+-- column.
 --
 -- NULL = nothing stored: the row predates this migration, was created before
 -- any probe saw it since, or is a federated row (the spoke never sees the

@@ -42,6 +42,27 @@ func rawEntryModel(t *testing.T, d *sql.DB, name string) *store.Model {
 	return m
 }
 
+// The bound itself, pinned as a literal. Every "bounded" claim this feature
+// makes — the 8 KiB in docs/api-contract.md and docs/workflows/
+// modality-detection.md, "one row per model, cannot grow", the modal's
+// truncation banner — rests on this number, and no other test would notice it
+// moving (raise it to 1 MiB and the whole suite stays green while the DB
+// promise quietly changes). Same discipline as the literal pins on the repo
+// path: moving the cap must be a deliberate act that turns this red, and the
+// docs move in the same commit.
+func TestMaxRawEntryBytesIsPinned(t *testing.T) {
+	const want = 8 << 10
+	if store.MaxRawEntryBytes != want {
+		t.Fatalf("store.MaxRawEntryBytes = %d, want %d (8 KiB) — the cap is a documented promise (#132): update docs/api-contract.md and docs/workflows/modality-detection.md in the same commit, and say why the DB may now hold %d bytes per model row",
+			store.MaxRawEntryBytes, want, store.MaxRawEntryBytes)
+	}
+	// The marker must fit inside the cap, or BoundRawEntry's "never longer
+	// than the cap" claim is false on its own terms.
+	if len(store.RawEntryTruncatedMarker) >= want {
+		t.Fatalf("the truncation marker (%d bytes) leaves no room for content inside the cap", len(store.RawEntryTruncatedMarker))
+	}
+}
+
 // The bound: an entry that fits is stored verbatim; one that does not is a
 // marked PREFIX of at most MaxRawEntryBytes total (the marker is paid for out
 // of the cap, so the column can never exceed it), and the cut never splits a
