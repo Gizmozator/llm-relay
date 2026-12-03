@@ -1,10 +1,13 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -123,6 +126,55 @@ func TestProbeParsesEngineMeta(t *testing.T) {
 					tc.wantCtx, tc.wantCap, tc.wantDefault)
 			}
 		})
+	}
+}
+
+// #129 ocr 2: per-entry tolerance must not make a wholly unreadable model list
+// invisible. {"data":["gpt-4","gpt-3.5"]} is a shape real OpenAI-compatible
+// stubs return; every entry is skipped, so the probe reports OK with no models
+// — which is exactly what an engine that advertises nothing looks like in the
+// UI and in RecordProbe. The verdict stays OK (the engine DID answer), the
+// operator gets the reason and the count.
+func TestProbeAllEntriesUnreadableIsVisible(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			io.WriteString(w, `{"data":["gpt-4","gpt-3.5",{"id":5},{"name":"no-id"}]}`)
+		}
+	}))
+	defer up.Close()
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	res := Probe(context.Background(), up.URL, "")
+	log.SetOutput(old)
+	if !res.OK || res.Error != "" {
+		t.Fatalf("the verdict must stay OK for an unreadable list: %+v", res)
+	}
+	if len(res.Models) != 0 {
+		t.Fatalf("models = %v, want none", res.Models)
+	}
+	if !strings.Contains(buf.String(), "none could be read") {
+		t.Errorf("a fully skipped list logged nothing about it: %q", buf.String())
+	}
+	if !strings.Contains(buf.String(), "4") {
+		t.Errorf("the line should name how many entries were skipped: %q", buf.String())
+	}
+	// The healthy path stays silent: no line, no false alarm.
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			io.WriteString(w, `{"data":[{"id":"m"},{"id":""}]}`)
+		}
+	}))
+	defer good.Close()
+	buf.Reset()
+	log.SetOutput(&buf)
+	res = Probe(context.Background(), good.URL, "")
+	log.SetOutput(old)
+	if !res.OK || len(res.Models) != 1 {
+		t.Fatalf("probe = %+v", res)
+	}
+	if strings.Contains(buf.String(), "none could be read") {
+		t.Errorf("a list that produced models still warned: %q", buf.String())
 	}
 }
 

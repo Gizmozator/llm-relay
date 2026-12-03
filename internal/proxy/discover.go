@@ -189,6 +189,7 @@ func ProbeWith(ctx context.Context, client *http.Client, baseURL, apiKey string)
 		res.Error = "v1/models returned unexpected JSON"
 		return res
 	}
+	skipped := 0
 	for _, raw := range parsed.Data {
 		var m struct {
 			ID               string          `json:"id"`
@@ -197,25 +198,47 @@ func ProbeWith(ctx context.Context, client *http.Client, baseURL, apiKey string)
 			MaxTokensDefault json.RawMessage `json:"max_tokens_default"`
 		}
 		if err := json.Unmarshal(raw, &m); err != nil {
+			skipped++
 			continue
 		}
-		if m.ID != "" {
-			// Modality detection (#119, data-driven table #129): the store
-			// reads the engine-declared lists wherever this engine puts them
-			// (top level, architecture.*, …), then keyword rules over the
-			// entry's labels/recipe/checkpoints, then the pinned name
-			// heuristics, then text/text. Every modality it finds lands on a
-			// named direction; nothing here can fail the probe.
-			in, out := store.DetectEntryModalities(m.ID, raw)
-			res.Models = append(res.Models, DiscoveredModel{
-				ID:               m.ID,
-				ContextLength:    parseEngineMetaNum(m.ContextLength),
-				MaxTokensCap:     parseEngineMetaNum(m.MaxTokensCap),
-				MaxTokensDefault: parseEngineMetaNum(m.MaxTokensDefault),
-				InputModalities:  in,
-				OutputModalities: out,
-			})
+		if m.ID == "" {
+			skipped++
+			continue
 		}
+		// Modality detection (#119, data-driven table #129): the store
+		// reads the engine-declared lists wherever this engine puts them
+		// (top level, architecture.*, …), then keyword rules over the
+		// entry's labels/recipe/checkpoints, then the pinned name
+		// heuristics, then text/text. Every modality it finds lands on a
+		// named direction; nothing here can fail the probe.
+		in, out, detOK := store.DetectEntryModalities(m.ID, raw)
+		if !detOK {
+			// The crawler hit something it could not handle and the pair is
+			// heuristics-only. The proposal still stands (a guess beats a
+			// hole), but the operator must be able to see WHY the catalog
+			// says text/text — a silent degradation is a wrong catalog with
+			// no trail (#129 ocr 3).
+			log.Printf("discover: modality detection failed for %q at %s, fell back to name heuristics", m.ID, base)
+		}
+		res.Models = append(res.Models, DiscoveredModel{
+			ID:               m.ID,
+			ContextLength:    parseEngineMetaNum(m.ContextLength),
+			MaxTokensCap:     parseEngineMetaNum(m.MaxTokensCap),
+			MaxTokensDefault: parseEngineMetaNum(m.MaxTokensDefault),
+			InputModalities:  in,
+			OutputModalities: out,
+		})
+	}
+	// #129 ocr 2: per-entry tolerance is right, but an engine whose entries are
+	// ALL unreadable — {"data":["gpt-4","gpt-3.5"]} is a shape real
+	// OpenAI-compatible stubs return — would otherwise report a clean probe with
+	// zero models, indistinguishable from an engine that advertises nothing (and
+	// RecordProbe books it as a good probe). The verdict stays OK: the engine
+	// DID answer, and "no models" is the honest reading of the body. What the
+	// operator gets instead of silence is the reason and the count.
+	if len(parsed.Data) > 0 && len(res.Models) == 0 {
+		log.Printf("discover: %s listed %d /v1/models entries and none could be read (%d skipped) — reporting no models",
+			base, len(parsed.Data), skipped)
 	}
 	res.OK = true
 	// The health leg is bounded by its own 3 s deadline, so this wait can

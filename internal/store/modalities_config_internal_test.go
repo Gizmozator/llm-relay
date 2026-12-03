@@ -125,7 +125,7 @@ func TestModalityDetectionRuleIsDataNotCode(t *testing.T) {
 	// Before: the shape means nothing to the detector.
 	entry := []byte(`{"id":"fn-1","freenet":{"modes":{"in":["text","video"],"out":["text"]}},` +
 		`"tags":["voicebox-mini"]}`)
-	in, out := DetectEntryModalities("fn-1", entry)
+	in, out := mustDetect(t, "fn-1", entry)
 	if strings.Join(in, ",") != "text" || strings.Join(out, ",") != "text" {
 		t.Fatalf("unknown shape = %v/%v, want text/text before the rules exist", in, out)
 	}
@@ -143,18 +143,18 @@ func TestModalityDetectionRuleIsDataNotCode(t *testing.T) {
 		modalityKeywordRule{Fields: []string{"tags"}, Match: []string{"panorama"},
 			Modality: ModalityVideo, Dir: dirOut})
 
-	in, out = DetectEntryModalities("fn-1", entry)
+	in, out = mustDetect(t, "fn-1", entry)
 	if strings.Join(in, ",") != "text,video" || strings.Join(out, ",") != "text" {
 		t.Errorf("after the path rules = %v/%v, want [text,video]/[text]", in, out)
 	}
 	// The exclusive keyword rule fires on an entry with no declared lists at
 	// all, and its side is EXACTLY the cue modality — no text floor.
-	in, out = DetectEntryModalities("fn-2", []byte(`{"id":"fn-2","tags":["voicebox-mini"]}`))
+	in, out = mustDetect(t, "fn-2", []byte(`{"id":"fn-2","tags":["voicebox-mini"]}`))
 	if strings.Join(in, ",") != "text" || strings.Join(out, ",") != "audio" {
 		t.Errorf("exclusive keyword rule = %v/%v, want [text]/[audio]", in, out)
 	}
 	// The additive rule keeps the floor.
-	in, out = DetectEntryModalities("fn-3", []byte(`{"id":"fn-3","tags":["panorama-pro"]}`))
+	in, out = mustDetect(t, "fn-3", []byte(`{"id":"fn-3","tags":["panorama-pro"]}`))
 	if strings.Join(in, ",") != "text" || strings.Join(out, ",") != "text,video" {
 		t.Errorf("additive keyword rule = %v/%v, want [text]/[text,video]", in, out)
 	}
@@ -186,8 +186,63 @@ func TestModalityDetectionMalformedRulesAreInert(t *testing.T) {
 		{Path: "a.b.c.d.e.f.g", Dir: dirIn},
 		{Path: "input_modalities", Dir: "sideways"},
 	}
-	in, out := DetectEntryModalities("m", []byte(`{"id":"m","labels":["chat"],"input_modalities":["text"]}`))
+	in, out := mustDetect(t, "m", []byte(`{"id":"m","labels":["chat"],"input_modalities":["text"]}`))
 	if strings.Join(in, ",") != "text" || strings.Join(out, ",") != "text" {
 		t.Errorf("malformed rules produced %v/%v, want text/text", in, out)
+	}
+}
+
+// mustDetect runs the entry pipeline and fails when the crawler degraded: a
+// test that expects a tier to answer must not be looking at the heuristics
+// fallback without knowing it.
+func mustDetect(t *testing.T, name string, entry []byte) (in, out []string) {
+	t.Helper()
+	in, out, ok := DetectEntryModalities(name, entry)
+	if !ok {
+		t.Errorf("detection degraded to the heuristics fallback for %s", entry)
+	}
+	return in, out
+}
+
+// The panic containment in DetectEntryModalities is real, not decorative: a
+// crawler that panics still hands the caller a usable pair (heuristics + text)
+// AND reports the degradation, because a silent one is a wrong catalog with no
+// trail (#129 ocr 3). crawlModalityEntry is a var precisely so this path can be
+// forced without bending the production code.
+func TestDetectEntryModalitiesPanicIsReported(t *testing.T) {
+	real := crawlModalityEntry
+	t.Cleanup(func() { crawlModalityEntry = real })
+	crawlModalityEntry = func(map[string]any) ([]string, []string, []string, []string) {
+		panic("boom from a crawler defect")
+	}
+	in, out, ok := DetectEntryModalities("whisper-large",
+		[]byte(`{"id":"whisper-large","labels":["transcription"]}`))
+	if ok {
+		t.Error("ok = true after a crawler panic — the caller cannot see the degradation")
+	}
+	// The pair is the name-heuristics fallback: the exclusive keyword cue
+	// (audio-only input) is gone, the id marker still says audio in.
+	if strings.Join(in, ",") != "audio,text" || strings.Join(out, ",") != "text" {
+		t.Errorf("fallback pair = %v/%v, want heuristics [audio,text]/[text]", in, out)
+	}
+}
+
+// The field walk stops AT the bound instead of traversing the whole field and
+// dropping what it finds on the way (#129 ocr 4). The filler is numbers, so
+// nothing is collectable and only the element bound can stop the walk: a cue
+// past it is never reached, a cue inside it always is.
+func TestModalityFieldWalkStopsAtBound(t *testing.T) {
+	nums := strings.TrimSuffix(strings.Repeat("1,", maxModalityScanElements+50), ",")
+	in, out, ok := DetectEntryModalities("m", []byte(`{"id":"m","labels":[`+nums+`,"vision"]}`))
+	if !ok {
+		t.Error("the element bound put the crawler into its fallback")
+	}
+	if strings.Join(in, ",") != "text" || strings.Join(out, ",") != "text" {
+		t.Errorf("cue past the element bound = %v/%v, want text/text — the walk must stop at the bound", in, out)
+	}
+	half := strings.TrimSuffix(strings.Repeat("1,", maxModalityScanElements/2), ",")
+	in, _, ok = DetectEntryModalities("m", []byte(`{"id":"m","labels":[`+half+`,"vision"]}`))
+	if !ok || !strings.Contains(strings.Join(in, ","), "image") {
+		t.Errorf("cue inside the bound = %v (ok=%v), want image in", in, ok)
 	}
 }

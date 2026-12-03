@@ -385,6 +385,12 @@ func TestProbeDetectsModalities(t *testing.T) {
 		{"a bare ambiguous word claims nothing",
 			`{"id":"mystery","labels":["image","audio","video"]}`,
 			"text", "text"},
+		{"lemonade live entry (labels array, checkpoints mapping)",
+			`{"id":"Gemma-4-26B-A4B-it-GGUF","labels":["chat","hot","tool-calling","vision","llamacpp"],` +
+				`"recipe":"llamacpp","owned_by":"lemonade","context_length":262144,` +
+				`"checkpoints":{"main":"unsloth/gemma-4-26B-A4B-it-GGUF:UD-Q4_K_M",` +
+				`"mmproj":"unsloth/gemma-4-26B-A4B-it-GGUF:mmproj-F16.gguf"}}`,
+			"image,text", "text"},
 		// Junk in any crawled field reads as unset; the probe still answers.
 		{"garbage in every crawled field",
 			`{"id":"m","architecture":[1,2],"labels":{"a":1},"recipe":99,` +

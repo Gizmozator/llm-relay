@@ -136,18 +136,28 @@ var modalityHeuristics = []struct {
 	{"imagen", "out", ModalityImage},
 }
 
-// DetectModalities is the detection pipeline for one model id when the caller
-// has already read the engine-declared lists off the entry: engine-declared
-// fields win (filtered to the enum; a list that filters to nothing is "the
-// engine said garbage", which is not a declaration), then the pinned name
-// heuristics, then the text default — per direction, so an engine that
-// declares only input still gets its output guessed.
-// engineIn/engineOut arrive raw (any tokens); unknown ones are dropped.
-//
-// Discovery (#129) uses DetectEntryModalities instead: it has the whole entry
-// JSON and needs the path/keyword tiers.
-func DetectModalities(name string, engineIn, engineOut []string) (in, out []string) {
+// DetectModalitiesByName is the NO-ENTRY variant of the pipeline: it knows the
+// explicit engine lists a caller may already have read, the pinned name
+// heuristics and the text default — and nothing else. It has no production
+// caller (#129 ocr 3): discovery and re-detect hold the raw entry JSON and use
+// DetectEntryModalities, which adds the PATH and KEYWORD tiers. Callers that
+// have the entry MUST use that one; this exists for the heuristics tier's own
+// pins and for any future caller that genuinely has only a name.
+// engineIn/engineOut arrive raw (any tokens); unknown ones are dropped, and a
+// list that filters to nothing is "the engine said garbage", not a
+// declaration.
+func DetectModalitiesByName(name string, engineIn, engineOut []string) (in, out []string) {
 	return detectModalityPair(name, engineIn, engineOut, nil, nil)
+}
+
+// crawlModalityEntry runs the two entry tiers over a decoded entry. It is a
+// var so a test can make it panic and prove the containment in
+// DetectEntryModalities is real (#129 ocr 3); production only ever runs this
+// one implementation.
+var crawlModalityEntry = func(decoded map[string]any) (pathIn, pathOut, kwIn, kwOut []string) {
+	pathIn, pathOut = declaredModalityPaths(decoded)
+	kwIn, kwOut = keywordModalityHits(decoded)
+	return pathIn, pathOut, kwIn, kwOut
 }
 
 // DetectEntryModalities is the full pipeline for one raw /v1/models entry
@@ -166,15 +176,25 @@ func DetectModalities(name string, engineIn, engineOut []string) (in, out []stri
 // declared" and the pipeline falls through to 3. Detection is a PROPOSAL made
 // during a probe, so it can never fail one: no input makes it panic, and a
 // surprise anywhere in the crawler degrades to "the engine said nothing".
-func DetectEntryModalities(name string, entry []byte) (in, out []string) {
+//
+// ok is false when that degradation happened — a panic inside the crawler,
+// which means the PATH and KEYWORD tiers contributed nothing and the pair is
+// heuristics-only. The result is still safe to propose; the CALLER decides what
+// the degradation is worth, because internal/store has no logger and the probe
+// that owns this answer does (#129 ocr 3).
+func DetectEntryModalities(name string, entry []byte) (in, out []string, ok bool) {
 	var pathIn, pathOut, kwIn, kwOut []string
+	ok = true
 	func() {
-		defer func() { _ = recover() }()
-		decoded := parseModalityEntry(entry)
-		pathIn, pathOut = declaredModalityPaths(decoded)
-		kwIn, kwOut = keywordModalityHits(decoded)
+		defer func() {
+			if recover() != nil {
+				ok = false
+			}
+		}()
+		pathIn, pathOut, kwIn, kwOut = crawlModalityEntry(parseModalityEntry(entry))
 	}()
-	return detectModalityPair(name, pathIn, pathOut, kwIn, kwOut)
+	in, out = detectModalityPair(name, pathIn, pathOut, kwIn, kwOut)
+	return in, out, ok
 }
 
 // detectModalityPair runs the per-direction chain for both directions.

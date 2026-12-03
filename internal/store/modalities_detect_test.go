@@ -20,13 +20,19 @@ import (
 	"llm-relay/internal/store"
 )
 
-// detectEntry runs the entry pipeline on a literal entry JSON.
+// detectEntry runs the entry pipeline on a literal entry JSON. A degraded
+// detection (the crawler's recover firing) fails the helper: every case in
+// this file must reach the tiers, garbage included — junk is supposed to read
+// as UNSET, not to panic the crawler.
 func detectEntry(t *testing.T, entry string) (in, out []string) {
 	t.Helper()
 	if !json.Valid([]byte(entry)) {
 		t.Fatalf("test entry is not valid JSON: %s", entry)
 	}
-	in, out = store.DetectEntryModalities(entryID(t, entry), []byte(entry))
+	in, out, ok := store.DetectEntryModalities(entryID(t, entry), []byte(entry))
+	if !ok {
+		t.Errorf("detection degraded to the heuristics fallback for %s", entry)
+	}
 	return in, out
 }
 
@@ -93,6 +99,32 @@ func TestDetectEntryModalitiesEngineShapes(t *testing.T) {
 		{"lemonade sd-cpp image generation",
 			`{"id":"stable-diffusion-v1-5","labels":["text-to-image"],"recipe":"sd-cpp",` +
 				`"checkpoints":{"gguf":"sd-v1-5-Q4.gguf"}}`,
+			"text", "image"},
+		// An engine that spells `labels` as a MAPPING instead of an array must
+		// still yield its cues (#129 ocr 5): a plain field spec reads an
+		// object's string VALUES; its keys need the ".*" spec.
+		{"mapping-shaped labels: additive cue",
+			`{"id":"m","labels":{"kind":"vision-llm","lang":"en"}}`,
+			"image,text", "text"},
+		{"mapping-shaped labels: exclusive cue",
+			`{"id":"m","labels":{"task":"transcription","lang":"en"}}`,
+			"audio", "text"},
+		{"mapping-shaped labels: values only, keys need .*",
+			`{"id":"m","labels":{"vision":"true"}}`,
+			"text", "text"},
+		// Verbatim shapes from a live Lemonade v11.9 /v1/models (labels is an
+		// ARRAY there; checkpoints is the mapping, with mmproj as a key).
+		{"lemonade live entry: vision llm",
+			`{"id":"Gemma-4-26B-A4B-it-GGUF","labels":["chat","hot","tool-calling","vision","llamacpp"],` +
+				`"recipe":"llamacpp","owned_by":"lemonade","context_length":262144,` +
+				`"checkpoints":{"main":"unsloth/gemma-4-26B-A4B-it-GGUF:UD-Q4_K_M",` +
+				`"mmproj":"unsloth/gemma-4-26B-A4B-it-GGUF:mmproj-F16.gguf"}}`,
+			"image,text", "text"},
+		{"lemonade live entry: image generation",
+			`{"id":"Flux-2-Klein-9B-GGUF","labels":["image","edit"],"recipe":"sd-cpp","owned_by":"lemonade",` +
+				`"checkpoints":{"main":"unsloth/FLUX.2-klein-9B-GGUF:flux-2-klein-9b-Q8_0.gguf",` +
+				`"text_encoder":"unsloth/Qwen3-8B-GGUF:Qwen3-8B-Q8_0.gguf",` +
+				`"vae":"Comfy-Org/vae:flux2-vae.safetensors"}}`,
 			"text", "image"},
 		// --- direction pins: a cue names ONE side ---
 		{"bare ambiguous tokens fill neither side",
@@ -212,7 +244,10 @@ func TestDetectEntryModalitiesGarbageIsBounded(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		in, out := store.DetectEntryModalities("m", raw)
+		in, out, ok := store.DetectEntryModalities("m", raw)
+		if !ok {
+			t.Error("oversized declared arrays put the crawler into its fallback — they must read as unset")
+		}
 		if strings.Join(in, ",") != "text" || strings.Join(out, ",") != "text" {
 			t.Errorf("oversized lists = %v/%v, want text/text (past the crawler cap)", in, out)
 		}
@@ -227,7 +262,10 @@ func TestDetectEntryModalitiesGarbageIsBounded(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		in, out := store.DetectEntryModalities("m", raw)
+		in, out, ok := store.DetectEntryModalities("m", raw)
+		if !ok {
+			t.Error("oversized scanned fields put the crawler into its fallback")
+		}
 		if strings.Join(in, ",") != "text" || strings.Join(out, ",") != "text" {
 			t.Errorf("oversized scan = %v/%v, want text/text", in, out)
 		}
@@ -238,19 +276,29 @@ func TestDetectEntryModalitiesGarbageIsBounded(t *testing.T) {
 			junk = `{"a":` + junk + `}`
 		}
 		entry := `{"id":"m","architecture":{"input_modalities":` + junk + `}}`
-		in, out := store.DetectEntryModalities("m", []byte(entry))
+		in, out, ok := store.DetectEntryModalities("m", []byte(entry))
+		if !ok {
+			t.Error("deep nesting put the crawler into its fallback")
+		}
 		if strings.Join(in, ",") != "text" || strings.Join(out, ",") != "text" {
 			t.Errorf("deep junk = %v/%v, want text/text", in, out)
 		}
 	})
 	t.Run("unparseable and oversized entries fall through to the name heuristics", func(t *testing.T) {
 		// The id still counts: a whisper whose JSON is junk is still a whisper.
-		in, out := store.DetectEntryModalities("whisper-large", []byte(`{"id":"whisper-large",`))
+		// Unparseable is NOT a crawler failure, so ok stays true.
+		in, out, ok := store.DetectEntryModalities("whisper-large", []byte(`{"id":"whisper-large",`))
+		if !ok {
+			t.Error("an unparseable entry reported a crawler failure — it is simply nothing declared")
+		}
 		if strings.Join(in, ",") != "audio,text" || strings.Join(out, ",") != "text" {
 			t.Errorf("broken entry = %v/%v, want heuristics [audio,text]/[text]", in, out)
 		}
 		huge := `{"id":"m","blob":"` + strings.Repeat("a", (1<<20)+8) + `"}`
-		in, out = store.DetectEntryModalities("m", []byte(huge))
+		in, out, ok = store.DetectEntryModalities("m", []byte(huge))
+		if !ok {
+			t.Error("an oversized entry reported a crawler failure — it is simply nothing declared")
+		}
 		if strings.Join(in, ",") != "text" || strings.Join(out, ",") != "text" {
 			t.Errorf("oversized entry = %v/%v, want text/text", in, out)
 		}

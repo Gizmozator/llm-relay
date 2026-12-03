@@ -13,9 +13,10 @@ User-facing description: [`docs/userguide/models.md` → Modalities](../userguid
 |---|---|
 | the embedded table (path + keyword rules) and the entry crawler | `internal/store/modalities_config.go` |
 | the pipeline (precedence, name heuristics, text floor) | `internal/store/modalities.go` (`DetectEntryModalities`) |
+| the heuristics-only variant (no entry JSON ⇒ no PATH/KEYWORD tiers; no production caller) | `internal/store/modalities.go` (`DetectModalitiesByName`) |
 | the call site — the probe hands over the entry's RAW JSON | `internal/proxy/discover.go` (`ProbeWith`) |
 | behavioural matrix, direction pins, garbage bounds | `internal/store/modalities_detect_test.go` |
-| the table pin + the "a rule is data, not code" pin | `internal/store/modalities_config_internal_test.go` |
+| the table pin + the "a rule is data, not code" pin + the panic-containment pin | `internal/store/modalities_config_internal_test.go` |
 | probe-level matrix (what an engine's JSON actually detects to) | `internal/proxy/modality_test.go` (`TestProbeDetectsModalities`) |
 
 The table is **compiled in** — deliberately. There is no settings key, no
@@ -71,19 +72,42 @@ that yields enum-valid tokens fills its direction, which is what keeps
 `input_modalities` ahead of `supported_modalities`.
 
 **KEYWORD** — `{Fields, Match, Modality, Dir, Exclusive}`. `Fields` are
-dot-paths whose string values get scanned (a string yields itself, an array its
-string elements); a `.*` suffix scans the **keys** of the object there
-(`checkpoints.*` — the key `mmproj` is the cue, its value is a file path).
-`Match` tokens are case-insensitive substrings. `Exclusive` says the cue is a
-specialized pipeline (its side loses the text floor) rather than a modality a
-text model gained. Keep match tokens specific: a keyword rule is a guess, and
-the only thing bounding a wrong guess is the manual override.
+dot-paths whose string values get scanned: a string yields itself, an array
+yields its string elements, and an **object yields its string VALUES** —
+engines disagree about whether `labels` is an array or a mapping and both
+spellings must yield their cues (#129 ocr 5). A `.*` suffix instead scans the
+**keys** of the object there (`checkpoints.*` — the key `mmproj` is the cue, its
+value is a file path), so a mapping whose cues live in its keys needs a `.*`
+spec. `Match` tokens are case-insensitive substrings. `Exclusive` says the cue
+is a specialized pipeline (its side loses the text floor) rather than a
+modality a text model gained. Keep match tokens specific: a keyword rule is a
+guess, and the only thing bounding a wrong guess is the manual override.
 
 Bounds, so a hostile engine costs nothing: entry ≤ 1 MiB, path ≤ 6 segments,
-≤ 64 collected strings per field, ≤ 4 KiB per scanned string. Anything past a
-bound reads as unset. Nothing in the crawler can fail a probe — a malformed
-rule is inert, a malformed entry is skipped, and a panic anywhere in the crawl
-degrades to "the engine said nothing".
+≤ 64 collected strings per field, ≤ 256 array elements / object entries
+**looked at** per field (the walk stops there, it does not traverse a 100k
+element and drop what it finds — #129 ocr 4), ≤ 4 KiB per scanned string.
+Anything past a bound reads as unset. Nothing in the crawler can fail a probe —
+a malformed rule is inert, a malformed entry is skipped, and a panic anywhere
+in the crawl degrades to "the engine said nothing".
+
+## When detection degrades
+
+Detection is a proposal, so it never fails a probe — but a silent degradation is
+a wrong catalog with no trail, so both ways it can degrade are visible to an
+operator (`internal/proxy/discover.go`):
+
+* **the crawler panicked** — `DetectEntryModalities` returns `ok=false` and the
+  pair is heuristics-only; the probe logs
+  `modality detection failed for "id" at <base>, fell back to name heuristics`.
+  Pinned by `TestDetectEntryModalitiesPanicIsReported` (the crawler is a var
+  precisely so this path is testable).
+* **every entry was unreadable** — e.g. `{"data":["gpt-4","gpt-3.5"]}`, a shape
+  real OpenAI-compatible stubs return. The verdict stays `OK` with no models
+  (the engine did answer, and "no models" is the honest reading), and the probe
+  logs `listed N /v1/models entries and none could be read (N skipped)`. Pinned
+  by `TestProbeAllEntriesUnreadableIsVisible`, which also pins that a list that
+  produced models stays silent.
 
 ## Adding a new engine's modality shape
 

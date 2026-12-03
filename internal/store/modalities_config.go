@@ -67,6 +67,11 @@ const (
 	// maxModalityScanValues caps how many strings one field read collects,
 	// so a 100k-element array cannot make discovery crawl all of it.
 	maxModalityScanValues = 64
+	// maxModalityScanElements bounds how many array elements or object entries
+	// one field read LOOKS AT, collectable or not: a field of 100k numbers or
+	// 100k over-long strings must stop at a bound too (#129 ocr 4). Well above
+	// any real label/checkpoint set, so it only ever fires on junk.
+	maxModalityScanElements = 256
 	// maxModalityScanString caps the length of a scanned string: a megabyte
 	// of base64 sitting in a crawled field is not a modality cue.
 	maxModalityScanString = 4096
@@ -260,32 +265,63 @@ func declaredModalityPaths(entry map[string]any) (in, out []string) {
 }
 
 // modalityFieldStrings collects the strings one keyword field spec points at.
-// A plain path yields its string value, or the string elements of an array;
-// a ".*" suffix yields the KEYS of the object there. Numbers, objects, mixed
-// arrays and anything past the size bounds read as nothing.
+// A plain path yields its string value, the string elements of an array, or —
+// for an OBJECT-valued field — its string VALUES: engines disagree about
+// whether "labels" is an array or a mapping, and both spellings must yield
+// their cues (#129 ocr 5). A ".*" suffix instead yields the KEYS of the object
+// there (Lemonade's checkpoints: the key "mmproj" is the cue, its value is a
+// file path), so a mapping whose cues live in its keys needs a ".*" spec.
+// Numbers, booleans, nested objects/arrays and anything past the size bounds
+// read as nothing.
+//
+// Both walks STOP at the bound instead of dropping elements and walking on:
+// the cap exists so a 100k-element field cannot be traversed once per field
+// per rule, and an element budget covers the case where nothing is collectable
+// at all (all numbers, all over-long strings) (#129 ocr 4). There is no deeper
+// walk — a nested object or array inside a field is one element, not a
+// subtree.
 func modalityFieldStrings(entry map[string]any, spec string) []string {
 	keyMode := strings.HasSuffix(spec, ".*")
 	v := lookupModalityPath(entry, strings.TrimSuffix(spec, ".*"))
 	var out []string
-	collect := func(s string) {
-		if len(out) >= maxModalityScanValues || len(s) > maxModalityScanString {
-			return
+	// full reports whether either bound has been hit: enough strings collected
+	// (the useful bound) or enough elements looked at (the hostile one).
+	full := func(looked int) bool {
+		return len(out) >= maxModalityScanValues || looked >= maxModalityScanElements
+	}
+	add := func(s string) {
+		if len(s) <= maxModalityScanString {
+			out = append(out, s)
 		}
-		out = append(out, s)
 	}
 	switch t := v.(type) {
 	case string:
-		collect(t)
+		add(t)
 	case []any:
-		for _, e := range t {
+		for i, e := range t {
+			if full(i) {
+				break
+			}
 			if s, ok := e.(string); ok {
-				collect(s)
+				add(s)
 			}
 		}
 	case map[string]any:
-		if keyMode {
-			for k := range t {
-				collect(k)
+		// Map order is random, so a bound that cuts the walk can drop a
+		// different subset per run — harmless: hits are deduped and sorted,
+		// and a real label set is a handful of entries, far under the bound.
+		looked := 0
+		for k, val := range t {
+			if full(looked) {
+				break
+			}
+			looked++
+			if keyMode {
+				add(k)
+				continue
+			}
+			if s, ok := val.(string); ok {
+				add(s)
 			}
 		}
 	}

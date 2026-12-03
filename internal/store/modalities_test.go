@@ -241,7 +241,7 @@ func TestDetectModalitiesHeuristics(t *testing.T) {
 		{"WHISPER-LARGE", "audio,text", "text"},
 	}
 	for _, c := range cases {
-		in, out := store.DetectModalities(c.name, nil, nil)
+		in, out := store.DetectModalitiesByName(c.name, nil, nil)
 		if strings.Join(in, ",") != c.in || strings.Join(out, ",") != c.out {
 			t.Errorf("detect(%q) = %v/%v, want %q/%q", c.name, in, out, c.in, c.out)
 		}
@@ -253,24 +253,24 @@ func TestDetectModalitiesHeuristics(t *testing.T) {
 // declaration — the heuristics still apply); an engine that declares only
 // one direction leaves the other to the fallback chain.
 func TestDetectModalitiesEngineWins(t *testing.T) {
-	in, out := store.DetectModalities("llava-vl", []string{"text", "image", "audio"}, []string{"text"})
+	in, out := store.DetectModalitiesByName("llava-vl", []string{"text", "image", "audio"}, []string{"text"})
 	if strings.Join(in, ",") != "audio,image,text" || strings.Join(out, ",") != "text" {
 		t.Errorf("engine-declared = %v/%v, want [audio,image,text]/[text]", in, out)
 	}
 	// Engine field present but garbage: filters to empty → NOT a
 	// declaration, heuristics apply (a lie must not beat a good guess).
-	in, out = store.DetectModalities("whisper-large", []string{"holo"}, nil)
+	in, out = store.DetectModalitiesByName("whisper-large", []string{"holo"}, nil)
 	if strings.Join(in, ",") != "audio,text" {
 		t.Errorf("garbage engine input = %v, want heuristics [audio,text]", in)
 	}
 	// Partially known engine list: the known part contributes, the
 	// unknown token is dropped (sorted, deduped on the way out).
-	in, _ = store.DetectModalities("plain-model", []string{"image", "holo", "image"}, nil)
+	in, _ = store.DetectModalitiesByName("plain-model", []string{"image", "holo", "image"}, nil)
 	if strings.Join(in, ",") != "image" {
 		t.Errorf("partial engine list = %v, want [image]", in)
 	}
 	// Engine declares input only: output falls to heuristics (tts).
-	_, out = store.DetectModalities("mytts", []string{"text"}, nil)
+	_, out = store.DetectModalitiesByName("mytts", []string{"text"}, nil)
 	if strings.Join(out, ",") != "audio,text" {
 		t.Errorf("output fallback = %v, want [audio,text]", out)
 	}
@@ -411,19 +411,19 @@ func TestUnionModalities(t *testing.T) {
 // text+image in, not image-only (a name match does not prove the model
 // dropped text). Only engine-declared lists are taken verbatim.
 func TestDetectModalitiesHeuristicsExtendText(t *testing.T) {
-	in, out := store.DetectModalities("llava-vl", nil, nil)
+	in, out := store.DetectModalitiesByName("llava-vl", nil, nil)
 	if strings.Join(in, ",") != "image,text" {
 		t.Errorf("llava-vl input = %v, want [image,text]", in)
 	}
 	if strings.Join(out, ",") != "text" {
 		t.Errorf("llava-vl output = %v, want [text]", out)
 	}
-	in, out = store.DetectModalities("whisper-large", nil, nil)
+	in, out = store.DetectModalitiesByName("whisper-large", nil, nil)
 	if strings.Join(in, ",") != "audio,text" {
 		t.Errorf("whisper input = %v, want [audio,text]", in)
 	}
 	// Engine-declared stays verbatim — the engine knows best.
-	in, _ = store.DetectModalities("llava-vl", []string{"image"}, nil)
+	in, _ = store.DetectModalitiesByName("llava-vl", []string{"image"}, nil)
 	if strings.Join(in, ",") != "image" {
 		t.Errorf("engine-declared input = %v, want verbatim [image]", in)
 	}

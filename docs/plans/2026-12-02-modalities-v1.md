@@ -172,3 +172,13 @@ request carrying content the model does not declare is refused with a clear
   generation `in{text}/out{image}`, whisper `in{audio}/out{text}`, TTS
   `in{text}/out{audio}`. The name-heuristics tier and the untouched
   `DetectModalities` path still extend text (migration 0036 seed unaffected).
+- 2026-12-03 — ocr round on #129 (five findings, all fixed): a plain keyword
+  field spec now also reads an OBJECT's string values (an engine that spells
+  `labels` as a mapping is no longer a silent no-op; `.*` still scans keys);
+  the field walk stops at its element bound (256 entries looked at) instead of
+  traversing a hostile field per rule; a wholly unreadable `/v1/models` list
+  and a crawler panic are both logged by the probe (detection reports `ok`,
+  `internal/store` has no logger); the heuristics-only entry point is renamed
+  `DetectModalitiesByName` (it had no production caller and skipped the
+  PATH/KEYWORD tiers). Live Lemonade v11.9 checked: `labels` is an ARRAY of
+  strings, `checkpoints` is the mapping — the mapping fix is defensive.
