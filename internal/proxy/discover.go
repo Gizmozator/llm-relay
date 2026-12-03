@@ -211,14 +211,15 @@ func ProbeWith(ctx context.Context, client *http.Client, baseURL, apiKey string)
 		// entry's labels/recipe/checkpoints, then the pinned name
 		// heuristics, then text/text. Every modality it finds lands on a
 		// named direction; nothing here can fail the probe.
-		in, out, detOK := store.DetectEntryModalities(m.ID, raw)
-		if !detOK {
-			// The crawler hit something it could not handle and the pair is
-			// heuristics-only. The proposal still stands (a guess beats a
-			// hole), but the operator must be able to see WHY the catalog
-			// says text/text — a silent degradation is a wrong catalog with
-			// no trail (#129 ocr 3).
-			log.Printf("discover: modality detection failed for %q at %s, fell back to name heuristics", m.ID, base)
+		in, out, degrade := store.DetectEntryModalities(m.ID, raw)
+		if degrade != "" {
+			// The tiers were given nothing to read (an entry that could not be
+			// decoded) or the crawler panicked. The proposal still stands — a
+			// heuristics guess beats a hole in the catalog — but the operator
+			// must be able to see WHY the catalog says text/text: a silent
+			// degradation is a wrong catalog with no trail (#129 ocr 3,
+			// ocr2 1+3). The reason names the cause, panic value included.
+			log.Printf("discover: modality detection degraded for %q at %s: %s", m.ID, base, degrade)
 		}
 		res.Models = append(res.Models, DiscoveredModel{
 			ID:               m.ID,

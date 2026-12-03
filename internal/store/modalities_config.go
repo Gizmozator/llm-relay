@@ -43,6 +43,8 @@ package store
 
 import (
 	"encoding/json"
+	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -183,20 +185,31 @@ var modalityDetection = struct {
 	},
 }
 
-// parseModalityEntry decodes one raw /v1/models entry for the crawler.
-// Anything that is not a JSON object — empty, oversized, malformed, deeply
-// nested junk the decoder refuses, a bare string — decodes to nil, which
-// every reader below treats as "the engine declared nothing".
-func parseModalityEntry(raw []byte) map[string]any {
-	if len(raw) == 0 || len(raw) > maxModalityEntryBytes {
-		return nil
+// parseModalityEntry decodes one raw /v1/models entry for the crawler and
+// reports WHY it could not be read. The reason is "" when there is nothing to
+// report — a clean entry, or no entry at all (empty raw: the engine simply did
+// not describe this id, which is not a degradation). A non-empty reason means
+// the tiers were given nothing to read (#129 ocr2 1): an oversized entry,
+// invalid JSON, or a value that is not an object. Every reader below treats a
+// nil map as "nothing declared", so without this reason the row would be seeded
+// from the name heuristics with no trail — the exact silent degradation this
+// change set out to close.
+func parseModalityEntry(raw []byte) (map[string]any, string) {
+	if len(raw) == 0 {
+		return nil, ""
+	}
+	if len(raw) > maxModalityEntryBytes {
+		return nil, fmt.Sprintf("entry not decodable (%d bytes, over the %d byte cap)", len(raw), maxModalityEntryBytes)
 	}
 	var v any
 	if err := json.Unmarshal(raw, &v); err != nil {
-		return nil
+		return nil, "entry not decodable (invalid JSON)"
 	}
-	m, _ := v.(map[string]any)
-	return m
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil, "entry not decodable (not a JSON object)"
+	}
+	return m, ""
 }
 
 // lookupModalityPath walks a dot-path into a decoded entry. A missing
@@ -307,20 +320,28 @@ func modalityFieldStrings(entry map[string]any, spec string) []string {
 			}
 		}
 	case map[string]any:
-		// Map order is random, so a bound that cuts the walk can drop a
-		// different subset per run — harmless: hits are deduped and sorted,
-		// and a real label set is a handful of entries, far under the bound.
-		looked := 0
-		for k, val := range t {
-			if full(looked) {
+		// The bound can cut a map walk, and Go randomises map iteration — so
+		// the keys are sorted first. Dedup and sorting only make the RESULT of
+		// a partial walk deterministic; without the sort the walk itself decides
+		// whether a cue is seen at all, and the same entry could detect two
+		// different ways on two runs, which makes a re-detect irreproducible
+		// (#129 ocr2 2). Sorting touches every key (the bound stops the WALK,
+		// not the decode that already built this map), and it only ever matters
+		// on junk: a real label or checkpoint set is a handful of entries.
+		keys := make([]string, 0, len(t))
+		for k := range t {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for i, k := range keys {
+			if full(i) {
 				break
 			}
-			looked++
 			if keyMode {
 				add(k)
 				continue
 			}
-			if s, ok := val.(string); ok {
+			if s, ok := t[k].(string); ok {
 				add(s)
 			}
 		}

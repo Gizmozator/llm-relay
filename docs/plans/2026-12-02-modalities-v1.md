@@ -182,3 +182,12 @@ request carrying content the model does not declare is refused with a clear
   `DetectModalitiesByName` (it had no production caller and skipped the
   PATH/KEYWORD tiers). Live Lemonade v11.9 checked: `labels` is an ARRAY of
   strings, `checkpoints` is the mapping — the mapping fix is defensive.
+- 2026-12-03 — second ocr round on #129 (three findings, all in the
+  "degradation must leave a trail" theme): `DetectEntryModalities` returns a
+  `degrade string` reason instead of an `ok bool` — an undecodable entry
+  (oversized / invalid JSON / not an object) is now reported rather than
+  silently heuristics-only, and a recovered panic carries its value plus a
+  bounded one-line stack; the probe logs the reason per entry. The map half of
+  the field walk sorts its keys before the element bound can cut it, so
+  detection is deterministic across runs (a drawer re-detect must be
+  reproducible).

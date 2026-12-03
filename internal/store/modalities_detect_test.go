@@ -20,18 +20,18 @@ import (
 	"llm-relay/internal/store"
 )
 
-// detectEntry runs the entry pipeline on a literal entry JSON. A degraded
-// detection (the crawler's recover firing) fails the helper: every case in
-// this file must reach the tiers, garbage included — junk is supposed to read
-// as UNSET, not to panic the crawler.
+// detectEntry runs the entry pipeline on a literal entry JSON. A degradation
+// (undecodable entry or a crawler panic) fails the helper: every case in this
+// file must reach the tiers, garbage included — junk is supposed to read as
+// UNSET, cleanly, not to degrade.
 func detectEntry(t *testing.T, entry string) (in, out []string) {
 	t.Helper()
 	if !json.Valid([]byte(entry)) {
 		t.Fatalf("test entry is not valid JSON: %s", entry)
 	}
-	in, out, ok := store.DetectEntryModalities(entryID(t, entry), []byte(entry))
-	if !ok {
-		t.Errorf("detection degraded to the heuristics fallback for %s", entry)
+	in, out, degrade := store.DetectEntryModalities(entryID(t, entry), []byte(entry))
+	if degrade != "" {
+		t.Errorf("detection degraded (%s) for %s", degrade, entry)
 	}
 	return in, out
 }
@@ -244,27 +244,33 @@ func TestDetectEntryModalitiesGarbageIsBounded(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		in, out, ok := store.DetectEntryModalities("m", raw)
-		if !ok {
-			t.Error("oversized declared arrays put the crawler into its fallback — they must read as unset")
+		in, out, degrade := store.DetectEntryModalities("m", raw)
+		if degrade != "" {
+			t.Errorf("oversized declared arrays degraded the detection (%s) — they must read as unset", degrade)
 		}
 		if strings.Join(in, ",") != "text" || strings.Join(out, ",") != "text" {
 			t.Errorf("oversized lists = %v/%v, want text/text (past the crawler cap)", in, out)
 		}
 	})
 	t.Run("oversized scanned strings and arrays are skipped", func(t *testing.T) {
+		// The ENTRY stays under the decode cap (that is a different, louder
+		// case pinned below): here the entry is readable and only the fields
+		// inside it are oversized, so the crawler must skip them cleanly.
 		labels := make([]string, 0, 5000)
 		for i := range 5000 {
 			labels = append(labels, fmt.Sprintf("label-%d", i))
 		}
-		labels = append(labels, strings.Repeat("x", 1<<20))
-		raw, err := json.Marshal(map[string]any{"id": "m", "labels": labels, "recipe": strings.Repeat("y", 1<<20)})
+		labels = append(labels, strings.Repeat("x", 300<<10))
+		raw, err := json.Marshal(map[string]any{"id": "m", "labels": labels, "recipe": strings.Repeat("y", 300<<10)})
 		if err != nil {
 			t.Fatal(err)
 		}
-		in, out, ok := store.DetectEntryModalities("m", raw)
-		if !ok {
-			t.Error("oversized scanned fields put the crawler into its fallback")
+		if len(raw) > 1<<20 {
+			t.Fatalf("test entry is %d bytes, over the decode cap — shrink it", len(raw))
+		}
+		in, out, degrade := store.DetectEntryModalities("m", raw)
+		if degrade != "" {
+			t.Errorf("oversized scanned fields degraded the detection (%s)", degrade)
 		}
 		if strings.Join(in, ",") != "text" || strings.Join(out, ",") != "text" {
 			t.Errorf("oversized scan = %v/%v, want text/text", in, out)
@@ -276,31 +282,44 @@ func TestDetectEntryModalitiesGarbageIsBounded(t *testing.T) {
 			junk = `{"a":` + junk + `}`
 		}
 		entry := `{"id":"m","architecture":{"input_modalities":` + junk + `}}`
-		in, out, ok := store.DetectEntryModalities("m", []byte(entry))
-		if !ok {
-			t.Error("deep nesting put the crawler into its fallback")
+		in, out, degrade := store.DetectEntryModalities("m", []byte(entry))
+		if degrade != "" {
+			t.Errorf("deep nesting degraded the detection (%s)", degrade)
 		}
 		if strings.Join(in, ",") != "text" || strings.Join(out, ",") != "text" {
 			t.Errorf("deep junk = %v/%v, want text/text", in, out)
 		}
 	})
-	t.Run("unparseable and oversized entries fall through to the name heuristics", func(t *testing.T) {
-		// The id still counts: a whisper whose JSON is junk is still a whisper.
-		// Unparseable is NOT a crawler failure, so ok stays true.
-		in, out, ok := store.DetectEntryModalities("whisper-large", []byte(`{"id":"whisper-large",`))
-		if !ok {
-			t.Error("an unparseable entry reported a crawler failure — it is simply nothing declared")
+	t.Run("undecodable entries degrade with a reason, never silently", func(t *testing.T) {
+		// #129 ocr2 1: an entry the decoder refuses is NOT "the engine said
+		// nothing" — the tiers were starved, and the row that lands is a
+		// heuristics guess. The pair is still usable (the id still counts: a
+		// whisper whose JSON is junk is still a whisper), but the caller must
+		// be told, so the reason comes back non-empty and names the cause.
+		in, out, degrade := store.DetectEntryModalities("whisper-large", []byte(`{"id":"whisper-large",`))
+		if !strings.Contains(degrade, "not decodable") {
+			t.Errorf("invalid JSON gave no reason: %q", degrade)
 		}
 		if strings.Join(in, ",") != "audio,text" || strings.Join(out, ",") != "text" {
 			t.Errorf("broken entry = %v/%v, want heuristics [audio,text]/[text]", in, out)
 		}
 		huge := `{"id":"m","blob":"` + strings.Repeat("a", (1<<20)+8) + `"}`
-		in, out, ok = store.DetectEntryModalities("m", []byte(huge))
-		if !ok {
-			t.Error("an oversized entry reported a crawler failure — it is simply nothing declared")
+		in, out, degrade = store.DetectEntryModalities("m", []byte(huge))
+		if !strings.Contains(degrade, "not decodable") || !strings.Contains(degrade, "cap") {
+			t.Errorf("oversized entry gave no sized reason: %q", degrade)
 		}
 		if strings.Join(in, ",") != "text" || strings.Join(out, ",") != "text" {
 			t.Errorf("oversized entry = %v/%v, want text/text", in, out)
+		}
+		// A JSON value that is not an object is the same class of starvation.
+		_, _, degrade = store.DetectEntryModalities("m", []byte(`"just-a-string"`))
+		if !strings.Contains(degrade, "not a JSON object") {
+			t.Errorf("non-object entry gave no reason: %q", degrade)
+		}
+		// No entry at all is NOT a degradation: nothing was withheld.
+		_, _, degrade = store.DetectEntryModalities("m", nil)
+		if degrade != "" {
+			t.Errorf("an absent entry reported %q, want clean", degrade)
 		}
 	})
 }

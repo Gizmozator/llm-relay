@@ -13,6 +13,7 @@
 package store
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -192,33 +193,48 @@ func TestModalityDetectionMalformedRulesAreInert(t *testing.T) {
 	}
 }
 
-// mustDetect runs the entry pipeline and fails when the crawler degraded: a
+// mustDetect runs the entry pipeline and fails when the detection degraded: a
 // test that expects a tier to answer must not be looking at the heuristics
 // fallback without knowing it.
 func mustDetect(t *testing.T, name string, entry []byte) (in, out []string) {
 	t.Helper()
-	in, out, ok := DetectEntryModalities(name, entry)
-	if !ok {
-		t.Errorf("detection degraded to the heuristics fallback for %s", entry)
+	in, out, degrade := DetectEntryModalities(name, entry)
+	if degrade != "" {
+		t.Errorf("detection degraded (%s) for %s", degrade, entry)
 	}
 	return in, out
 }
 
 // The panic containment in DetectEntryModalities is real, not decorative: a
 // crawler that panics still hands the caller a usable pair (heuristics + text)
-// AND reports the degradation, because a silent one is a wrong catalog with no
-// trail (#129 ocr 3). crawlModalityEntry is a var precisely so this path can be
-// forced without bending the production code.
+// AND reports why, because a silent degradation is a wrong catalog with no
+// trail (#129 ocr 3, ocr2 3). crawlModalityEntry is a var precisely so this
+// path can be forced without bending the production code.
 func TestDetectEntryModalitiesPanicIsReported(t *testing.T) {
 	real := crawlModalityEntry
 	t.Cleanup(func() { crawlModalityEntry = real })
 	crawlModalityEntry = func(map[string]any) ([]string, []string, []string, []string) {
 		panic("boom from a crawler defect")
 	}
-	in, out, ok := DetectEntryModalities("whisper-large",
+	in, out, degrade := DetectEntryModalities("whisper-large",
 		[]byte(`{"id":"whisper-large","labels":["transcription"]}`))
-	if ok {
-		t.Error("ok = true after a crawler panic — the caller cannot see the degradation")
+	if degrade == "" {
+		t.Error("no degradation reported after a crawler panic")
+	}
+	if !strings.Contains(degrade, "crawler panic") || !strings.Contains(degrade, "boom from a crawler defect") {
+		t.Errorf("the reason does not name the panic: %q", degrade)
+	}
+	// The stack excerpt is what makes the line actionable — the value alone
+	// never names the frame — and it is bounded so one panic cannot flood the
+	// log with a goroutine dump.
+	if !strings.Contains(degrade, "[stack:") {
+		t.Errorf("the reason carries no stack excerpt: %q", degrade)
+	}
+	if len(degrade) > 1200 {
+		t.Errorf("the reason is %d bytes, the stack excerpt must stay bounded", len(degrade))
+	}
+	if strings.ContainsAny(degrade, "\n") {
+		t.Errorf("the reason must be one log line: %q", degrade)
 	}
 	// The pair is the name-heuristics fallback: the exclusive keyword cue
 	// (audio-only input) is gone, the id marker still says audio in.
@@ -233,16 +249,77 @@ func TestDetectEntryModalitiesPanicIsReported(t *testing.T) {
 // past it is never reached, a cue inside it always is.
 func TestModalityFieldWalkStopsAtBound(t *testing.T) {
 	nums := strings.TrimSuffix(strings.Repeat("1,", maxModalityScanElements+50), ",")
-	in, out, ok := DetectEntryModalities("m", []byte(`{"id":"m","labels":[`+nums+`,"vision"]}`))
-	if !ok {
-		t.Error("the element bound put the crawler into its fallback")
+	in, out, degrade := DetectEntryModalities("m", []byte(`{"id":"m","labels":[`+nums+`,"vision"]}`))
+	if degrade != "" {
+		t.Errorf("the element bound degraded the detection (%s)", degrade)
 	}
 	if strings.Join(in, ",") != "text" || strings.Join(out, ",") != "text" {
 		t.Errorf("cue past the element bound = %v/%v, want text/text — the walk must stop at the bound", in, out)
 	}
 	half := strings.TrimSuffix(strings.Repeat("1,", maxModalityScanElements/2), ",")
-	in, _, ok = DetectEntryModalities("m", []byte(`{"id":"m","labels":[`+half+`,"vision"]}`))
-	if !ok || !strings.Contains(strings.Join(in, ","), "image") {
-		t.Errorf("cue inside the bound = %v (ok=%v), want image in", in, ok)
+	in, _, degrade = DetectEntryModalities("m", []byte(`{"id":"m","labels":[`+half+`,"vision"]}`))
+	if degrade != "" || !strings.Contains(strings.Join(in, ","), "image") {
+		t.Errorf("cue inside the bound = %v (degrade=%q), want image in", in, degrade)
+	}
+}
+
+// A bound that cuts a MAP walk must not make detection a coin flip: Go
+// randomises map iteration, so the walk sorts the keys first and the same
+// entry detects the same way every run (#129 ocr2 2 — an admin pressing
+// Re-detect must be able to reproduce what the drawer wrote).
+func TestModalityMapWalkCutIsDeterministic(t *testing.T) {
+	// A map of maxModalityScanElements+ filler entries, so the cut lands
+	// inside it, plus one cue entry whose SORTED position decides the outcome.
+	filler := func() string {
+		var b strings.Builder
+		for i := range maxModalityScanElements + 20 {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(&b, "%q:%d", fmt.Sprintf("k%04d", i), i)
+		}
+		return b.String()
+	}()
+	cutMap := func(extra string) []byte {
+		return []byte(`{"id":"m","checkpoints":{` + filler + (",") + extra + `}}`)
+	}
+	// "zzzz-vision" sorts AFTER the filler, so it sits past the cut: never
+	// seen. "!!!vision" sorts BEFORE it: always seen. Under the old random
+	// walk both were a coin flip.
+	late := cutMap(`"zzzz-vision":1`)
+	early := cutMap(`"!!!vision":1`)
+	for run := range 5 {
+		in, _, degrade := DetectEntryModalities("m", late)
+		if degrade != "" {
+			t.Fatalf("run %d degraded (%s)", run, degrade)
+		}
+		if strings.Contains(strings.Join(in, ","), "image") {
+			t.Errorf("run %d: cue past the sorted cut was seen: %v", run, in)
+		}
+		in, _, _ = DetectEntryModalities("m", early)
+		if !strings.Contains(strings.Join(in, ","), "image") {
+			t.Errorf("run %d: cue before the sorted cut was missed: %v", run, in)
+		}
+	}
+	// Same for the VALUE walk (a mapping-shaped labels field).
+	vals := func(extra string) []byte {
+		var b strings.Builder
+		b.WriteString(`{"id":"m","labels":{`)
+		for i := range maxModalityScanElements + 20 {
+			fmt.Fprintf(&b, "%q:%q,", fmt.Sprintf("k%04d", i), fmt.Sprintf("junk%04d", i))
+		}
+		b.WriteString(extra)
+		b.WriteString(`}}`)
+		return []byte(b.String())
+	}
+	for run := range 5 {
+		in, _, _ := DetectEntryModalities("m", vals(`"zzzz":"vision"`))
+		if strings.Contains(strings.Join(in, ","), "image") {
+			t.Errorf("run %d: value cue past the sorted cut was seen: %v", run, in)
+		}
+		in, _, _ = DetectEntryModalities("m", vals(`"!!!":"vision"`))
+		if !strings.Contains(strings.Join(in, ","), "image") {
+			t.Errorf("run %d: value cue before the sorted cut was missed: %v", run, in)
+		}
 	}
 }

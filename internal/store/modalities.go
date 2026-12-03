@@ -17,6 +17,7 @@ package store
 
 import (
 	"fmt"
+	"runtime/debug"
 	"sort"
 	"strings"
 )
@@ -177,24 +178,52 @@ var crawlModalityEntry = func(decoded map[string]any) (pathIn, pathOut, kwIn, kw
 // during a probe, so it can never fail one: no input makes it panic, and a
 // surprise anywhere in the crawler degrades to "the engine said nothing".
 //
-// ok is false when that degradation happened — a panic inside the crawler,
-// which means the PATH and KEYWORD tiers contributed nothing and the pair is
-// heuristics-only. The result is still safe to propose; the CALLER decides what
-// the degradation is worth, because internal/store has no logger and the probe
-// that owns this answer does (#129 ocr 3).
-func DetectEntryModalities(name string, entry []byte) (in, out []string, ok bool) {
+// degrade is "" when the tiers got a fair chance at the entry, and a
+// human-readable reason when they did not (#129 ocr2 1 and 3):
+//
+//   - the entry could not be decoded at all (oversized, invalid JSON, not an
+//     object) — the tiers read nothing because there was nothing to read;
+//   - the crawler panicked — the reason names the panic value and a bounded
+//     stack excerpt, because "it degraded" is not something an operator can
+//     act on.
+//
+// A degradation is not a failure: the pair is still safe to propose (heuristics
+// beat a hole in the catalog). The CALLER decides what it is worth saying,
+// because internal/store has no logger and the probe that owns this answer does.
+func DetectEntryModalities(name string, entry []byte) (in, out []string, degrade string) {
 	var pathIn, pathOut, kwIn, kwOut []string
-	ok = true
+	decoded, degrade := parseModalityEntry(entry)
 	func() {
 		defer func() {
-			if recover() != nil {
-				ok = false
+			if r := recover(); r != nil {
+				note := crawlerPanicNote(r)
+				if degrade == "" {
+					degrade = note
+				} else {
+					degrade = degrade + "; " + note
+				}
 			}
 		}()
-		pathIn, pathOut, kwIn, kwOut = crawlModalityEntry(parseModalityEntry(entry))
+		pathIn, pathOut, kwIn, kwOut = crawlModalityEntry(decoded)
 	}()
 	in, out = detectModalityPair(name, pathIn, pathOut, kwIn, kwOut)
-	return in, out, ok
+	return in, out, degrade
+}
+
+// maxModalityPanicStack bounds the stack excerpt that leaves the recover: long
+// enough to name the frame that broke, short enough for one log line.
+const maxModalityPanicStack = 500
+
+// crawlerPanicNote turns a recovered value into the degradation reason the
+// caller logs. The stack is flattened to one line (log lines are one line) and
+// truncated: the panic value alone ("runtime error: invalid memory address")
+// almost never names the frame, and a trail nobody can read is not a trail.
+func crawlerPanicNote(r any) string {
+	flat := strings.Join(strings.Fields(string(debug.Stack())), " ")
+	if len(flat) > maxModalityPanicStack {
+		flat = flat[:maxModalityPanicStack]
+	}
+	return fmt.Sprintf("crawler panic: %v [stack: %s]", r, flat)
 }
 
 // detectModalityPair runs the per-direction chain for both directions.

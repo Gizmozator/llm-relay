@@ -94,20 +94,37 @@ in the crawl degrades to "the engine said nothing".
 ## When detection degrades
 
 Detection is a proposal, so it never fails a probe — but a silent degradation is
-a wrong catalog with no trail, so both ways it can degrade are visible to an
-operator (`internal/proxy/discover.go`):
+a wrong catalog with no trail, so every way the tiers can be starved comes back
+with a **reason** (`DetectEntryModalities` returns `degrade string`, empty =
+clean) and the probe logs it per entry (`internal/proxy/discover.go`):
 
-* **the crawler panicked** — `DetectEntryModalities` returns `ok=false` and the
-  pair is heuristics-only; the probe logs
-  `modality detection failed for "id" at <base>, fell back to name heuristics`.
-  Pinned by `TestDetectEntryModalitiesPanicIsReported` (the crawler is a var
-  precisely so this path is testable).
+* **the entry could not be decoded** — over the 1 MiB entry cap, invalid JSON,
+  or a value that is not an object. The entry is NOT skipped (it still gets a
+  row proposal from the name heuristics), so it must say so:
+  `entry not decodable (N bytes, over the M byte cap)` / `(invalid JSON)` /
+  `(not a JSON object)`. An absent entry (empty raw) is not a degradation —
+  nothing was withheld. Pinned by
+  `TestDetectEntryModalitiesGarbageIsBounded/undecodable entries degrade with a reason, never silently`.
+* **the crawler panicked** — the reason is `crawler panic: <value> [stack: …]`,
+  the stack flattened to one line and truncated to 500 bytes (the value alone
+  never names the frame; an unbounded dump would bury the log). Pinned by
+  `TestDetectEntryModalitiesPanicIsReported` (the crawler is a var precisely so
+  this path is testable).
 * **every entry was unreadable** — e.g. `{"data":["gpt-4","gpt-3.5"]}`, a shape
   real OpenAI-compatible stubs return. The verdict stays `OK` with no models
   (the engine did answer, and "no models" is the honest reading), and the probe
   logs `listed N /v1/models entries and none could be read (N skipped)`. Pinned
   by `TestProbeAllEntriesUnreadableIsVisible`, which also pins that a list that
   produced models stays silent.
+
+The log line is `modality detection degraded for "id" at <base>: <reason>`.
+`TestProbeSurvivesHostileEntries` pins that a hostile list produces exactly one
+such line, for the right entry.
+
+A bound that cuts a walk must also be **deterministic**: map iteration in Go is
+randomised, so the map walk sorts its keys first — otherwise the same entry
+could detect two different ways on two runs and a drawer re-detect would not be
+reproducible. Pinned by `TestModalityMapWalkCutIsDeterministic`.
 
 ## Adding a new engine's modality shape
 

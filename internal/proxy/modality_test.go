@@ -8,9 +8,11 @@
 package proxy_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -443,9 +445,21 @@ func TestProbeSurvivesHostileEntries(t *testing.T) {
 		}
 	}))
 	defer up.Close()
+	var logBuf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&logBuf)
 	res := proxy.Probe(context.Background(), up.URL, "")
+	log.SetOutput(old)
 	if !res.OK || res.Error != "" {
 		t.Fatalf("hostile entries failed the probe: %+v", res)
+	}
+	// #129 ocr2 1: the oversized entry is NOT skipped — it is decoded into a
+	// model with a heuristics-only pair, so it must leave a trail naming the
+	// entry and the reason, or the catalog silently fills with text/text.
+	if lines := strings.Count(logBuf.String(), "modality detection degraded"); lines != 1 {
+		t.Errorf("degrade lines = %d, want exactly 1 (only the oversized entry): %q", lines, logBuf.String())
+	} else if !strings.Contains(logBuf.String(), `"blob"`) || !strings.Contains(logBuf.String(), "not decodable") {
+		t.Errorf("the degrade line does not name the entry and the reason: %q", logBuf.String())
 	}
 	got := map[string][2]string{}
 	for _, m := range res.Models {
