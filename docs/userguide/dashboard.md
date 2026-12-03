@@ -19,6 +19,12 @@ same live health verdict as its Status badge (re-probed at most once a minute,
 the page re-polls every 10 s); the **Last probe** column keeps the result of
 the last manual Probe.
 
+Every logged-in user also sees **🐛 Report a bug** on the left of the top bar:
+it opens the project's issue tracker in a new tab — the address rides
+`/api/version` → `issues_url` (the same single source as the drawer's *Report
+wrong detection* in [models.md](models.md)), and no link renders when the
+server serves no usable address (#133).
+
 ![llm-relay usage dashboard — per-key token metering and cost breakdown](../screenshots/dashboard.png)
 
 ## Usage and History

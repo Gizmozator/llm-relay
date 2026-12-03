@@ -136,6 +136,21 @@ a {
   gap: 10px;
 }
 
+/* Left slot in the topbar (#133): the "Report a bug" link sits at the far
+   left while .topbar-user stays right. The split is an auto margin on the
+   slot, NOT justify-content: space-between on the bar — the slot renders
+   only when /api/version carries an issues_url (#132), and with
+   space-between a bar whose slot is absent (older server, fetch not landed)
+   would slide the lone user block to the left edge. With margin-right:auto
+   the right alignment holds in both cases, and the link reuses .btn.small
+   like its Account/Log out neighbours — legible in both themes. */
+.topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-right: auto;
+}
+
 .username {
   font-weight: 600;
 }
@@ -1862,6 +1877,11 @@ tr.row-click {
 
   .topbar {
     padding: 8px 12px;
+    /* #133: the left slot joins the row; on a phone there is no room beside
+       the user block, so the two slots wrap onto their own lines instead of
+       squeezing the chips. Harmless with a single child (nothing to wrap). */
+    flex-wrap: wrap;
+    gap: 8px;
   }
 
   .topbar-user {
