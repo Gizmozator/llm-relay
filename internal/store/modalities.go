@@ -9,10 +9,15 @@
 // every door (admin PATCH, owner PATCH, discovery seed, re-detect) goes
 // through them, so sorted+deduped storage and the unknown-token rule hold
 // everywhere at once.
+//
+// The detection pipeline is here; the ENGINE-SHAPE table it reads (the
+// embedded path + keyword rules of #129) and its entry crawler live in
+// modalities_config.go.
 package store
 
 import (
 	"fmt"
+	"runtime/debug"
 	"sort"
 	"strings"
 )
@@ -132,44 +137,141 @@ var modalityHeuristics = []struct {
 	{"imagen", "out", ModalityImage},
 }
 
-// DetectModalities is the full detection pipeline for one model id, used by
-// discovery (seeding new rows) and by the drawer's re-detect action:
-// engine-declared fields win (filtered to the enum; a list that filters to
-// nothing is "the engine said garbage", which is not a declaration), then
-// the pinned name heuristics, then the text default — per direction, so an
-// engine that declares only input still gets its output guessed.
-// engineIn/engineOut arrive raw (any tokens); unknown ones are dropped.
-func DetectModalities(name string, engineIn, engineOut []string) (in, out []string) {
-	detect := func(engine []string, direction string) []string {
-		if filtered, _ := ParseModalities(strings.Join(engine, ",")); len(filtered) > 0 {
-			return filtered
-		}
-		lower := strings.ToLower(name)
-		var hits []string
-		for _, h := range modalityHeuristics {
-			if h.direction == direction && strings.Contains(lower, h.marker) {
-				hits = append(hits, h.modality)
+// DetectModalitiesByName is the NO-ENTRY variant of the pipeline: it knows the
+// explicit engine lists a caller may already have read, the pinned name
+// heuristics and the text default — and nothing else. It has no production
+// caller (#129 ocr 3): discovery and re-detect hold the raw entry JSON and use
+// DetectEntryModalities, which adds the PATH and KEYWORD tiers. Callers that
+// have the entry MUST use that one; this exists for the heuristics tier's own
+// pins and for any future caller that genuinely has only a name.
+// engineIn/engineOut arrive raw (any tokens); unknown ones are dropped, and a
+// list that filters to nothing is "the engine said garbage", not a
+// declaration.
+func DetectModalitiesByName(name string, engineIn, engineOut []string) (in, out []string) {
+	return detectModalityPair(name, engineIn, engineOut, nil, nil)
+}
+
+// crawlModalityEntry runs the two entry tiers over a decoded entry. It is a
+// var so a test can make it panic and prove the containment in
+// DetectEntryModalities is real (#129 ocr 3); production only ever runs this
+// one implementation.
+var crawlModalityEntry = func(decoded map[string]any) (pathIn, pathOut, kwIn, kwOut []string) {
+	pathIn, pathOut = declaredModalityPaths(decoded)
+	kwIn, kwOut = keywordModalityHits(decoded)
+	return pathIn, pathOut, kwIn, kwOut
+}
+
+// DetectEntryModalities is the full pipeline for one raw /v1/models entry
+// (#129), used by discovery when it seeds new rows and by the drawer's
+// re-detect. Per direction, in order:
+//
+//  1. engine-declared PATH tokens (modalityDetection.Paths) — verbatim;
+//  2. KEYWORD rules over the entry (modalityDetection.Keywords) — an
+//     ADDITIVE cue extends the text floor (a vision LLM reads text and
+//     image), an EXCLUSIVE cue replaces it on its own side (a whisper's
+//     input is audio, a generator's output is image);
+//  3. the pinned name heuristics;
+//  4. the text default.
+//
+// `entry` is the entry's raw JSON; anything unparseable reads as "nothing
+// declared" and the pipeline falls through to 3. Detection is a PROPOSAL made
+// during a probe, so it can never fail one: no input makes it panic, and a
+// surprise anywhere in the crawler degrades to "the engine said nothing".
+//
+// degrade is "" when the tiers got a fair chance at the entry, and a
+// human-readable reason when they did not (#129 ocr2 1 and 3):
+//
+//   - the entry could not be decoded at all (oversized, invalid JSON, not an
+//     object) — the tiers read nothing because there was nothing to read;
+//   - the crawler panicked — the reason names the panic value and a bounded
+//     stack excerpt, because "it degraded" is not something an operator can
+//     act on.
+//
+// A degradation is not a failure: the pair is still safe to propose (heuristics
+// beat a hole in the catalog). The CALLER decides what it is worth saying,
+// because internal/store has no logger and the probe that owns this answer does.
+func DetectEntryModalities(name string, entry []byte) (in, out []string, degrade string) {
+	var pathIn, pathOut, kwIn, kwOut []string
+	decoded, degrade := parseModalityEntry(entry)
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				note := crawlerPanicNote(r)
+				if degrade == "" {
+					degrade = note
+				} else {
+					degrade = degrade + "; " + note
+				}
 			}
+		}()
+		pathIn, pathOut, kwIn, kwOut = crawlModalityEntry(decoded)
+	}()
+	in, out = detectModalityPair(name, pathIn, pathOut, kwIn, kwOut)
+	return in, out, degrade
+}
+
+// maxModalityPanicStack bounds the stack excerpt that leaves the recover: long
+// enough to name the frame that broke, short enough for one log line.
+const maxModalityPanicStack = 500
+
+// crawlerPanicNote turns a recovered value into the degradation reason the
+// caller logs. The stack is flattened to one line (log lines are one line) and
+// truncated: the panic value alone ("runtime error: invalid memory address")
+// almost never names the frame, and a trail nobody can read is not a trail.
+func crawlerPanicNote(r any) string {
+	flat := strings.Join(strings.Fields(string(debug.Stack())), " ")
+	if len(flat) > maxModalityPanicStack {
+		flat = flat[:maxModalityPanicStack]
+	}
+	return fmt.Sprintf("crawler panic: %v [stack: %s]", r, flat)
+}
+
+// detectModalityPair runs the per-direction chain for both directions.
+func detectModalityPair(name string, pathIn, pathOut, kwIn, kwOut []string) (in, out []string) {
+	return detectOneDirection(name, dirIn, pathIn, kwIn), detectOneDirection(name, dirOut, pathOut, kwOut)
+}
+
+// detectOneDirection resolves one direction: explicit engine tokens verbatim,
+// else the keyword tier (already floor-resolved), else the name heuristics,
+// else text.
+func detectOneDirection(name, direction string, engine, keyword []string) []string {
+	if filtered, _ := ParseModalities(strings.Join(engine, ",")); len(filtered) > 0 {
+		return filtered
+	}
+	if len(keyword) > 0 {
+		// The keyword tier resolved its own text floor (an additive cue kept
+		// it, an exclusive cue dropped it — see keywordModalityHits), so its
+		// set is taken as written and the name heuristics do not run for this
+		// direction.
+		return keyword
+	}
+	var hits []string
+	lower := strings.ToLower(name)
+	for _, h := range modalityHeuristics {
+		if h.direction == direction && strings.Contains(lower, h.marker) {
+			hits = append(hits, h.modality)
 		}
-		if len(hits) > 0 {
-			// Heuristics EXTEND the text default (#119 ocr): a name-matched
-			// model still takes text — llava-vl is text+image in, not
-			// image-only. Only engine-declared lists are taken verbatim:
-			// the engine knows, a substring match does not.
-			set := map[string]bool{ModalityText: true}
-			for _, h := range hits {
+	}
+	if len(hits) > 0 {
+		// Name-heuristic hits EXTEND the text default (#119 ocr): a match
+		// proves the extra modality, never that text went away — llava-vl is
+		// text+image in, a whisper still answers in text. Only engine-declared
+		// lists are taken verbatim: the engine knows, a substring match does
+		// not.
+		set := map[string]bool{ModalityText: true}
+		for _, h := range hits {
+			if isKnownModality(h) {
 				set[h] = true
 			}
-			hits = hits[:0]
-			for v := range set {
-				hits = append(hits, v)
-			}
-			sort.Strings(hits)
-			return hits
 		}
-		return []string{ModalityText}
+		out := make([]string, 0, len(set))
+		for v := range set {
+			out = append(out, v)
+		}
+		sort.Strings(out)
+		return out
 	}
-	return detect(engineIn, "in"), detect(engineOut, "out")
+	return []string{ModalityText}
 }
 
 // UnionModalities folds a group's declared modalities: the union over the

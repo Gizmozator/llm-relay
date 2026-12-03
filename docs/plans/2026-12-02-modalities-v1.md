@@ -153,3 +153,41 @@ request carrying content the model does not declare is refused with a clear
   endpoint (Decision 6); the heuristics table lives in
   `internal/store/modalities.go` (`modalityHeuristics`), every entry
   test-pinned in `internal/store/modalities_test.go`.
+- 2026-12-03 — follow-up **#129** (scope of this plan's detection step, not a
+  new plan): the engine-field read was hardcoded to three TOP-LEVEL fields, so
+  halogen (`architecture.input_modalities`) and Lemonade (labels / recipe /
+  checkpoint keys, no arrays at all) fell through to the name heuristics. The
+  read is now an embedded, data-driven table — PATH rules (dot-path +
+  direction) and KEYWORD rules (fields + match + modality + direction) in
+  `internal/store/modalities_config.go`, compiled in by owner decision (no
+  settings key, no UI: extension is a PR with a real engine to test). Owner
+  refinement carried as a hard rule: **direction is mandatory** — every cue
+  names `in` or `out`, a bare ambiguous word is a cue nowhere. Runbook:
+  `docs/workflows/modality-detection.md`.
+- 2026-12-03 — review B1 on #129: the keyword tier no longer extends the text
+  floor for specialized pipelines. Keyword rules gained `Exclusive` — an
+  additive cue (vision → image IN) keeps the floor, an exclusive cue (image
+  OUT, audio IN, audio OUT) makes its direction exactly the cue modality. The
+  four owner lines now come out literally: vision `in{text,image}/out{text}`,
+  generation `in{text}/out{image}`, whisper `in{audio}/out{text}`, TTS
+  `in{text}/out{audio}`. The name-heuristics tier and the untouched
+  `DetectModalities` path still extend text (migration 0036 seed unaffected).
+- 2026-12-03 — ocr round on #129 (five findings, all fixed): a plain keyword
+  field spec now also reads an OBJECT's string values (an engine that spells
+  `labels` as a mapping is no longer a silent no-op; `.*` still scans keys);
+  the field walk stops at its element bound (256 entries looked at) instead of
+  traversing a hostile field per rule; a wholly unreadable `/v1/models` list
+  and a crawler panic are both logged by the probe (detection reports `ok`,
+  `internal/store` has no logger); the heuristics-only entry point is renamed
+  `DetectModalitiesByName` (it had no production caller and skipped the
+  PATH/KEYWORD tiers). Live Lemonade v11.9 checked: `labels` is an ARRAY of
+  strings, `checkpoints` is the mapping — the mapping fix is defensive.
+- 2026-12-03 — second ocr round on #129 (three findings, all in the
+  "degradation must leave a trail" theme): `DetectEntryModalities` returns a
+  `degrade string` reason instead of an `ok bool` — an undecodable entry
+  (oversized / invalid JSON / not an object) is now reported rather than
+  silently heuristics-only, and a recovered panic carries its value plus a
+  bounded one-line stack; the probe logs the reason per entry. The map half of
+  the field walk sorts its keys before the element bound can cut it, so
+  detection is deterministic across runs (a drawer re-detect must be
+  reproducible).

@@ -8,9 +8,11 @@
 package proxy_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -318,9 +320,10 @@ func TestV1ModelsModalityArrays(t *testing.T) {
 }
 
 // The probe's modality detection from the engine JSON: engine-declared
-// fields win over the name heuristics, supported_modalities feeds both
-// directions, unknown tokens are filtered, and an engine that says nothing
-// falls to the heuristics/default chain.
+// fields win over the cues and the name heuristics, supported_modalities feeds
+// both directions, unknown tokens are filtered, and an engine that says nothing
+// falls to the cue / heuristics / default chain — with a specialized-pipeline
+// cue (whisper, TTS, generation) replacing the text floor on its own side.
 func TestProbeDetectsModalities(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -340,14 +343,60 @@ func TestProbeDetectsModalities(t *testing.T) {
 		{"unknown engine tokens filtered",
 			`{"id":"x","input_modalities":["text","holo"],"output_modalities":["holo"]}`,
 			"text", "text"},
-		{"garbage (not an array) falls to heuristics",
+		{"garbage (not an array) falls to the cues",
 			`{"id":"whisper-large","input_modalities":"yes"}`,
-			"audio,text", "text"},
-		{"no fields: heuristics",
+			"audio", "text"},
+		{"no fields: cues over the id",
 			`{"id":"sd-v1.5"}`,
-			"text", "image,text"},
+			"text", "image"},
 		{"no fields, no markers: default",
 			`{"id":"qwen3-coder"}`,
+			"text", "text"},
+		// #129: the entry is read by the embedded detection table, so an
+		// engine that declares modalities ANYWHERE ELSE is understood too.
+		{"halogen model card (nested under architecture)",
+			`{"id":"llama-3.2-3b-vision","architecture":{"input_modalities":["text","image"],"output_modalities":["text"]}}`,
+			"image,text", "text"},
+		{"halogen declares input only: output still guessed",
+			`{"id":"qwen2-vl-7b","architecture":{"input_modalities":["text","image"]}}`,
+			"image,text", "text"},
+		{"lemonade vision llm (labels + mmproj checkpoint)",
+			`{"id":"Llama-3.2-3B-Instruct","labels":["chat","vision","tool-calling"],"recipe":"llamacpp",` +
+				`"checkpoints":{"gguf":"llama-3.2-3b-Q4.gguf","mmproj":"mmproj-F16.bin"}}`,
+			"image,text", "text"},
+		// A specialized pipeline's side is EXACTLY the cue modality (#129
+		// review B1): no text floor on the side the cue defines.
+		{"lemonade whisper (recipe whispercpp)",
+			`{"id":"whisper-base.en","labels":["transcription"],"recipe":"whispercpp"}`,
+			"audio", "text"},
+		{"lemonade kokoro tts (recipe kokoro)",
+			`{"id":"kokoro-js-1x","labels":["chat","tts"],"recipe":"kokoro"}`,
+			"text", "audio"},
+		{"lemonade sd-cpp generation",
+			`{"id":"stable-diffusion-v1-5","labels":["text-to-image"],"recipe":"sd-cpp"}`,
+			"text", "image"},
+		// Direction pins (#129 owner): a cue names ONE side. The exact values
+		// above already pin these; they are repeated here by name so the rule
+		// is visible in the probe's own matrix.
+		{"vision cue never leaks into output",
+			`{"id":"Llama-3.2-3B","labels":["vision"],"checkpoints":{"mmproj":"mmproj.bin"}}`,
+			"image,text", "text"},
+		{"generation cue never leaks into input",
+			`{"id":"flux.1-dev","recipe":"sd-cpp"}`,
+			"text", "image"},
+		{"a bare ambiguous word claims nothing",
+			`{"id":"mystery","labels":["image","audio","video"]}`,
+			"text", "text"},
+		{"lemonade live entry (labels array, checkpoints mapping)",
+			`{"id":"Gemma-4-26B-A4B-it-GGUF","labels":["chat","hot","tool-calling","vision","llamacpp"],` +
+				`"recipe":"llamacpp","owned_by":"lemonade","context_length":262144,` +
+				`"checkpoints":{"main":"unsloth/gemma-4-26B-A4B-it-GGUF:UD-Q4_K_M",` +
+				`"mmproj":"unsloth/gemma-4-26B-A4B-it-GGUF:mmproj-F16.gguf"}}`,
+			"image,text", "text"},
+		// Junk in any crawled field reads as unset; the probe still answers.
+		{"garbage in every crawled field",
+			`{"id":"m","architecture":[1,2],"labels":{"a":1},"recipe":99,` +
+				`"checkpoints":[{"mmproj":true}],"input_modalities":"yes"}`,
 			"text", "text"},
 	}
 	for _, tc := range cases {
@@ -368,6 +417,65 @@ func TestProbeDetectsModalities(t *testing.T) {
 					m.InputModalities, m.OutputModalities, tc.wantIn, tc.wantOut)
 			}
 		})
+	}
+}
+
+// #129: detection crawls the whole entry, so a hostile entry must not be able
+// to fail the probe. Junk entries (a bare string, a number, a megabyte of
+// blob, JSON nested 500 deep) are skipped or read as "nothing declared" while
+// the well-formed siblings in the SAME body still land — before #129 the entry
+// decode was one struct over the whole list, so one non-object entry in
+// `data` failed the entire probe with "unexpected JSON".
+func TestProbeSurvivesHostileEntries(t *testing.T) {
+	deep := `1`
+	for range 500 {
+		deep = `{"a":` + deep + `}`
+	}
+	body := `{"data":[` +
+		`{"id":"good","labels":["vision"]},` +
+		`"not-an-entry",` +
+		`42,` +
+		`{"id":"blob","blob":"` + strings.Repeat("a", 1<<20) + `"},` +
+		`{"id":"deep","architecture":` + deep + `},` +
+		`{"id":""}` +
+		`]}`
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			io.WriteString(w, body)
+		}
+	}))
+	defer up.Close()
+	var logBuf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&logBuf)
+	res := proxy.Probe(context.Background(), up.URL, "")
+	log.SetOutput(old)
+	if !res.OK || res.Error != "" {
+		t.Fatalf("hostile entries failed the probe: %+v", res)
+	}
+	// #129 ocr2 1: the oversized entry is NOT skipped — it is decoded into a
+	// model with a heuristics-only pair, so it must leave a trail naming the
+	// entry and the reason, or the catalog silently fills with text/text.
+	if lines := strings.Count(logBuf.String(), "modality detection degraded"); lines != 1 {
+		t.Errorf("degrade lines = %d, want exactly 1 (only the oversized entry): %q", lines, logBuf.String())
+	} else if !strings.Contains(logBuf.String(), `"blob"`) || !strings.Contains(logBuf.String(), "not decodable") {
+		t.Errorf("the degrade line does not name the entry and the reason: %q", logBuf.String())
+	}
+	got := map[string][2]string{}
+	for _, m := range res.Models {
+		got[m.ID] = [2]string{strings.Join(m.InputModalities, ","), strings.Join(m.OutputModalities, ",")}
+	}
+	if len(got) != 3 {
+		t.Fatalf("models = %v, want good/blob/deep (junk and empty-id entries skipped)", got)
+	}
+	if got["good"] != [2]string{"image,text", "text"} {
+		t.Errorf("good entry = %v, want [image,text]/[text]", got["good"])
+	}
+	if got["blob"] != [2]string{"text", "text"} {
+		t.Errorf("oversized entry = %v, want text/text", got["blob"])
+	}
+	if got["deep"] != [2]string{"text", "text"} {
+		t.Errorf("deeply nested entry = %v, want text/text", got["deep"])
 	}
 }
 

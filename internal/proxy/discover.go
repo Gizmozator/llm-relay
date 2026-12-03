@@ -29,10 +29,10 @@ import (
 // by a later probe.
 //
 // InputModalities/OutputModalities (#119) are the DETECTED modality pair
-// for this id — engine-declared fields first (input_modalities /
-// output_modalities, else supported_modalities for both, filtered to the
-// store enum), pinned name heuristics second, text/text default. Always
-// non-empty; a proposal only, seeded onto rows at creation.
+// for this id, read from the WHOLE entry by the embedded detection table
+// (#129): engine-declared lists wherever the engine puts them, then keyword
+// rules over the entry, then the pinned name heuristics, then the text/text
+// default. Always non-empty; a proposal only, seeded onto rows at creation.
 type DiscoveredModel struct {
 	ID               string
 	ContextLength    int64
@@ -176,46 +176,70 @@ func ProbeWith(ctx context.Context, client *http.Client, baseURL, apiKey string)
 	// The meta fields are parsed as raw JSON: an engine that puts garbage
 	// there (a string, an object, a negative) must not fail the whole
 	// probe — the entry keeps its id and the garbage reads as unset.
+	//
+	// #129: the entries themselves stay RAW. Modality detection is
+	// data-driven over the whole entry (path + keyword rules), so it needs
+	// the JSON the engine actually sent, not three fields the relay
+	// anticipated. A bad entry is skipped, not fatal: the decode below is
+	// per entry, so one malformed object cannot take the list down.
 	var parsed struct {
-		Data []struct {
-			ID                  string          `json:"id"`
-			ContextLength       json.RawMessage `json:"context_length"`
-			MaxTokensCap        json.RawMessage `json:"max_tokens_cap"`
-			MaxTokensDefault    json.RawMessage `json:"max_tokens_default"`
-			InputModalities     json.RawMessage `json:"input_modalities"`
-			OutputModalities    json.RawMessage `json:"output_modalities"`
-			SupportedModalities json.RawMessage `json:"supported_modalities"`
-		} `json:"data"`
+		Data []json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		res.Error = "v1/models returned unexpected JSON"
 		return res
 	}
-	for _, m := range parsed.Data {
-		if m.ID != "" {
-			// Modality detection (#119): engine-declared fields win —
-			// input_modalities/output_modalities, else supported_modalities
-			// for both directions (OpenAI-aligned engines ship these).
-			// store.DetectModalities filters to the enum, falls back to
-			// the pinned name heuristics, then to text/text.
-			engineIn := engineModalityList(m.InputModalities)
-			if len(engineIn) == 0 {
-				engineIn = engineModalityList(m.SupportedModalities)
-			}
-			engineOut := engineModalityList(m.OutputModalities)
-			if len(engineOut) == 0 {
-				engineOut = engineModalityList(m.SupportedModalities)
-			}
-			in, out := store.DetectModalities(m.ID, engineIn, engineOut)
-			res.Models = append(res.Models, DiscoveredModel{
-				ID:               m.ID,
-				ContextLength:    parseEngineMetaNum(m.ContextLength),
-				MaxTokensCap:     parseEngineMetaNum(m.MaxTokensCap),
-				MaxTokensDefault: parseEngineMetaNum(m.MaxTokensDefault),
-				InputModalities:  in,
-				OutputModalities: out,
-			})
+	skipped := 0
+	for _, raw := range parsed.Data {
+		var m struct {
+			ID               string          `json:"id"`
+			ContextLength    json.RawMessage `json:"context_length"`
+			MaxTokensCap     json.RawMessage `json:"max_tokens_cap"`
+			MaxTokensDefault json.RawMessage `json:"max_tokens_default"`
 		}
+		if err := json.Unmarshal(raw, &m); err != nil {
+			skipped++
+			continue
+		}
+		if m.ID == "" {
+			skipped++
+			continue
+		}
+		// Modality detection (#119, data-driven table #129): the store
+		// reads the engine-declared lists wherever this engine puts them
+		// (top level, architecture.*, …), then keyword rules over the
+		// entry's labels/recipe/checkpoints, then the pinned name
+		// heuristics, then text/text. Every modality it finds lands on a
+		// named direction; nothing here can fail the probe.
+		in, out, degrade := store.DetectEntryModalities(m.ID, raw)
+		if degrade != "" {
+			// The tiers were given nothing to read (an entry that could not be
+			// decoded) or the crawler panicked. The proposal still stands — a
+			// heuristics guess beats a hole in the catalog — but the operator
+			// must be able to see WHY the catalog says text/text: a silent
+			// degradation is a wrong catalog with no trail (#129 ocr 3,
+			// ocr2 1+3). The reason names the cause, panic value included.
+			log.Printf("discover: modality detection degraded for %q at %s: %s", m.ID, base, degrade)
+		}
+		res.Models = append(res.Models, DiscoveredModel{
+			ID:               m.ID,
+			ContextLength:    parseEngineMetaNum(m.ContextLength),
+			MaxTokensCap:     parseEngineMetaNum(m.MaxTokensCap),
+			MaxTokensDefault: parseEngineMetaNum(m.MaxTokensDefault),
+			InputModalities:  in,
+			OutputModalities: out,
+		})
+	}
+	// #129 ocr 2: per-entry tolerance is right, but an engine whose entries are
+	// ALL unreadable — {"data":["gpt-4","gpt-3.5"]} is a shape real
+	// OpenAI-compatible stubs return — would otherwise report a clean probe with
+	// zero models, indistinguishable from an engine that advertises nothing (and
+	// RecordProbe books it as a good probe). The verdict stays OK: the engine
+	// DID answer, and "no models" is the honest reading of the body. What the
+	// operator gets instead of silence is the reason and the count.
+	if len(parsed.Data) > 0 && len(res.Models) == 0 {
+		log.Printf("discover: %s listed %d /v1/models entries and none could be read (%d skipped) — reporting no models",
+			base, len(parsed.Data), skipped)
 	}
 	res.OK = true
 	// The health leg is bounded by its own 3 s deadline, so this wait can
@@ -250,24 +274,6 @@ func parseEngineMetaNum(raw json.RawMessage) int64 {
 		return 0
 	}
 	return int64(f)
-}
-
-// engineModalityList reads one optional modality-array field off an engine
-// /v1/models entry (#119): a JSON array of strings. Absent, null, not an
-// array, or not an array of strings all read as nil ("the engine said
-// nothing") — garbage is the engine's problem, not the probe's, and the
-// detection pipeline falls through to heuristics. Individual unknown tokens
-// survive here and are filtered by the store's enum, so a partial list
-// ("text, holo") still contributes its known part.
-func engineModalityList(raw json.RawMessage) []string {
-	if len(raw) == 0 {
-		return nil
-	}
-	var vals []string
-	if err := json.Unmarshal(raw, &vals); err != nil {
-		return nil
-	}
-	return vals
 }
 
 // healthVersion pulls a server version out of a backend /health body.

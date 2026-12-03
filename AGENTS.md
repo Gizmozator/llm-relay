@@ -56,6 +56,7 @@ Detail lives in `docs/` — read the one file you need, never the whole folder:
 | tunnels (fed/remote channels, TLS pinning) | `docs/workflows/tunnels.md` |
 | rate limits, fairness ledger, red limit, selection | `docs/workflows/fairness.md` |
 | model groups & routing | `docs/workflows/model-groups.md` |
+| how discovery detects modalities / add a new engine shape | `docs/workflows/modality-detection.md` |
 | usage recording & retention | `docs/workflows/usage-and-retention.md` |
 | audit log | `docs/workflows/audit-log.md` |
 
