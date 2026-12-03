@@ -1,6 +1,9 @@
 # Configuration
 
-Environment (or `.env`, see `.env.example`):
+Environment (or `.env`, see `.env.example`): the shipped compose stacks load
+`.env` into the container with `env_file:`, so every key below works in a
+compose deployment too — compose's own `.env` substitution alone would only
+apply to keys the compose file interpolates (#131).
 
 | var | default | meaning |
 |---|---|---|
