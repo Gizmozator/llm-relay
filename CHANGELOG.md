@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Scan-3 api hardening batch (#135): the API key name gained a 64-byte bound (400 beyond, the #83 oversized-row class); a failed login's DB-error log line clips the attacker-chosen username instead of writing up to 1 MiB per request; and `/api/info` now answers a TLS-fingerprint **lookup failure** with `tls_fingerprint_error: true` instead of being byte-identical to "no certificate configured" — a spoke admin is no longer told to skip `hub_pin` because of a transient DB error
+
 - Benchmarks no longer ride `http.DefaultClient` (#135): the benchmark carries the backend's API key, so it now runs on a dedicated client mirroring the forwarding/probe/health network policy — no env-proxy (HTTP(S)_PROXY can never reroute a benchmark or carry a backend key to an unconfigured host) and redirects refused, on the remote transport too; and a model whose backend row was deleted since discovery answers **404 "backend not found"** on benchmark instead of a retryable-looking 500 (the redetect mapping)
 
 - **Report a bug** in the top bar (#133): every logged-in user now sees a 🐛 *Report a bug* link on the LEFT of the dashboard top bar (the user block stays right) that opens the project's issue tracker in a new tab — a plain anchor (`target="_blank" rel="noopener noreferrer"`, no scripted navigation for a popup blocker to eat) reading the SAME `/api/version` → `issues_url` field as #132's drawer report flow, hardened through the one https-only guard, so a relay whose server serves no usable address shows no dead button and the bundle still names no repo path

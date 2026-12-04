@@ -201,11 +201,18 @@ const maxUsernameBytes = 64
 // megabyte display_name in a row (ocr round: same oversized-row class).
 const maxDisplayNameBytes = 64
 
+// maxKeyNameBytes bounds the API key name at its one writer (#135): the
+// same oversized-row class maxUsernameBytes exists for — decode caps the
+// body at 1 MiB, so uncapped a client parks a megabyte string in
+// api_keys.name (and every copy of it into audit/usage surfaces).
+const maxKeyNameBytes = 64
+
 // The rejection texts derive the bound from the constants so a future bump
 // cannot silently leave stale numbers in the user-facing messages.
 var (
 	errUsernameTooLong    = fmt.Sprintf("username must be at most %d bytes", maxUsernameBytes)
 	errDisplayNameTooLong = fmt.Sprintf("display name must be at most %d bytes", maxDisplayNameBytes)
+	errKeyNameTooLong     = fmt.Sprintf("key name must be at most %d bytes", maxKeyNameBytes)
 )
 
 // badEpochLogCap bounds badEpochLogged below: past the cap nothing new is
@@ -438,7 +445,9 @@ func (s *Server) Login(w http.ResponseWriter, r *http.Request) {
 			// A DB failure is not a bad password: collapsing it into 401
 			// hides an outage behind "invalid credentials" and leaves no
 			// trace in the log. It must not feed the lockout either.
-			log.Printf("api: login user lookup failed (%q): %v", in.Username, err)
+			// The username is attacker-chosen and bounded only by decode's
+			// body cap, so it reaches the log clipped (#135).
+			log.Printf("api: login user lookup failed (%q): %v", clipForLog(in.Username), err)
 			writeErr(w, http.StatusInternalServerError, "login unavailable")
 			return
 		}
@@ -555,6 +564,10 @@ func (s *Server) Info(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		// no certificate configured — omit the key
 	default:
 		log.Printf("api: info TLS fingerprint lookup failed: %v", err)
+		// A real lookup failure must be distinguishable from "no cert" on
+		// the wire, or a transient DB error tells a spoke admin to skip
+		// hub_pin — the exact failure this branch exists to avoid (#135).
+		out["tls_fingerprint_error"] = true
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -851,8 +864,17 @@ func (s *Server) CreateKey(w http.ResponseWriter, r *http.Request, c *auth.Claim
 	var in struct {
 		Name string `json:"name"`
 	}
-	if err := decode(r, &in); err != nil || strings.TrimSpace(in.Name) == "" {
+	if err := decode(r, &in); err != nil {
 		writeErr(w, http.StatusBadRequest, "key name required")
+		return
+	}
+	in.Name = strings.TrimSpace(in.Name)
+	if in.Name == "" {
+		writeErr(w, http.StatusBadRequest, "key name required")
+		return
+	}
+	if len(in.Name) > maxKeyNameBytes {
+		writeErr(w, http.StatusBadRequest, errKeyNameTooLong)
 		return
 	}
 	plain, hash, prefix, err := auth.GenerateAPIKey()
