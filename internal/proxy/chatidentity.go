@@ -104,6 +104,10 @@ func (h *Handler) ServeDashboardChat(w http.ResponseWriter, r *http.Request, key
 // DeriveSession's output) rather than a readable "chat:<keyID>:<model>":
 // stable but not guessable, and it leaks nothing beyond what the usage row
 // already stores (the row carries the key id and the model id anyway).
+// This id is the AFFINITY/metering key only — the drain gate deliberately
+// does NOT consult it (#137): a per-(key, model) id marked on every turn
+// would make every new conversation look like a running session. See the
+// drainID derivation in handle().
 func chatSession(keyID int64, model string) string {
 	sum := sha256.Sum256([]byte("chat\x00" + strconv.FormatInt(keyID, 10) + "\x00" + model))
 	return "chat:" + hex.EncodeToString(sum[:])[:16]

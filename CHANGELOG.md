@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Dashboard chat no longer slips past the drain gate (a new conversation is refused on a draining backend; the gate follows the conversation, not the key+model affinity key); a client hang-up while a non-stream reply is buffered meters as 499 instead of 500; a refused 3xx keeps its `Location`; an all-fail group 502 row names the last-attempted member; the upstream transport ages idle connections after 90 s; a malformed Responses `output` item no longer discards a good `output_text` (#137)
+
 - Certificate generation now refuses hostnames with a label over 63 characters (RFC 1035) instead of minting a SAN no client will match, and `ParsePin` accepts a mixed-case `Sha256:` prefix (#137)
 
 - The usage recorder throttles its insert and key-touch failure logs (first, then every 100th) so a fast-failing database no longer floods the log at event rate (#137)

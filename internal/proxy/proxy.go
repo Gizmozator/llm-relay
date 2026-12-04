@@ -97,6 +97,12 @@ func New(db *sql.DB, rec *usage.Recorder, trustProxyHeaders bool) *Handler {
 		DialContext:         (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		TLSHandshakeTimeout: 10 * time.Second,
 		MaxIdleConnsPerHost: 8,
+		// Zero would mean "never age out": a backend whose host changes
+		// (DNS rotation, container recreate, spoke endpoint moved) would
+		// keep being reused over stale sockets, and dead sockets would
+		// linger until the OS noticed. Idle connections only — in-flight
+		// and long-streaming responses are unaffected (#137).
+		IdleConnTimeout: 90 * time.Second,
 	}
 	// No overall client timeout: generations may run for many minutes
 	// (OCR sends 10+ min non-streaming requests). Bounded at the
@@ -667,6 +673,25 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 		session = sessionKey(session)
 	}
 
+	// #137: the drain gate must judge CONVERSATIONS, not affinity keys.
+	// The dashboard chat id is stable per (key, model), so marking THAT
+	// would make every later turn from a chatty key look like an existing
+	// session: a draining backend would keep accepting brand-new chat
+	// conversations from anyone active within drainSessionWindow, gutting
+	// the drain contract for the dashboard's main traffic source. The
+	// drain check therefore runs on a conversation-scoped id (first user
+	// message — the same seed DeriveSession uses): a conversation's first
+	// turn is new and routes away from a draining backend, its later
+	// turns are known and may finish. Affinity, in-flight accounting and
+	// metering keep the stable id. The usage row stores the stable id, so
+	// after a relay restart mid-drain an ongoing chat conversation looks
+	// new — harmless here: the chat page resends the full context every
+	// turn, so moving to a healthy backend loses nothing.
+	drainID := session
+	if ci != nil && r.Header.Get("X-Session-Id") == "" {
+		drainID = DeriveSession(endpoint, body, key.ID, peek.Model)
+	}
+
 	// Group requests fan out over the group's members: hard exclusions
 	// dropped, then ranked by the session hash (least-loaded when there is
 	// no session); the ranked list feeds the pre-first-byte retry below.
@@ -733,9 +758,10 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	// running (active within drainSessionWindow) may finish their
 	// conversation. Memory first; usage_log covers a relay restart while
 	// draining. An empty session id (not conversation-shaped) is a new
-	// session by definition.
-	if backend.Draining && !h.Sessions.Recent(session) {
-		old, dbErr := store.SessionRecent(r.Context(), h.DB, session, time.Now().Add(-drainSessionWindow))
+	// session by definition. Dashboard chat runs this on the
+	// conversation-scoped drainID, not the stable affinity id (#137).
+	if backend.Draining && !h.Sessions.Recent(drainID) {
+		old, dbErr := store.SessionRecent(r.Context(), h.DB, drainID, time.Now().Add(-drainSessionWindow))
 		if dbErr != nil {
 			log.Printf("relay: drain session lookup failed: %v", dbErr)
 		}
@@ -746,7 +772,7 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 			return
 		}
 	}
-	h.Sessions.Mark(session)
+	h.Sessions.Mark(drainID)
 
 	// Counted in-flight until the handler returns: the stream is fully
 	// copied (or the body read) before this deferred Leave runs. The record
@@ -885,6 +911,14 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 			return
 		}
 		if i == len(candidates)-1 {
+			// The walk never succeeded: attribute the row to the member
+			// that actually failed last, not the first-ranked pick the
+			// loop started from — model/backend are only reassigned in the
+			// success branch, so on a group whose last attempt was a
+			// different member the 502 row (and, via fedOf(), the peer
+			// attribution) would name a backend that was never contacted
+			// (#137).
+			model, backend = cand.Model, cand.Backend
 			h.record(meter, start, user, key, r, endpoint, session, model, peek.Model,
 				pricing.Tokens{}, pricing.Costs{}, false, false, http.StatusBadGateway, "upstream request failed", fedOf())
 			// Chat gets the per-attempt failure classes (#101); ordinary
@@ -1019,9 +1053,21 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 			respBody, rerr := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 			switch {
 			case rerr != nil:
-				status = http.StatusInternalServerError
-				errMsg = "reading upstream response: " + rerr.Error()
-				writeError(w, status, "upstream response failed")
+				// Classify like the stream path (#137): req carries
+				// r.Context(), so a client hang-up mid-reply surfaces
+				// here as a context-cancelled read error — metering it
+				// as a 500 inflates the server-error rate and writes a
+				// misleading error string into usage_log. writeError to
+				// a gone client is a no-op, so it stays on the true
+				// server-error branch only.
+				if r.Context().Err() != nil {
+					status = statusClientClosed
+					errMsg = "client disconnected before the reply completed"
+				} else {
+					status = http.StatusInternalServerError
+					errMsg = "reading upstream response: " + rerr.Error()
+					writeError(w, status, "upstream response failed")
+				}
 			case int64(len(respBody)) > maxBody:
 				status = http.StatusBadGateway
 				errMsg = "upstream response too large"
@@ -1093,6 +1139,15 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 		// Pass the upstream error body through untouched; zero tokens billed.
 		if ct != "" {
 			w.Header().Set("Content-Type", ct)
+		}
+		// A refused 3xx (CheckRedirect → ErrUseLastResponse, see New()) is
+		// only meaningful with its target: without Location the caller gets
+		// a bodiless redirect that OpenAI SDKs surface as an opaque failure
+		// instead of the "misconfigured base URL" it is. Location carries
+		// no credential, so forwarding it does not reopen the exfiltration
+		// concern that refused the redirect in the first place (#137).
+		if loc := resp.Header.Get("Location"); loc != "" {
+			w.Header().Set("Location", loc)
 		}
 		w.WriteHeader(status)
 		_, _ = io.Copy(w, io.LimitReader(resp.Body, maxBody))
