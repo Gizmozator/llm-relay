@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- `UpdateHubConnection` merges the PATCH onto the in-transaction row instead of a pre-transaction snapshot (a concurrent PATCH can no longer be silently reverted), treats a cosmetically different stored `hub_url` (legacy-migrated trailing slash / uppercase scheme) as the same hub so a token-only edit no longer clears `hub_name` and churns the namespace, maps a concurrently deleted row to 404, and refuses a zero-row update (#136)
+
 - Peering-link hardening (#136): `UpdatePeerLink` is now one transaction (a concurrent PATCH can no longer revert a revocation from a stale snapshot); partner-URL canonicalization only strips trailing slashes on the path (a query/fragment slash is no longer silently rewritten); link create also refuses when a handshaked link's namespace already holds the fallback `partner` slug; and a disconnect event that loses the race to a reconnect answers success instead of a misleading "never handshaked" error
 
 - **Report a bug** in the top bar (#133): every logged-in user now sees a 🐛 *Report a bug* link on the LEFT of the dashboard top bar (the user block stays right) that opens the project's issue tracker in a new tab — a plain anchor (`target="_blank" rel="noopener noreferrer"`, no scripted navigation for a popup blocker to eat) reading the SAME `/api/version` → `issues_url` field as #132's drawer report flow, hardened through the one https-only guard, so a relay whose server serves no usable address shows no dead button and the bundle still names no repo path
