@@ -14,7 +14,11 @@
 #
 # Usage:  scripts/e2e-federation.sh 2>&1 | tee ~/.cache/llm-relay/fed-e2e.log
 set -u
-cd "$(dirname "$0")/.."
+# Checked (#137): with only set -u a failed cd (symlinked invocation, odd $0)
+# would leave the run in the caller's cwd, where make build / ./llm-relay /
+# scripts/mock-engine.py all resolve wrong — misleading "engine failed to
+# start" failures instead of the real cause.
+cd "$(dirname "$0")/.." || { echo "cannot cd to repo root" >&2; exit 1; }
 
 # ---- topology (localhost only, 18xxx, never a deployed instance) ----------
 HUB_RELAY=18080  HUB_ADMIN=18090  HUB_TLS=18443
@@ -29,7 +33,10 @@ HUB_TLS_URL="https://127.0.0.1:${HUB_TLS}"
 
 PASS=0; FAIL=0; FAILED=(); FATAL=0
 PIDS=()
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/fed-e2e.XXXXXX")
+# Checked (#137): an unchecked mktemp failure leaves WORK empty and every
+# downstream path degrades silently (logs to /curl.err, cleanup runs
+# rm -rf ""). die is defined below, so a plain exit is the guard here.
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/fed-e2e.XXXXXX") || { echo "mktemp -d failed" >&2; exit 1; }
 
 say() { printf '%s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); say "PASS  $1"; }
@@ -131,15 +138,23 @@ check() {
   fi
 }
 
-# expect NAME WANT — assert $REPLY_CODE of the last api call. A mutating call
-# (POST/PATCH/PUT) must answer the code it promises: a 4xx/5xx whose error
-# body happens to survive a later extract/check must not sail through.
+# expect NAME WANT BODY [SECRET] — assert $REPLY_CODE of the last api call.
+# A mutating call (POST/PATCH/PUT) must answer the code it promises: a
+# 4xx/5xx whose error body happens to survive a later extract/check must not
+# sail through. The body is passed EXPLICITLY (#137): the old implicit read
+# of the global $b silently reported the wrong body for any caller using a
+# different out-var. For credential calls pass SECRET (any non-empty word,
+# same convention as extract): the body is WITHHELD from the transcript, so
+# a 200-instead-of-201 drift on a key/peer creation can never print the
+# plaintext secret into the tee'd log.
 expect() {
-  local name=$1 want=$2
+  local name=$1 want=$2 body=${3:-} secret=${4:-}
   if [ "$REPLY_CODE" = "$want" ]; then
     ok "$name"
+  elif [ -n "$secret" ]; then
+    bad "$name" "HTTP $REPLY_CODE, want $want; body withheld (credential response)"
   else
-    bad "$name" "HTTP $REPLY_CODE, want $want; body: $(printf '%s' "${b:-}" | head -c 200)"
+    bad "$name" "HTTP $REPLY_CODE, want $want; body: $(printf '%s' "$body" | head -c 200)"
   fi
 }
 
@@ -203,7 +218,13 @@ hub_lacks() { local c; hub_catalog c && printf '%s' "$c" | jq -e --arg m "$1" '(
 
 say "== federation e2e — workdir $WORK =="
 
-# ---- preflight: every port must be free ------------------------------------
+# ---- preflight: dependencies, then every port must be free ------------------
+# The script hard-depends on these four (#137): a missing jq is the nastiest
+# case — check swallows all output, so every assertion silently reports FAIL
+# and the run ends in a wall of bogus failures instead of "jq not found".
+for t in curl jq make python3; do
+  command -v "$t" >/dev/null 2>&1 || die "preflight: $t not found"
+done
 # A foreign listener on 18xxx would make relays fail to bind (or worse, let
 # checks talk to the wrong instance). Fail loudly up front, naming the port.
 for p in "$HUB_RELAY" "$HUB_ADMIN" "$HUB_TLS" "$SPOKE_RELAY" "$SPOKE_ADMIN" "$ENG_HUB" "$ENG_SPOKE"; do
@@ -219,7 +240,6 @@ if ! make build >"$WORK/build.log" 2>&1; then
   die "make build failed"
 fi
 
-command -v python3 >/dev/null 2>&1 || die "python3 not found — the mock engines need it"
 python3 scripts/mock-engine.py "$ENG_SPOKE" mock-a mock-b >"$WORK/eng-spoke.log" 2>&1 &
 PIDS+=($!); ENG_SPOKE_PID=$!
 python3 scripts/mock-engine.py "$ENG_HUB" mock-hub >"$WORK/eng-hub.log" 2>&1 &
@@ -251,41 +271,41 @@ say '-- both relays up, admins logged in'
 
 # ---- wiring: hub role, backends, sharing, enrollment ----------------------
 api PUT "http://127.0.0.1:$HUB_ADMIN/api/admin/federation" b '{"role":"hub"}' "$HUB"
-expect 'setup: hub role PUT accepted' 200
+expect 'setup: hub role PUT accepted' 200 "$b"
 check 'setup: hub role accepted' '.role == "hub"' "$b"
 
 api POST "http://127.0.0.1:$HUB_ADMIN/api/admin/backends" b \
   "{\"name\":\"hub-engine\",\"base_url\":\"http://127.0.0.1:$ENG_HUB\"}" "$HUB"
-expect 'setup: hub backend created' 201
+expect 'setup: hub backend created' 201 "$b"
 extract HUB_BE '.id' "$b"
 api POST "http://127.0.0.1:$HUB_ADMIN/api/admin/backends/$HUB_BE/models" b \
   '{"model_ids":["mock-hub"]}' "$HUB"
-expect 'setup: hub models imported' 201
+expect 'setup: hub models imported' 201 "$b"
 
 api POST "http://127.0.0.1:$SPOKE_ADMIN/api/admin/backends" b \
   "{\"name\":\"spoke-engine\",\"base_url\":\"http://127.0.0.1:$ENG_SPOKE\"}" "$SPOKE"
-expect 'setup: spoke backend created' 201
+expect 'setup: spoke backend created' 201 "$b"
 extract SPOKE_BE '.id' "$b"
 api POST "http://127.0.0.1:$SPOKE_ADMIN/api/admin/backends/$SPOKE_BE/models" b \
   '{"model_ids":["mock-a","mock-b"]}' "$SPOKE"
-expect 'setup: spoke models imported' 201
+expect 'setup: spoke models imported' 201 "$b"
 api GET "http://127.0.0.1:$SPOKE_ADMIN/api/admin/models" b '' "$SPOKE"
 SPOKE_MODELS=$b   # keep: the PATCH responses overwrite $b each round
 for m in mock-a mock-b; do
   extract MID ".models[] | select(.name==\"$m\") | .id" "$SPOKE_MODELS"
   api PATCH "http://127.0.0.1:$SPOKE_ADMIN/api/admin/models/$MID" b \
     '{"fed_visibility":"all"}' "$SPOKE"
-  expect "setup: model PATCH shares $m" 200
+  expect "setup: model PATCH shares $m" 200 "$b"
 done
 api GET "http://127.0.0.1:$SPOKE_ADMIN/api/admin/models" b '' "$SPOKE"
 check 'setup: spoke shares mock-a and mock-b' \
   '[.models[] | select(.fed_visibility=="all") | .name] | sort == ["mock-a","mock-b"]' "$b"
 
 api POST "http://127.0.0.1:$HUB_ADMIN/api/keys" b '{"name":"e2e-client"}' "$HUB"
-expect 'setup: hub client key created' 201
+expect 'setup: hub client key created' 201 "$b" secret
 extract HUB_KEY '.key' "$b" secret
 api POST "http://127.0.0.1:$HUB_ADMIN/api/peers" b '{"name":"e2e-spoke"}' "$HUB"
-expect 'setup: peer enrolled' 201
+expect 'setup: peer enrolled' 201 "$b" secret
 extract FED_TOKEN '.token' "$b" secret
 extract PEER_ID '.peer.id' "$b" secret
 
@@ -293,13 +313,13 @@ extract PEER_ID '.peer.id' "$b" secret
 # the spoke dials the hub's TLS listener and pins this fingerprint. The
 # pinned dialer skips hostname checks, so 127.0.0.1 as the SAN is enough.
 api POST "http://127.0.0.1:$HUB_ADMIN/api/admin/tls" b '{"hosts":["127.0.0.1"]}' "$HUB"
-expect 'setup: hub TLS cert generated' 200
+expect 'setup: hub TLS cert generated' 200 "$b"
 extract HUB_PIN '.tls.fingerprint' "$b"
 check 'setup: hub cert fingerprint present' '.tls.configured == true and (.tls.fingerprint|startswith("sha256:"))' "$b"
 
 api PUT "http://127.0.0.1:$SPOKE_ADMIN/api/admin/federation" b \
   "{\"role\":\"spoke\",\"hub_url\":\"$HUB_TLS_URL\",\"hub_token\":\"$FED_TOKEN\",\"hub_pin\":\"$HUB_PIN\"}" "$SPOKE"
-expect 'setup: spoke role PUT accepted' 200
+expect 'setup: spoke role PUT accepted' 200 "$b"
 wait_for 'enroll: spoke channel connects to the hub' 30 \
   bash -c "curl -s -H 'Authorization: Bearer $SPOKE' \
     http://127.0.0.1:$SPOKE_ADMIN/api/admin/federation | jq -e '.spoke.connected == true'"
@@ -349,10 +369,10 @@ SPOKE=$(login "http://127.0.0.1:$SPOKE_ADMIN")
 [ -n "$SPOKE" ] || die "spoke login after restart failed"
 wait_for 'e: spoke restart → mock-a returns to the hub catalog' 60 hub_has mock-a
 api PATCH "http://127.0.0.1:$HUB_ADMIN/api/admin/peers/$PEER_ID" b '{"enabled":false}' "$HUB"
-expect 'setup: peer disable accepted' 200
+expect 'setup: peer disable accepted' 200 "$b"
 wait_for 'e: peer disabled via admin API → channel drops (models disabled)' 30 hub_lacks mock-a
 api PATCH "http://127.0.0.1:$HUB_ADMIN/api/admin/peers/$PEER_ID" b '{"enabled":true}' "$HUB"
-expect 'setup: peer re-enable accepted' 200
+expect 'setup: peer re-enable accepted' 200 "$b"
 wait_for 'e: peer re-enabled → spoke reconnects' 60 hub_has mock-a
 
 # ---- c: HRW stability — one session pins one member of the fed group ------
@@ -360,11 +380,11 @@ api GET "http://127.0.0.1:$HUB_ADMIN/api/admin/models" b '' "$HUB"
 extract MA '.models[] | select(.name=="mock-a") | .id' "$b"
 extract MB '.models[] | select(.name=="mock-b") | .id' "$b"
 api POST "http://127.0.0.1:$HUB_ADMIN/api/admin/groups" b '{"name":"fedpool"}' "$HUB"
-expect 'setup: fed group created' 201
+expect 'setup: fed group created' 201 "$b"
 extract GROUP_ID '.id' "$b"
 api PATCH "http://127.0.0.1:$HUB_ADMIN/api/admin/groups/$GROUP_ID" b \
   "{\"members\":[{\"model_id\":$MA,\"weight\":1},{\"model_id\":$MB,\"weight\":1}],\"enabled\":true}" "$HUB"
-expect 'setup: fed group members PATCH' 200
+expect 'setup: fed group members PATCH' 200 "$b"
 check 'c: fed group with two synthetic members enabled' '.enabled == true' "$b"
 for i in 1 2 3 4 5; do
   api POST "http://127.0.0.1:$HUB_RELAY/v1/chat/completions" b \
@@ -387,7 +407,7 @@ wait_for 'c: same session → same member across 5 group calls' 15 hrw_pinned
 
 # ---- f: loop guard — spoke-origin traffic never bounces back ----------------
 api POST "http://127.0.0.1:$SPOKE_ADMIN/api/keys" b '{"name":"e2e-spoke-client"}' "$SPOKE"
-expect 'setup: spoke client key created' 201
+expect 'setup: spoke client key created' 201 "$b" secret
 extract SPOKE_KEY '.key' "$b" secret
 START=$SECONDS
 api POST "http://127.0.0.1:$SPOKE_RELAY/v1/chat/completions" b \
