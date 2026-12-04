@@ -55,8 +55,9 @@ type Config struct {
 	// TLS listener for machine channels (plan 2026-11-24-remote-tls-v1):
 	// the relay mux is ALSO served over TLS on this port using the
 	// dashboard-generated (or installed) self-signed certificate; peers pin
-	// its fingerprint. "0" disables the listener (e.g. when a reverse
-	// proxy terminates TLS instead). The plain relay port is untouched.
+	// its fingerprint. The disable sentinel is TLS_PORT=0 (e.g. when a
+	// reverse proxy terminates TLS instead) — an explicit TLS_ADDR="0" is
+	// refused at boot. The plain relay port is untouched.
 	TLSListenAddr string `env:"TLS_ADDR"`
 	TLSPort       string `env:"TLS_PORT" envDefault:"8443"`
 
@@ -228,6 +229,13 @@ func Load() (*Config, error) {
 	if err := env.Parse(c); err != nil {
 		return nil, fmt.Errorf("config: %w", err)
 	}
+	// Trim the raw listen addresses before anything reads them (#137): a
+	// padded value passes the empty check, then fails late in ListenAndServe
+	// after the other listener already bound — the half-start these boot
+	// checks exist to prevent — and addrClash degrades to exact-string
+	// comparison for addresses SplitHostPort cannot parse.
+	c.ListenAddr = strings.TrimSpace(c.ListenAddr)
+	c.AdminListenAddr = strings.TrimSpace(c.AdminListenAddr)
 	// The effective listen address: LISTEN_ADDR/ADMIN_ADDR override
 	// PORT/ADMIN_PORT entirely, so only the value that is actually used
 	// gets the fail-fast shape check — a stale non-numeric PORT left in an
@@ -270,6 +278,12 @@ func Load() (*Config, error) {
 	// every peer UI (and make two operators' "hub-1" not match).
 	c.InstanceName = strings.TrimSpace(c.InstanceName)
 	c.JWTSecret = strings.TrimSpace(c.JWTSecret)
+	// The advertised public URLs get the same trim (#137): a padded
+	// PUBLIC_RELAY_URL breaks every dashboard copy button and the
+	// agent-guide URL interpolation (the web only strips trailing slashes,
+	// not whitespace).
+	c.PublicRelayURL = strings.TrimSpace(c.PublicRelayURL)
+	c.PublicDashboardURL = strings.TrimSpace(c.PublicDashboardURL)
 	if c.JWTSecret != "" && len(c.JWTSecret) < 32 {
 		return nil, fmt.Errorf("config: JWT_SECRET must be at least 32 characters (openssl rand -hex 32)")
 	}
@@ -282,6 +296,30 @@ func Load() (*Config, error) {
 	// env.Parse (time.Duration parse error).
 	if c.JWTTTLRemember <= 0 {
 		return nil, fmt.Errorf("config: JWT_TTL_REMEMBER must be a positive duration (got %s)", c.JWTTTLRemember)
+	}
+	// Non-negative sign checks (#137): these int knobs feed durations and
+	// queue bounds directly, and a negative value is always a typo that
+	// would reach real behavior instead of failing at boot — a negative
+	// QUEUE_MAX_WAIT_SECONDS expires every waiter on arrival, negative
+	// FASTPASS_* make the priority window/held slot read as already elapsed
+	// (silently disabling fast-pass protection), and negative
+	// PROXY_*_SECONDS are indistinguishable from 0 downstream, dropping the
+	// tunnel-slot bounds. Fail fast, same pattern as JWT_TTL_REMEMBER.
+	for _, k := range []struct {
+		key string
+		val int64
+	}{
+		{"FASTPASS_IDLE_WINDOW", int64(c.FastpassIdleWindowSec)},
+		{"FASTPASS_HOLD_SECONDS", int64(c.FastpassHoldSec)},
+		{"QUEUE_MAX_WAITING", c.QueueMaxWaiting},
+		{"QUEUE_MAX_WAIT_SECONDS", int64(c.QueueMaxWaitSec)},
+		{"QUEUE_RETRY_AFTER_SECONDS", int64(c.QueueRetryAfterSec)},
+		{"PROXY_HEAD_TIMEOUT_SECONDS", int64(c.ProxyHeadTimeoutSec)},
+		{"PROXY_MAX_RESPONSE_SECONDS", int64(c.ProxyMaxResponseSec)},
+	} {
+		if k.val < 0 {
+			return nil, fmt.Errorf("config: %s must be >= 0 (got %d)", k.key, k.val)
+		}
 	}
 	// A headless box has no dashboard to fix a typo in: every var the
 	// connector needs must be present and non-empty at parse time, or it
@@ -361,8 +399,15 @@ func Load() (*Config, error) {
 		// (#48-low6), which config.Load cannot see.
 		c.AdminUsername = strings.TrimSpace(c.AdminUsername)
 		c.AdminPassword = strings.TrimSpace(c.AdminPassword)
-		// TLS listener (server modes only): "0" disables; anything else must
-		// be a real port, checked at boot rather than at first handshake.
+		// TLS listener (server modes only): TLS_PORT=0 disables; anything
+		// else must be a real port, checked at boot rather than at first
+		// handshake. An explicit TLS_ADDR gets the same shape check the
+		// other listener overrides get (#137): ":0" would silently bind a
+		// random port while the boot log claims the listener is up, and a
+		// port-less value ("8443", "1.2.3.4") would only fail inside the
+		// TLS goroutine — the half-start these checks prevent.
+		c.TLSListenAddr = strings.TrimSpace(c.TLSListenAddr)
+		explicitTLS := c.TLSListenAddr != ""
 		if c.TLSListenAddr == "" {
 			c.TLSListenAddr = ":" + c.TLSPort
 		}
@@ -374,6 +419,11 @@ func Load() (*Config, error) {
 		} else {
 			if c.TLSListenAddr == "0" {
 				return nil, fmt.Errorf(`config: TLS_ADDR must not be "0" — disable the TLS listener with TLS_PORT=0`)
+			}
+			if explicitTLS {
+				if err := checkAddrShape("TLS_ADDR", c.TLSListenAddr); err != nil {
+					return nil, err
+				}
 			}
 			p, err := strconv.Atoi(c.TLSPort)
 			if err != nil || p < 1 || p > 65535 {
@@ -425,11 +475,29 @@ func isWildcardHost(h string) bool {
 	return false
 }
 
+// isLoopbackHost reports the spellings that name the loopback interface.
+// They fold into one clash bucket (#137): "localhost" resolves to
+// 127.0.0.1 or ::1 depending on the host and resolver order, so
+// localhost:8080 + 127.0.0.1:8080 is the same async EADDRINUSE half-start
+// the wildcard rule exists to catch (or, when Go falls through to the other
+// family, an admin listener silently bound somewhere else than intended).
+// The deliberate cost: 127.0.0.1 + [::1] are distinct sockets this rule
+// refuses anyway — an exotic split no operator writes on purpose, and a
+// visible boot error beats the async failure mode.
+func isLoopbackHost(h string) bool {
+	switch h {
+	case "localhost", "127.0.0.1", "::1", "[::1]":
+		return true
+	}
+	return false
+}
+
 // addrClash reports two addresses that cannot both be bound: the same port
 // with either the same host or a wildcard host on one side — after
 // 0.0.0.0:8080 holds the port, binding 127.0.0.1:8080 returns EADDRINUSE.
 // Distinct specific hosts on one port (127.0.0.1 vs 127.0.0.2) are distinct
-// sockets and must NOT clash. An address SplitHostPort cannot parse clashes
+// sockets and must NOT clash — except the loopback spellings, which are one
+// bucket (see isLoopbackHost). An address SplitHostPort cannot parse clashes
 // only with its exact string (net.Listen reports it honestly later).
 func addrClash(a, b string) bool {
 	ha, pa, ea := net.SplitHostPort(a)
@@ -437,5 +505,6 @@ func addrClash(a, b string) bool {
 	if ea != nil || eb != nil {
 		return a == b
 	}
-	return pa == pb && (ha == hb || isWildcardHost(ha) || isWildcardHost(hb))
+	return pa == pb && (ha == hb || isWildcardHost(ha) || isWildcardHost(hb) ||
+		(isLoopbackHost(ha) && isLoopbackHost(hb)))
 }
