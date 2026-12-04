@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- The usage recorder throttles its insert and key-touch failure logs (first, then every 100th) so a fast-failing database no longer floods the log at event rate (#137)
+
 - `UPDATE_CHECK_INTERVAL` below a second now falls back to the default (that is the unitless-typo boundary); deliberate sub-hour values like `30m` are honoured instead of being silently raised to 12h (#137)
 
 - Login lockout escalation actually escalates now: observing an expired lockout window keeps the failure streak (only the idle-TTL forgets it), so repeated guessers climb the doubling ladder to the cap instead of settling at the base window; the bucket-store full-refill TTL clamps absurd `rate`/`burst` values instead of overflowing to a negative TTL that wiped the store; and the lockout tracker no longer LRU-evicts fresh entries when its TTL sweep already made room (#137)
