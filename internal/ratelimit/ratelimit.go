@@ -82,8 +82,21 @@ func NewStore(r Rate, max int) *Store {
 	s := &Store{buckets: make(map[string]*bucket), rate: r.Rate, burst: r.Burst, max: max, on: r.enabled()}
 	if s.on {
 		// Full refill time: after this much idle a bucket is back at burst,
-		// so an evicted bucket and a fresh one behave identically.
-		s.ttl = time.Duration(r.Burst/r.Rate*float64(time.Second)) + time.Second
+		// so an evicted bucket and a fresh one behave identically. The
+		// float→int64 conversion is out of range past ~292 years of
+		// burst/rate, and the wrap yields a NEGATIVE ttl — which makes the
+		// TTL sweep match every bucket and wipe the whole store on each
+		// at-cap call, silently stopping the limiting instead of bounding
+		// memory. Clamp the window so an absurd operator value degrades to
+		// "never expires" (#137). 1<<62 ns (~146 y): float64 cannot
+		// represent MaxInt64 exactly, so the ceiling itself must stay
+		// below it for the conversion back to be exact.
+		const maxTTL = time.Duration(1) << 62
+		full := r.Burst / r.Rate * float64(time.Second)
+		if !(full > 0) || full > float64(maxTTL) {
+			full = float64(maxTTL)
+		}
+		s.ttl = time.Duration(full) + time.Second
 	}
 	return s
 }
@@ -268,9 +281,14 @@ func NewFailureTracker(cfg Lockout) *FailureTracker {
 }
 
 // Locked reports whether key is currently locked out and how long remains
-// (the Retry-After value). Observing an expired window resets the streak:
-// after serving a lockout the pair starts clean, so escalation reflects a
-// sustained attack, not a history of separate incidents.
+// (the Retry-After value). Observing an expired window clears the lockout
+// but KEEPS the streak: the only caller checks Locked before Record and
+// returns early while locked, so zeroing fails here restarted the ladder at
+// Base on every window and made the documented exponential escalation
+// unreachable — a password guesser would settle permanently at Threshold
+// attempts per Base (#137). Forgetting a streak that went quiet is the
+// IdleTTL reset in Record's job: escalation keeps reflecting a sustained
+// attack, a typo yesterday still does not escalate today.
 func (f *FailureTracker) Locked(key string, now time.Time) (bool, time.Duration) {
 	if !f.cfg.enabled() {
 		return false, 0
@@ -285,7 +303,7 @@ func (f *FailureTracker) Locked(key string, now time.Time) (bool, time.Duration)
 		if now.Before(e.lockUntil) {
 			return true, e.lockUntil.Sub(now)
 		}
-		e.fails, e.lockUntil = 0, time.Time{}
+		e.lockUntil = time.Time{}
 	}
 	return false, 0
 }
@@ -348,6 +366,9 @@ func (f *FailureTracker) evictLocked(now time.Time) {
 			delete(f.m, k)
 		}
 	}
+	if len(f.m) < f.cfg.MaxEntries {
+		return // the TTL sweep already left room for the new entry (#137)
+	}
 	// Evict down to a ~90% low-water mark, not one slot below the cap
 	// (#40, the Store.evictLocked idiom): at the cap, evicting a single
 	// slot makes EVERY subsequent new-pair failure re-enter this sweep —
@@ -370,22 +391,26 @@ func (f *FailureTracker) evictLocked(now time.Time) {
 		// worth nothing under spray. Only when the unlocked pool cannot
 		// cover the overage do live lockouts go (the cap stays the hard
 		// bound); within each class, least-recently-seen first.
-		all := make([]string, 0, len(f.m))
-		for k := range f.m {
-			all = append(all, k)
+		// {locked, last} computed ONCE per key (#137, the Store.evictLocked
+		// idiom): the comparator runs ~N·log N times under f.mu, and two
+		// map probes per comparison is ~2M probes for a full tracker.
+		type ent struct {
+			key    string
+			locked bool
+			last   time.Time
 		}
-		locked := func(e *failEntry) bool {
-			return !e.lockUntil.IsZero() && now.Before(e.lockUntil)
+		all := make([]ent, 0, len(f.m))
+		for k, e := range f.m {
+			all = append(all, ent{k, !e.lockUntil.IsZero() && now.Before(e.lockUntil), e.last})
 		}
 		sort.Slice(all, func(i, j int) bool {
-			li, lj := locked(f.m[all[i]]), locked(f.m[all[j]])
-			if li != lj {
-				return !li
+			if all[i].locked != all[j].locked {
+				return !all[i].locked
 			}
-			return f.m[all[i]].last.Before(f.m[all[j]].last)
+			return all[i].last.Before(all[j].last)
 		})
-		for _, k := range all[:over] {
-			delete(f.m, k)
+		for _, e := range all[:over] {
+			delete(f.m, e.key)
 		}
 	}
 }

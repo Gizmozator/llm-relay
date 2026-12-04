@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Login lockout escalation actually escalates now: observing an expired lockout window keeps the failure streak (only the idle-TTL forgets it), so repeated guessers climb the doubling ladder to the cap instead of settling at the base window; the bucket-store full-refill TTL clamps absurd `rate`/`burst` values instead of overflowing to a negative TTL that wiped the store; and the lockout tracker no longer LRU-evicts fresh entries when its TTL sweep already made room (#137)
+
 - Host headroom sampling now drops implausibly long wall-clock gaps instead of plotting the stale average as a peak, reports a missing `usage_usec` line descriptively instead of "invalid argument", and subtracts `inactive_file` from `memory.current` so reclaimable page cache no longer eats the memory headroom chart (#137)
 
 - Config now refuses boot on negative queue/fast-pass/tunnel timeout knobs, trims the public URLs and raw listen addresses, shape-checks an explicit `TLS_ADDR` like the other listener overrides, and counts `localhost`/`127.0.0.1`/`::1` as one listener address in the clash check (#137)

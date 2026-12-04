@@ -127,7 +127,7 @@ func TestStoreTTLExpiry(t *testing.T) {
 
 // Tier 2: N consecutive failures lock the pair, the window doubles per
 // extra failure up to the cap, Retry-After counts down, success clears,
-// and an expired window resets the streak.
+// and an expired window clears the lockout while keeping the streak.
 func TestFailureLockout(t *testing.T) {
 	f := NewFailureTracker(Lockout{
 		Threshold: 5, Base: 30 * time.Second, Max: 15 * time.Minute,
@@ -175,8 +175,10 @@ func TestFailureLockout(t *testing.T) {
 	if d := f.Record(pair, t0); d != 0 {
 		t.Fatalf("post-clear failure must restart the streak at 0, got lock %v", d)
 	}
-	// An expired window resets the streak: after serving one lockout the
-	// pair needs the full threshold again, and escalation restarts.
+	// An expired window clears the lockout but keeps the streak (#137): the
+	// next failure escalates instead of restarting the ladder at Base —
+	// resetting fails here made the exponential escalation unreachable in
+	// the shipped flow (Login checks Locked before Record).
 	g := NewFailureTracker(Lockout{Threshold: 2, Base: 10 * time.Second, Max: time.Minute, IdleTTL: time.Hour, MaxEntries: 100})
 	g.Record("p", t0)
 	if d := g.Record("p", t0); d != 10*time.Second {
@@ -185,8 +187,13 @@ func TestFailureLockout(t *testing.T) {
 	if locked, _ := g.Locked("p", t0.Add(11*time.Second)); locked {
 		t.Fatal("window must have expired")
 	}
-	if d := g.Record("p", t0.Add(11*time.Second)); d != 0 {
-		t.Fatalf("post-expiry failure must restart the streak, got lock %v", d)
+	if d := g.Record("p", t0.Add(11*time.Second)); d != 20*time.Second {
+		t.Fatalf("post-expiry failure must escalate to 20s, got lock %v", d)
+	}
+	// And a streak that goes quiet past IdleTTL is still forgotten: a typo
+	// yesterday must not escalate today.
+	if d := g.Record("p", t0.Add(2*time.Hour)); d != 0 {
+		t.Fatalf("post-IdleTTL failure must restart the streak, got lock %v", d)
 	}
 }
 
