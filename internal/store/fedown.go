@@ -33,17 +33,21 @@
 //     the spoke's own engines vs the federated (hub-hosted) ones, and the
 //     spoke rollup already carries cross-user local traffic in its ledger,
 //     so the column follows the same box-local boundary: the only exclusion
-//     is synthetic (peer://… or hub://…) backends.
+//     is synthetic (peer://… or hub://…) backends — and, since #136, rows
+//     whose model or backend no longer exists: an INNER join, so a row that
+//     cannot be PROVEN non-synthetic is not claimed (the deleted row was
+//     most likely a pruned materialized one — hub-hosted traffic).
 //
 // Both variants take the same `since`/`until` window as FedUserTotals (UTC
 // RFC3339 text, lexicographic >= / <, "" until = open) so the column always
 // covers exactly the window the table shows. Rows with no local user
 // (anonymous, or a spoke's incoming served rows) belong to no account and
 // are never listed. Rows whose model or backend row was hard-deleted since:
-// the hub variant cannot call them self-use (no owner to match, the join
-// drops them), the spoke variant keeps them — the traffic still ran on this
-// box's own engines. userID 0 = every account; otherwise only that user's
-// entry (the personal view).
+// neither variant can call them own — the hub variant has no owner to match
+// (the join drops them), and the spoke variant cannot prove the traffic ran
+// on this box's engines (a deleted materialized row was hub-hosted traffic;
+// #136 made the spoke join INNER for exactly that reason). userID 0 = every
+// account; otherwise only that user's entry (the personal view).
 package store
 
 import "database/sql"
@@ -90,13 +94,17 @@ func fedOwnUsage(db *sql.DB, since, until string, userID int64, selfUseOnly bool
 		where += ` AND b.owner_user_id IS NOT NULL AND u.user_id = b.owner_user_id
 			AND NOT (` + syntheticWhereB + `)`
 	} else {
-		// Spoke: the join only serves the synthetic-backend exclusion, so it
-		// LEFT joins — a row whose model or backend was hard-deleted has no
-		// synthetic backend, so the traffic still ran on this box's own
-		// engines and stays Own (b.id IS NULL).
-		join = `LEFT JOIN models m ON m.id = u.model_id
-		LEFT JOIN backends b ON b.id = m.backend_id`
-		where += ` AND (b.id IS NULL OR NOT (` + syntheticWhereB + `))`
+		// Spoke: the exclusion is load-bearing (#136), so the join is an
+		// INNER one — a row whose model or backend was hard-deleted cannot
+		// be PROVEN to have run on this box's own engines. Consuming a
+		// hub-hosted model is an unstamped row on a synthetic backend (that
+		// is why the exclusion exists at all), and materialized rows are
+		// hard-deleted by the prune and teardown sweeps with no FK on
+		// usage_log.model_id — with the old LEFT join + b.id IS NULL those
+		// remote rows fell into OWN, inflating the column with traffic that
+		// ran on the hub. Same honest stance as the Local column
+		// (fedserverowned.go): an unprovable row is not claimed.
+		where += ` AND NOT (` + syntheticWhereB + `)`
 	}
 	if userID != 0 {
 		where += ` AND u.user_id = ?`

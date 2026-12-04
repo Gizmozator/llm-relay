@@ -211,3 +211,91 @@ func TestAuditGenBumpedOnFailedInsert(t *testing.T) {
 			"row would stay hidden behind the memo (#42 review finding 4)")
 	}
 }
+
+// #136 finding 1 follow-up: the string branch must be tagged too, or a
+// string whose text equals another type's tag encoding (the literal
+// "int64:5") collides with that non-string arg and two different filters
+// serve each other's cached total again.
+func TestAuditArgsKeyStringTagged(t *testing.T) {
+	if auditArgsKey([]any{"int64:5"}) == auditArgsKey([]any{int64(5)}) {
+		t.Fatal(`string "int64:5" and int64(5) encode to the same memo key`)
+	}
+	if auditArgsKey([]any{"s:ab"}) == auditArgsKey([]any{"ab"}) {
+		t.Fatal("the tag must not make two distinct strings collide")
+	}
+}
+
+// #136: a degenerate cap (auditCountCacheCap <= 0) must not spin the FIFO
+// eviction loop with auditCountMu held — with nothing left to evict the old
+// `for len >= cap` loop never terminated on the empty map. The memo simply
+// stops holding anything; every page re-counts, which is always correct.
+func TestAuditCacheCapZeroTerminates(t *testing.T) {
+	oldCap := auditCountCacheCap
+	auditCountCacheCap = 0
+	t.Cleanup(func() { auditCountCacheCap = oldCap })
+	d := intMigratedDB(t)
+	ctx := context.Background()
+	if err := InsertAudit(d, "admin", "test.x", "t", "d"); err != nil {
+		t.Fatal(err)
+	}
+	_, total, err := QueryAudit(ctx, d, AuditFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 {
+		t.Fatalf("total = %d, want 1", total)
+	}
+	// A second, differently filtered query takes the eviction path again.
+	if _, _, err := QueryAudit(ctx, d, AuditFilter{Q: "zzz"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// #136: the tx-path generation bump runs at STATEMENT time, before the row
+// is visible. A QueryAudit that captures the generation after the bump but
+// counts before the commit memoizes a too-low total at the live generation
+// — the commit must re-bump (bumpAuditGen) so that entry is dead on arrival
+// and the next page re-counts at the truth. The probe commits the tx in the
+// gap between the COUNT and the store, exactly the racing page load.
+func TestAuditTxCommitRebumpsGeneration(t *testing.T) {
+	d := intMigratedDB(t)
+	ctx := context.Background()
+	if err := InsertAudit(d, "admin", "test.x", "t", "one"); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := insertAuditTx(tx, "admin", "test.y", "t", "two"); err != nil {
+		t.Fatal(err)
+	}
+	probeFired := false
+	auditCountProbe = func() {
+		if probeFired {
+			return // one-shot: only the racing COUNT gets the commit injected
+		}
+		probeFired = true
+		if err := tx.Commit(); err != nil {
+			t.Errorf("probe commit: %v", err)
+		}
+		bumpAuditGen()
+	}
+	t.Cleanup(func() { auditCountProbe = nil })
+	_, total, err := QueryAudit(ctx, d, AuditFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 {
+		t.Fatalf("raced count = %d, want 1 (the uncommitted row is invisible)", total)
+	}
+	// The too-low total must NOT have been stored at the live generation:
+	// the next page load re-counts and sees both rows.
+	_, total, err = QueryAudit(ctx, d, AuditFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 2 {
+		t.Fatalf("post-commit total = %d, want 2 (the memo must not serve the raced count)", total)
+	}
+}

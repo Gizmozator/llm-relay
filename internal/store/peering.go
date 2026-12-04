@@ -83,12 +83,17 @@ const peerLinkShareCounts = `(SELECT COUNT(*) FROM peering_share_models s JOIN m
 		WHERE s.link_id=p.id) + 0,
 	(SELECT COUNT(*) FROM peering_share_groups s WHERE s.link_id=p.id)`
 
-func scanPeerLink(row interface{ Scan(...any) error }) (*PeerLink, error) {
+// scanPeerLink scans one row of peerLinkCols. The optional extra targets
+// carry any columns appended AFTER the shared list (the share-count
+// subqueries in ListPeerLinks), so the 12-field order lives here once —
+// a peerLinkCols change can only ever break this one Scan (#136).
+func scanPeerLink(row interface{ Scan(...any) error }, extra ...any) (*PeerLink, error) {
 	l := &PeerLink{}
 	var en int
-	if err := row.Scan(&l.ID, &l.Name, &l.PartnerURL, &l.Direction, &l.State,
+	targets := append([]any{&l.ID, &l.Name, &l.PartnerURL, &l.Direction, &l.State,
 		&en, &l.PartnerName, &l.LastSeen, &l.Version, &l.CreatedAt, &l.UpdatedAt,
-		&l.PeerTokenSet); err != nil {
+		&l.PeerTokenSet}, extra...)
+	if err := row.Scan(targets...); err != nil {
 		return nil, err
 	}
 	l.Enabled = en != 0
@@ -99,7 +104,7 @@ func scanPeerLink(row interface{ Scan(...any) error }) (*PeerLink, error) {
 // crosses public networks — TLS is not optional), no userinfo (same #71
 // hole as hub_url: an @-suffix would hide the real dial target).
 func validatePeerLinkURL(raw string) (string, error) {
-	s := strings.TrimRight(strings.TrimSpace(raw), "/")
+	s := strings.TrimSpace(raw)
 	u, err := url.Parse(s)
 	// u.Host is NOT a hostname check: "https://:8443" parses with Host=":8443"
 	// (non-empty) but Hostname()=="" — a host-less URL that would store fine
@@ -111,10 +116,16 @@ func validatePeerLinkURL(raw string) (string, error) {
 	if u.User != nil {
 		return "", fmt.Errorf("%w: partner_url must not carry userinfo", ErrPeerLinkConfig)
 	}
-	if i := strings.Index(s, "://"); i > 0 {
-		s = "https://" + s[i+len("://"):]
+	// #136: strip trailing slashes on the PATH only, then rebuild. The old
+	// whole-string TrimRight ran before parsing and ate slashes wherever they
+	// sat — "https://hub.example/v1?via=a/" lost the query's slash, changing
+	// the value that is stored, audited, probed and dialed. url.Parse already
+	// lowercases the scheme, so u.String() also carries the case fix the old
+	// manual "https://" splice did on the raw string.
+	for strings.HasSuffix(u.Path, "/") {
+		u.Path = strings.TrimSuffix(u.Path, "/")
 	}
-	return s, nil
+	return u.String(), nil
 }
 
 // CreatePeerLink mints this side's hp- token, stores the link (state
@@ -169,10 +180,11 @@ func CreatePeerLink(db *sql.DB, name, partnerURL, peerToken, direction string) (
 	}
 	defer tx.Rollback()
 	// #96: until the handshake names the partner, this link's namespace is
-	// the fallback literal — refuse the create if a hub connection already
-	// owns it (see checkLinkSlugFree for why create is the only door here).
-	// Inside the tx (immediate lock): a connection create committing while
-	// this link mints cannot slip its own cross-check past a stale read.
+	// the fallback literal — refuse the create if a hub connection OR another
+	// peering link already owns it (see checkLinkSlugFree for why create is
+	// the only door here). Inside the tx (immediate lock): a connection or
+	// link create committing while this link mints cannot slip its own
+	// cross-check past a stale read.
 	if err := checkLinkSlugFree(tx, PeerLinkSlug("")); err != nil {
 		return nil, "", err
 	}
@@ -227,28 +239,49 @@ func requireFedNameForPeering(db *sql.DB) error {
 // teardown prunes (linkRemoved / connRemoved) sweep <slug>/ wholesale and
 // would delete each other's federated groups.
 //
-// Why only create needs the door on this side: partner_name is written
-// exclusively by TouchPeerLink (the handshake sweep) — no admin PATCH feeds
-// PeerLinkSlug — so UpdatePeerLink can never move a link's namespace and
-// has nothing to re-check. The residual that follows is honest and
-// documented (peering.md): a partner that renames its federation INTO a
-// local connection's slug arrives through the handshake, which no local
-// validation door can pre-empt; the fix there is renaming or deleting one
-// side, and a colliding row's PATCH/edits stay allowed so the operator is
-// never locked out of that repair.
+// #136: the check also scans the OTHER peering links (the mirror of
+// checkConnSlugFree, which walks every link for a connection mint): a fresh
+// link claims "partner", and any HANDSHAKED link whose partner_name
+// sanitizes to that slug already holds the namespace — two links under one
+// <slug>/ means deleting either sweeps the survivor's materialized groups
+// with it. Never-handshaked links are deliberately NOT counted: their
+// "partner" is a placeholder, not a claim (nothing materializes under a slug
+// until the link carries a catalog), and excluding them keeps the normal
+// bootstrap — configuring two links before either handshakes — legal. The residual stands as documented
+// in peering.md: a partner that renames its federation INTO a live slug
+// arrives through the handshake, which no local validation door can
+// pre-empt; the fix there is renaming or deleting one side, and a colliding
+// row's PATCH/edits stay allowed so the operator is never locked out.
 func checkLinkSlugFree(q dbExec, slug string) error {
 	var id int64
 	var holder string
 	err := q.QueryRow(`SELECT id, COALESCE(NULLIF(hub_name,''), NULLIF(label,''), slug)
 		FROM hub_connections WHERE slug=? LIMIT 1`, slug).Scan(&id, &holder)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		// no connection holds it — fall through to the link scan
+	} else if err != nil {
+		return err
+	} else {
+		return fmt.Errorf("%w: namespace %q is already used by hub connection %d (%s) — hub connections and peering links share one federated <slug>/ namespace",
+			ErrPeerLinkConfig, slug, id, holder)
 	}
+	lrows, err := q.Query(`SELECT id, name, partner_name FROM peering_links WHERE partner_name != ''`)
 	if err != nil {
 		return err
 	}
-	return fmt.Errorf("%w: namespace %q is already used by hub connection %d (%s) — hub connections and peering links share one federated <slug>/ namespace",
-		ErrPeerLinkConfig, slug, id, holder)
+	defer lrows.Close()
+	for lrows.Next() {
+		var lid int64
+		var name, pname string
+		if err := lrows.Scan(&lid, &name, &pname); err != nil {
+			return err
+		}
+		if PeerLinkSlug(pname) == slug {
+			return fmt.Errorf("%w: namespace %q is already used by peering link %d (%s) — every link namespaces its materialized rows under one <slug>/",
+				ErrPeerLinkConfig, slug, lid, name)
+		}
+	}
+	return lrows.Err()
 }
 
 func peerLinkByIDQ(q interface {
@@ -295,14 +328,12 @@ func ListPeerLinks(db *sql.DB) ([]PeerLink, error) {
 	defer rows.Close()
 	out := []PeerLink{}
 	for rows.Next() {
-		l := &PeerLink{}
-		var en int
-		if err := rows.Scan(&l.ID, &l.Name, &l.PartnerURL, &l.Direction, &l.State,
-			&en, &l.PartnerName, &l.LastSeen, &l.Version, &l.CreatedAt, &l.UpdatedAt,
-			&l.PeerTokenSet, &l.SharedModels, &l.SharedGroups); err != nil {
+		var sharedModels, sharedGroups int
+		l, err := scanPeerLink(rows, &sharedModels, &sharedGroups)
+		if err != nil {
 			return nil, err
 		}
-		l.Enabled = en != 0
+		l.SharedModels, l.SharedGroups = sharedModels, sharedGroups
 		out = append(out, *l)
 	}
 	return out, rows.Err()
@@ -323,14 +354,10 @@ func ListDialablePeerLinks(db *sql.DB) ([]PeerLink, error) {
 	defer rows.Close()
 	out := []PeerLink{}
 	for rows.Next() {
-		l := &PeerLink{}
-		var en int
-		if err := rows.Scan(&l.ID, &l.Name, &l.PartnerURL, &l.Direction, &l.State,
-			&en, &l.PartnerName, &l.LastSeen, &l.Version, &l.CreatedAt, &l.UpdatedAt,
-			&l.PeerTokenSet); err != nil {
+		l, err := scanPeerLink(rows)
+		if err != nil {
 			return nil, err
 		}
-		l.Enabled = en != 0
 		out = append(out, *l)
 	}
 	return out, rows.Err()
@@ -348,8 +375,22 @@ type PeerLinkPatch struct {
 	Enabled    *bool
 }
 
+// UpdatePeerLink applies a partial edit inside ONE transaction (#136): the
+// read and the write must not be two separate implicit transactions, or a
+// concurrent PATCH silently reverts the other's fields — the UPDATE writes
+// every column from the snapshot it read, so a rename racing a revocation
+// (enabled=false) could write enabled=1 back from a stale snapshot and even
+// restart the dialer the operator just disabled. BEGIN IMMEDIATE (DSN
+// _txlock) serializes writers, and the re-read inside the tx sees every write
+// that committed before the lock — the same #72 shape UpdateHubConnection
+// uses.
 func UpdatePeerLink(db *sql.DB, id int64, p PeerLinkPatch) (*PeerLink, error) {
-	cur, err := peerLinkByIDQ(db, id)
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	cur, err := peerLinkByIDQ(tx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -404,10 +445,17 @@ func UpdatePeerLink(db *sql.DB, id int64, p PeerLinkPatch) (*PeerLink, error) {
 		args = append(args, tok)
 	}
 	args = append(args, id)
-	if _, err := db.Exec(`UPDATE peering_links SET `+strings.Join(sets, ", ")+` WHERE id=?`, args...); err != nil {
+	if _, err := tx.Exec(`UPDATE peering_links SET `+strings.Join(sets, ", ")+` WHERE id=?`, args...); err != nil {
 		return nil, err
 	}
-	return peerLinkByIDQ(db, id)
+	l, err := peerLinkByIDQ(tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return l, nil
 }
 
 // RotatePeerLinkToken mints a fresh own token (shown once). The old proof
@@ -492,6 +540,16 @@ func SetPeerLinkState(db *sql.DB, id int64, state string) error {
 			return err
 		}
 		if cur == PeerLinkOffline {
+			return nil
+		}
+		if cur == PeerLinkConnected {
+			// #136: a reconnect committed between the guarded UPDATE and this
+			// re-read (SetPeerLinkState(→connected) is allowed from any state
+			// and runs on another pooled connection). The UPDATE saw the
+			// pre-reconnect state and matched nothing; the honest outcome is
+			// "a live channel exists, this disconnect event lost the race" —
+			// NOT the old error, which claimed "never handshaked", the exact
+			// opposite of the truth.
 			return nil
 		}
 		return fmt.Errorf("%w: link %d cannot go offline from %s (never handshaked)", ErrPeerLinkConfig, id, cur)
@@ -839,9 +897,11 @@ func PeerLinkSharesModel(db *sql.DB, linkID, modelID int64) (bool, error) {
 
 // PeerLinkShareModels builds the catalog push set for one link: the shared
 // LOCAL models that are servable (model AND backend enabled). The Owner
-// column is deliberately NOT selected: usernames never cross a peering
+// column is selected only to satisfy the shared catalogModelCols list and is
+// blanked before the frame is built (#136): usernames never cross a peering
 // link, so the frame carries no owner segment and rows land as
-// <partner-slug>/<model>.
+// <partner-slug>/<model>. Do NOT delete the blanking as dead code — the
+// LEFT JOIN users o is what feeds c.Owner.
 func PeerLinkShareModels(db *sql.DB, linkID int64) ([]CatalogShareableModel, error) {
 	rows, err := db.Query(`SELECT `+catalogModelCols+` FROM models m
 		JOIN backends b ON b.id=m.backend_id

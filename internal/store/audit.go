@@ -66,9 +66,29 @@ func writeAudit(e auditExecer, actor, action, target, detail string) error {
 // (#59: the price gate and its audit line are one unit; a gated row with no
 // audit trail is exactly the silent change the gate exists to prevent).
 // Same insert, same generation bump as InsertAudit; the table still has no
-// update or delete path anywhere.
+// update or delete path anywhere. CONTRACT (#136): the statement-time bump
+// runs BEFORE the row is visible, so a page load that counts in the window
+// between the bump and the commit memoizes a too-low total at the current
+// generation — every caller MUST call bumpAuditGen once after its Commit
+// succeeds to re-invalidate the memo (the early bump stays as the
+// rollback hedge: a bump that outruns a rollback costs one extra COUNT).
 func insertAuditTx(tx *sql.Tx, actor, action, target, detail string) error {
 	return writeAudit(tx, actor, action, target, detail)
+}
+
+// bumpAuditGen re-bumps the memo generation after a tx that wrote an audit
+// row has COMMITTED (#136). writeAudit's bump runs at statement time, so
+// for the tx path it can outrun visibility: a QueryAudit that captured the
+// generation after the bump but ran its COUNT before the commit does not
+// see the row (readers see the pre-commit snapshot), yet its stored entry
+// still matches the live generation — the too-low total would then be
+// served as "exact" until some unrelated insert bumped the generation,
+// hours later on a quiet trail. The commit is the visibility event; it must
+// invalidate the memo just like the insert does.
+func bumpAuditGen() {
+	auditCountMu.Lock()
+	auditGen++
+	auditCountMu.Unlock()
 }
 
 // #42: the filtered COUNT(*) that sizes every page is the expensive half of
@@ -143,6 +163,12 @@ func auditArgsKey(args []any) string {
 		s, ok := a.(string)
 		if !ok {
 			s = fmt.Sprintf("%T:%v", a, a)
+		} else {
+			// #136: tag the string branch too. Without it a string whose
+			// text equals another type's tag encoding (the literal
+			// "int64:5") collides with that non-string arg, re-opening the
+			// exact cross-filter hit finding 1 closed.
+			s = "s:" + s
 		}
 		b.WriteString(strconv.Itoa(len(s)))
 		b.WriteByte(':')
@@ -246,12 +272,20 @@ func QueryAudit(ctx context.Context, db *sql.DB, f AuditFilter) ([]AuditEntry, i
 							delete(auditCounts, k)
 						}
 					}
-					for len(auditCounts) >= auditCountCacheCap {
+					// #136: the FIFO loop must terminate even when the cap
+					// is degenerate (auditCountCacheCap <= 0, or every
+					// entry shares the live generation): with nothing left
+					// to evict, stop instead of spinning on an empty map
+					// with auditCountMu held.
+					for len(auditCounts) >= auditCountCacheCap && len(auditCounts) > 0 {
 						oldest, oldestSeq, first := auditCountKey{}, uint64(0), true
 						for k, v := range auditCounts {
 							if first || v.seq < oldestSeq {
 								oldest, oldestSeq, first = k, v.seq, false
 							}
+						}
+						if first {
+							break
 						}
 						delete(auditCounts, oldest)
 					}

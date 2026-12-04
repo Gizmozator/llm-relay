@@ -100,9 +100,11 @@ type modalityKeywordRule struct {
 	// scans the KEYS of the object at that path (Lemonade's checkpoints: the
 	// key "mmproj" is the cue, its value is a file path).
 	Fields []string
-	// Match tokens are matched as case-insensitive substrings. Keep them
-	// specific: a keyword rule is a guess, and a wrong guess is bounded by
-	// the manual override, not by this matcher.
+	// Match tokens are matched as case-insensitive WHOLE WORDS (#136): the
+	// occurrence must sit at non-alphanumeric boundaries (see
+	// containsModalityCue). Keep them specific: a keyword rule is a guess,
+	// and a wrong guess is bounded by the manual override, not by this
+	// matcher.
 	Match []string
 	// Modality must be one of the enum values (pinned by
 	// TestModalityDetectionConfig).
@@ -158,7 +160,11 @@ var modalityDetection = struct {
 			Dir:      dirIn,
 		},
 		// image OUT — generation (text in, image out): the model does not
-		// produce text, so the floor goes.
+		// produce text, so the floor goes. #136: these tokens are matched at
+		// WORD BOUNDARIES (see containsModalityCue) — an unanchored short cue
+		// on free text is strictly worse here than in the additive table,
+		// because an Exclusive hit DELETES the text floor: "imagen" used to
+		// match every *imagenet* classifier and publish it as a generator.
 		{
 			Fields:    []string{"labels", "recipe", "id", "checkpoints.*"},
 			Match:     []string{"sd", "stable-diffusion", "sd-turbo", "flux", "dall-e", "imagen", "sd-cpp"},
@@ -238,33 +244,65 @@ func lookupModalityPath(entry map[string]any, path string) any {
 }
 
 // modalityPathTokens reads one declared token list: a JSON array of strings.
-// Absent, null, a string, an object, a mixed or oversized array is NOT a
-// declaration and reads as unset — the same rule engineModalityList applied
-// before #129.
-func modalityPathTokens(v any) []string {
+// Absent, null, a string, an object is NOT a declaration and reads as unset —
+// the same rule engineModalityList applied before #129. A MIXED or oversized
+// array is different: it IS a declaration the crawler cannot honour, so it
+// returns nil plus the reason why it was dropped (#136) — throwing a real
+// engine declaration away in silence is the trail-less degradation the
+// parseModalityEntry docblock forbids.
+func modalityPathTokens(v any) ([]string, string) {
 	arr, ok := v.([]any)
-	if !ok || len(arr) == 0 || len(arr) > maxModalityScanValues {
-		return nil
+	if !ok || len(arr) == 0 {
+		return nil, ""
+	}
+	if len(arr) > maxModalityScanValues {
+		return nil, fmt.Sprintf("declared list exceeds %d elements: ignored", maxModalityScanValues)
 	}
 	out := make([]string, 0, len(arr))
 	for _, e := range arr {
 		s, ok := e.(string)
 		if !ok {
-			return nil
+			return nil, "declared list mixes non-string elements: ignored"
 		}
 		out = append(out, s)
 	}
-	return out
+	return out, ""
 }
 
 // declaredModalityPaths applies the PATH rules: for each direction, the first
 // rule whose path yields enum-valid tokens fills it (later rules cannot add to
 // or overwrite a filled direction — that is what keeps input_modalities ahead
 // of supported_modalities).
-func declaredModalityPaths(entry map[string]any) (in, out []string) {
+//
+// #136: a declaration that is THROWN AWAY is reported in `note` — a list whose
+// every token is outside the fixed enum (["file"], a newer spelling), or a
+// mixed/oversized list — but only when the direction it targeted ends up
+// UNFILLED. A dropped list that a later rule filled anyway is noise, not a
+// degradation; an unfilled direction silently falls through to the keyword
+// and name tiers, and the operator deserves to know the engine did speak.
+func declaredModalityPaths(entry map[string]any) (in, out []string, note string) {
+	// Dropped declarations wait per direction; a direction that fills never
+	// reports what fell before it.
+	var droppedIn, droppedOut []string
+	drop := func(dir, msg string) {
+		if dir == dirIn || dir == dirBoth {
+			droppedIn = append(droppedIn, msg)
+		}
+		if dir == dirOut || dir == dirBoth {
+			droppedOut = append(droppedOut, msg)
+		}
+	}
 	for _, r := range modalityDetection.Paths {
-		toks, _ := ParseModalities(strings.Join(modalityPathTokens(lookupModalityPath(entry, r.Path)), ","))
+		raw, why := modalityPathTokens(lookupModalityPath(entry, r.Path))
+		if why != "" {
+			drop(r.Dir, r.Path+": "+why)
+			continue
+		}
+		toks, unknown := ParseModalities(strings.Join(raw, ","))
 		if len(toks) == 0 {
+			if len(unknown) > 0 {
+				drop(r.Dir, fmt.Sprintf("declared tokens outside the enum dropped: %s", strings.Join(unknown, ",")))
+			}
 			continue
 		}
 		if (r.Dir == dirIn || r.Dir == dirBoth) && len(in) == 0 {
@@ -274,7 +312,16 @@ func declaredModalityPaths(entry map[string]any) (in, out []string) {
 			out = toks
 		}
 	}
-	return in, out
+	if len(in) == 0 {
+		note = strings.Join(droppedIn, "; ")
+	}
+	if len(out) == 0 {
+		if note != "" {
+			note += "; "
+		}
+		note += strings.Join(droppedOut, "; ")
+	}
+	return in, out, note
 }
 
 // modalityFieldStrings collects the strings one keyword field spec points at.
@@ -368,12 +415,75 @@ func modalityFieldStrings(entry map[string]any, spec string) []string {
 // tokens) is inert rather than fatal — the table is pinned by
 // TestModalityDetectionConfig, but a detector that trusted its own config would
 // be one typo from a bad probe.
+// containsModalityCue reports whether the (already lowercased) value contains
+// the cue as a WHOLE word: the bytes around the occurrence must not be
+// alphanumeric (#136). Plain substring matching let short cues fire inside
+// longer words on free-text fields — "imagen" matched every *imagenet*
+// classifier, "vision" matched "envision", "sd"/"vl"/"asr" matched inside
+// unrelated words — and on an EXCLUSIVE rule a false hit does not add a
+// modality, it DELETES the text floor. Separators the engines actually use
+// (dash, dot, slash, space, string edges) still count as boundaries, so
+// "whisper" still fires on "whisper-large-v3" and "flux" on "flux.1-dev".
+func containsModalityCue(lowered, cue string) bool {
+	for i := 0; i+len(cue) <= len(lowered); {
+		j := strings.Index(lowered[i:], cue)
+		if j < 0 {
+			return false
+		}
+		j += i
+		end := j + len(cue)
+		before := j == 0 || !isCueWordByte(lowered[j-1])
+		after := end == len(lowered) || !isCueWordByte(lowered[end])
+		if before && after {
+			return true
+		}
+		i = j + 1
+	}
+	return false
+}
+
+// isCueWordByte reports an alphanumeric ASCII byte; anything else (dash, dot,
+// slash, space, non-ASCII) is a boundary.
+func isCueWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
 func keywordModalityHits(entry map[string]any) (in, out []string) {
 	if entry == nil {
 		return nil, nil
 	}
+	// #136 (perf): resolve each distinct field spec ONCE per entry (the rules
+	// all scan the same handful of fields — without this, one entry costs
+	// rules × fields lookup walks and each map-valued field is re-collected
+	// and re-sorted once per rule), values already lowercased. The Match
+	// tokens are lowered once per entry too — the table is live data (rules
+	// can be appended at runtime, see TestModalityDetectionRuleIsDataNotCode),
+	// so it cannot be pre-derived at init, but per-entry kills the re-lowering
+	// in the inner (value, token) loop either way.
+	fields := make(map[string][]string, 4)
+	fieldVals := func(spec string) []string {
+		if v, ok := fields[spec]; ok {
+			return v
+		}
+		raw := modalityFieldStrings(entry, spec)
+		lower := make([]string, len(raw))
+		for i, s := range raw {
+			lower[i] = strings.ToLower(s)
+		}
+		fields[spec] = lower
+		return lower
+	}
+	rules := modalityDetection.Keywords
+	matchLower := make([][]string, len(rules))
+	for i, r := range rules {
+		m := make([]string, len(r.Match))
+		for j, tok := range r.Match {
+			m[j] = strings.ToLower(tok)
+		}
+		matchLower[i] = m
+	}
 	var addIn, addOut, excIn, excOut []string
-	for _, r := range modalityDetection.Keywords {
+	for i, r := range rules {
 		if !isKnownModality(r.Modality) || len(r.Match) == 0 || len(r.Fields) == 0 {
 			continue
 		}
@@ -382,10 +492,9 @@ func keywordModalityHits(entry map[string]any) (in, out []string) {
 		}
 		hit := false
 		for _, f := range r.Fields {
-			for _, v := range modalityFieldStrings(entry, f) {
-				lv := strings.ToLower(v)
-				for _, m := range r.Match {
-					if strings.Contains(lv, strings.ToLower(m)) {
+			for _, lv := range fieldVals(f) {
+				for _, m := range matchLower[i] {
+					if containsModalityCue(lv, m) {
 						hit = true
 						break
 					}

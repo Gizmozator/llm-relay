@@ -240,6 +240,23 @@ func (f *FedRowAdmin) WithheldFor(destPeer int64) bool {
 	return !fedBorrowVisible(f.Enabled, f.Vis, f.Peers[destPeer])
 }
 
+// adminRestriction orders two rows for the FedBorrowedAdmin key-collision
+// merge (#136): a price-pending row (never serves, withheld from every
+// destination) is the strictest, a disabled row next, a plain enabled row
+// the loosest. Keeping the stricter entry fails toward the admin's veto —
+// the worst outcome is a row that stays withheld until its own key is read,
+// never one the admin pulled back that gets relayed anyway.
+func adminRestriction(f *FedRowAdmin) int {
+	switch {
+	case f.PricePending:
+		return 2
+	case !f.Enabled:
+		return 1
+	default:
+		return 0
+	}
+}
+
 // FedBorrowedAdmin loads the admin flags of every hub-side materialized row
 // in ONE push (the relay filter's hoisted read, ticket #116): keyed by relay
 // origin (positive = spoke peer id, negative = peering link id, the same
@@ -253,7 +270,8 @@ func FedBorrowedAdmin(db *sql.DB) (map[int64]map[string]*FedRowAdmin, error) {
 			COALESCE(NULLIF(m.fed_wire_name,''), m.alias, m.name), m.name,
 			m.enabled, m.fed_visibility, m.price_pending
 		FROM models m JOIN backends b ON b.id=m.backend_id
-		WHERE b.base_url LIKE 'peer://%' AND b.base_url NOT LIKE 'peer://c%'`)
+		WHERE b.base_url LIKE 'peer://%' AND b.base_url NOT LIKE 'peer://c%'
+		ORDER BY m.id`)
 	if err != nil {
 		return nil, err
 	}
@@ -284,8 +302,22 @@ func FedBorrowedAdmin(db *sql.DB) (map[int64]map[string]*FedRowAdmin, error) {
 		// Both keys: the relay stamps GlobalName from the wire→canonical map
 		// when materialization has landed, and falls back to the plain frame
 		// name while a frame has raced ahead of it.
-		out[origin][wire] = f
-		out[origin][name] = f
+		//
+		// #136: the two keys can COLLIDE across rows of one origin — `wire` is
+		// provider-derived (fed_wire_name is whatever the frame called the
+		// model), so row A's wire name may equal row B's canonical name. The
+		// map drives a visibility decision, so a silent last-row-wins could
+		// re-advertise a row the admin disabled or withheld. Keep the MORE
+		// RESTRICTIVE entry on a collision (see adminRestriction); the scan is
+		// id-ordered, so the merge is deterministic whatever SQLite returns.
+		put := func(key string) {
+			if cur, ok := out[origin][key]; ok && adminRestriction(cur) > adminRestriction(f) {
+				return
+			}
+			out[origin][key] = f
+		}
+		put(wire)
+		put(name)
 		byID[modelID] = f
 	}
 	if err := rows.Err(); err != nil {

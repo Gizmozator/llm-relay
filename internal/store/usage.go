@@ -111,6 +111,12 @@ func clampTokens(v int64) int64 {
 	}
 }
 
+// InsertUsage is the context-less wrapper: NO deadline, so it parks forever
+// on conn acquisition or a wedged write lock — the exact failure
+// InsertUsageContext below exists to avoid. Production request paths must
+// call InsertUsageContext with a deadline; this wrapper is for tests and
+// whole-process contexts (#136: the federation metering callers that still
+// used it were migrated — do not add new production callers).
 func InsertUsage(db *sql.DB, e *UsageEvent) error {
 	return InsertUsageContext(context.Background(), db, e)
 }
@@ -378,7 +384,13 @@ func SummarizeUsage(ctx context.Context, db *sql.DB, f *UsageFilter, groupBy str
 	// placeholder order.
 	exprArgs := []any{}
 	if groupBy == "day" && f.TZOffset != 0 {
-		expr = `strftime('%Y-%m-%d', u.ts, ?)`
+		// #136: strftime returns NULL for a ts it cannot interpret (a
+		// malformed row — the shape busyBuckets explicitly tolerates), and a
+		// NULL bucket key scanned into a string fails the ENTIRE grouped
+		// query ("converting NULL to string"), 500ing the Usage page for
+		// every viewer whose browser sends a tz offset. COALESCE to the raw
+		// date prefix: the same text the offset-less path yields, never NULL.
+		expr = `COALESCE(strftime('%Y-%m-%d', u.ts, ?), substr(u.ts,1,10))`
 		exprArgs = append(exprArgs, fmt.Sprintf("%+d minutes", f.TZOffset))
 	}
 

@@ -1,10 +1,15 @@
 // Usage data retention (plan 2026-11-25-usage-retention-v1). usage_log is
-// the only table that grows without bound; the operator can cap it with a
+// the only table this setting caps; the operator can bound it with a
 // retention setting (0 = keep forever, the default: upgrading must never
 // delete history silently). The purge deletes in small batches, each its
 // own short transaction — one big DELETE would hold the SQLite write lock
 // for seconds and starve the small connection pool (the 504 lesson from
 // the fed-stats query), which is exactly what batching avoids.
+//
+// Known unbounded sibling (#136): audit_log is append-only too — inserts
+// only, no prune path anywhere — so this setting does not bound total DB
+// growth; an operator reading "retention" as the whole-database cap would
+// be wrong.
 package store
 
 import (
@@ -55,8 +60,12 @@ func ValidRetentionDays(days int) bool {
 // stored "5" would otherwise purge 25 days of history the API never
 // allowed deleting. Clamping keeps the read monotonic in the stored value
 // and never deletes more than the closest API-representable setting
-// would have (1..29 → 30; >3650 → 3650, which keeps at least as much as
-// any oversized value intends).
+// would have (1..29 → 30). An OVERSIZED value is NOT clamped down (#136):
+// 99999 days unambiguously means "keep essentially everything", and
+// clamping it to 3650 would DELETE up to a decade of history the stored
+// value asked to keep — the one clamp direction that can destroy history,
+// so oversized values read as forever, the same "a junk setting must never
+// cause deletion" rule that maps unparseable and negative values there.
 func RetentionDays(db *sql.DB) (int, error) {
 	v, err := GetSetting(db, SettingUsageRetentionDays)
 	if errors.Is(err, ErrNotFound) {
@@ -75,7 +84,8 @@ func RetentionDays(db *sql.DB) (int, error) {
 	case d < retentionMinDays:
 		return retentionMinDays, nil
 	case d > retentionMaxDays:
-		return retentionMaxDays, nil
+		// #136: forever, not the ceiling — see the doc above.
+		return RetentionForever, nil
 	default:
 		return d, nil
 	}

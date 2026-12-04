@@ -255,28 +255,16 @@ type HubConnectionPatch struct {
 	Enabled  *bool
 }
 
+// UpdateHubConnection applies a partial edit. #136: the merged intent is
+// built on the IN-TX re-read, not a pre-transaction snapshot — with the
+// defaults taken from `cur` a PATCH that commits between the snapshot and
+// Begin() was silently reverted (a label-only PATCH wrote back a stale
+// hub_url/hub_pin, and the stale values even fed the slug re-derivation).
+// BEGIN IMMEDIATE (DSN _txlock) serializes writers, so the in-tx read sees
+// every write that committed before the lock — the #72 rule extended from
+// hub_name to the whole row.
 func UpdateHubConnection(db *sql.DB, id int64, p HubConnectionPatch) (*HubConnection, error) {
-	cur, err := HubConnectionByID(db, id)
-	if err != nil {
-		return nil, err
-	}
-	label, hubURL, pin := cur.Label, cur.HubURL, cur.HubPin
 	token := "" // "" = keep the stored token (it is never read back out)
-	if p.Label != nil {
-		label = strings.TrimSpace(*p.Label)
-		if label == "" {
-			return nil, fmt.Errorf("%w: connection label required", ErrFedConfig)
-		}
-		if utf8.RuneCountInString(label) > FedNameMaxLen {
-			return nil, fmt.Errorf("%w: connection label must be at most %d characters", ErrFedConfig, FedNameMaxLen)
-		}
-	}
-	if p.HubURL != nil {
-		hubURL = *p.HubURL
-	}
-	if p.HubPin != nil {
-		pin = *p.HubPin
-	}
 	if p.FedToken != nil {
 		// #40: an explicitly SENT token must never collapse into the ""
 		// keep-sentinel — that silently dropped a replace (and a
@@ -293,6 +281,41 @@ func UpdateHubConnection(db *sql.DB, id int64, p HubConnectionPatch) (*HubConnec
 			return nil, fmt.Errorf("%w: fed_token cannot be empty — omit the field to keep the stored token", ErrFedConfig)
 		}
 	}
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	// Re-read the row INSIDE the tx (#72 + #136): the pre-tx snapshot is
+	// stale the moment any other writer commits, and writing the snapshot
+	// back wholesale silently reverted the live values — hub_name is a
+	// slugSource, so the revert could also re-derive the whole namespace
+	// from the wrong base (the #40 churn). Map a concurrent delete to the
+	// ErrNotFound sentinel every other read here uses (#136): a row gone
+	// between the door and the lock is a 404, not a 500.
+	live, err := scanHubConn(tx.QueryRow(`SELECT `+hubConnCols+` FROM hub_connections WHERE id=?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	label, hubURL, pin := live.Label, live.HubURL, live.HubPin
+	if p.Label != nil {
+		label = strings.TrimSpace(*p.Label)
+		if label == "" {
+			return nil, fmt.Errorf("%w: connection label required", ErrFedConfig)
+		}
+		if utf8.RuneCountInString(label) > FedNameMaxLen {
+			return nil, fmt.Errorf("%w: connection label must be at most %d characters", ErrFedConfig, FedNameMaxLen)
+		}
+	}
+	if p.HubURL != nil {
+		hubURL = *p.HubURL
+	}
+	if p.HubPin != nil {
+		pin = *p.HubPin
+	}
 	if p.HubURL != nil || p.HubPin != nil || p.FedToken != nil {
 		// The stored token is deliberately unreadable, so a URL/pin-only edit
 		// validates the pair against a stand-in: the URL and pin rules are
@@ -308,32 +331,31 @@ func UpdateHubConnection(db *sql.DB, id int64, p HubConnectionPatch) (*HubConnec
 		}
 		hubURL, pin = h, pinOut
 	}
-	tx, err := db.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	// Re-read the row INSIDE the tx (#72): the pre-tx snapshot is stale the
-	// moment a dialer hello_ack (SetHubConnectionName) lands, and writing
-	// the snapshot back wholesale silently reverted the live hub_name —
-	// hub_name is a slugSource, so the revert could also re-derive the whole
-	// namespace from the wrong base (the #40 churn). With _txlock=immediate
-	// this read sees every name write that committed before the lock.
-	live, err := scanHubConn(tx.QueryRow(`SELECT `+hubConnCols+` FROM hub_connections WHERE id=?`, id))
-	if err != nil {
-		return nil, err
-	}
 	// Re-pointing at a different hub invalidates the last-known hub name
 	// (mirror of upsertPrimaryConnection): the previous hub's label must not
 	// decorate the new hub's row — neither the display name nor the slug
-	// source — until the new handshake reports the truth.
+	// source — until the new handshake reports the truth. #136: compare the
+	// CANONICAL forms — the freshly validated hubURL against the raw stored
+	// value made a cosmetic stored difference (a trailing slash or uppercase
+	// scheme left by the 0022 migration) look like a re-point, silently
+	// clearing hub_name and re-deriving the whole namespace for an edit that
+	// re-pointed at nothing.
 	hubName := live.HubName
-	if hubURL != live.HubURL {
+	if normHubDialURL(hubURL) != normHubDialURL(live.HubURL) {
 		hubName = ""
 	}
-	if _, err := tx.Exec(`UPDATE hub_connections SET label=?, hub_url=?, hub_pin=?, hub_name=?, enabled=? WHERE id=?`,
-		label, hubURL, pin, hubName, b2i(boolOr(p.Enabled, live.Enabled)), id); err != nil {
+	res, err := tx.Exec(`UPDATE hub_connections SET label=?, hub_url=?, hub_pin=?, hub_name=?, enabled=? WHERE id=?`,
+		label, hubURL, pin, hubName, b2i(boolOr(p.Enabled, live.Enabled)), id)
+	if err != nil {
 		return nil, err
+	}
+	// #136: the row was read a moment ago on this same executor — a zero-row
+	// UPDATE means it vanished under us (mirror of upsertPrimaryConnection's
+	// guard): never let a vanished row commit as a success.
+	if n, err := res.RowsAffected(); err != nil {
+		return nil, err
+	} else if n == 0 {
+		return nil, fmt.Errorf("%w: connection %d vanished mid-write", ErrNotFound, id)
 	}
 	if token != "" {
 		if _, err := tx.Exec(`UPDATE hub_connections SET fed_token=? WHERE id=?`, token, id); err != nil {

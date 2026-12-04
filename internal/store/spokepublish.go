@@ -54,7 +54,19 @@ type spokePublishEntry struct {
 // exclusion (empty when the set is clean); it is a notice list, not an
 // error — a non-nil err is the only failure.
 func SpokePublishSet(db *sql.DB) (models []CatalogShareableModel, problems []string, err error) {
-	plain, err := ListSpokeShareable(db)
+	// #136: both halves are read in ONE tx (deferred Rollback — this is a
+	// read-only snapshot). As two autocommit reads, a group-membership commit
+	// landing between them makes the set match neither the pre- nor the
+	// post-edit state: a model removed from group G after the first read is
+	// excluded from plain AND absent from G's merged entry, so it silently
+	// vanishes from the frame; one added in the gap is published twice. The
+	// advertised set must be one snapshot — advertised ⇔ resolvable.
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback()
+	plain, err := ListSpokeShareable(tx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -63,7 +75,7 @@ func SpokePublishSet(db *sql.DB) (models []CatalogShareableModel, problems []str
 		entries = append(entries, spokePublishEntry{model: m})
 	}
 
-	groups, err := spokeShareableGroups(db)
+	groups, err := spokeShareableGroups(tx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -198,9 +210,10 @@ type spokeShareableGroup struct {
 // shareable eligible member, merged per group. A group with no shareable
 // member is simply absent (nothing was opted in — not a problem line); a
 // group whose members are all disabled drops out with them (the same
-// "advertised ⇔ resolvable" rule ListPublicCatalog applies locally).
-func spokeShareableGroups(db *sql.DB) ([]spokeShareableGroup, error) {
-	rows, err := db.Query(`SELECT g.id, g.name, m.price_in, m.price_out,
+// "advertised ⇔ resolvable" rule ListPublicCatalog applies locally). Takes
+// dbExec so SpokePublishSet can read it on its snapshot tx (#136).
+func spokeShareableGroups(q dbExec) ([]spokeShareableGroup, error) {
+	rows, err := q.Query(`SELECT g.id, g.name, m.price_in, m.price_out,
 		m.price_cache_read, m.price_cache_write, m.context_length, m.bench_tok_per_s,
 		m.concurrency_limit, m.busy_threshold_pct, m.max_tokens_cap, m.max_tokens_default,
 		m.fastpass_mode, m.fastpass_schedule, m.fastpass_limit, m.fastpass_slots,
@@ -233,7 +246,13 @@ func spokeShareableGroups(db *sql.DB) ([]spokeShareableGroup, error) {
 			return nil, err
 		}
 		if busy == 0 {
-			busy = 80 // column default (cf. UpsertFedModel): explicit before merging
+			// #136: 80 is the PROXY's fallback constant (busyPctThreshold,
+			// internal/proxy/utilization.go) — the column default is 0
+			// (see UpsertFedModel). Normalize before merging so a member
+			// that never set the threshold folds as what the proxy will
+			// actually apply; if that constant ever moves, this is the
+			// second place to update.
+			busy = 80
 		}
 		g, ok := index[id]
 		if !ok {

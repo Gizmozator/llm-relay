@@ -106,30 +106,42 @@ func validFedRedLimit(l float64) bool {
 // EUR, rolling 30 days. A stored value that cannot parse (hand-edited DB)
 // falls back to its default rather than failing every proxy request that
 // consults the limit — fail-open is the whole point of the off default.
+//
+// #136: ONE statement, one snapshot. The three keys are one logical block —
+// PutFedRedLimitConfig writes them in a single tx precisely because a torn
+// mix (new limit against the old unit) enforces the wrong thing — so the
+// read may not be three implicit transactions either: a PUT committing
+// between separate GetSetting calls could serve exactly the torn block the
+// write side refuses to create.
 func GetFedRedLimitConfig(db *sql.DB) (FedRedLimitConfig, error) {
 	out := FedRedLimitConfig{Limit: FedRedOff, Unit: FedRedUnitEUR, Window: FedRedWindow30D}
-	if v, err := GetSetting(db, SettingFedRedLimit); err == nil {
-		if f, perr := strconv.ParseFloat(v, 64); perr == nil && validFedRedLimit(f) {
-			out.Limit = f
-		}
-	} else if !errors.Is(err, ErrNotFound) {
+	rows, err := db.Query(`SELECT key, value FROM settings WHERE key IN (?, ?, ?)`,
+		SettingFedRedLimit, SettingFedRedUnit, SettingFedRedWindow)
+	if err != nil {
 		return out, err
 	}
-	if v, err := GetSetting(db, SettingFedRedUnit); err == nil {
-		if ValidFedRedUnit(v) {
-			out.Unit = v
+	defer rows.Close()
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return out, err
 		}
-	} else if !errors.Is(err, ErrNotFound) {
-		return out, err
-	}
-	if v, err := GetSetting(db, SettingFedRedWindow); err == nil {
-		if ValidFedRedWindow(v) {
-			out.Window = v
+		switch k {
+		case SettingFedRedLimit:
+			if f, perr := strconv.ParseFloat(v, 64); perr == nil && validFedRedLimit(f) {
+				out.Limit = f
+			}
+		case SettingFedRedUnit:
+			if ValidFedRedUnit(v) {
+				out.Unit = v
+			}
+		case SettingFedRedWindow:
+			if ValidFedRedWindow(v) {
+				out.Window = v
+			}
 		}
-	} else if !errors.Is(err, ErrNotFound) {
-		return out, err
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // PutFedRedLimitConfig validates and persists the whole block (PUT = full
