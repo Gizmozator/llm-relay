@@ -121,21 +121,24 @@ func (s *Server) AdminFedPerf(w http.ResponseWriter, r *http.Request, c *auth.Cl
 	bucketDur := time.Duration(bucketMinutes) * time.Minute
 	axisMin, axisErr := fedPerfAxis(data.Buckets)
 	if axisErr == nil && s.Fed != nil {
-		if sinceT, err := time.Parse(time.RFC3339, since); err == nil {
-			samples := s.Fed.PeerRTTSamples(sinceT)
-			for i := range data.Peers {
-				data.Peers[i].LinkLatency = linkLatencySeries(
-					samples[data.Peers[i].PeerID], axisMin, bucketDur, len(data.Buckets))
-				// #61: live-channel reading (no new recording) — the page
-				// captions "collecting history" when this is true but the
-				// ring above is still empty (fresh restart).
-				data.Peers[i].LinkLive = s.Fed.Online(data.Peers[i].PeerID)
-			}
+		// Bound the ring copy by the AXIS, not the window (#135): axisMin
+		// is the earliest bucket that can survive the fold below, so for
+		// all=1 (window bound = year 0) the old since-based bound copied
+		// every peer's entire ring out of rttStore on every poll just to
+		// discard it again.
+		samples := s.Fed.PeerRTTSamples(axisMin)
+		for i := range data.Peers {
+			data.Peers[i].LinkLatency = linkLatencySeries(
+				samples[data.Peers[i].PeerID], axisMin, bucketDur, len(data.Buckets))
+			// #61: live-channel reading (no new recording) — the page
+			// captions "collecting history" when this is true but the
+			// ring above is still empty (fresh restart).
+			data.Peers[i].LinkLive = s.Fed.Online(data.Peers[i].PeerID)
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"role": role, "since": since, "until": until, "bucket": bucket,
-		"max_inflight": fed.MaxInflight, "req_per_min_ceiling": fedPerfReqPerMinCeiling,
+		"max_inflight": s.Fed.InflightLimit(), "req_per_min_ceiling": fedPerfReqPerMinCeiling,
 		"buckets": data.Buckets, "peers": data.Peers, "local_latency": data.LocalLatency,
 		"host": s.fedPerfHost(axisMin, axisErr == nil, bucketDur, len(data.Buckets)),
 	})

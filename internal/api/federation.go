@@ -156,6 +156,10 @@ type FedController interface {
 	// Peers with no samples in the window are absent — a chart gap, never
 	// a zero.
 	PeerRTTSamples(since time.Time) map[int64][]fed.RTTSample
+	// InflightLimit reports the effective per-channel in-flight cap (the
+	// RELAY_PEER_MAX_INFLIGHT override when set, fed.MaxInflight otherwise)
+	// so the perf page reports the ceiling the channels actually run (#135).
+	InflightLimit() int
 }
 
 // catalogChanged tells the federation manager the shareable catalog may

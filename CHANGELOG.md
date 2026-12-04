@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Fed perf page fixes (#135): `max_inflight` now reports the **effective** per-channel cap — a hub that raised `RELAY_PEER_MAX_INFLIGHT` no longer draws the capacity ceiling at the compile-time 16 and calls the channel saturated at half its real headroom — and the pong-RTT ring copy is bounded by the bucket axis instead of the window, so an `all=1` poll no longer copies every peer's entire ring out of the store only to discard it
+
 - Self-service federation hardening (#135): a peer name is bounded to the same 64 characters as every other federation name (uncapped, one call parked a ~1 MiB name in the row, the audit detail and every list); and a peer or hub connection deleted concurrently now answers **404** instead of a 500 — with the hub-connection teardown (dialer stop + materialized-row purge) still running on that path so a half-finished concurrent delete cannot leave an orphan dialer or routable ghost rows
 
 - The audit actor namespace is now reserved at both username writers (#135): registering **`system`** (the machine channel's actor) or a **`user#<digits>`** name (the vanished-account fallback shape) answers 400 — an invitee could previously forge machine-channel entries in the append-only trail, and the documented `actor=system` filter silently mixed in human actions; a failed `QueryAudit` now logs like every other failure path in the file instead of erroring the admin dashboard without a trace
