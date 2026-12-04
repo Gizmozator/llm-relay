@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- The audit actor namespace is now reserved at both username writers (#135): registering **`system`** (the machine channel's actor) or a **`user#<digits>`** name (the vanished-account fallback shape) answers 400 — an invitee could previously forge machine-channel entries in the append-only trail, and the documented `actor=system` filter silently mixed in human actions; a failed `QueryAudit` now logs like every other failure path in the file instead of erroring the admin dashboard without a trace
+
 - Scan-3 api hardening batch (#135): the API key name gained a 64-byte bound (400 beyond, the #83 oversized-row class); a failed login's DB-error log line clips the attacker-chosen username instead of writing up to 1 MiB per request; and `/api/info` now answers a TLS-fingerprint **lookup failure** with `tls_fingerprint_error: true` instead of being byte-identical to "no certificate configured" — a spoke admin is no longer told to skip `hub_pin` because of a transient DB error
 
 - Benchmarks no longer ride `http.DefaultClient` (#135): the benchmark carries the backend's API key, so it now runs on a dedicated client mirroring the forwarding/probe/health network policy — no env-proxy (HTTP(S)_PROXY can never reroute a benchmark or carry a backend key to an unconfigured host) and redirects refused, on the remote transport too; and a model whose backend row was deleted since discovery answers **404 "backend not found"** on benchmark instead of a retryable-looking 500 (the redetect mapping)

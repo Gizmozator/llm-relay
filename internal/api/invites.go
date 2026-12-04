@@ -237,6 +237,13 @@ func (s *Server) Signup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errUsernameTooLong)
 		return
 	}
+	// The audit actor namespace is reserved (#135): the invite flow's
+	// user.create/invite.use pair would land under an actor no human may
+	// own, and the trail can never be corrected later.
+	if reservedActorName(in.Username) {
+		writeErr(w, http.StatusBadRequest, "username is reserved")
+		return
+	}
 	hash, err := auth.HashPassword(in.Password)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal error")

@@ -64,6 +64,13 @@ func (s *Server) AdminCreateUser(w http.ResponseWriter, r *http.Request, c *auth
 		writeErr(w, http.StatusBadRequest, errUsernameTooLong)
 		return
 	}
+	// The audit actor namespace is reserved (#135): an account named
+	// "system" or "user#7" would forge machine-channel / vanished-account
+	// actors in the append-only trail.
+	if reservedActorName(in.Username) {
+		writeErr(w, http.StatusBadRequest, "username is reserved")
+		return
+	}
 	// display_name is the sibling free-text field on this request (#83
 	// ocr round): trim + cap it here too, or one admin POST still parks
 	// a megabyte row (decode caps the body at 1 MiB).
