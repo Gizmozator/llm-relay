@@ -99,7 +99,7 @@ func NewRegistry(db *sql.DB, opts *Options, name, version string) *Registry {
 		if hn, err := os.Hostname(); err == nil && hn != "" {
 			o.InstanceName = buildver.DisplayInstance(hn)
 		} else {
-			o.InstanceName = "llm-relay"
+			o.InstanceName = buildver.DefaultInstanceName
 		}
 	}
 	if name != "" {

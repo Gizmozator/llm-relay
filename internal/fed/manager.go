@@ -140,7 +140,7 @@ func NewManager(db *sql.DB, opts *Options) *Manager {
 		if hn, err := os.Hostname(); err == nil && hn != "" {
 			o.InstanceName = version.DisplayInstance(hn)
 		} else {
-			o.InstanceName = "llm-relay"
+			o.InstanceName = version.DefaultInstanceName
 		}
 	}
 	if o.Version == "" {

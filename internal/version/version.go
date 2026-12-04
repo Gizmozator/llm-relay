@@ -15,7 +15,19 @@ import (
 // describeRe matches the stamp shape above. The offset group (commits
 // since the tag) only appears in git-describe form; -dirty may follow
 // either form.
+//
+// NOTE: the tag part must be a BARE semver triple. A tag containing a
+// hyphen (v1.0.0-rc1) makes git describe emit v1.0.0-rc1-3-gabc1234,
+// which does not match here: every comparison degrades to unknown and
+// IsRelease returns false — release tags must stay bare vX.Y.Z (#137).
 var describeRe = regexp.MustCompile(`^[vV]?(\d+)\.(\d+)\.(\d+)(?:-(\d+)-g[0-9a-fA-F]+)?(?:-dirty)?$`)
+
+// DefaultInstanceName is the display name used when no human-readable name
+// exists: a Docker container-ID hostname (DisplayInstance) or a failed
+// os.Hostname() lookup at the call sites. Display-only like every
+// DisplayInstance result — never an identifier (#137: one constant so the
+// fed/remote fallbacks cannot drift from this one).
+const DefaultInstanceName = "llm-relay"
 
 // containerIDRe matches a Docker short container ID exactly: 12 lowercase
 // hex chars. `docker run` assigns this as the container's hostname, so
@@ -43,7 +55,7 @@ var containerIDRe = regexp.MustCompile(`^[0-9a-f]{12}$`)
 // per-container hex (#123 review: the name is not an identifier).
 func DisplayInstance(hostname string) string {
 	if containerIDRe.MatchString(hostname) {
-		return "llm-relay"
+		return DefaultInstanceName
 	}
 	return hostname
 }
