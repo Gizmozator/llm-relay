@@ -163,10 +163,27 @@ func UpdateBackendOwned(db *sql.DB, id, owner int64, name, baseURL *string, apiK
 			return nil, err
 		}
 	}
+	// #136: the final guarded re-read runs INSIDE the tx, before Commit.
+	// The post-commit BackendOwnedBy(db, …) was a separate snapshot: a
+	// concurrent admin delete or ownership change between the Commit and
+	// that read answered ErrNotFound (or returned a row that no longer
+	// reflects this write) for a PATCH that actually succeeded. Same guard
+	// (ownBackendsWhere), ModelCount counted on the same executor.
+	b, err := scanBackend(tx.QueryRow(`SELECT `+backendCols+`
+		FROM backends b WHERE b.id=? AND `+ownBackendsWhere, id, owner))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM models WHERE backend_id=?`, id).Scan(&b.ModelCount); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	return BackendOwnedBy(db, id, owner)
+	return b, nil
 }
 
 // DeleteBackendOwned removes the caller's own backend. The owner+synthetic
@@ -178,23 +195,34 @@ func UpdateBackendOwned(db *sql.DB, id, owner int64, name, baseURL *string, apiK
 // delete: models must be removed first (409) — a user cannot silently take
 // the shared catalog down with their machine. The DELETE itself still carries
 // the owner guard, so nothing slips through even if state shifts in between.
+//
+// #136: guard, count and DELETE run in ONE tx. As three separate statements
+// a model added between the count and the DELETE left the backend deleted
+// while its catalog rows survived — models pointing at a backend that no
+// longer exists (no FK on models.backend_id). BEGIN IMMEDIATE serializes
+// against the model-add, so the count is true for the delete that follows.
 func DeleteBackendOwned(db *sql.DB, id, owner int64) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	var one int
-	err := db.QueryRow(`SELECT 1 FROM backends b WHERE b.id=? AND `+ownBackendsWhere, id, owner).Scan(&one)
+	err = tx.QueryRow(`SELECT 1 FROM backends b WHERE b.id=? AND `+ownBackendsWhere, id, owner).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
 	if err != nil {
 		return err
 	}
-	n, err := BackendModelCount(db, id)
-	if err != nil {
+	var n int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM models WHERE backend_id=?`, id).Scan(&n); err != nil {
 		return err
 	}
 	if n > 0 {
 		return fmt.Errorf("%w: backend still has catalog models; remove them first", ErrConflict)
 	}
-	res, err := db.Exec(`DELETE FROM backends WHERE id=? AND owner_user_id=?
+	res, err := tx.Exec(`DELETE FROM backends WHERE id=? AND owner_user_id=?
 		AND base_url NOT LIKE 'peer://%' AND base_url NOT LIKE 'hub://%'`, id, owner)
 	if err != nil {
 		return err
@@ -206,5 +234,5 @@ func DeleteBackendOwned(db *sql.DB, id, owner int64) error {
 	if rows == 0 {
 		return ErrNotFound
 	}
-	return nil
+	return tx.Commit()
 }

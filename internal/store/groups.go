@@ -556,17 +556,33 @@ func UpdateGroup(db *sql.DB, id int64, name *string, enabled *bool, members []Gr
 		// members (the group owns the public name); an expose_members pool
 		// keeps them public — pool name and member names are listed side by
 		// side on /v1/models and each bills at its own price. Departing
-		// members get their recorded pre-join visibility back, EXCEPT under
-		// the flag, where leaving must not hide the member the pool exposed:
-		// it stays public (an admin who wants it hidden hides it by hand).
+		// members get their recorded pre-join visibility back, EXCEPT when
+		// the pool was ALREADY exposing them (#136), where leaving must not
+		// hide the member the pool exposed: it stays public (an admin who
+		// wants it hidden hides it by hand). A flag flipped ON by this same
+		// call never exposed the departing members, so they get the record
+		// back — even when that record is 'internal'.
 		if finalExpose == 1 {
 			if _, err := tx.Exec(`UPDATE models SET visibility='public'
 				WHERE id IN (SELECT model_id FROM model_group_members WHERE group_id=?)`, id); err != nil {
 				return nil, err
 			}
-			for mid := range was {
+			for mid, prev := range was {
 				if !seen[mid] {
-					if _, err := tx.Exec(`UPDATE models SET visibility='public' WHERE id=?`, mid); err != nil {
+					// #136: "leaving must not hide the member the pool
+					// exposed" only holds when the pool WAS exposing them
+					// (prevExpose == 1). When THIS call flips the flag on,
+					// the departing members were hidden by the plain group,
+					// never exposed by a pool — and their recorded
+					// prev_visibility is the admin's pre-join state, which
+					// may legitimately be 'internal' (hidden by hand).
+					// Forcing public here published a model the admin had
+					// deliberately hidden; restore the record instead.
+					vis := prev
+					if prevExpose == 1 {
+						vis = "public"
+					}
+					if _, err := tx.Exec(`UPDATE models SET visibility=? WHERE id=?`, vis, mid); err != nil {
 						return nil, err
 					}
 				}
