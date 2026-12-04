@@ -846,7 +846,11 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 				priceChangeDetail(curPrice, newPrice)); err != nil {
 				return PriceGatePending, err
 			}
-			return PriceGatePending, tx.Commit()
+			if err := tx.Commit(); err != nil {
+				return PriceGatePending, err
+			}
+			bumpAuditGen() // #136: the audit row is visible now — re-invalidate the count memo
+			return PriceGatePending, nil
 		}
 		// Prices match the stored row: apply everything as before, and clear
 		// any gate this row carries — the provider restoring the agreed
@@ -925,7 +929,11 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 			"provider re-pushed the stored prices; serving resumed ("+priceChangeDetail(curPrice, newPrice)+")"); err != nil {
 			return PriceGateCleared, err
 		}
-		return PriceGateCleared, tx.Commit()
+		if err := tx.Commit(); err != nil {
+			return PriceGateCleared, err
+		}
+		bumpAuditGen() // #136: audit row visible — re-invalidate the count memo
+		return PriceGateCleared, nil
 	}
 	// busy_threshold_pct explicit (column default is 0, cf. AddModels).
 	// fed_visibility 'all' (#116): a materialized row is born INHERIT — the
@@ -955,7 +963,11 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 			"re-materialized at previously accepted prices ("+PriceSet(birth)+")"); err != nil {
 			return PriceGateNone, err
 		}
-		return PriceGateNone, tx.Commit()
+		if err := tx.Commit(); err != nil {
+			return PriceGateNone, err
+		}
+		bumpAuditGen() // #136: audit row visible — re-invalidate the count memo
+		return PriceGateNone, nil
 	}
 	// #124 birth gate: the row is born price_pending=1 with the proposal in
 	// BOTH the active and the pending columns (Decision 2). The active copy
@@ -976,7 +988,11 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 		"first materialization awaits price acceptance ("+PriceSet(birth)+")"); err != nil {
 		return PriceGateNone, err
 	}
-	return PriceGateBirth, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return PriceGateNone, err
+	}
+	bumpAuditGen() // #136: audit row visible — re-invalidate the count memo
+	return PriceGateBirth, nil
 }
 
 // insertMaterializedModelCols is the shared column list of the two INSERT
