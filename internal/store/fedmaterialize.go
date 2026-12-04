@@ -846,6 +846,19 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 				priceChangeDetail(curPrice, newPrice)); err != nil {
 				return PriceGatePending, err
 			}
+			// #136: this arm renames the row too (the UPDATE above writes
+			// name=?), so the durable acceptance must move with it. The
+			// clear arm's rekey cannot catch it later — by then the row
+			// already carries the new name — and a record left behind under
+			// the stale name both loses the admin's decision (a restart
+			// re-pushes under the new name, finds no record, and re-gates a
+			// price the admin accepted) and can wrongly auto-accept a
+			// stranger that later claims the freed name.
+			if rowName != in.Name {
+				if err := moveAcceptedPriceHistory(tx, rowName, in.Name); err != nil {
+					return PriceGatePending, err
+				}
+			}
 			if err := tx.Commit(); err != nil {
 				return PriceGatePending, err
 			}
@@ -914,9 +927,10 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 		// pre-namespacing migration) and leaves it UNGATED — the durable
 		// acceptance must move to the new name, or the next restart's re-push
 		// under that name finds no record and re-gates a price the admin
-		// already accepted. The gated arms (change gate, birth gate) are
-		// untouched: a gated row does not serve, and its rename re-keys when
-		// the gate lifts through this arm.
+		// already accepted. The CHANGE-gate arm re-keys its own rename now
+		// (#136 — deferring it to this arm was wrong: after the gate arm's
+		// rename, rowName == in.Name here and the rekey would be skipped);
+		// the birth gate inserts fresh rows and has no history to move.
 		if rowName != in.Name {
 			if err := rekeyAcceptedPrice(tx, rowName, in.Name, newPrice); err != nil {
 				return PriceGateNone, err
@@ -1108,6 +1122,27 @@ func matchAcceptedPrice(q rowQuerier, name string, p [4]int64) (bool, error) {
 	return ok == 1, nil
 }
 
+// moveAcceptedPriceHistory copies the whole durable acceptance history from
+// one canonical name to another and frees the old key (#128, #136). The
+// history is the admin's decision set for the ROW, not for one price: a
+// name keeps EVERY price it was ever accepted at (composite PK), so a move
+// must carry all of it — collapsing it to the current quadruple would
+// re-gate an older accepted price the provider later walks back to across a
+// restart. ON CONFLICT DO NOTHING dedupes against records the new name
+// already holds; the DELETE runs only after the copy so a failure leaves
+// the history intact under the old key.
+func moveAcceptedPriceHistory(q dbExec, oldName, newName string) error {
+	if _, err := q.Exec(`INSERT INTO fed_price_accepted(name, price_in, price_out,
+			price_cache_read, price_cache_write)
+		SELECT ?, price_in, price_out, price_cache_read, price_cache_write
+		FROM fed_price_accepted WHERE name=?
+		ON CONFLICT DO NOTHING`, newName, oldName); err != nil {
+		return err
+	}
+	_, err := q.Exec(`DELETE FROM fed_price_accepted WHERE name=?`, oldName)
+	return err
+}
+
 // rekeyAcceptedPrice moves the durable acceptance records from one canonical
 // name to another (#128): the UPDATE arm of UpsertFedModelGated renames a
 // row matched through the alias or legacy-name arm (a hub slug change, a
@@ -1116,10 +1151,13 @@ func matchAcceptedPrice(q rowQuerier, name string, p [4]int64) (bool, error) {
 // name would find no record and re-gate a price the admin already accepted.
 // Only an UNGATED row's rename reaches here (its record exists by
 // construction: accept writes it, and the 0037 backfill wrote it for every
-// pre-#128 serving row), so the move is unconditional: delete the old
-// name's history, insert the new name at the row's current prices.
+// pre-#128 serving row), so the move is unconditional: copy the old name's
+// FULL history to the new name (#136 — a single-row collapse contradicted
+// the documented keep-every-price rule: accept P, accept Q, rename dropped P
+// and a walk-back to P re-gated), then record the row's current prices too
+// (the 0037 backfill or a legacy row may hold no record for them yet).
 func rekeyAcceptedPrice(q dbExec, oldName, newName string, p [4]int64) error {
-	if _, err := q.Exec(`DELETE FROM fed_price_accepted WHERE name=?`, oldName); err != nil {
+	if err := moveAcceptedPriceHistory(q, oldName, newName); err != nil {
 		return err
 	}
 	return recordAcceptedPrice(q, newName, p)
@@ -1417,6 +1455,16 @@ func DeleteFedModelsNotIn(db *sql.DB, backendID int64, keep []string) error {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM fed_allowlist WHERE model_id IN (`+sel+`)`,
+		append([]any{backendID}, args...)...); err != nil {
+		return err
+	}
+	// #136: the prune frees these canonical names, and migration 0037's rule
+	// is that a freed name must NOT keep an acceptance ("a stranger must not
+	// inherit an acceptance the admin made for someone else") — the permanent
+	// teardowns already do this, the prune was the gap. A provider that
+	// re-shares the model later re-arms the birth gate; that is the honest
+	// cost of the name being claimable by anyone once this box drops it.
+	if _, err := tx.Exec(`DELETE FROM fed_price_accepted WHERE name IN (SELECT name FROM models WHERE backend_id=?`+clause+`)`,
 		append([]any{backendID}, args...)...); err != nil {
 		return err
 	}

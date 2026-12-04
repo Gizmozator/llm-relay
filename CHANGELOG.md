@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Durable price-acceptance records (#128) now follow a row through the CHANGE-gate rename (the acceptance used to stay under the stale name, so a restart re-gated an accepted price), keep their FULL history when re-keyed (a rename no longer drops older accepted prices a provider may walk back to), and are forgotten when a catalog prune frees a canonical name — closing the gap where a later stranger claiming that name inherited someone else's approval (#136)
+
 - Audit count memo hardening (#136): a tx-path audit insert now re-bumps the memo generation after its transaction COMMITS, so a page load that counted in the window between the statement-time bump and the commit can no longer serve a permanently too-low total; the arg-key encoder tags the string branch (a string can no longer collide with another type's tag encoding); and a degenerate cache cap (<=0) no longer spins the eviction loop with the memo lock held
 
 - `UpdateHubConnection` merges the PATCH onto the in-transaction row instead of a pre-transaction snapshot (a concurrent PATCH can no longer be silently reverted), treats a cosmetically different stored `hub_url` (legacy-migrated trailing slash / uppercase scheme) as the same hub so a token-only edit no longer clears `hub_name` and churns the namespace, maps a concurrently deleted row to 404, and refuses a zero-row update (#136)
