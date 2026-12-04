@@ -54,12 +54,30 @@ MODELS_B=(qwen3-coder-32b nova-hybrid-70b)
 say() { printf 'demo-seed: %s\n' "$*" >&2; }
 
 MOCK_PIDS=()
+# Cleanup mirrors scripts/e2e-federation.sh (#137): "${MOCK_PIDS[@]:-}" is
+# safe on an empty array under set -u on bash < 4.4 (macOS still ships 3.2
+# and #!/usr/bin/env bash picks it up); SIGTERM gets a bounded wait before
+# SIGKILL so a mock that ignores TERM cannot keep 18765/18766 bound and
+# poison the next run; INT/TERM trap explicitly so the run ENDS on Ctrl-C
+# instead of resuming mid-flight after the EXIT trap.
 cleanup() {
-  local rc=$?
-  for pid in "${MOCK_PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
+  local rc=$? p
+  for p in "${MOCK_PIDS[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null || true; done
+  local deadline=$((SECONDS + 5))
+  for p in "${MOCK_PIDS[@]:-}"; do
+    [ -n "$p" ] || continue
+    while kill -0 "$p" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.2; done
+    if kill -0 "$p" 2>/dev/null; then
+      say "note: pid $p ignored SIGTERM — sending SIGKILL"
+      kill -9 "$p" 2>/dev/null || true
+    fi
+    wait "$p" 2>/dev/null || true
+  done
   exit $rc
 }
 trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 # ---- mock upstreams --------------------------------------------------------
 python3 scripts/mock-engine.py "$MOCK_PORT_A" "${MODELS_A[@]}" &
@@ -81,6 +99,11 @@ done
 say "mock engines up on :${MOCK_PORT_A} and :${MOCK_PORT_B}"
 
 # ---- admin API helpers ------------------------------------------------------
+# LOCAL-ONLY assumption (#137), same tradeoff e2e-federation.sh documents
+# above its req helper: the admin password (in -d) and the bearer token (in
+# -H) ride on the curl command line — visible to any local user via ps /
+# /proc/<pid>/cmdline — and the default RELAY_URL is plain HTTP. Point this
+# script at a loopback relay only.
 TOKEN=$(curl -fsS -X POST "${RELAY_URL}/api/auth/login" \
   -H 'Content-Type: application/json' \
   -d "$(jq -nc --arg u "$ADMIN_USER" --arg p "$ADMIN_PASS" '{username:$u,password:$p}')" \
@@ -88,14 +111,34 @@ TOKEN=$(curl -fsS -X POST "${RELAY_URL}/api/auth/login" \
 [ -n "$TOKEN" ] && [ "$TOKEN" != null ] || { say "login failed for ${ADMIN_USER}"; exit 1; }
 say "logged in to ${RELAY_URL}"
 
-api() { # api METHOD PATH [JSON_BODY]
-  local method=$1 path=$2 body=${3-}
-  if [ -n "$body" ]; then
-    curl -fsS -X "$method" "${RELAY_URL}${path}" \
-      -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' -d "$body"
-  else
-    curl -fsS -X "$method" "${RELAY_URL}${path}" -H "Authorization: Bearer ${TOKEN}"
-  fi
+# api METHOD PATH [JSON_BODY] — prints the response body on stdout; any
+# non-2xx (or transport failure) prints status + body to stderr and aborts.
+# The old `curl -fsS` shape threw every validation message away and died
+# with exit 22 under set -e, so a rejected PATCH gave no clue which call or
+# why; and an empty $3 — exactly what a failed $(jq ...) substitution
+# produces — silently downgraded to a bodyless request (#137, reusing
+# e2e-federation.sh's req shape).
+api() {
+  local method=$1 path=$2 body=${3-} r code
+  case "$method" in
+    POST|PATCH|PUT)
+      [ -n "$body" ] || { say "api: $method $path called with an empty body (failed jq substitution?)"; exit 1; }
+      ;;
+  esac
+  local args=(-sS -m 25 -X "$method" -H "Authorization: Bearer ${TOKEN}" \
+    -H 'Content-Type: application/json' -w '\n%{http_code}')
+  # if-form, not `[ -n ] && ...`: a false test as the last command of the
+  # function body would trip set -e on every bodyless GET.
+  if [ -n "$body" ]; then args+=(--data "$body"); fi
+  r=$(curl "${args[@]}" "${RELAY_URL}${path}") || { say "api: transport failure: $method $path"; exit 1; }
+  code=${r##*$'\n'}
+  case "$code" in
+    2??) printf '%s' "${r%$'\n'*}" ;;
+    *)
+      say "api: $method $path → HTTP $code: $(printf '%s' "${r%$'\n'*}" | head -c 300)"
+      exit 1
+      ;;
+  esac
 }
 
 backend_id() { # name -> id ("" when absent)
@@ -106,7 +149,11 @@ add_backend() { # name url -> id
   local name=$1 url=$2 id
   id=$(backend_id "$name")
   if [ -n "$id" ]; then
-    say "backend ${name} exists (#${id})"
+    # Re-point the existing row at THIS run's engine (#137): a re-run with
+    # different MOCK_PORT_* (or a backend left behind by an earlier run)
+    # must not keep syncing from a dead or hijacked old port.
+    api PATCH "/api/admin/backends/${id}" "$(jq -nc --arg u "$url" '{base_url:$u}')" >/dev/null
+    say "backend ${name} exists (#${id}), base_url re-pointed to ${url}"
   else
     id=$(api POST /api/admin/backends \
       "$(jq -nc --arg n "$name" --arg u "$url" '{name:$n,base_url:$u}')" | jq -r .id)
@@ -115,12 +162,25 @@ add_backend() { # name url -> id
   printf '%s' "$id"
 }
 
-sync_models() { # backend_id model_id... (server skips existing names)
-  local id=$1
-  shift
-  local list
+sync_models() { # backend_id backend_name model_id... (server skips existing names)
+  local id=$1 bname=$2
+  shift 2
+  local list resp created m
   list=$(printf '%s\n' "$@" | jq -Rn '[inputs]')
-  api POST "/api/admin/backends/${id}/models" "$(jq -nc --argjson m "$list" '{model_ids:$m}')" >/dev/null
+  resp=$(api POST "/api/admin/backends/${id}/models" "$(jq -nc --argjson m "$list" '{model_ids:$m}')")
+  # The sync answers 201 {"created":[...]} and silently SKIPS ids already
+  # present — throwing the body away made "created 7" and "created nothing
+  # because the engine advertises different names" indistinguishable
+  # (#137). Report the count, then assert every requested name resolves so
+  # the error names the backend/model that is missing.
+  created=$(printf '%s' "$resp" | jq -r '.created | length' 2>/dev/null || echo '?')
+  say "backend ${bname}: sync created ${created} new row(s)"
+  for m in "$@"; do
+    if [ -z "$(model_id "$bname" "$m")" ]; then
+      say "model ${m} did not resolve on ${bname} after sync — the engine does not advertise it?"
+      exit 1
+    fi
+  done
 }
 
 model_id() { # backend_name model_name -> id
@@ -149,8 +209,8 @@ ensure_user() { # username -> id
 # ---- backends + sync --------------------------------------------------------
 BOX_A=$(add_backend demo-box-a "http://127.0.0.1:${MOCK_PORT_A}")
 BOX_B=$(add_backend demo-box-b "http://127.0.0.1:${MOCK_PORT_B}")
-sync_models "$BOX_A" "${MODELS_A[@]}"
-sync_models "$BOX_B" "${MODELS_B[@]}"
+sync_models "$BOX_A" demo-box-a "${MODELS_A[@]}"
+sync_models "$BOX_B" demo-box-b "${MODELS_B[@]}"
 say "models synced"
 
 # ---- users ------------------------------------------------------------------
