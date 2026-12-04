@@ -82,16 +82,19 @@ func (s *Server) chatModelTarget(name string) (*store.Target, error) {
 	if err != nil {
 		return nil, err
 	}
-	entries, err := store.ListPublicCatalog(s.DB)
+	// Targeted single-name probe (#135): the old shape materialized the
+	// ENTIRE public catalog (groups query + every public model row + sort)
+	// twice per user turn just to answer "is this one name in it?" — on a
+	// hub carrying many materialized rows the cheapest part of the request
+	// was the most expensive query. Same rule, same 404 shape.
+	ok, err := store.NameInPublicCatalog(s.DB, name)
 	if err != nil {
 		return nil, err
 	}
-	for _, e := range entries {
-		if e.Name == name {
-			return tgt, nil
-		}
+	if !ok {
+		return nil, errChatModelNotVisible
 	}
-	return nil, errChatModelNotVisible
+	return tgt, nil
 }
 
 // backendServes reports whether backendID is one of the backends the

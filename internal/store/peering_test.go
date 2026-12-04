@@ -539,3 +539,64 @@ func TestSetPeerLinkShareDedupes(t *testing.T) {
 		t.Fatalf("share list = %v, want exactly [%d]", mIDs, m.ID)
 	}
 }
+
+// SetPeerLinkSharePatch (#135): a nil half keeps the stored half, resolved
+// inside the setter's own transaction. The handler used to read the list,
+// overlay the body and write both halves back as two separate transactions,
+// so two concurrent partial PUTs each merged a stale half and the last
+// commit silently reverted the other.
+func TestSetPeerLinkSharePatch(t *testing.T) {
+	d := migratedDB(t)
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub, FedName: "relay-a"}); err != nil {
+		t.Fatal(err)
+	}
+	link, _, err := store.CreatePeerLink(d, "to-b", "https://relay-b.example", "tok", store.PeerDirListener)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := store.CreateBackend(d, "local", "http://127.0.0.1:9", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.CreateModel(d, b.ID, "up-a", "alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := store.CreateGroup(d, "pool-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed both halves.
+	if err := store.SetPeerLinkShare(d, link.ID, []int64{m.ID}, []int64{g.ID}); err != nil {
+		t.Fatal(err)
+	}
+	// Patch the model half only: the group half survives, and the resolved
+	// halves come back for the caller's audit line.
+	empty := []int64{}
+	mRes, gRes, err := store.SetPeerLinkSharePatch(d, link.ID, &empty, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mRes) != 0 || len(gRes) != 1 || gRes[0] != g.ID {
+		t.Fatalf("patch returned %v/%v, want []/[%d]", mRes, gRes, g.ID)
+	}
+	mids, gids, err := store.PeerLinkShare(d, link.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mids) != 0 || len(gids) != 1 || gids[0] != g.ID {
+		t.Fatalf("stored = %v/%v, want []/[%d]", mids, gids, g.ID)
+	}
+	// Patch the group half only: the (now empty) model half survives.
+	groups := []int64{}
+	if _, _, err := store.SetPeerLinkSharePatch(d, link.ID, nil, &groups); err != nil {
+		t.Fatal(err)
+	}
+	if mids, gids, err = store.PeerLinkShare(d, link.ID); err != nil || len(mids) != 0 || len(gids) != 0 {
+		t.Fatalf("after empty group patch = %v/%v (%v)", mids, gids, err)
+	}
+	// Unknown link: ErrNotFound (the handler's 404 door).
+	if _, _, err := store.SetPeerLinkSharePatch(d, 999, nil, nil); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("unknown link err = %v, want ErrNotFound", err)
+	}
+}

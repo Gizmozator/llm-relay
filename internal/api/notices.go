@@ -53,8 +53,15 @@ func parseNoticeExpiry(v string) (string, error) {
 	if err != nil {
 		return "", errors.New("expires_at must be RFC3339 (e.g. 2026-12-01T08:00:00Z)")
 	}
-	t = t.UTC()
-	if !t.After(time.Now().UTC()) {
+	// Second granularity (#135): Format(RFC3339) drops the fractional
+	// seconds and the store's activity rule is a string compare against a
+	// second-granular now(), so the future check must run on the exact
+	// shape that gets persisted — otherwise a sub-second expiry passes a
+	// full-precision compare, stores as `...:00Z`, and is born dead: never
+	// served by either read, swept by the expiry sweep, and it still
+	// occupies a cap slot until then.
+	t = t.UTC().Truncate(time.Second)
+	if !t.After(time.Now().UTC().Truncate(time.Second)) {
 		return "", errors.New("expires_at must be in the future")
 	}
 	return t.Format(time.RFC3339), nil

@@ -16,10 +16,20 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"llm-relay/internal/auth"
 	"llm-relay/internal/store"
 )
+
+// clampRunes cuts s to at most n runes (the notice bounds are rune counts,
+// matching store.NoticeTitleMaxRunes/NoticeBodyMaxRunes).
+func clampRunes(s string, n int) string {
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	return string([]rune(s)[:n])
+}
 
 // pricePerM renders one micro-unit price as a per-1M-tokens string for the
 // default notice text (trailing zeros trimmed, same shape the web shows).
@@ -125,9 +135,15 @@ func (s *Server) AdminAcceptModelPrice(w http.ResponseWriter, r *http.Request, c
 	// accept must not 400 a decision that posts nothing.
 	var title, body *string
 	if in.Notify != nil && *in.Notify {
+		// An explicitly empty (or whitespace) title means "use the
+		// generated default", not a refusal: the accept drawer sends the
+		// raw input state, so clearing the prefilled field must not 400 the
+		// price decision (#135 — validateNoticeText would otherwise answer
+		// "title is required" and the accept would never happen).
 		if in.Title != nil {
-			t := strings.TrimSpace(*in.Title)
-			title = &t
+			if t := strings.TrimSpace(*in.Title); t != "" {
+				title = &t
+			}
 		}
 		body = in.Body
 		if err := validateNoticeText(title, body, nil); err != nil {
@@ -147,12 +163,22 @@ func (s *Server) AdminAcceptModelPrice(w http.ResponseWriter, r *http.Request, c
 	// un-advertised to the spokes until the next unrelated push event.
 	s.catalogChanged()
 	out := map[string]any{}
-	if m, err := store.ModelByID(s.DB, id); err == nil {
+	if m, err := store.ModelByID(s.DB, id); err != nil {
+		// The accept landed; the contract says the response carries the
+		// updated row, so a failed read-back must be loud, not a silently
+		// missing "model" key (#135).
+		log.Printf("price-gate accept: model %d read-back after accept failed: %v", id, err)
+	} else {
 		out["model"] = m
 	}
 	if in.Notify != nil && *in.Notify {
 		currency, _ := s.currencySetting()
 		defTitle, defBody := priceNoticeDefault(pc.Name, currency, pc.Old, pc.New)
+		// The generated text interpolates a provider-supplied name with no
+		// length bound anywhere in the materialize path — clamp it to the
+		// bounds every other notice writer enforces (#135).
+		defTitle = clampRunes(defTitle, store.NoticeTitleMaxRunes)
+		defBody = clampRunes(defBody, store.NoticeBodyMaxRunes)
 		nTitle, nBody := defTitle, defBody
 		if title != nil && *title != "" {
 			nTitle = *title

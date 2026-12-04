@@ -1426,3 +1426,84 @@ func TestResolveTargetFreshPerCall(t *testing.T) {
 		}
 	}
 }
+
+// NameInPublicCatalog (#135): the targeted single-name form of the public
+// catalog rule — it must agree with ListPublicCatalog on every shape, at
+// one bounded probe instead of materializing the whole catalog.
+func TestNameInPublicCatalog(t *testing.T) {
+	d := migratedDB(t)
+	b, err := store.CreateBackend(d, "eng", "http://127.0.0.1:1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateModel(d, b.ID, "pub", "pub-model"); err != nil {
+		t.Fatal(err)
+	}
+	member, err := store.CreateModel(d, b.ID, "mem", "member-x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE models SET visibility='internal' WHERE id=?`, member.ID); err != nil {
+		t.Fatal(err)
+	}
+	g, err := store.CreateGroup(d, "pool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateGroup(d, g.ID, nil, nil, []store.GroupMemberInput{{ModelID: member.ID}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateGroup(d, g.ID, nil, ptr(true), nil); err != nil {
+		t.Fatal(err)
+	}
+	off, err := store.CreateModel(d, b.ID, "off", "off-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateModel(d, off.ID, nil, ptr(false), [4]*int64{}); err != nil {
+		t.Fatal(err)
+	}
+	// A price-gated public row is not advertised.
+	gated, err := store.CreateModel(d, b.ID, "gp", "gated-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE models SET price_pending=1 WHERE id=?`, gated.ID); err != nil {
+		t.Fatal(err)
+	}
+	// A public model under a DISABLED group's name stays visible on its own
+	// merits (the list only skips names of ADVERTISED groups).
+	g2, err := store.CreateGroup(d, "shadow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateGroup(d, g2.ID, nil, ptr(false), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateModel(d, b.ID, "sh", "shadow"); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, want := range map[string]bool{
+		"pool": true, "pub-model": true, "shadow": true,
+		"member-x": false, "off-model": false, "gated-model": false, "nope": false,
+	} {
+		got, err := store.NameInPublicCatalog(d, name)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got != want {
+			t.Errorf("NameInPublicCatalog(%q) = %v, want %v", name, got, want)
+		}
+	}
+	// The two forms agree on everything the list actually advertises.
+	cat, err := store.ListPublicCatalog(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range cat {
+		if ok, err := store.NameInPublicCatalog(d, e.Name); err != nil || !ok {
+			t.Errorf("list entry %q not confirmed: %v/%v", e.Name, ok, err)
+		}
+	}
+}

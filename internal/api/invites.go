@@ -68,14 +68,15 @@ func (s *Server) AdminCreateInvite(w http.ResponseWriter, r *http.Request, c *au
 		// full-precision compare, stores as `...:00Z`, and is already
 		// InviteExpired on the next read — a 201 minting a dead code,
 		// exactly what this check exists to refuse. Require a FULL second
-		// of margin (ocr round): the store stamps its own now() at insert,
-		// so a truncated t equal to the current second is dead-on-arrival
-		// whenever the insert lands after that second rolls over (a busy
-		// SQLite can wait seconds). t must survive truncation strictly
-		// ahead of the current wall second.
-		now := time.Now().UTC().Truncate(time.Second)
+		// of margin measured against the UNtruncated clock (#135): the old
+		// compare ran on the truncated now, so t one second ahead of the
+		// truncated second passed even when the wall clock was already
+		// ~0.99 s into it — and the store stamps its own now() at INSERT,
+		// so the code was dead-on-arrival whenever the insert landed after
+		// the second rolled over (a busy SQLite needs no malice at all).
+		now := time.Now().UTC()
 		t = t.UTC().Truncate(time.Second)
-		if !t.After(now) {
+		if !t.After(now.Add(time.Second)) {
 			writeErr(w, http.StatusBadRequest, "expires_at must be in the future")
 			return
 		}
@@ -235,6 +236,13 @@ func (s *Server) Signup(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(in.Username) > maxUsernameBytes {
 		writeErr(w, http.StatusBadRequest, errUsernameTooLong)
+		return
+	}
+	// The audit actor namespace is reserved (#135): the invite flow's
+	// user.create/invite.use pair would land under an actor no human may
+	// own, and the trail can never be corrected later.
+	if reservedActorName(in.Username) {
+		writeErr(w, http.StatusBadRequest, "username is reserved")
 		return
 	}
 	hash, err := auth.HashPassword(in.Password)

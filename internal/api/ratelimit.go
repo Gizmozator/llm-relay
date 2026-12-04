@@ -38,7 +38,11 @@ func (s *Server) RateLimitLogin(next func(http.ResponseWriter, *http.Request)) h
 		ok, wait := s.loginLimiter().Allow(key, time.Now())
 		if !ok {
 			w.Header().Set("Retry-After", retryAfter(wait))
-			writeErr(w, http.StatusTooManyRequests, "too many login attempts, try again later")
+			// Route-neutral wording (#135): this wrapper guards signup too
+			// (main.go mounts it on POST /api/signup), and the shared
+			// budget is deliberate — "login" mis-attributed the tier at
+			// that boundary.
+			writeErr(w, http.StatusTooManyRequests, "too many attempts, try again later")
 			return
 		}
 		limitRecorder := &statusRecorder{ResponseWriter: w, status: http.StatusOK}

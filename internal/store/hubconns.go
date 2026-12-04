@@ -213,8 +213,8 @@ func insertHubConnection(q dbExec, label, hubURL, token, pin string, enabled boo
 	if label == "" {
 		return nil, fmt.Errorf("%w: connection label required", ErrFedConfig)
 	}
-	if utf8.RuneCountInString(label) > fedNameMaxLen {
-		return nil, fmt.Errorf("%w: connection label must be at most %d characters", ErrFedConfig, fedNameMaxLen)
+	if utf8.RuneCountInString(label) > FedNameMaxLen {
+		return nil, fmt.Errorf("%w: connection label must be at most %d characters", ErrFedConfig, FedNameMaxLen)
 	}
 	hubURL, token, pin, err := validateHubDial(hubURL, token, pin)
 	if err != nil {
@@ -267,8 +267,8 @@ func UpdateHubConnection(db *sql.DB, id int64, p HubConnectionPatch) (*HubConnec
 		if label == "" {
 			return nil, fmt.Errorf("%w: connection label required", ErrFedConfig)
 		}
-		if utf8.RuneCountInString(label) > fedNameMaxLen {
-			return nil, fmt.Errorf("%w: connection label must be at most %d characters", ErrFedConfig, fedNameMaxLen)
+		if utf8.RuneCountInString(label) > FedNameMaxLen {
+			return nil, fmt.Errorf("%w: connection label must be at most %d characters", ErrFedConfig, FedNameMaxLen)
 		}
 	}
 	if p.HubURL != nil {
@@ -414,8 +414,8 @@ func DeleteHubConnections(q dbExec) error {
 // hub cannot stuff the row through the handshake.
 func SetHubConnectionName(db *sql.DB, id int64, name string) error {
 	name = strings.TrimSpace(name)
-	if utf8.RuneCountInString(name) > fedNameMaxLen {
-		name = string([]rune(name)[:fedNameMaxLen])
+	if utf8.RuneCountInString(name) > FedNameMaxLen {
+		name = string([]rune(name)[:FedNameMaxLen])
 	}
 	_, err := db.Exec(`UPDATE hub_connections SET hub_name=? WHERE id=?`, name, id)
 	return err

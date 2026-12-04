@@ -5,16 +5,31 @@
 package api
 
 import (
-	"database/sql"
 	"errors"
 	"log"
 	"math"
 	"net/http"
+	"regexp"
 	"strconv"
 
 	"llm-relay/internal/auth"
 	"llm-relay/internal/store"
 )
+
+// reservedActorFallback matches the actorName fallback shape (user#<id>)
+// that a vanished account is recorded under.
+var reservedActorFallback = regexp.MustCompile(`^user#[0-9]+$`)
+
+// reservedActorName reports whether a username would collide with the audit
+// actor namespace: store.AuditSystem is the machine channel's reserved
+// actor and user#<digits> is the fallback actorName mints for vanished
+// accounts. The trail is append-only — a human acting as "system" could
+// never be untangled from machine events later — so these names are refused
+// at the two username writers (Signup, AdminCreateUser) instead of being
+// filtered at read (#135).
+func reservedActorName(username string) bool {
+	return username == store.AuditSystem || reservedActorFallback.MatchString(username)
+}
 
 // actorName resolves the acting user's username from the JWT claims (a
 // vanished account falls back to user#<id> — still attributable).
@@ -115,7 +130,14 @@ func (s *Server) AdminGetAudit(w http.ResponseWriter, r *http.Request, c *auth.C
 		Limit:    size,
 		Offset:   offset,
 	})
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err != nil {
+		// Every other failure path in this file logs loudly; a busy/locked
+		// SQLite must not leave the admin dashboard erroring without a
+		// trace (#135). The old sql.ErrNoRows swallow was unreachable —
+		// QueryAudit's only Scan is SELECT COUNT(*), which always yields a
+		// row — and harmful if it ever fired: the error paths return a nil
+		// slice, so the response would claim 200 with "entries": null.
+		log.Printf("api: audit query failed: %v", err)
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}

@@ -290,3 +290,48 @@ func TestPriceGateBirthAccept(t *testing.T) {
 		t.Fatal("accept audit line missing")
 	}
 }
+
+// [pricegate.go:128] {"notify":true,"title":""} — the accept drawer sends
+// the raw input state, so clearing the prefilled title used to 400 the whole
+// accept (validateNoticeText: "title is required") and the price decision
+// never happened. An empty title now means "use the generated default".
+func TestAcceptEmptyTitleUsesGeneratedDefault(t *testing.T) {
+	e := newTestEnv(t, nil)
+	tok := login(t, e)
+	m := seedGatedModel(t, e, "empty-title-model")
+	code, out := doGate(t, e, tok, m.ID, "accept", `{"notify":true,"title":"  "}`)
+	if code != http.StatusOK {
+		t.Fatalf("accept with blank title = %d, want 200", code)
+	}
+	if out.Notice == nil {
+		t.Fatalf("no notice created: %+v", out)
+	}
+	if !strings.Contains(out.Notice.Title, "empty-title-model") {
+		t.Fatalf("notice title = %q, want the generated default", out.Notice.Title)
+	}
+}
+
+// [pricegate.go:155] The generated notice text interpolates the
+// provider-supplied model name, which has no length bound anywhere in the
+// materialize path — a scripted accept with an over-long pushed name used to
+// broadcast a hub-wide notice violating the bounds every other writer
+// enforces. The generated text is now clamped to those bounds.
+func TestAcceptClampsGeneratedNoticeText(t *testing.T) {
+	e := newTestEnv(t, nil)
+	tok := login(t, e)
+	long := strings.Repeat("n", 300)
+	m := seedGatedModel(t, e, long)
+	code, out := doGate(t, e, tok, m.ID, "accept", `{"notify":true}`)
+	if code != http.StatusOK {
+		t.Fatalf("accept = %d, want 200", code)
+	}
+	if out.Notice == nil {
+		t.Fatalf("no notice created: %+v", out)
+	}
+	if len([]rune(out.Notice.Title)) > 200 {
+		t.Fatalf("notice title %d runes, want <= 200", len([]rune(out.Notice.Title)))
+	}
+	if len([]rune(out.Notice.Body)) > 4000 {
+		t.Fatalf("notice body %d runes, want <= 4000", len([]rune(out.Notice.Body)))
+	}
+}

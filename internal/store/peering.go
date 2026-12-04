@@ -553,6 +553,96 @@ func SetPeerLinkShare(db *sql.DB, linkID int64, modelIDs, groupIDs []int64) erro
 	if _, err := peerLinkByIDQ(tx, linkID); err != nil {
 		return err
 	}
+	if err := applyPeerLinkShare(tx, linkID, modelIDs, groupIDs); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// SetPeerLinkSharePatch applies a patch-shaped share update: a nil half
+// keeps the stored half, resolved INSIDE this transaction. The handler used
+// to read the list, overlay the body and write both halves back — two
+// separate transactions, so two concurrent partial PUTs each merged a stale
+// half and whichever committed last silently reverted the other, invisibly
+// to its own response (#135). Returns the resolved halves so the caller's
+// audit line names what actually landed.
+func SetPeerLinkSharePatch(db *sql.DB, linkID int64, modelIDs, groupIDs *[]int64) ([]int64, []int64, error) {
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback()
+	if _, err := peerLinkByIDQ(tx, linkID); err != nil {
+		return nil, nil, err
+	}
+	m, g := []int64{}, []int64{}
+	if modelIDs != nil {
+		m = *modelIDs
+	}
+	if groupIDs != nil {
+		g = *groupIDs
+	}
+	if modelIDs == nil || groupIDs == nil {
+		curM, curG, err := peerLinkShareTx(tx, linkID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if modelIDs == nil {
+			m = curM
+		}
+		if groupIDs == nil {
+			g = curG
+		}
+	}
+	m, g = dedupeIDs(m), dedupeIDs(g)
+	if err := applyPeerLinkShare(tx, linkID, m, g); err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	return m, g, nil
+}
+
+// peerLinkShareTx reads the link's share list inside an open transaction —
+// the patch setter's defaulting step must see the same snapshot the write
+// lands on (the standalone PeerLinkShare is the read-only sibling).
+func peerLinkShareTx(tx *sql.Tx, linkID int64) (modelIDs, groupIDs []int64, err error) {
+	mrows, err := tx.Query(`SELECT model_id FROM peering_share_models WHERE link_id=? ORDER BY model_id`, linkID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer mrows.Close()
+	for mrows.Next() {
+		var id int64
+		if err := mrows.Scan(&id); err != nil {
+			return nil, nil, err
+		}
+		modelIDs = append(modelIDs, id)
+	}
+	if err := mrows.Err(); err != nil {
+		return nil, nil, err
+	}
+	mrows.Close()
+	grows, err := tx.Query(`SELECT group_id FROM peering_share_groups WHERE link_id=? ORDER BY group_id`, linkID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer grows.Close()
+	for grows.Next() {
+		var id int64
+		if err := grows.Scan(&id); err != nil {
+			return nil, nil, err
+		}
+		groupIDs = append(groupIDs, id)
+	}
+	return modelIDs, groupIDs, grows.Err()
+}
+
+// applyPeerLinkShare writes one resolved share list on an open transaction
+// (shared by the wholesale replace and the patch setter): every id must
+// name a LOCAL row — the depth-cap refusal lives here.
+func applyPeerLinkShare(tx *sql.Tx, linkID int64, modelIDs, groupIDs []int64) error {
 	if _, err := tx.Exec(`DELETE FROM peering_share_models WHERE link_id=?`, linkID); err != nil {
 		return err
 	}
@@ -584,7 +674,7 @@ func SetPeerLinkShare(db *sql.DB, linkID int64, modelIDs, groupIDs []int64) erro
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // dedupeIDs collapses repeated ids preserving first-seen order (nil stays

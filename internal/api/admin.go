@@ -12,6 +12,7 @@ import (
 	"io"
 	"log"
 	"math/rand"
+	"net"
 	"net/http"
 	"reflect"
 	"regexp"
@@ -61,6 +62,13 @@ func (s *Server) AdminCreateUser(w http.ResponseWriter, r *http.Request, c *auth
 	// writer, and an uncapped admin request buys the same oversized row.
 	if len(in.Username) > maxUsernameBytes {
 		writeErr(w, http.StatusBadRequest, errUsernameTooLong)
+		return
+	}
+	// The audit actor namespace is reserved (#135): an account named
+	// "system" or "user#7" would forge machine-channel / vanished-account
+	// actors in the append-only trail.
+	if reservedActorName(in.Username) {
+		writeErr(w, http.StatusBadRequest, "username is reserved")
 		return
 	}
 	// display_name is the sibling free-text field on this request (#83
@@ -1658,6 +1666,30 @@ type benchRun struct {
 // AdminCreateRemoteBackend's answer for the same condition.
 var errRemoteNotWired = errors.New("remote backend support not wired")
 
+// refuseRedirect is the shared CheckRedirect policy of the backend-facing
+// clients in this package: a 3xx target is attacker- (or misconfiguration-)
+// chosen and the request carries the backend's API key, so redirects are
+// refused, not followed — the forwarding path's rule (#40), same as the
+// probe and health clients in internal/proxy.
+func refuseRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+// benchClient is the benchmark's network policy for plain HTTP backends,
+// mirroring healthClient/probeTransport (#40, scan2 #48, #135): no Proxy
+// field, so HTTP(S)_PROXY can never reroute a benchmark or carry the
+// backend's Authorization to a host the operator never configured, and
+// redirects are refused, not followed. It also keeps the measurement
+// honest: a benchmark routed through an env proxy times the proxy, not the
+// engine — and could call a backend benchmarkable while forwarding (which
+// sets no Proxy) cannot reach it at all.
+var benchClient = &http.Client{
+	Transport: &http.Transport{
+		DialContext:         (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout: 10 * time.Second,
+		MaxIdleConnsPerHost: 2,
+	},
+	CheckRedirect: refuseRedirect,
+}
+
 // benchStreamRun POSTs one streaming chat completion (the caller's body must
 // set stream and stream_options.include_usage) and times its token stream.
 // A remote:// backend has no dialable address: the run rides its live channel
@@ -1675,12 +1707,12 @@ func (s *Server) benchStreamRun(ctx context.Context, b *store.Backend, body map[
 	if b.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+b.APIKey)
 	}
-	client := http.DefaultClient
+	client := benchClient
 	if _, isRemote := store.RemoteBackendID(b.BaseURL); isRemote {
 		if s.Remote == nil {
 			return nil, errRemoteNotWired
 		}
-		client = &http.Client{Transport: s.Remote}
+		client = &http.Client{Transport: s.Remote, CheckRedirect: refuseRedirect}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -1755,6 +1787,13 @@ func (s *Server) AdminBenchmarkModel(w http.ResponseWriter, r *http.Request, c *
 		return
 	}
 	b, err := store.BackendByID(s.DB, m.BackendID)
+	if errors.Is(err, store.ErrNotFound) {
+		// Stale catalog row (the backend was deleted since): same 404 the
+		// redetect path gives for this call — a gone backend is not a
+		// retryable server error (#135).
+		writeErr(w, http.StatusNotFound, "backend not found")
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return

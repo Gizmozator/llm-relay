@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"llm-relay/internal/auth"
@@ -65,9 +66,13 @@ func (s *Server) AdminPutFedRedLimit(w http.ResponseWriter, r *http.Request, c *
 	}
 	// Audit from the validated block BEFORE the re-read: the write has
 	// committed, so the trail must carry it even if the echo read then
-	// fails (review #9 — a landed change never goes unaudited).
+	// fails (review #9 — a landed change never goes unaudited). The limit
+	// is formatted exactly as the store persists it (shortest round-trip,
+	// full precision): %g's 6-digit default would record 123456.78 as
+	// 123457 in the append-only trail (#135).
 	s.audit(c, "federation.redlimit", "instance",
-		fmt.Sprintf("limit=%g unit=%s window=%s", block.Limit, block.Unit, block.Window))
+		fmt.Sprintf("limit=%s unit=%s window=%s",
+			strconv.FormatFloat(block.Limit, 'g', -1, 64), block.Unit, block.Window))
 	cfg, err := store.GetFedRedLimitConfig(s.DB)
 	if err != nil {
 		// Committed-but-unreadable: degraded, not failed. The validated

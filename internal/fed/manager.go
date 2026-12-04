@@ -598,6 +598,18 @@ func (m *Manager) Role() string {
 // backend scheme in the stats query instead).
 func (m *Manager) IsHub() bool { return m.currentRole() == store.FedRoleHub }
 
+// InflightLimit reports the effective per-channel in-flight cap this
+// manager hands its Conns: the RELAY_PEER_MAX_INFLIGHT override when set,
+// the compile-time MaxInflight otherwise (#135 — the perf page draws "how
+// much routing capacity is free" and must draw the ceiling the channels
+// actually run, not the constant a configured override replaced).
+func (m *Manager) InflightLimit() int {
+	if m.opts.PeerInflight > 0 {
+		return m.opts.PeerInflight
+	}
+	return MaxInflight
+}
+
 // Online / Peers / Send delegate to the hub registry, so callers (task 3,
 // the API layer) only ever touch the Manager.
 func (m *Manager) Online(peerID int64) bool         { return m.hub.Online(peerID) }
