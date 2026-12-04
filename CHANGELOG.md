@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- The red-limit audit line now records the limit at the full precision the store persists (#135): `%g`'s 6-significant-digit default could write `123456.78` into the append-only trail as `123457`, so the forensic record no longer diverges from the landed value
+
 - Price-gate accept hardening (#135): an explicitly empty `title` now means "use the generated default" instead of 400-ing the whole accept (the accept drawer sends the raw input state, so clearing the prefilled field used to block the price decision itself); a failed model read-back after the accept is logged instead of silently dropping the documented `model` key from the 200; and the generated notice text — which interpolates the provider-supplied model name, a field with no length bound in the materialize path — is clamped to the same notice bounds every other writer enforces
 
 - Live personal route no longer lets a **disabled** public row rescue a shared internal name (#135): an enabled internal model and a disabled public model sharing a name used to clear that name out of the internal-only sweep, so the hidden internal row's traffic surfaced in the active list and util series (limits and all) although no visible row carried the name — the public-name gate now follows the emitted-row rule; cross-group same-name internal members are documented as unsupported fold wiring
