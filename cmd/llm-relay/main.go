@@ -577,7 +577,9 @@ func run() error {
 	// at startup, then daily. The setting is re-read every pass, so changes
 	// take effect without a restart (a lowering is also applied immediately
 	// by the settings PUT itself).
-	go retentionLoop(ctx, d)
+	var loops sync.WaitGroup
+	loops.Add(2)
+	go func() { defer loops.Done(); retentionLoop(ctx, d) }()
 
 	// Notice expiry sweep (ticket #51): expired rows are never SERVED (the
 	// read filter does that lazily, on every box including stale spoke
@@ -585,7 +587,11 @@ func run() error {
 	// set re-push, so an expiring notice disappears from spoke users'
 	// banners within one sweep interval without waiting for an unrelated
 	// admin edit.
-	go noticesSweepLoop(ctx, d, fedMgr)
+	go func() { defer loops.Done(); noticesSweepLoop(ctx, d, fedMgr) }()
+	// Runs before the earlier-registered fedMgr.Close / rec.Close / d.Close
+	// (LIFO): cancel the loops and wait for their last pass to finish, so no
+	// purge or sweep ever touches a closing DB or a closed manager.
+	defer func() { stop(); loops.Wait() }()
 
 	var fatal error
 	select {
@@ -768,6 +774,12 @@ var noticesSweepInterval = time.Minute
 // the shutdown signal).
 func noticesSweepLoop(ctx context.Context, d *sql.DB, fedMgr *fed.Manager) {
 	for {
+		// The store call takes no context; checking here gives the loop the
+		// same shutdown contract as retentionLoop (retentionLoop does it
+		// correctly with a ctx-aware purge).
+		if ctx.Err() != nil {
+			return
+		}
 		n, err := store.SweepExpiredNotices(d)
 		if err != nil {
 			log.Printf("notices: expiry sweep failed: %v", err)
@@ -879,6 +891,12 @@ func bootstrapAdmin(d *sql.DB, cfg *config.Config) error {
 		return nil
 	}
 	if n > 0 || cfg.AdminUsername == "" || cfg.AdminPassword == "" {
+		if n == 0 {
+			// Both unset on an empty DB: same outcome as the half-set fatal
+			// above (no admin, and every dashboard path to create one needs
+			// an admin), but a supported boot — make the state visible.
+			log.Printf("warning: no users and ADMIN_USERNAME/ADMIN_PASSWORD unset — no admin account was created and the dashboard has no way to create one")
+		}
 		return nil
 	}
 	// Min length on first boot (scan2 #26 residual): every dashboard path

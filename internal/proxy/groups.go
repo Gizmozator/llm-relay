@@ -2,7 +2,8 @@
 // exclusions. A group request resolves to one member per session so each
 // engine's prompt cache stays warm; the ranking is stateless — recomputed
 // per request from (session, backend id, weight) — so it is stable across
-// restarts and identical on every relay instance.
+// restarts and identical on every relay instance running the same binary
+// (see hrwScore for the cross-architecture caveat).
 package proxy
 
 import (
@@ -20,7 +21,13 @@ import (
 // score = weight / -ln(u), u uniform in (0,1) from fnv1a(session || 0x1f ||
 // member model id) plus a splitmix64 finalizer. Highest score wins; a
 // member's share of distinct sessions is proportional to its weight.
-// Deterministic: same inputs, same score, forever.
+// Deterministic: same inputs, same score, forever — WITHIN one Go build:
+// the final division runs through math.Log, which the math package does
+// not guarantee bit-identical across platforms or Go releases (amd64 has
+// an assembly path, other GOARCHes take the pure-Go fallback). A hub and a
+// spoke on different architectures can therefore rank one session
+// differently; the ranking is only guaranteed identical across relays
+// running the same binary (#137).
 //
 // The hash keys on the member's MODEL id, not the plan's backend_id: the
 // distribution unit is the member, and two members sharing one backend must

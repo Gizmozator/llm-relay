@@ -468,21 +468,50 @@ func TestHoldbackReservesForPriority(t *testing.T) {
 	b()
 }
 
-func TestHoldbackEmptyQueueNoChange(t *testing.T) {
-	m := testMgr(Knobs{IdleWindow: 5 * time.Second, Holdback: 200 * time.Millisecond})
+// A batch request ARRIVING during the holdback — while the batch list
+// happens to be empty — must not consume the slot reserved for the owner
+// (#137): the arrival fast path and drainLocked share the holdback check, so
+// the arrival queues and is released when the holdback expires. (The old
+// behavior admitted it immediately, defeating the reservation under
+// continuous batch traffic.)
+func TestHoldbackBlocksBatchArrival(t *testing.T) {
+	hold := 250 * time.Millisecond
+	m := testMgr(Knobs{IdleWindow: 5 * time.Second, Holdback: hold})
 	s := Spec{ModelID: 1, ConcurrencyLimit: 2, FastpassMode: ModeOwner, OwnerUserID: 7}
 	o := mustAcquire(t, m, s, 7)
-	o()
-	// Nothing was waiting: the next request (batch) takes the slot — the
-	// holdback only idles capacity WHILE batch waits, and here the queue is
-	// empty at the moment of release; a fresh arrival is evaluated on the
-	// spot: batch during holdback must wait for the holdback ONLY when a
-	// slot is free... with an empty queue and a free slot the arrival is
-	// admitted immediately (holdback gates queue RELEASE, not arrival into
-	// free capacity beyond the limit).
+	o() // slot frees — holdback starts (window armed via the idle tail)
 	b := startAcquire(m, s, 1)
-	rb := waitAcquired(t, b, 100*time.Millisecond)
-	rb()
+	expectWaiting(t, b, hold/2)
+	// With no priority arrival, the batch waiter is released when the
+	// holdback expires (a priority arrival during holdback is covered by
+	// TestHoldbackReservesForPriority).
+	time.Sleep(hold)
+	waitAcquired(t, b, time.Second)
+}
+
+// The holdback reserves a freed slot for priority traffic — but when the
+// priority head is blocked by the slot cap while the limit has room, it
+// structurally cannot take the slot. Idling it for the full Holdback wastes
+// the reservation while BOTH classes wait (#137): the batch head must go
+// through instead.
+func TestHoldbackPrioStuckOnCapReleasesBatch(t *testing.T) {
+	hold := 5 * time.Second // long: the batch release must NOT wait for it
+	m := testMgr(Knobs{IdleWindow: 30 * time.Second, Holdback: hold})
+	// limit 2, P 1: two priority streams both run (the cap is a batch
+	// guarantee, not a wall — the second spilled in while batch was empty).
+	s := Spec{ModelID: 1, ConcurrencyLimit: 2, FastpassMode: ModeOwner,
+		FastpassLimit: 2, FastpassSlots: 1, OwnerUserID: 7}
+	a := mustAcquire(t, m, s, 7) // prio 1
+	b := mustAcquire(t, m, s, 7) // prio 2 — at the cap, admitted (batch empty)
+	c := startAcquire(m, s, 1)   // batch queues (limit full)
+	waitQueued(t, m, 1, 1)
+	d := startAcquire(m, s, 7) // prio queues behind the cap
+	waitQueued(t, m, 1, 2)
+	a() // frees a slot; holdback starts; prio head d is stuck on the cap
+	waitAcquired(t, c, 500*time.Millisecond)
+	expectWaiting(t, d, 50*time.Millisecond) // d still waits (limit full again)
+	b()                                      // now d's slot opens
+	waitAcquired(t, d, time.Second)
 }
 
 // ---- AC: concurrency_limit = 0 + fastpass_limit = X: unlimited while

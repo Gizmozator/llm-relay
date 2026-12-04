@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"llm-relay/internal/store"
@@ -46,6 +47,14 @@ type Recorder struct {
 	// closedDrops counts post-Close Submit drops (throttled logging,
 	// ticket #39).
 	closedDrops int64
+	// insertFailures/touchFailures throttle the DB-failure logs (#137): a
+	// fast-failing database (disk full, immediate SQLITE_BUSY, closed handle
+	// after a grace-period race) fails EVERY event, and logging each one
+	// floods at event rate exactly when the box is already degraded. Same
+	// first + every-100th idiom as the Submit drop counters. Written by the
+	// writer goroutine only; atomic so tests can poll them race-free.
+	insertFailures atomic.Int64
+	touchFailures  atomic.Int64
 }
 
 func NewRecorder(db *sql.DB) *Recorder {
@@ -69,6 +78,10 @@ func (r *Recorder) Start() {
 // dropped with a log line rather than stalling a live request. After Close it
 // drops instead of panicking — a stream finishing past the shutdown deadline
 // may still call it.
+//
+// Ownership transfers to the recorder: the writer goroutine reads e (and the
+// pointers it holds) after Submit returns, so callers must fully populate the
+// event before submitting and must not mutate, reuse or pool it afterwards.
 //
 // The log line is emitted AFTER releasing mu (ticket #39): a saturated buffer
 // is exactly the moment every in-flight request is submitting at once, and
@@ -179,7 +192,11 @@ func (r *Recorder) run() {
 			err := store.InsertUsageContext(ctx, r.db, e)
 			cancel()
 			if err != nil {
-				log.Printf("usage insert failed: %v", err)
+				// Throttled like Submit drops (#137): a sustained DB
+				// failure fails every event and would flood at event rate.
+				if n := r.insertFailures.Add(1); n == 1 || n%100 == 0 {
+					log.Printf("usage insert failed (%d so far): %v", n, err)
+				}
 				continue
 			}
 			// Re-check the abandon signal between the two writes of one
@@ -199,7 +216,9 @@ func (r *Recorder) run() {
 				err := store.TouchKeyContext(ctx, r.db, e.KeyID, e.TS)
 				cancel()
 				if err != nil {
-					log.Printf("key touch failed: %v", err)
+					if n := r.touchFailures.Add(1); n == 1 || n%100 == 0 {
+						log.Printf("key touch failed (%d so far): %v", n, err)
+					}
 				}
 			}
 		case <-r.stop:

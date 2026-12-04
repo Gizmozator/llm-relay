@@ -72,12 +72,16 @@ const (
 	// maxBody caps the decoded payload: a release JSON is a few KB, and a
 	// hostile or confused endpoint must not be able to balloon our memory.
 	maxBody = 64 << 10
-	// minInterval floors UPDATE_CHECK_INTERVAL: a unitless value (the
-	// plausible typo "12" where 12h was meant) parses as 12 NANOSECONDS, and
-	// an unfloored loop would hammer api.github.com into a rate-limit ban
-	// with only debug-level evidence. Anything below the floor is treated as
-	// that typo: the default stands and the operator gets one log line.
-	minInterval = time.Hour
+	// minInterval floors UPDATE_CHECK_INTERVAL at the typo boundary: a
+	// unitless value (the plausible typo "12" where 12h was meant) parses
+	// as 12 NANOSECONDS, and an unfloored loop would hammer api.github.com
+	// into a rate-limit ban with only debug-level evidence. Anything below
+	// a second is unambiguously that typo — the default stands and the
+	// operator gets one log line. The floor must not swallow deliberate
+	// sub-hour values (30m on a test box, 15m while validating the banner):
+	// the docs advertise "any positive Go duration", and an hour floor
+	// silently turned those into 12h (#137).
+	minInterval = time.Second
 )
 
 // startupDelay spaces the first check away from boot so it never competes with

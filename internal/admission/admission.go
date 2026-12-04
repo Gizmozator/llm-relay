@@ -247,7 +247,7 @@ func (m *Manager) acquire(ctx context.Context, spec Spec, userID int64, wait tim
 			m.mu.Unlock()
 			return m.releaseFunc(spec.ModelID, true), nil
 		}
-	} else if q.batch.Len() == 0 && m.canAdmit(q, false, now) {
+	} else if q.batch.Len() == 0 && !m.holdActive(q, now) && m.canAdmit(q, false, now) {
 		q.running++
 		m.mu.Unlock()
 		return m.releaseFunc(spec.ModelID, false), nil
@@ -465,6 +465,17 @@ func (m *Manager) prioCap(q *queue, now time.Time) int64 {
 	return p
 }
 
+// holdActive says a holdback reservation is gating batch traffic right now:
+// the window is armed and a priority stream ended within Holdback. Shared by
+// drainLocked and the arrival fast path (#137) so both agree: without the
+// arrival check, a batch request landing while the batch list happens to be
+// empty takes the slot just reserved for the owner's next request, and keeps
+// doing so for every arrival until a backlog builds — defeating the
+// reservation under continuous batch traffic.
+func (m *Manager) holdActive(q *queue, now time.Time) bool {
+	return m.armed(q, now) && now.Before(q.holdUntil)
+}
+
 // canAdmit is the on-arrival admission test for a class whose queue is
 // empty. The priority cap is a GUARANTEE for batch, not a wall: at the cap
 // with batch demand waiting, priority waits; with the batch queue empty the
@@ -514,7 +525,7 @@ func (m *Manager) drainLocked(q *queue, now time.Time) {
 		}
 		// Holdback: freed slots go only to priority traffic for a moment
 		// after a priority stream ends — inside the armed window only.
-		hold := m.armed(q, now) && now.Before(q.holdUntil)
+		hold := m.holdActive(q, now)
 		if e := q.prio.Front(); e != nil && m.canAdmit(q, true, now) {
 			w := e.Value.(*waiter)
 			q.prio.Remove(e)
@@ -525,7 +536,15 @@ func (m *Manager) drainLocked(q *queue, now time.Time) {
 			close(w.ch)
 			continue
 		}
-		if !hold {
+		// The holdback reserves the slot for priority traffic — but when a
+		// priority head is waiting and was NOT admissible just above, the
+		// limit has room (the early return at the top rules that out), so
+		// the head is stuck on the slot cap: priority structurally cannot
+		// take the reserved slot. Idling it for the full Holdback wastes the
+		// reservation while both classes wait, so treat the holdback as
+		// satisfied and let the batch head through (#137).
+		prioStuckOnCap := q.prio.Len() > 0
+		if !hold || prioStuckOnCap {
 			if e := q.batch.Front(); e != nil && m.canAdmit(q, false, now) {
 				w := e.Value.(*waiter)
 				q.batch.Remove(e)

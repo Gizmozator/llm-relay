@@ -150,7 +150,12 @@ func validDNSName(h string) bool {
 		return false
 	}
 	for _, label := range strings.Split(h, ".") {
-		if !dnsLabel.MatchString(label) {
+		// RFC 1035 §2.3.1: labels are ≤ 63 chars. x509.CreateCertificate
+		// does not check DNSNames, so without this a 64..253-char label
+		// mints a SAN no client will ever match during hostname
+		// verification — a silently non-functional cert instead of a clear
+		// refusal at generation time (#137).
+		if len(label) > 63 || !dnsLabel.MatchString(label) {
 			return false
 		}
 	}
@@ -183,11 +188,13 @@ func Fingerprint(der []byte) string {
 // (openssl-style). Returns the 64-char hex string.
 func ParsePin(s string) (string, error) {
 	s = strings.TrimSpace(s)
+	// Case-fold BEFORE the prefix strip (#137): a byte-exact strip only
+	// accepts "sha256:"/"SHA256:", and a mixed-case prefix survives to the
+	// length check with a misleading "pin must be 64 hex chars, got 71".
+	s = strings.ToLower(s)
 	s = strings.TrimPrefix(s, "sha256:")
-	s = strings.TrimPrefix(s, "SHA256:")
 	s = strings.ReplaceAll(s, ":", "")
 	s = strings.ReplaceAll(s, " ", "")
-	s = strings.ToLower(s)
 	if len(s) != 64 {
 		return "", fmt.Errorf("tlscert: pin must be 64 hex chars (sha256 fingerprint), got %d", len(s))
 	}

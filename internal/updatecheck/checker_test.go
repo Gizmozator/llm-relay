@@ -239,11 +239,11 @@ func TestIntervalFloor(t *testing.T) {
 		want time.Duration
 	}{
 		{"unitless typo (12ns)", 12, DefaultInterval},
-		{"one second", time.Second, DefaultInterval},
-		{"just under the floor", time.Hour - time.Nanosecond, DefaultInterval},
+		{"just under the floor", time.Second - time.Nanosecond, DefaultInterval},
 		{"zero takes the default", 0, DefaultInterval},
 		{"negative takes the default", -3 * time.Hour, DefaultInterval},
-		{"exactly the floor stands", time.Hour, time.Hour},
+		{"exactly the floor stands", time.Second, time.Second},
+		{"deliberate sub-hour value stands (#137)", 30 * time.Minute, 30 * time.Minute},
 		{"sane shorter interval stands", 6 * time.Hour, 6 * time.Hour},
 		{"default stands", DefaultInterval, DefaultInterval},
 	} {

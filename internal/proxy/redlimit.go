@@ -195,11 +195,14 @@ func (g *redGate) transitCooling(id int64) bool {
 // wedged pool with zero log evidence on the transit gate).
 func (g *redGate) markTransitTimeout(id int64) {
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	if t, ok := g.cool[id]; ok && time.Since(t) < redTimeoutCooldown {
+		g.mu.Unlock()
 		return // already cooling — the arming call logged it
 	}
 	g.cool[id] = time.Now()
+	g.mu.Unlock()
+	// Logged AFTER the unlock (#137): nothing blocking may run under this
+	// mutex — a stalled stderr would park every /v1 request in config().
 	log.Printf("relay: red limit transit user read timed out for user %d (store pool stalled?); failing open for %v", id, redTimeoutCooldown)
 }
 
@@ -274,10 +277,14 @@ func (g *redGate) refreshConfig(ch chan struct{}) (cfg store.FedRedLimitConfig, 
 			failed = true
 		}
 		e := &redCfgEntry{cfg: cfg, ok: !failed, at: time.Now()}
+		// The failure line is captured here and logged after the unlock
+		// (#137): a stalled stderr must not park every /v1 request behind
+		// this mutex.
+		var failLog string
 		g.mu.Lock()
 		if failed {
 			if err != nil {
-				log.Printf("relay: red limit settings read failed: %v", err)
+				failLog = fmt.Sprintf("relay: red limit settings read failed: %v", err)
 			}
 		} else if g.cfg == nil || g.cfg.cfg != cfg {
 			// The block moved: every cached verdict was computed under the
@@ -289,6 +296,9 @@ func (g *redGate) refreshConfig(ch chan struct{}) (cfg store.FedRedLimitConfig, 
 		g.cfgCall = nil
 		close(ch)
 		g.mu.Unlock()
+		if failLog != "" {
+			log.Print(failLog)
+		}
 	}()
 	// The probe runs INSIDE the bounded call so a test stall lands where a
 	// real stalled query lands (off the runner's frame, under the deadline).
@@ -383,6 +393,11 @@ func (g *redGate) runCheck(id int64, cfg store.FedRedLimitConfig, ch chan struct
 			failed = true
 			retry, blocked = 0, false
 		}
+		// The failure line is captured here and logged after the unlock
+		// (#137): nothing blocking may run under this mutex — a stalled
+		// stderr would park every /v1 request in config()/verdictKeyed,
+		// the exact wedge the singleflight and callBounded removed.
+		var failLog string
 		g.mu.Lock()
 		if failed {
 			if errors.Is(err, errBoundedTimeout) {
@@ -393,7 +408,7 @@ func (g *redGate) runCheck(id int64, cfg store.FedRedLimitConfig, ch chan struct
 			}
 			if err != nil {
 				// Fail open: a broken check is not evidence the account is in the red.
-				log.Printf("relay: red limit check %d failed: %v", id, err)
+				failLog = fmt.Sprintf("relay: red limit check %d failed: %v", id, err)
 			}
 		} else if g.cfg != nil && g.cfg.cfg == cfg {
 			g.pruneLocked(time.Now())
@@ -402,6 +417,9 @@ func (g *redGate) runCheck(id int64, cfg store.FedRedLimitConfig, ch chan struct
 		close(ch)
 		delete(g.inflight, id)
 		g.mu.Unlock()
+		if failLog != "" {
+			log.Print(failLog)
+		}
 	}()
 	v, err := callBounded("red limit check", func() (verdictRes, error) {
 		b, rt, e := check()

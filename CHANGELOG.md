@@ -7,6 +7,26 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- The MCP endpoint rejects JSON-RPC ids that are not string/number, refuses an unsupported `MCP-Protocol-Version` header with 400, and refuses an explicit empty `model` filter; the agent guide substitutes only clean absolute http(s) public URLs (#137)
+
+- Dashboard chat no longer slips past the drain gate (a new conversation is refused on a draining backend; the gate follows the conversation, not the key+model affinity key); a client hang-up while a non-stream reply is buffered meters as 499 instead of 500; a refused 3xx keeps its `Location`; an all-fail group 502 row names the last-attempted member; the upstream transport ages idle connections after 90 s; a malformed Responses `output` item no longer discards a good `output_text` (#137)
+
+- Certificate generation now refuses hostnames with a label over 63 characters (RFC 1035) instead of minting a SAN no client will match, and `ParsePin` accepts a mixed-case `Sha256:` prefix (#137)
+
+- The usage recorder throttles its insert and key-touch failure logs (first, then every 100th) so a fast-failing database no longer floods the log at event rate (#137)
+
+- `UPDATE_CHECK_INTERVAL` below a second now falls back to the default (that is the unitless-typo boundary); deliberate sub-hour values like `30m` are honoured instead of being silently raised to 12h (#137)
+
+- Login lockout escalation actually escalates now: observing an expired lockout window keeps the failure streak (only the idle-TTL forgets it), so repeated guessers climb the doubling ladder to the cap instead of settling at the base window; the bucket-store full-refill TTL clamps absurd `rate`/`burst` values instead of overflowing to a negative TTL that wiped the store; and the lockout tracker no longer LRU-evicts fresh entries when its TTL sweep already made room (#137)
+
+- Host headroom sampling now drops implausibly long wall-clock gaps instead of plotting the stale average as a peak, reports a missing `usage_usec` line descriptively instead of "invalid argument", and subtracts `inactive_file` from `memory.current` so reclaimable page cache no longer eats the memory headroom chart (#137)
+
+- Config now refuses boot on negative queue/fast-pass/tunnel timeout knobs, trims the public URLs and raw listen addresses, shape-checks an explicit `TLS_ADDR` like the other listener overrides, and counts `localhost`/`127.0.0.1`/`::1` as one listener address in the clash check (#137)
+
+- Fast-pass holdback is enforced on the arrival fast path too (a batch request no longer consumes a slot reserved for the owner while the batch list happens to be empty), a freed slot is released to the batch head when the priority head is structurally stuck on the slot cap instead of idling for the full holdback, and a fast-pass window whose end wall time falls in a spring-forward DST gap now closes at the transition itself instead of handing back a pre-gap deadline that fires early and drops the end timer (#137)
+
+- Shutdown now stops and joins the retention and notice-sweep loops before the fed manager, recorder and DB close, the notice sweep checks the shutdown context before each pass, and a first boot with no users and no `ADMIN_USERNAME`/`ADMIN_PASSWORD` logs a warning instead of silently coming up with no way to create an admin (#137)
+
 - Store hot-path and race fixes (#136): a full catalog sync (AddModels) now reads the alias-guard set once instead of one unindexed COUNT per id under the write lock, and fetches created rows in one chunked query instead of N full reads; the admin backend DELETE counts and deletes in one tx (a racing model add answers ErrConflict, never a raw FK 500); CreateKey stamps one timestamp; a stale fastpass_schedule no longer blocks the atomic mode=off PATCH
 
 - The spoke publish set now reads its model and group halves in one transaction, so a group-membership commit landing mid-build can no longer make the outbound frame match neither state (a model vanishing from the catalog or being published twice); the merged-entry busy-threshold fold comment corrected (80 is the proxy fallback, not the column default) (#136)

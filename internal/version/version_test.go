@@ -99,3 +99,16 @@ func TestDisplayInstance(t *testing.T) {
 		}
 	}
 }
+
+// Scan-3 (#137): the tag part must be a BARE semver triple. A hyphenated
+// tag (v1.0.0-rc1) makes git describe emit v1.0.0-rc1-3-gabc1234, which
+// must degrade to unknown everywhere rather than parse wrong.
+func TestHyphenatedTagIsUnknown(t *testing.T) {
+	stamp := "v1.0.0-rc1-3-gabc1234"
+	if IsRelease(stamp) {
+		t.Error("hyphenated tag must not count as a release")
+	}
+	if s := State(stamp, "v1.0.1"); s != Unknown {
+		t.Errorf("State(%s, v1.0.1) = %s, want unknown", stamp, s)
+	}
+}

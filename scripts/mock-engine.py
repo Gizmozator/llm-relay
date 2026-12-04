@@ -23,17 +23,31 @@ VERSION = "mock-engine-1"
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # Bound blocking reads (#137): ThreadingHTTPServer spawns a thread per
+    # connection and the default timeout=None lets a client that declares a
+    # body and then stalls pin a handler thread forever mid-read.
+    timeout = 30
+    # Reject absurd client-declared body sizes before reading them (#137):
+    # the size is client-controlled, and a few MB is far beyond any chat
+    # request the relay ever sends.
+    MAX_BODY = 4 << 20
 
     def log_message(self, fmt, *args):  # keep the transcript clean
         pass
 
     def _json(self, code, payload):
         body = json.dumps(payload).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # Client already gone (a relay cancelling a stream is the normal
+            # case) — close quietly instead of letting the traceback hit
+            # handle_error and dirty the transcript (#137).
+            self.close_connection = True
 
     def _content_length(self):
         """Body size from the header; None when malformed (caller 400s)."""
@@ -48,6 +62,9 @@ class Handler(BaseHTTPRequestHandler):
             # A negative length parses as an int but poisons the read:
             # read(-1) blocks until EOF and any other negative misframes the
             # stream. Treat it exactly like garbage — 400 and close.
+            return None
+        if n > self.MAX_BODY:
+            # Absurd declared size: refuse before reading (#137).
             return None
         return n
 
@@ -130,14 +147,22 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
 
         base = {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "model": model}
-        chunk({**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "mock "}}]})
-        chunk({**base, "choices": [{"index": 0, "delta": {"content": f"stream from {model}"},
-                                    "finish_reason": "stop"}]})
-        chunk({**base, "choices": [], "usage": usage})
-        done = b"data: [DONE]\n\n"
-        self.wfile.write(b"%X\r\n%s\r\n" % (len(done), done))
-        self.wfile.write(b"0\r\n\r\n")
-        self.wfile.flush()
+        try:
+            chunk({**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "mock "}}]})
+            chunk({**base, "choices": [{"index": 0, "delta": {"content": f"stream from {model}"},
+                                        "finish_reason": "stop"}]})
+            chunk({**base, "choices": [], "usage": usage})
+            done = b"data: [DONE]\n\n"
+            self.wfile.write(b"%X\r\n%s\r\n" % (len(done), done))
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            # The relay cancelling a stream mid-flight is the NORMAL case
+            # (#137): swallow the abort and close the connection quietly so
+            # socketserver's handle_error does not dump a traceback into the
+            # transcript the log_message override keeps clean.
+            self.close_connection = True
+            return
 
 
 def main():
@@ -147,6 +172,11 @@ def main():
         sys.exit(2)
     try:
         port = int(sys.argv[1])
+        if not 0 <= port <= 65535:
+            # Numeric but out of range (70000, -1) would blow up inside
+            # socket.bind with an OverflowError/OSError traceback instead
+            # of the usage message + exit 2 (#137).
+            raise ValueError
     except ValueError:
         print(__doc__, file=sys.stderr)
         sys.exit(2)

@@ -479,11 +479,12 @@ func completionTextStats(endpoint string, body []byte) (chars, words int64) {
 			// array of strings; a typed []string fails the whole body
 			// unmarshal on the string shape → 0 stats.
 			OutputText json.RawMessage `json:"output_text"`
-			Output     []struct {
-				Content []struct {
-					Text string `json:"text"`
-				} `json:"content"`
-			} `json:"output"`
+			// RawMessage too (#137): a typed array here made ANY off-shape
+			// output item (content as a plain string, text as a number)
+			// fail the WHOLE body unmarshal and discard a perfectly good
+			// output_text — the two sources are decoded independently now,
+			// so one malformed `output` can no longer take down the other.
+			Output json.RawMessage `json:"output"`
 		}
 		if json.Unmarshal(body, &v) == nil {
 			// The `output` fallback must run when output_text contributed
@@ -510,9 +511,19 @@ func completionTextStats(endpoint string, body []byte) (chars, words int64) {
 				}
 			}
 			if !got {
-				for _, o := range v.Output {
-					for _, c := range o.Content {
-						add(c.Text)
+				// Decode `output` per item (#137): a malformed item may
+				// zero its own text but must not take its siblings down
+				// with it. flattenContent takes content as a plain string
+				// or a part array, so an off-shape part only loses itself.
+				var items []json.RawMessage
+				if json.Unmarshal(v.Output, &items) == nil {
+					for _, raw := range items {
+						var o struct {
+							Content json.RawMessage `json:"content"`
+						}
+						if json.Unmarshal(raw, &o) == nil {
+							add(flattenContent(o.Content))
+						}
 					}
 				}
 			}

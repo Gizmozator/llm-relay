@@ -238,3 +238,30 @@ func getStatusErr(url string, cfg *tls.Config) (int, error) {
 	defer resp.Body.Close()
 	return resp.StatusCode, nil
 }
+
+// Scan-3 (#137): validDNSName enforced the 253-char total but not the
+// RFC 1035 63-char label limit, and x509.CreateCertificate does not check
+// either — an oversized label minted a SAN no client will ever match.
+func TestGenerateRejectsOversizedLabel(t *testing.T) {
+	long := strings.Repeat("a", 64) + ".example.com"
+	if _, err := tlscert.Generate([]string{long}); err == nil {
+		t.Fatal("a 64-char label (RFC 1035 max 63) must be refused")
+	}
+	ok := strings.Repeat("a", 63) + ".example.com"
+	if _, err := tlscert.Generate([]string{ok}); err != nil {
+		t.Fatalf("63-char label refused: %v", err)
+	}
+}
+
+// Scan-3 (#137): the prefix strip ran before the case fold, so only the
+// exact "sha256:"/"SHA256:" spellings were accepted and a mixed-case
+// prefix failed the length check with a misleading message.
+func TestParsePinMixedCasePrefix(t *testing.T) {
+	hex64 := strings.Repeat("ab", 32)
+	for _, p := range []string{"Sha256:" + hex64, "SHA256:" + hex64, "sha256:" + hex64} {
+		got, err := tlscert.ParsePin(p)
+		if err != nil || got != hex64 {
+			t.Errorf("ParsePin(%q) = %q, %v", p, got, err)
+		}
+	}
+}

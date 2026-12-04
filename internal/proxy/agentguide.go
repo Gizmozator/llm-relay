@@ -21,11 +21,11 @@ func (h *Handler) AgentGuide(w http.ResponseWriter, r *http.Request) {
 	// an empty dashboard drops the parenthetical, so the guide never
 	// instructs an agent to call a relative or empty URL.
 	md := agentGuideMD
-	if base := strings.TrimRight(h.RelayURL, "/"); base != "" {
+	if base := cleanPublicURL(h.RelayURL); base != "" {
 		md = strings.ReplaceAll(md, "{{RELAY_URL}}", base)
 	}
 	dash := ""
-	if d := strings.TrimRight(h.DashboardURL, "/"); d != "" {
+	if d := cleanPublicURL(h.DashboardURL); d != "" {
 		dash = " (`" + d + "`)"
 	}
 	md = strings.ReplaceAll(md, "{{DASHBOARD_URL}}", dash)
@@ -33,4 +33,24 @@ func (h *Handler) AgentGuide(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, md)
+}
+
+// cleanPublicURL gates a configured public root before it is interpolated
+// into the agent-facing guide (#137). The guide instructs an agent (and the
+// human following it) to send a fresh sk- key to this host, so the same
+// rule config enforces for headless RELAY_URL applies here: a scheme-less
+// typo (relay.example.fi) would render as a curl example that silently
+// rides cleartext HTTP, and a padded value yields a broken URL. Both
+// degrade to the placeholder path instead. The values land inside markdown
+// backticks, so whitespace or a backtick in the value would break the code
+// span or the line structure — refused too.
+func cleanPublicURL(s string) string {
+	s = strings.TrimSpace(strings.TrimRight(s, "/"))
+	if s == "" || strings.ContainsAny(s, "` \n\r\t") {
+		return ""
+	}
+	if !strings.HasPrefix(s, "https://") && !strings.HasPrefix(s, "http://") {
+		return ""
+	}
+	return s
 }

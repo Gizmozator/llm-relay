@@ -36,7 +36,8 @@ var attributionParses atomic.Int64
 // model field — top-level "model", "message.model", "response.model" —
 // spells the key somewhere in the payload, so a payload without it can be
 // forwarded byte-identical without a parse (usage-only chunks, [DONE],
-// embeddings).
+// binary audio/image bodies). Note embeddings DO carry "model" and are
+// parsed and rewritten like any other JSON reply (#137 comment fix).
 var modelKeyMarker = []byte(`"model"`)
 
 // marshalNoEscape re-encodes without the default HTML escaping: json.Marshal
@@ -55,9 +56,11 @@ func marshalNoEscape(v any) ([]byte, error) {
 }
 
 // rewriteRespModel replaces the model field(s) of a buffered JSON response
-// body. Bodies without a string model field (embeddings, error shapes,
-// non-JSON) are returned unchanged: the rewrite is best-effort decoration
-// and must never be a reason to fail a served response.
+// body. Bodies without a string model field (error shapes, non-JSON) are
+// returned unchanged: the rewrite is best-effort decoration and must never
+// be a reason to fail a served response. Embeddings replies carry a
+// top-level "model" and ARE rewritten — they attribute like any other
+// reply (#137 comment fix).
 func rewriteRespModel(body []byte, name string) []byte {
 	if !bytes.Contains(body, modelKeyMarker) {
 		return body
