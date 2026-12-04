@@ -59,9 +59,12 @@ func parseNoticeExpiry(v string) (string, error) {
 	// shape that gets persisted — otherwise a sub-second expiry passes a
 	// full-precision compare, stores as `...:00Z`, and is born dead: never
 	// served by either read, swept by the expiry sweep, and it still
-	// occupies a cap slot until then.
+	// occupies a cap slot until then. Require a FULL second of margin
+	// against the un-truncated clock (same rule as invite expiry, #135):
+	// an expiry exactly at the next second boundary dies if the insert
+	// lands after the rollover, and a busy SQLite needs no malice.
 	t = t.UTC().Truncate(time.Second)
-	if !t.After(time.Now().UTC().Truncate(time.Second)) {
+	if !t.After(time.Now().UTC().Add(time.Second)) {
 		return "", errors.New("expires_at must be in the future")
 	}
 	return t.Format(time.RFC3339), nil

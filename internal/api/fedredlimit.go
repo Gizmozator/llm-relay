@@ -67,9 +67,10 @@ func (s *Server) AdminPutFedRedLimit(w http.ResponseWriter, r *http.Request, c *
 	// Audit from the validated block BEFORE the re-read: the write has
 	// committed, so the trail must carry it even if the echo read then
 	// fails (review #9 — a landed change never goes unaudited). The limit
-	// is formatted exactly as the store persists it (shortest round-trip,
-	// full precision): %g's 6-digit default would record 123456.78 as
-	// 123457 in the append-only trail (#135).
+	// is formatted explicitly as the store persists it (shortest
+	// round-trip): same output Go's %g already gives (unlike C, Go's %g
+	// defaults to full precision), but spelled out so the append-only
+	// trail is pinned to that representation (#135).
 	s.audit(c, "federation.redlimit", "instance",
 		fmt.Sprintf("limit=%s unit=%s window=%s",
 			strconv.FormatFloat(block.Limit, 'g', -1, 64), block.Unit, block.Window))

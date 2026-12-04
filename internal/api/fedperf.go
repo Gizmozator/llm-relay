@@ -122,10 +122,12 @@ func (s *Server) AdminFedPerf(w http.ResponseWriter, r *http.Request, c *auth.Cl
 	axisMin, axisErr := fedPerfAxis(data.Buckets)
 	if axisErr == nil && s.Fed != nil {
 		// Bound the ring copy by the AXIS, not the window (#135): axisMin
-		// is the earliest bucket that can survive the fold below, so for
-		// all=1 (window bound = year 0) the old since-based bound copied
-		// every peer's entire ring out of rttStore on every poll just to
-		// discard it again.
+		// is the first bucket label the fold can emit, so a sample older
+		// than axisMin can never contribute to any point — regardless of
+		// whether axisMin sits before or after `since` (a partial first
+		// bucket starts before the window bound). For all=1 (window bound
+		// = year 0) the old since-based bound copied every peer's entire
+		// ring out of rttStore on every poll just to discard it again.
 		samples := s.Fed.PeerRTTSamples(axisMin)
 		for i := range data.Peers {
 			data.Peers[i].LinkLatency = linkLatencySeries(

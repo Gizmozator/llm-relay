@@ -52,3 +52,6 @@ __pycache__/
 # --- agent scratch (keep the dir, ignore its contents) ---
 .cache/
 .pi/scratch/
+
+# local git worktrees (builder scaffolding, never committed)
+worktrees/

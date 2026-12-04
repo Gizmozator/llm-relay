@@ -1,9 +1,11 @@
 // Benchmark error mapping (#135): a model whose backend row was deleted
-// since discovery must answer 404 "backend not found" (the AdminRedetectModel
-// mapping), not a retryable-looking 500. The orphan state is normally
-// unconstructible (DeleteBackend refuses while models exist, FKs are on), so
-// the fixture forces it on a single pinned connection with FKs briefly off —
-// exactly the stale-row shape the mapping defends against.
+// since discovery must answer 404, not a retryable-looking 500. Note on
+// what this pins: store.ModelByID joins backends, so the orphan fixture
+// already 404s at the FIRST lookup ("model not found") — the new
+// BackendByID ErrNotFound branch covers only the microsecond TOCTOU
+// between the two queries and is not unit-injectable. The fixture forces
+// the orphan state (FKs briefly off on a pinned connection) and pins the
+// end-to-end 404 answer for the stale-row shape.
 package api_test
 
 import (

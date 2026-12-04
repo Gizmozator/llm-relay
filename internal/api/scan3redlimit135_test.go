@@ -7,10 +7,11 @@ import (
 	"testing"
 )
 
-// [fedredlimit.go:69] The audit detail formatted the limit with %g (6
-// significant digits), so the append-only trail could record a value that
-// is not what was persisted (123456.78 audited as 123457). The store
-// persists shortest-round-trip; the audit must match.
+// [fedredlimit.go:69] Regression pin: the audit detail must record the
+// limit at full stored precision (123456.78, not a rounded echo). The
+// explicit FormatFloat matches Go's %g output today — this test pins the
+// representation so a future format change cannot silently round the
+// append-only trail.
 func TestRedLimitAuditFullPrecision(t *testing.T) {
 	e := newTestEnv(t, nil)
 	tok := login(t, e)

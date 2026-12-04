@@ -72,9 +72,10 @@ func TestInfoTLSCertStates(t *testing.T) {
 func TestNoticeExpiryCheckedAtStoredPrecision(t *testing.T) {
 	e := newTestEnv(t, nil)
 	tok := login(t, e)
-	// Mid-current-second expiry: truncates to the current second, which is
-	// not strictly after the second-granular clock.
-	exp := time.Now().UTC().Truncate(time.Second).Add(500 * time.Millisecond).Format(time.RFC3339Nano)
+	// Next-second-boundary expiry: passes any full-precision future check
+	// but truncates to a second that may already have rolled over by the
+	// time the insert lands — the dead-on-arrival shape the margin refuses.
+	exp := time.Now().UTC().Truncate(time.Second).Add(time.Second).Format(time.RFC3339Nano)
 	resp := e.do(t, "POST", "/api/admin/notices", `{"title":"tight","expires_at":"`+exp+`"}`, tok)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
