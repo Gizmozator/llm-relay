@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Certificate generation now refuses hostnames with a label over 63 characters (RFC 1035) instead of minting a SAN no client will match, and `ParsePin` accepts a mixed-case `Sha256:` prefix (#137)
+
 - The usage recorder throttles its insert and key-touch failure logs (first, then every 100th) so a fast-failing database no longer floods the log at event rate (#137)
 
 - `UPDATE_CHECK_INTERVAL` below a second now falls back to the default (that is the unitless-typo boundary); deliberate sub-hour values like `30m` are honoured instead of being silently raised to 12h (#137)
