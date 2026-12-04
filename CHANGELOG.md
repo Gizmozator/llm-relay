@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Store hot-path and race fixes (#136): a full catalog sync (AddModels) now reads the alias-guard set once instead of one unindexed COUNT per id under the write lock, and fetches created rows in one chunked query instead of N full reads; the admin backend DELETE counts and deletes in one tx (a racing model add answers ErrConflict, never a raw FK 500); CreateKey stamps one timestamp; a stale fastpass_schedule no longer blocks the atomic mode=off PATCH
+
 - The spoke publish set now reads its model and group halves in one transaction, so a group-membership commit landing mid-build can no longer make the outbound frame match neither state (a model vanishing from the catalog or being published twice); the merged-entry busy-threshold fold comment corrected (80 is the proxy fallback, not the column default) (#136)
 
 - Raw-entry and remote-TLS fixes (#136): truncation detection now keys on a stable immutable tag instead of the full marker text, so a marker reword or a future cap bump can no longer make already-stored truncated rows silently report whole (the marker wording also says "at most" — the prefix is the cap minus the marker); the remote-TLS admin PUT/DELETE/GET pass the request context, so a wedged connection pool cannot park admin requests forever; a dead assignment in CreateRemote dropped
