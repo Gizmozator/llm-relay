@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Retention and usage-read safety (#136): an oversized stored retention value (e.g. 99999) now reads as keep-forever instead of clamping down to 3650 days — the one clamp direction that could delete history the value asked to keep; a malformed usage row can no longer 500 the whole grouped Usage summary for viewers sending a tz offset (NULL-safe day buckets); the federation transit metering writes carry a 10s deadline instead of none, so a wedged write lock cannot park a pooled connection forever
+
 - Modality detection hardening (#136): keyword cues now match at word boundaries, so a short token can no longer fire inside a longer word on free text and (being Exclusive) delete the text floor — "imagen" stopped matching every *imagenet* classifier; an engine declaration that has to be thrown away (all tokens outside the enum, a mixed or oversized list) now leaves a degradation trail instead of vanishing in silence; the panic-stack truncation no longer cuts a UTF-8 rune in half; the dead `modalityEnum` var is gone and the keyword matcher resolves each entry's fields once instead of once per rule
 
 - Two write-race fixes (#136): a user's backend DELETE now runs guard, catalog-count and DELETE in one transaction (a model added mid-delete no longer survives its backend), and the PATCH's final read happens inside the write tx (a concurrent delete can no longer turn a successful edit into a 404); a group PATCH that flips expose_members ON while a member departs no longer force-publishes that member — the pool never exposed it, so its recorded pre-join visibility (possibly 'internal', hidden by hand) is restored

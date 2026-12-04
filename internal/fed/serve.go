@@ -854,6 +854,13 @@ func (w *tailWindow) bytes() []byte {
 	return out
 }
 
+// fedMeterTimeout bounds a transit metering insert (#136). meterTransit and
+// meterTransitLink run detached from any request context, so their writes
+// carry this deadline instead of none: with a 4-connection pool, inserts
+// parked on a wedged write lock would stall every other query in the
+// process. Same bound as the usage recorder's insertTimeout.
+const fedMeterTimeout = 10 * time.Second
+
 // meterTransit writes the hub's double-entry pair for one completed
 // spoke→spoke request: consumed (origin peer's owner account, counterparty
 // = target host) and served (target's owner, counterparty = target host —
@@ -947,10 +954,15 @@ func (m *Manager) meterTransit(fromPeer, targetPeer int64, mt *transitMeter) {
 	served.FedDirection = proxy.FedServed
 	served.FedPeerID = &targetPeer // uniform: a served row names the HOST it credits
 	served.FedUser = fromU.Username
-	if err := store.InsertUsage(m.db, &consumed); err != nil {
+	// #136: these writes run detached from any request ctx, so they carry
+	// their own deadline — a wedged write lock must not park the metering
+	// goroutine (and one of the four pooled conns) forever.
+	ctx, cancel := context.WithTimeout(context.Background(), fedMeterTimeout)
+	defer cancel()
+	if err := store.InsertUsageContext(ctx, m.db, &consumed); err != nil {
 		m.opts.Log.Printf("fed: transit consumed row: %v", err)
 	}
-	if err := store.InsertUsage(m.db, &served); err != nil {
+	if err := store.InsertUsageContext(ctx, m.db, &served); err != nil {
 		m.opts.Log.Printf("fed: transit served row: %v", err)
 	}
 }
@@ -1035,10 +1047,13 @@ func (m *Manager) meterTransitLink(fromPeer, linkID int64, mt *transitMeter) {
 	l := linkID
 	served.FedLinkID = &l
 	served.FedUser = fromU.Username
-	if err := store.InsertUsage(m.db, &consumed); err != nil {
+	// #136: own deadline for the same reason as meterTransit.
+	ctx, cancel := context.WithTimeout(context.Background(), fedMeterTimeout)
+	defer cancel()
+	if err := store.InsertUsageContext(ctx, m.db, &consumed); err != nil {
 		m.opts.Log.Printf("fed peering: transit consumed row: %v", err)
 	}
-	if err := store.InsertUsage(m.db, &served); err != nil {
+	if err := store.InsertUsageContext(ctx, m.db, &served); err != nil {
 		m.opts.Log.Printf("fed peering: transit served row: %v", err)
 	}
 }

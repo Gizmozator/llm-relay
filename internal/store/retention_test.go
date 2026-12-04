@@ -168,9 +168,12 @@ func TestRetentionDaysClampsOutOfRange(t *testing.T) {
 		{"29", "30"}, // just below → floor
 		{"30", "30"}, // valid passes
 		{"3650", "3650"},
-		{"99999", "3650"}, // above the ceiling → ceiling (keeps MORE than intended, never less)
-		{"junk", "0"},     // unparseable → forever (unchanged)
-		{"-3", "0"},       // negative → forever (unchanged)
+		// above the ceiling → forever (#136): an oversized value means "keep
+		// essentially everything"; clamping it DOWN would DELETE history it
+		// asked to keep — the one clamp direction that destroys data.
+		{"99999", "0"},
+		{"junk", "0"}, // unparseable → forever (unchanged)
+		{"-3", "0"},   // negative → forever (unchanged)
 	} {
 		set(tc.in)
 		got, err := store.RetentionDays(d)
