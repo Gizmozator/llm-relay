@@ -271,20 +271,35 @@ func (c *Conn) Send(f Frame) error {
 // scan-2 #29) gives up after d and reports the failure — the frame is
 // dropped, not delayed, and the caller's failure handling (the catalog
 // re-arm) retries on the next window. ErrClosed still wins the moment the
-// Conn dies. Control frames keep Send's ctrl-lane routing.
+// Conn dies. Control frames keep Send's ctrl-lane routing: Ping and Pong
+// both upgrade (a pong stuck behind a full bulk queue would head-of-line-
+// block exactly like the one on `out` does; scan-3 #138), and a pong is
+// dropped — not delayed — when even ctrl is full, same policy as Send.
 func (c *Conn) SendTimeout(f Frame, d time.Duration) error {
 	data, err := Encode(f)
 	if err != nil {
 		return err
 	}
 	_, isPing := f.(*Ping)
+	_, isPong := f.(*Pong)
 	rf := rawFrame{data: data, pongDeadline: isPing}
-	if isPing {
+	if isPing || isPong {
 		select {
 		case c.ctrl <- rf:
 			return nil
 		default:
 		}
+		if isPong {
+			// Control lane full: the writer has not drained a frame in at
+			// least one write deadline, so the channel is dying regardless.
+			// Dropping the pong is strictly better than stalling the caller
+			// — same reasoning as Send.
+			c.opts.Log.Printf("fed: dropping pong: control lane full (writer stalled)")
+			return nil
+		}
+		// Ping: fall through to the bounded data-lane wait — the pinger is
+		// not the read pump, and its wait ends when the wedged write kills
+		// the Conn.
 	}
 	timer := time.NewTimer(d)
 	defer timer.Stop()
@@ -569,8 +584,9 @@ func (c *Conn) maybeTouch() {
 // sentinel when the Conn dies — consumers must select on c.Done().
 func (c *Conn) OpenRequest(id string) (<-chan Frame, func(), error) {
 	// Closed FIRST, deterministically (scan-2 #31): with a free slot and a
-	// dead Conn both ready, a single select would pick between them at
-	// random and surface ErrTooManyInflight for a Conn that is simply gone.
+	// Conn that closed BEFORE this call, a single select would pick between
+	// them at random and surface ErrTooManyInflight for a Conn that is
+	// simply gone.
 	select {
 	case <-c.closed:
 		return nil, nil, ErrClosed
@@ -578,6 +594,20 @@ func (c *Conn) OpenRequest(id string) (<-chan Frame, func(), error) {
 	}
 	select {
 	case c.sem <- struct{}{}:
+		// Re-check (scan-3 #138): if the Conn closed between the pre-check
+		// and taking the slot, both cases above were ready and select could
+		// still pick the slot — registering a route on a dead Conn (the
+		// slot held until done, the caller handed a channel that can never
+		// receive). With the re-check the verdict is deterministic for a
+		// Conn that is dead by the time the slot is claimed; a close that
+		// lands after it is a live race the OpenRequest contract already
+		// covers (consumers select on Done).
+		select {
+		case <-c.closed:
+			<-c.sem
+			return nil, nil, ErrClosed
+		default:
+		}
 	case <-c.closed:
 		return nil, nil, ErrClosed
 	default:
@@ -687,8 +717,19 @@ func (c *Conn) routeInflight(id, typ string, data []byte) bool {
 	case <-route.gone:
 		c.opts.Log.Printf("fed: request %s: consumer gone — dropping the frame, not the channel", id)
 	case <-grace.C:
-		c.opts.Log.Printf("fed: request %s: consumer drained nothing within %v — dropping the channel, not blaming the peer", id, c.opts.PongTimeout)
-		c.Close(websocket.StatusInternalError, "request consumer stalled")
+		// The consumer's release may have run at (almost) the same moment
+		// the grace timer expired: both cases are then ready and select
+		// picks at random. Re-check gone first so the abandoned-stream case
+		// always wins — tearing down the SHARED channel for a stream that
+		// merely ended is the spurious, misattributed teardown this arm
+		// exists to avoid (scan-3 #138).
+		select {
+		case <-route.gone:
+			c.opts.Log.Printf("fed: request %s: consumer gone — dropping the frame, not the channel", id)
+		default:
+			c.opts.Log.Printf("fed: request %s: consumer drained nothing within %v — dropping the channel, not blaming the peer", id, c.opts.PongTimeout)
+			c.Close(websocket.StatusInternalError, "request consumer stalled")
+		}
 	}
 	return true
 }
