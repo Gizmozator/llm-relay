@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+Federation push-loop bounds (#138): a timed-out catalog send now abandons the whole destination instead of burning another send budget per remaining frame while pushMu head-of-blocks every other peer (the failure re-arm re-pushes the full set next window), and the notices push loop re-checks stopped per iteration so Manager.Close waits out one in-flight send, not the sum of every wedged peer.
+
 fed Conn fixes (#138): SendTimeout now upgrades Pong to the control lane like Send (a pong behind a full bulk queue head-of-line-blocked and died with a spurious send error), a request frame whose consumer deregistered at the exact moment the grace timer expired no longer tears down the shared channel (the abandoned-stream case now wins the select race), and OpenRequest re-checks closed after claiming an in-flight slot so a Conn that died mid-call cannot hand out a channel that can never receive.
 
 Federation transit fixes (#138): the requester-death cancel now reaches peering-link targets (hub.Send only resolved the spoke registry, so a link partner kept generating — and metering — for a requester that was already gone), the transit pump's target-death handle now comes from the Conn that owns the request channel (a reconnect between two registry lookups could pair a dead channel with the live replacement's open Done and leak the pump), and serveFrame/servePeerFrame answer the peer with a recovered panic instead of taking the process (their pre-defer window ran outside every guard).
