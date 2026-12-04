@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Host headroom sampling now drops implausibly long wall-clock gaps instead of plotting the stale average as a peak, reports a missing `usage_usec` line descriptively instead of "invalid argument", and subtracts `inactive_file` from `memory.current` so reclaimable page cache no longer eats the memory headroom chart (#137)
+
 - Config now refuses boot on negative queue/fast-pass/tunnel timeout knobs, trims the public URLs and raw listen addresses, shape-checks an explicit `TLS_ADDR` like the other listener overrides, and counts `localhost`/`127.0.0.1`/`::1` as one listener address in the clash check (#137)
 
 - Fast-pass holdback is enforced on the arrival fast path too (a batch request no longer consumes a slot reserved for the owner while the batch list happens to be empty), a freed slot is released to the batch head when the priority head is structurally stuck on the slot cap instead of idling for the full holdback, and a fast-pass window whose end wall time falls in a spring-forward DST gap now closes at the transition itself instead of handing back a pre-gap deadline that fires early and drops the end timer (#137)

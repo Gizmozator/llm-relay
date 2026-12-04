@@ -6,7 +6,12 @@
 // Sources (cgroup v2): cpu.stat's usage_usec deltas between consecutive
 // samples → CPU percent of ONE core (multi-core load reads > 100, the
 // docker-stats convention; no quota normalization so the number means the
-// same thing with or without a cpu.max), and memory.current → RAM bytes.
+// same thing with or without a cpu.max), and memory.current minus
+// memory.stat's inactive_file → the working-set RAM bytes (memory.current
+// alone counts page cache and reclaimable slab, which would make a box that
+// just read large files look nearly out of memory while almost all of it is
+// reclaimable — #137; when memory.stat is unreadable the raw current is
+// used, cache included).
 //
 // Degradation is the whole design: a bare-metal or cgroup-v1 run has no
 // readable files, and that must surface as a caption on the charts, never
@@ -22,6 +27,7 @@ package hoststats
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -47,7 +53,9 @@ const DefaultInterval = time.Minute
 var ringCap = 10080
 
 // Sample is one observation: CPU percent (of one core) over the interval
-// since the previous sample, and resident memory bytes at sample time.
+// since the previous sample, and the cgroup working-set memory bytes at
+// sample time (memory.current minus inactive_file — anonymous + unevictable
+// working set, not raw RSS-with-cache; see the package comment).
 type Sample struct {
 	At       time.Time
 	CPUPct   float64
@@ -125,7 +133,7 @@ func (s *Sampler) Start(ctx context.Context) {
 // when the cgroup is unreadable. Never panics, never errors.
 func (s *Sampler) SampleNow() {
 	usec, cpuErr := readUsec(filepath.Join(s.dir, "cpu.stat"))
-	mem, memErr := readInt(filepath.Join(s.dir, "memory.current"))
+	mem, memErr := readWorkingSet(filepath.Join(s.dir, "memory.current"), filepath.Join(s.dir, "memory.stat"))
 	now := s.now()
 
 	s.mu.Lock()
@@ -150,8 +158,13 @@ func (s *Sampler) SampleNow() {
 	// Bounded math (mutation-proven): a zero/negative wall delta would
 	// divide by zero (+Inf/NaN into the chart) and a usage_usec that went
 	// BACKWARD (counter reset — cgroup re-create) would fake negative CPU.
-	// Both are gaps, never points.
-	if wallUsec <= 0 || usecDelta < 0 || mem < 0 {
+	// An implausibly LONG wall delta is the third bad case: prevWall only
+	// advances on successful reads, so after a failed-read stretch, a
+	// SIGSTOP or a host suspend (the ticker just fires late) the delta
+	// averages CPU over the whole stale gap and plots that average as the
+	// current bucket's peak (#137). All three are gaps, never points.
+	maxWallUsec := int64(s.interval/time.Microsecond) * 3
+	if wallUsec <= 0 || wallUsec > maxWallUsec || usecDelta < 0 || mem < 0 {
 		return
 	}
 	pct := 100 * float64(usecDelta) / float64(wallUsec)
@@ -189,6 +202,31 @@ func (s *Sampler) Reading() Reading {
 
 // readUsec parses "usage_usec <n>" out of a cgroup v2 cpu.stat.
 func readUsec(path string) (int64, error) {
+	return readStatKey(path, "usage_usec")
+}
+
+// readWorkingSet returns the cgroup's memory working set: memory.current
+// minus memory.stat's inactive_file (the OOM-killer-side approximation —
+// page cache and reclaimable slab must not count toward "physical
+// headroom", #137). A missing or unparseable memory.stat degrades to the
+// raw current; only the memory.current failure is reported.
+func readWorkingSet(curPath, statPath string) (int64, error) {
+	mem, err := readInt(curPath)
+	if err != nil {
+		return 0, err
+	}
+	if inactive, err := readStatKey(statPath, "inactive_file"); err == nil && inactive > 0 && inactive < mem {
+		mem -= inactive
+	}
+	return mem, nil
+}
+
+// readStatKey parses "<key> <n>" out of a cgroup key-value file (cpu.stat,
+// memory.stat). A missing key gets a descriptive error, not os.ErrInvalid:
+// the string lands verbatim in the operator-facing Reading.Reason caption,
+// and "invalid argument" sent operators hunting for a bad syscall instead
+// of the cgroup-v1 layout that actually causes it (#137).
+func readStatKey(path, key string) (int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return 0, err
@@ -197,18 +235,14 @@ func readUsec(path string) (int64, error) {
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
-		if len(fields) == 2 && fields[0] == "usage_usec" {
-			v, err := strconv.ParseInt(fields[1], 10, 64)
-			if err != nil {
-				return 0, err
-			}
-			return v, nil
+		if len(fields) == 2 && fields[0] == key {
+			return strconv.ParseInt(fields[1], 10, 64)
 		}
 	}
 	if err := sc.Err(); err != nil {
 		return 0, err
 	}
-	return 0, os.ErrInvalid // file exists but no usage_usec line (v1 layout)
+	return 0, fmt.Errorf("%s has no %s line (cgroup v1 layout?)", filepath.Base(path), key)
 }
 
 // readInt parses a single-integer cgroup file (memory.current).
