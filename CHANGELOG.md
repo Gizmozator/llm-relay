@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Invite expiry now requires a real margin over the **untruncated** wall clock (#135): the old compare ran on the truncated second, so a code expiring one second ahead could be stamped already-expired by the store's own INSERT clock — a 201 handing out a code that can never be redeemed, exactly the case the check exists to refuse
+
 - The red-limit audit line now records the limit at the full precision the store persists (#135): `%g`'s 6-significant-digit default could write `123456.78` into the append-only trail as `123457`, so the forensic record no longer diverges from the landed value
 
 - Price-gate accept hardening (#135): an explicitly empty `title` now means "use the generated default" instead of 400-ing the whole accept (the accept drawer sends the raw input state, so clearing the prefilled field used to block the price decision itself); a failed model read-back after the accept is logged instead of silently dropping the documented `model` key from the 200; and the generated notice text — which interpolates the provider-supplied model name, a field with no length bound in the materialize path — is clamped to the same notice bounds every other writer enforces
