@@ -93,6 +93,15 @@ func Probe(ctx context.Context, baseURL, apiKey string) ProbeResult {
 // ProbeWith runs the same discovery over a caller-supplied client — the
 // remote-backend probe passes one whose Transport tunnels frames to the
 // connector instead of dialing HTTP.
+//
+// SECURITY CONTRACT (#137): apiKey is attached here, so the caller's
+// client MUST refuse redirects (CheckRedirect returning
+// http.ErrUseLastResponse) and MUST NOT route via ProxyFromEnvironment —
+// a following or proxying client can hand the backend key to a host the
+// operator never configured, the exact leak Probe's transport policy
+// exists to prevent. A default http.Client satisfies neither: it follows
+// up to 10 redirects and dials through the env proxies. probeRemote is
+// exempt only because it passes an empty key.
 func ProbeWith(ctx context.Context, client *http.Client, baseURL, apiKey string) ProbeResult {
 	res := ProbeResult{Models: []DiscoveredModel{}}
 
