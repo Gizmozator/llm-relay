@@ -329,6 +329,14 @@ func (s *Server) Live(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 			members := membersByGroup[g.ID]
 			// Fold map covers every group's internal members, enabled or
 			// not: their names must never surface on the personal route.
+			// NOTE (#135): the map is keyed by member NAME, and names are
+			// not unique across groups (same-name members are the whole
+			// point of groups) — if two groups each carry an internal
+			// member with the same name, the last group wins the fold and
+			// both pools would each count the shared name's full stream
+			// count. Cross-group same-name internal members are unsupported
+			// wiring; the store's guards cover member-vs-GROUP collisions
+			// only, so this is the documented boundary, not a silent hole.
 			for _, mem := range members {
 				if mem.Model != nil && mem.Model.Visibility == "internal" &&
 					mem.Model.Name != g.Name {
@@ -452,7 +460,14 @@ func (s *Server) Live(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 			}
 		}
 		for _, m := range models {
-			if m.Visibility == "public" {
+			// Gate on the EMITTED-row rule (#135): only a name that
+			// actually has a visible row may rescue itself from
+			// internalOnly. A disabled public row (or one on a disabled
+			// backend) emits nothing — without this gate a disabled public
+			// row sharing an internal row's name cleared that name out of
+			// internalOnly, and the hidden internal row's traffic surfaced
+			// in active/util (with limits taken from the hidden row).
+			if m.Visibility == "public" && modelServable(m, backendOn) {
 				publicName[m.Name] = true
 				delete(internalOnly, m.Name)
 			}
