@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+Federation lifecycle fixes (#138): a spoke-to-other-role change now stops the spoke's dialers BEFORE the materialization purge (a dying channel could re-materialize exactly the rows the purge had just deleted, unprunable forever), a peering link whose secret read fails keeps its running dialer instead of tearing down a healthy channel, the peering listener bounds concurrent pre-auth handshakes (503 beyond the bound — the only pre-auth DB work on that route can no longer be multiplied), linkOffline now takes the materializer lock its online twin takes (an unlocked disable could strand a live link's rows disabled), a failed local-name read fails the materialization frame instead of uniquifying against an empty set, and the dead allOffline helper is gone.
+
 Federation push-loop bounds (#138): a timed-out catalog send now abandons the whole destination instead of burning another send budget per remaining frame while pushMu head-of-blocks every other peer (the failure re-arm re-pushes the full set next window), and the notices push loop re-checks stopped per iteration so Manager.Close waits out one in-flight send, not the sum of every wedged peer.
 
 fed Conn fixes (#138): SendTimeout now upgrades Pong to the control lane like Send (a pong behind a full bulk queue head-of-line-blocked and died with a spurious send error), a request frame whose consumer deregistered at the exact moment the grace timer expired no longer tears down the shared channel (the abandoned-stream case now wins the select race), and OpenRequest re-checks closed after claiming an in-flight slot so a Conn that died mid-call cannot hand out a channel that can never receive.

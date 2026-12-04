@@ -108,8 +108,14 @@ func (m *materializer) stampGlobal(backendID, peerID int64, models []CatalogMode
 	}
 	localBuilt, err := store.LocalFederatedNames(m.db, ownSlug)
 	if err != nil {
-		m.logf("fed: local federated-name set: %v (uniquifying against rows only)", err)
-		localBuilt = map[string]bool{}
+		// Fail the frame like every sibling transient path above (scan-3
+		// #138): with the local set missing, the uniquifier cannot see the
+		// names the hub's OWN shared rows already carry on spokes, so a
+		// colliding canonical name could be handed out — and a frame still
+		// reported as fully stamped lets applyModels run the prune as if
+		// it were authoritative.
+		m.logf("fed: local federated-name set: %v (materializing plain names this frame)", err)
+		return models, false
 	}
 	out := make([]CatalogModel, 0, len(models))
 	stamped := true
@@ -482,6 +488,12 @@ func (m *materializer) linkFrame(linkID int64, partnerSlug, linkName string, cat
 // channel comes up / dies. Rows are kept either way (model-id stability);
 // offline semantics match a dead spoke channel: disabled-kept, auto-recover
 // on reconnect when the next frames re-materialize what still exists.
+//
+// Both take the materializer lock (scan-3 #138, mirroring setPeerOnline's
+// #37 rule): the flip must not interleave with a frame applier's trailing
+// SetBackendEnabled(true) — linkFrame re-enables this same backend under
+// the same lock, and an unlocked disable could land after a reconnected
+// channel's linkOnline and leave the link's rows disabled while it is up.
 func (m *materializer) linkOnline(linkID int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -491,6 +503,8 @@ func (m *materializer) linkOnline(linkID int64) {
 }
 
 func (m *materializer) linkOffline(linkID int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if err := store.SetPeerLinkBackendEnabled(m.db, linkID, false); err != nil {
 		m.logf("fed peering: disable link %d backend: %v", linkID, err)
 	}
@@ -556,14 +570,6 @@ func (m *materializer) connPeerOnline(connID, peerID int64, online bool) {
 func (m *materializer) connPeerLinkOnline(connID, linkID int64, online bool) {
 	if err := store.SetConnPeerLinkBackendEnabled(m.db, connID, linkID, online); err != nil {
 		m.logf("fed peering: set conn %d link %d backend online=%v: %v", connID, linkID, online, err)
-	}
-}
-
-// allOffline disables every synthetic backend (this spoke's channel to the
-// hub died: nothing materialized is reachable).
-func (m *materializer) allOffline() {
-	if err := store.SetSyntheticBackendsEnabled(m.db, false); err != nil {
-		m.logf("fed: disable synthetic backends: %v", err)
 	}
 }
 
