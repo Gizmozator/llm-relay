@@ -1797,8 +1797,8 @@ func scanCatalogModel(row interface{ Scan(...any) error }) (CatalogShareableMode
 // spoke's own rows wearing the hub's group — they keep publishing
 // individually (isolation point 1 is about borrowed synthetic rows, which
 // the NOT(synthetic) arm already drops).
-func ListSpokeShareable(db *sql.DB) ([]CatalogShareableModel, error) {
-	rows, err := db.Query(`SELECT ` + catalogModelCols + ` FROM models m
+func ListSpokeShareable(q dbExec) ([]CatalogShareableModel, error) {
+	rows, err := q.Query(`SELECT ` + catalogModelCols + ` FROM models m
 		JOIN backends b ON b.id=m.backend_id
 		LEFT JOIN users o ON o.id=b.owner_user_id
 		WHERE m.fed_visibility='all' AND m.enabled=1 AND b.enabled=1

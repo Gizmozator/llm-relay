@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- The spoke publish set now reads its model and group halves in one transaction, so a group-membership commit landing mid-build can no longer make the outbound frame match neither state (a model vanishing from the catalog or being published twice); the merged-entry busy-threshold fold comment corrected (80 is the proxy fallback, not the column default) (#136)
+
 - Raw-entry and remote-TLS fixes (#136): truncation detection now keys on a stable immutable tag instead of the full marker text, so a marker reword or a future cap bump can no longer make already-stored truncated rows silently report whole (the marker wording also says "at most" — the prefix is the cap minus the marker); the remote-TLS admin PUT/DELETE/GET pass the request context, so a wedged connection pool cannot park admin requests forever; a dead assignment in CreateRemote dropped
 
 - Peer and relay-filter hardening (#136): a wire-name/canonical-name collision in the hub's relay-filter map now keeps the MORE RESTRICTIVE row (a price-gated or disabled row can no longer be silently overwritten by a stranger key and re-advertised); `CreatePeer` validates the name at the store boundary (trim, non-empty, 64-rune cap) with the API answering 400; stale/glued doc blocks in federation.go corrected

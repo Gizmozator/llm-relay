@@ -432,8 +432,13 @@ type APIKey struct {
 }
 
 func CreateKey(db *sql.DB, userID int64, name, hash, prefix string) (*APIKey, error) {
+	// #136: sample the clock ONCE (the createUser pattern): two now() calls
+	// straddling a second boundary handed back a CreatedAt that was not the
+	// stored api_keys.created_at, so the create response and the first
+	// ListKeys disagreed.
+	ts := now()
 	res, err := db.Exec(`INSERT INTO api_keys(user_id, name, key_hash, key_prefix, created_at) VALUES(?,?,?,?,?)`,
-		userID, name, hash, prefix, now())
+		userID, name, hash, prefix, ts)
 	if err != nil {
 		return nil, err
 	}
@@ -441,7 +446,7 @@ func CreateKey(db *sql.DB, userID int64, name, hash, prefix string) (*APIKey, er
 	if err != nil {
 		return nil, err
 	}
-	return &APIKey{ID: id, UserID: userID, Name: name, Prefix: prefix, CreatedAt: now()}, nil
+	return &APIKey{ID: id, UserID: userID, Name: name, Prefix: prefix, CreatedAt: ts}, nil
 }
 
 // KeyByHash resolves an active (non-revoked) key together with its owner.
@@ -774,15 +779,27 @@ func UpdateBackend(db *sql.DB, id int64, name, baseURL *string, apiKey *string, 
 	return BackendByID(db, id)
 }
 
+// DeleteBackend removes an admin backend. #136: the model-count guard and
+// the DELETE run in ONE tx — as two autocommit statements a concurrent
+// AddModels/CreateModel could attach a model between them, and the DELETE
+// then aborted on the raw FK violation (models.backend_id has no cascade,
+// FKs are on) that the handler surfaced as a 500 instead of the intended
+// ErrConflict. BEGIN IMMEDIATE (DSN _txlock) serializes the writers, so the
+// count is true for the delete that follows.
 func DeleteBackend(db *sql.DB, id int64) error {
-	n, err := BackendModelCount(db, id)
+	tx, err := db.Begin()
 	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var n int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM models WHERE backend_id=?`, id).Scan(&n); err != nil {
 		return err
 	}
 	if n > 0 {
 		return fmt.Errorf("%w: backend still has catalog models; remove them first", ErrConflict)
 	}
-	res, err := db.Exec(`DELETE FROM backends WHERE id=?`, id)
+	res, err := tx.Exec(`DELETE FROM backends WHERE id=?`, id)
 	if err != nil {
 		return err
 	}
@@ -793,7 +810,7 @@ func DeleteBackend(db *sql.DB, id int64) error {
 	if rows == 0 {
 		return ErrNotFound
 	}
-	return nil
+	return tx.Commit()
 }
 
 func BackendModelCount(db *sql.DB, id int64) (int, error) {
@@ -1333,19 +1350,37 @@ func AddModels(db *sql.DB, backendID int64, upstreamIDs []string, seeds map[stri
 		return nil, nil, err
 	}
 	defer tx.Rollback()
+	// Alias guard (ticket #24): a discovered id equal to ANOTHER row's alias
+	// would create two canonical spellings of one name — the alias rewrite
+	// and the plain name would resolve to different rows. Discovery cannot
+	// rename an upstream id, so such a name is skipped and reported, exactly
+	// like a same-backend name clash. #136: the guard used to be one COUNT
+	// per id INSIDE the write tx — N unindexed scans while holding the
+	// immediate write lock on a full sync. The alias set is small (only
+	// aliased rows carry one), so read it once and check in memory; the
+	// verdict per id is identical.
+	aliasTaken := map[string]bool{}
+	arows, err := tx.Query(`SELECT alias FROM models WHERE alias IS NOT NULL AND alias != ''`)
+	if err != nil {
+		return nil, nil, err
+	}
+	for arows.Next() {
+		var a string
+		if err := arows.Scan(&a); err != nil {
+			arows.Close()
+			return nil, nil, err
+		}
+		aliasTaken[a] = true
+	}
+	err = arows.Err()
+	arows.Close()
+	if err != nil {
+		return nil, nil, err
+	}
 	var ids []int64
 	skipped := []string{}
 	for _, mid := range upstreamIDs {
-		// Alias guard (ticket #24): a discovered id equal to ANOTHER row's
-		// alias would create two canonical spellings of one name — the
-		// alias rewrite and the plain name would resolve to different rows.
-		// Discovery cannot rename an upstream id, so such a name is skipped
-		// and reported, exactly like a same-backend name clash.
-		var aliasTaken int
-		if err := tx.QueryRow(`SELECT COUNT(*) FROM models WHERE alias=?`, mid).Scan(&aliasTaken); err != nil {
-			return nil, nil, err
-		}
-		if aliasTaken > 0 {
+		if aliasTaken[mid] {
 			skipped = append(skipped, mid)
 			continue
 		}
@@ -1382,13 +1417,48 @@ func AddModels(db *sql.DB, backendID int64, upstreamIDs []string, seeds map[stri
 	if err := tx.Commit(); err != nil {
 		return nil, nil, err
 	}
+	// #136: fetch the created rows in ONE query per chunk instead of N
+	// ModelByID round-trips (each a full modelCols read with three
+	// correlated subqueries). Chunked so a huge sync stays under SQLite's
+	// bound-parameter limit; assembled in ids order so the caller still
+	// sees the upstreamIDs order.
 	created := make([]Model, 0, len(ids))
-	for _, id := range ids {
-		m, err := ModelByID(db, id)
+	for start := 0; start < len(ids); start += 900 {
+		end := min(start+900, len(ids))
+		chunk := ids[start:end]
+		ph := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		mrows, err := db.Query(`SELECT `+modelCols+` FROM models m
+			JOIN backends b ON b.id=m.backend_id WHERE m.id IN (`+ph+`)`, args...)
 		if err != nil {
 			return created, skipped, err
 		}
-		created = append(created, *m)
+		byID := map[int64]*Model{}
+		for mrows.Next() {
+			m, err := scanModel(mrows)
+			if err != nil {
+				mrows.Close()
+				return created, skipped, err
+			}
+			byID[m.ID] = m
+		}
+		err = mrows.Err()
+		mrows.Close()
+		if err != nil {
+			return created, skipped, err
+		}
+		for _, id := range chunk {
+			m, ok := byID[id]
+			if !ok {
+				// The row vanished between commit and read (a concurrent
+				// delete): the same honest answer the per-id loop gave.
+				return created, skipped, ErrNotFound
+			}
+			created = append(created, *m)
+		}
 	}
 	return created, skipped, nil
 }
@@ -1607,7 +1677,12 @@ func updateModelFastpassTx(tx *sql.Tx, id int64, p ModelPatch) error {
 	if mode != admission.ModeOff && mode != admission.ModeOwner && mode != admission.ModeAllowlist {
 		return fmt.Errorf("%w: fastpass_mode must be off, owner or allowlist", ErrInvalid)
 	}
-	if schedule != "" {
+	// #136: only validated when the gate is ON. With mode off the schedule is
+	// an inert column the off branch clears — validating it there let a stale
+	// stored value (echoed back by the UI together with fastpass_mode:"off")
+	// 400 the atomic "turn everything off" PATCH, contradicting the master-
+	// switch rule directly above ("inert columns must not refuse an edit").
+	if mode != admission.ModeOff && schedule != "" {
 		if _, _, serr := admission.ParseSchedule(schedule); serr != nil {
 			return fmt.Errorf("%w: %s", ErrInvalid, serr)
 		}
