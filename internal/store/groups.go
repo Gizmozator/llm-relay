@@ -923,6 +923,39 @@ func ListPublicCatalog(db *sql.DB) ([]PublicEntry, error) {
 	return out, nil
 }
 
+// NameInPublicCatalog reports whether ONE name is present in the public
+// catalog — the targeted form of ListPublicCatalog's rule, so a per-request
+// "is this name visible?" check costs one bounded probe instead of
+// materializing (and sorting) the whole catalog (#135). The arms mirror the
+// list's merge exactly: an enabled group with an eligible member owns the
+// name; otherwise an enabled public, non-price-pending model on an enabled
+// backend does; and a model under a group name that is NOT advertised stays
+// visible on its own merits (the list only skips names of advertised
+// groups).
+func NameInPublicCatalog(db *sql.DB, name string) (bool, error) {
+	var one int
+	err := db.QueryRow(`SELECT 1 FROM model_groups g
+		WHERE g.name=? AND g.enabled=1 AND `+eligibleMemberSQL, name).Scan(&one)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, sql.ErrNoRows):
+	default:
+		return false, err
+	}
+	err = db.QueryRow(`SELECT 1 FROM models m JOIN backends b ON b.id=m.backend_id
+		WHERE m.name=? AND m.enabled=1 AND b.enabled=1 AND m.visibility='public' AND m.price_pending=0
+		LIMIT 1`, name).Scan(&one)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil
+	default:
+		return false, err
+	}
+}
+
 // ---------------------------------------------------------------- ranges
 
 // MemberRange is one column's min–max span across a set of members.
