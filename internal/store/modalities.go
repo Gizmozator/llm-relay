@@ -20,6 +20,7 @@ import (
 	"runtime/debug"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // The modality enum. Values are the wire spellings (OpenAI-aligned): they
@@ -39,11 +40,6 @@ const (
 	ModalitiesAuto   = "auto"
 	ModalitiesManual = "manual"
 )
-
-// modalityEnum is the closed set, in canonical (sorted) order — the order
-// ParseModalities and ModalitiesCSV produce, so stored CSV, JSON arrays
-// and the gate's first-miss report are all deterministic.
-var modalityEnum = []string{ModalityAudio, ModalityImage, ModalityText, ModalityVideo}
 
 func isKnownModality(v string) bool {
 	switch v {
@@ -154,11 +150,12 @@ func DetectModalitiesByName(name string, engineIn, engineOut []string) (in, out 
 // crawlModalityEntry runs the two entry tiers over a decoded entry. It is a
 // var so a test can make it panic and prove the containment in
 // DetectEntryModalities is real (#129 ocr 3); production only ever runs this
-// one implementation.
-var crawlModalityEntry = func(decoded map[string]any) (pathIn, pathOut, kwIn, kwOut []string) {
-	pathIn, pathOut = declaredModalityPaths(decoded)
+// one implementation. `note` carries a dropped engine declaration from the
+// PATH tier (#136) — see declaredModalityPaths.
+var crawlModalityEntry = func(decoded map[string]any) (pathIn, pathOut, kwIn, kwOut []string, note string) {
+	pathIn, pathOut, note = declaredModalityPaths(decoded)
 	kwIn, kwOut = keywordModalityHits(decoded)
-	return pathIn, pathOut, kwIn, kwOut
+	return pathIn, pathOut, kwIn, kwOut, note
 }
 
 // DetectEntryModalities is the full pipeline for one raw /v1/models entry
@@ -185,7 +182,11 @@ var crawlModalityEntry = func(decoded map[string]any) (pathIn, pathOut, kwIn, kw
 //     object) — the tiers read nothing because there was nothing to read;
 //   - the crawler panicked — the reason names the panic value and a bounded
 //     stack excerpt, because "it degraded" is not something an operator can
-//     act on.
+//     act on;
+//   - the engine DID declare a direction but the declaration had to be
+//     dropped (#136): every token outside the fixed enum, or a mixed or
+//     oversized list — the direction fell through to the keyword and name
+//     tiers instead of being honoured.
 //
 // A degradation is not a failure: the pair is still safe to propose (heuristics
 // beat a hole in the catalog). The CALLER decides what it is worth saying,
@@ -196,23 +197,49 @@ func DetectEntryModalities(name string, entry []byte) (in, out []string, degrade
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
-				note := crawlerPanicNote(r)
-				if degrade == "" {
-					degrade = note
-				} else {
-					degrade = degrade + "; " + note
-				}
+				degrade = appendDegrade(degrade, crawlerPanicNote(r))
 			}
 		}()
-		pathIn, pathOut, kwIn, kwOut = crawlModalityEntry(decoded)
+		var note string
+		pathIn, pathOut, kwIn, kwOut, note = crawlModalityEntry(decoded)
+		degrade = appendDegrade(degrade, note)
 	}()
 	in, out = detectModalityPair(name, pathIn, pathOut, kwIn, kwOut)
 	return in, out, degrade
 }
 
+// appendDegrade joins one more reason into the human-readable degrade string
+// ("" is the "nothing to report" sentinel, so the first reason rides alone).
+func appendDegrade(degrade, note string) string {
+	if note == "" {
+		return degrade
+	}
+	if degrade == "" {
+		return note
+	}
+	return degrade + "; " + note
+}
+
 // maxModalityPanicStack bounds the stack excerpt that leaves the recover: long
 // enough to name the frame that broke, short enough for one log line.
 const maxModalityPanicStack = 500
+
+// truncateFlat cuts s to at most max bytes WITHOUT splitting a multi-byte
+// UTF-8 rune (#136): byte-slicing at the cap can cut a rune in half (Go
+// identifiers and paths are not guaranteed ASCII), which would put an
+// invalid sequence into the log line and into anything that later
+// re-encodes it as JSON. Back off to the last rune start at or before the
+// cap — the bound stays honest and the output valid.
+func truncateFlat(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
 
 // crawlerPanicNote turns a recovered value into the degradation reason the
 // caller logs. The stack is flattened to one line (log lines are one line) and
@@ -220,9 +247,7 @@ const maxModalityPanicStack = 500
 // almost never names the frame, and a trail nobody can read is not a trail.
 func crawlerPanicNote(r any) string {
 	flat := strings.Join(strings.Fields(string(debug.Stack())), " ")
-	if len(flat) > maxModalityPanicStack {
-		flat = flat[:maxModalityPanicStack]
-	}
+	flat = truncateFlat(flat, maxModalityPanicStack)
 	return fmt.Sprintf("crawler panic: %v [stack: %s]", r, flat)
 }
 

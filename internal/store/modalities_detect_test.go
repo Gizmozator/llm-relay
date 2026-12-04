@@ -68,9 +68,9 @@ func TestDetectEntryModalitiesEngineShapes(t *testing.T) {
 		{"openai specific field outranks supported",
 			`{"id":"x","input_modalities":["text"],"supported_modalities":["text","image"]}`,
 			"text", "image,text"},
-		{"openai unknown tokens filtered",
-			`{"id":"x","input_modalities":["text","holo"],"output_modalities":["holo"]}`,
-			"text", "text"},
+		// (The all-unknown-token case moved to
+		// TestDetectEntryDroppedDeclarationIsReported: since #136 a dropped
+		// declaration must leave a trail, so it no longer reads as clean.)
 		// --- halogen / llama.cpp model card: nested one level ---
 		{"halogen architecture both directions",
 			`{"id":"llama-3.2-3b-vision","architecture":{"input_modalities":["text","image"],"output_modalities":["text"]}}`,
@@ -143,9 +143,11 @@ func TestDetectEntryModalitiesEngineShapes(t *testing.T) {
 			`{"id":"m","labels":["vision","transcription"]}`,
 			"audio,image", "text"},
 		// --- garbage: reads as unset, never a failure ---
+		// (A MIXED declared array is no longer silent garbage — #136 gives
+		// it a trail; pinned in TestDetectEntryDroppedDeclarationIsReported.)
 		{"garbage everywhere",
 			`{"id":"m","architecture":"nope","labels":"nope","recipe":42,` +
-				`"checkpoints":[1,2,{"a":1}],"input_modalities":{"a":1},"output_modalities":[1,"text"]}`,
+				`"checkpoints":[1,2,{"a":1}],"input_modalities":{"a":1}}`,
 			"text", "text"},
 		{"nulls and empties",
 			`{"id":"m","architecture":null,"labels":[],"recipe":"","checkpoints":{},"input_modalities":null}`,
@@ -245,8 +247,11 @@ func TestDetectEntryModalitiesGarbageIsBounded(t *testing.T) {
 			t.Fatal(err)
 		}
 		in, out, degrade := store.DetectEntryModalities("m", raw)
-		if degrade != "" {
-			t.Errorf("oversized declared arrays degraded the detection (%s) — they must read as unset", degrade)
+		// #136: an oversized list is a real declaration the crawler cannot
+		// honour — it still reads as UNSET (the pair falls through to the
+		// tiers), but the drop now leaves a trail.
+		if degrade == "" {
+			t.Error("oversized declared arrays vanished without a trail; want a degrade reason")
 		}
 		if strings.Join(in, ",") != "text" || strings.Join(out, ",") != "text" {
 			t.Errorf("oversized lists = %v/%v, want text/text (past the crawler cap)", in, out)

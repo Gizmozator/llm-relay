@@ -36,7 +36,9 @@ func TestModalityDetectionConfig(t *testing.T) {
 			Match: []string{"vision", "vl", "mmproj", "multimodal"}, Modality: ModalityImage, Dir: dirIn},
 		// The three specialized-pipeline cues are EXCLUSIVE: they replace the
 		// text floor on their side (#129 review B1) — out{image}, in{audio},
-		// out{audio}, not those sets plus text.
+		// out{audio}, not those sets plus text. #136: the matcher anchors
+		// every cue at word boundaries, so a short token cannot fire inside a
+		// longer word on free text and delete the floor from there.
 		{Fields: []string{"labels", "recipe", "id", "checkpoints.*"},
 			Match:     []string{"sd", "stable-diffusion", "sd-turbo", "flux", "dall-e", "imagen", "sd-cpp"},
 			Modality:  ModalityImage,
@@ -213,7 +215,7 @@ func mustDetect(t *testing.T, name string, entry []byte) (in, out []string) {
 func TestDetectEntryModalitiesPanicIsReported(t *testing.T) {
 	real := crawlModalityEntry
 	t.Cleanup(func() { crawlModalityEntry = real })
-	crawlModalityEntry = func(map[string]any) ([]string, []string, []string, []string) {
+	crawlModalityEntry = func(map[string]any) ([]string, []string, []string, []string, string) {
 		panic("boom from a crawler defect")
 	}
 	in, out, degrade := DetectEntryModalities("whisper-large",
