@@ -20,8 +20,10 @@ func TestDisconnectDrainsNewlyAdmissibleHead(t *testing.T) {
 	p0 := mustAcquire(t, m, s, 7)
 	p0()                          // priority ends: holdback starts (window armed via the idle tail)
 	p1 := mustAcquire(t, m, s, 7) // running=1, runningPrio=1
-	b0 := mustAcquire(t, m, s, 1) // running=2 (full)
 
+	// The batch waiter queues behind the holdback (arrivals are gated too,
+	// #137) and the priority head queues behind the slot cap (blocked only
+	// while batch waits) — the limit has room, nothing moves.
 	bctx, cancelB1 := context.WithCancel(context.Background())
 	defer cancelB1()
 	b1 := make(chan attempt, 1)
@@ -37,11 +39,6 @@ func TestDisconnectDrainsNewlyAdmissibleHead(t *testing.T) {
 		p2 <- attempt{rel, err}
 	}()
 	expectWaiting(t, p2, 30*time.Millisecond)
-
-	// A slot frees: the prio head stays blocked (cap reached while batch
-	// waits) and the batch head stays held back — nothing moves yet.
-	b0()
-	expectWaiting(t, p2, 50*time.Millisecond)
 
 	// The batch waiter disconnects: the prio head is admissible NOW.
 	cancelB1()
@@ -116,5 +113,50 @@ func TestScheduleEndWallClockAcrossDST(t *testing.T) {
 	// back either: outside the window the answer is simply "no timer".
 	if _, ok := scheduleEnd("08:00-17:00", time.Date(2026, 11, 1, 7, 0, 0, 0, ny)); ok {
 		t.Fatal("07:00 is outside 08:00-17:00")
+	}
+}
+
+// Spring-forward counterpart of TestScheduleEndWallClockAcrossDST (#137):
+// when the window's end wall time falls inside the gap it does not exist,
+// and time.Date resolves it with the post-gap offset, landing BEFORE the
+// transition — a deadline that fires while the window is still open and
+// then drops. The window closes at the transition itself (the wall clock
+// jumps past the end there). scheduleEnd must name the transition.
+func TestScheduleEndSpringForwardGap(t *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skip("tzdata not available:", err)
+	}
+	// 2026-03-08 is the US spring-forward day (02:00 EST -> 03:00 EDT).
+	transition := time.Date(2026, 3, 8, 3, 0, 0, 0, ny) // 07:00 UTC
+	if _, off := transition.Zone(); off != -4*3600 {
+		t.Fatal("expected the transition at 03:00 EDT")
+	}
+	// The window flips off exactly at the transition: the minute before it
+	// the wall clock still reads 01:59 (inside), right after it reads 03:00
+	// (past 02:30) — the wall time 02:30 never happens.
+	if !inSchedule("01:00-02:30", transition.Add(-time.Second)) ||
+		inSchedule("01:00-02:30", transition) {
+		t.Fatal("inSchedule must flip off at the transition")
+	}
+	// Plain window ending inside the gap: at 01:30 the window is open and
+	// closes at the transition, not at the shifted 03:30.
+	now := time.Date(2026, 3, 8, 1, 30, 0, 0, ny)
+	end, ok := scheduleEnd("01:00-02:30", now)
+	if !ok {
+		t.Fatal("01:30 is inside 01:00-02:30")
+	}
+	if end.Before(transition) || end.Sub(transition) > time.Second {
+		t.Fatalf("end = %v, want the transition %v (±1s search step), not the shifted 03:30", end, transition)
+	}
+	// Wrap window: the evening arm ends TOMORROW inside the gap — same
+	// correction on the tomorrow arm.
+	now2 := time.Date(2026, 3, 7, 23, 30, 0, 0, ny)
+	end2, ok := scheduleEnd("23:00-02:30", now2)
+	if !ok {
+		t.Fatal("23:30 is inside 23:00-02:30")
+	}
+	if end2.Before(transition) || end2.Sub(transition) > time.Second {
+		t.Fatalf("wrap end = %v, want the transition %v", end2, transition)
 	}
 }

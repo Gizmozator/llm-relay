@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Fast-pass holdback is enforced on the arrival fast path too (a batch request no longer consumes a slot reserved for the owner while the batch list happens to be empty), a freed slot is released to the batch head when the priority head is structurally stuck on the slot cap instead of idling for the full holdback, and a fast-pass window whose end wall time falls in a spring-forward DST gap now closes at the transition itself instead of handing back a pre-gap deadline that fires early and drops the end timer (#137)
+
 - Shutdown now stops and joins the retention and notice-sweep loops before the fed manager, recorder and DB close, the notice sweep checks the shutdown context before each pass, and a first boot with no users and no `ADMIN_USERNAME`/`ADMIN_PASSWORD` logs a warning instead of silently coming up with no way to create an admin (#137)
 
 - The tier-1 rate-limit 429 is route-neutral now — "too many attempts" instead of "too many login attempts" (#135): the same wrapper guards the public signup route, and the old wording made clients and logs mis-attribute a signup throttle to the login endpoint

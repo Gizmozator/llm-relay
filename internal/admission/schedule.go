@@ -85,7 +85,23 @@ func scheduleEnd(s string, now time.Time) (time.Time, bool) {
 	// tail deadline. Build both arms from the wall-clock fields instead.
 	endT := time.Date(now.Year(), now.Month(), now.Day(), end/60, end%60, 0, 0, now.Location())
 	// resolveEnd hands back the day's wall-clock end only if it is still
-	// ahead of now. Inside a fall-back's REPEATED hour the wall-clock
+	// ahead of now, correcting both DST pathologies:
+	//
+	// Spring-forward GAP: when the end wall time does not exist on that day
+	// (it falls inside the gap), time.Date resolves it with the post-gap
+	// offset, landing the instant BEFORE the transition — the round trip
+	// fails (NY 2026-03-08, "01:00-02:30": endT reads 01:30 EST, minutes
+	// round-trip to 90 ≠ 150). Handing endT back fires the timer while
+	// inSchedule still says "in window"; the re-evaluation then finds no
+	// future end instant and the armed window would linger until the
+	// IdleWindow tail. The window really closes at the transition itself
+	// (the wall clock jumps past the end there: 01:59 EST → 03:00 EDT), so
+	// binary-search the offset change in the 24 h after endT (bounded,
+	// ~45 Zone calls, at worst twice a year). If no transition is found,
+	// report no end timer — the IdleWindow tail re-evaluates within
+	// minutes, a wrong deadline would not.
+	//
+	// Fall-back REPEAT: inside a fall-back's REPEATED hour the wall-clock
 	// minutes say "in window" while time.Date has picked the FIRST
 	// (pre-transition) occurrence, which is already past ("00:00-01:30" on
 	// an America/New_York switch day, now = 01:15 EST — the second 01:15).
@@ -99,6 +115,25 @@ func scheduleEnd(s string, now time.Time) (time.Time, bool) {
 	// past, say "no end timer" rather than hand back a past instant — the
 	// caller's consider() skips zero times.
 	resolveEnd := func(t time.Time) (time.Time, bool) {
+		if minutesOfDay(t) != end { // spring-forward gap (see above)
+			_, offLo := t.Zone()
+			lo, hi := t, t.Add(24*time.Hour)
+			if _, offHi := hi.Zone(); offHi == offLo {
+				return time.Time{}, false // no transition to find
+			}
+			for hi.Sub(lo) > time.Second {
+				mid := lo.Add(hi.Sub(lo) / 2)
+				if _, off := mid.Zone(); off == offLo {
+					lo = mid
+				} else {
+					hi = mid
+				}
+			}
+			if hi.After(now) {
+				return hi, true
+			}
+			return time.Time{}, false
+		}
 		if t.After(now) {
 			return t, true
 		}
@@ -120,8 +155,11 @@ func scheduleEnd(s string, now time.Time) (time.Time, bool) {
 	default: // wraps: evening arm ends tomorrow, morning arm ends today
 		if m >= start {
 			tomorrow := day.AddDate(0, 0, 1)
-			return time.Date(tomorrow.Year(), tomorrow.Month(), tomorrow.Day(),
-				end/60, end%60, 0, 0, now.Location()), true
+			// Same wall-clock construction and the same DST corrections
+			// as today's arm (#137).
+			tomorrowEnd := time.Date(tomorrow.Year(), tomorrow.Month(), tomorrow.Day(),
+				end/60, end%60, 0, 0, now.Location())
+			return resolveEnd(tomorrowEnd)
 		}
 		if m < end {
 			return resolveEnd(endT)
