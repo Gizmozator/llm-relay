@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+Federation transit fixes (#138): the requester-death cancel now reaches peering-link targets (hub.Send only resolved the spoke registry, so a link partner kept generating — and metering — for a requester that was already gone), the transit pump's target-death handle now comes from the Conn that owns the request channel (a reconnect between two registry lookups could pair a dead channel with the live replacement's open Done and leak the pump), and serveFrame/servePeerFrame answer the peer with a recovered panic instead of taking the process (their pre-defer window ran outside every guard).
+
 - Store hot-path and race fixes (#136): a full catalog sync (AddModels) now reads the alias-guard set once instead of one unindexed COUNT per id under the write lock, and fetches created rows in one chunked query instead of N full reads; the admin backend DELETE counts and deletes in one tx (a racing model add answers ErrConflict, never a raw FK 500); CreateKey stamps one timestamp; a stale fastpass_schedule no longer blocks the atomic mode=off PATCH
 
 - The spoke publish set now reads its model and group halves in one transaction, so a group-membership commit landing mid-build can no longer make the outbound frame match neither state (a model vanishing from the catalog or being published twice); the merged-entry busy-threshold fold comment corrected (80 is the proxy fallback, not the column default) (#136)
