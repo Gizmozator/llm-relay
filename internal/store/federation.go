@@ -37,9 +37,11 @@ const (
 	FedRoleSpoke      = "spoke"
 )
 
-// fedNameMaxLen bounds the federation name (ticket #22). Generous for a
-// display label, small enough that it never wraps the topbar chip.
-const fedNameMaxLen = 64
+// FedNameMaxLen bounds the federation name (ticket #22). Generous for a
+// display label, small enough that it never wraps the topbar chip. Exported
+// so the self-service peer-name handler bounds its row to the same size
+// (#135) — store.CreatePeer itself inserts the name verbatim.
+const FedNameMaxLen = 64
 
 // ErrFedConfig marks a validation failure on the federation settings
 // (wrapped with the reason); the API maps it to 400.
@@ -142,8 +144,8 @@ func PutFederationSettings(db *sql.DB, in FederationSettings) error {
 		if in.FedName == "" {
 			return fmt.Errorf("%w: hub role requires a federation name — it is what spokes and peers see as this federation's identity", ErrFedConfig)
 		}
-		if utf8.RuneCountInString(in.FedName) > fedNameMaxLen {
-			return fmt.Errorf("%w: federation name must be at most %d characters", ErrFedConfig, fedNameMaxLen)
+		if utf8.RuneCountInString(in.FedName) > FedNameMaxLen {
+			return fmt.Errorf("%w: federation name must be at most %d characters", ErrFedConfig, FedNameMaxLen)
 		}
 	}
 	tx, err := db.Begin()

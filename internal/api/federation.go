@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"llm-relay/internal/auth"
 	"llm-relay/internal/fed"
@@ -243,6 +244,14 @@ func (s *Server) CreatePeer(w http.ResponseWriter, r *http.Request, c *auth.Clai
 		writeErr(w, http.StatusBadRequest, "peer name required")
 		return
 	}
+	// Same bound as every other user-supplied federation name (#135):
+	// store.CreatePeer inserts verbatim, so uncapped a caller parks a
+	// ~1 MiB name in the row, in the audit detail and in every list.
+	if utf8.RuneCountInString(in.Name) > store.FedNameMaxLen {
+		writeErr(w, http.StatusBadRequest,
+			fmt.Sprintf("peer name must be at most %d characters", store.FedNameMaxLen))
+		return
+	}
 	p, plain, err := store.CreatePeer(s.DB, in.Name, c.UserID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "peer create failed")
@@ -284,6 +293,12 @@ func (s *Server) RotateMyPeer(w http.ResponseWriter, r *http.Request, c *auth.Cl
 		return
 	}
 	plain, err := store.RotatePeer(s.DB, id)
+	if errors.Is(err, store.ErrNotFound) {
+		// Concurrent delete between the ownership read and the rotate:
+		// the peer is gone, not the caller's server error (#135).
+		writeErr(w, http.StatusNotFound, "peer not found")
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "peer rotate failed")
 		return
@@ -311,6 +326,16 @@ func (s *Server) DeleteMyPeer(w http.ResponseWriter, r *http.Request, c *auth.Cl
 		return
 	}
 	if err := store.DeletePeer(s.DB, id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			// Concurrent delete (see RotateMyPeer): the other handler already
+			// audited and tore down, so no second audit line here — but the
+			// idempotent teardown runs again so a half-finished concurrent
+			// delete cannot leave a live channel or orphan rows (#135).
+			s.kickPeer(id, "deleted")
+			s.peerRemoved(id)
+			writeErr(w, http.StatusNotFound, "peer not found")
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, "peer delete failed")
 		return
 	}
@@ -774,6 +799,19 @@ func (s *Server) AdminDeleteHubConnection(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if err := store.DeleteHubConnection(s.DB, id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			// Concurrent delete: the row is gone, but this handler must not
+			// 500 past it — and the teardown still belongs here (idempotent):
+			// a half-finished concurrent delete must not leave the dialer
+			// running or the materialized rows routable (#135). The other
+			// handler audited the delete, so no second audit line.
+			if s.Fed != nil {
+				s.Fed.ConnStop(id)
+				s.Fed.ConnRemoved(id, conn.Slug)
+			}
+			writeErr(w, http.StatusNotFound, "connection not found")
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, "connection delete failed")
 		return
 	}
@@ -805,8 +843,6 @@ func (s *Server) AdminDeleteHubConnection(w http.ResponseWriter, r *http.Request
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// fedSince parses ?days=N (default 30, bounded 1..365) into the UTC
-// RFC3339 lower bound the federation stats queries take.
 // fedWindow resolves the stats window from the query string:
 //
 //	all=1         → the retained ledger, no lower bound and no reset

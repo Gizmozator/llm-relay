@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Self-service federation hardening (#135): a peer name is bounded to the same 64 characters as every other federation name (uncapped, one call parked a ~1 MiB name in the row, the audit detail and every list); and a peer or hub connection deleted concurrently now answers **404** instead of a 500 — with the hub-connection teardown (dialer stop + materialized-row purge) still running on that path so a half-finished concurrent delete cannot leave an orphan dialer or routable ghost rows
+
 - The audit actor namespace is now reserved at both username writers (#135): registering **`system`** (the machine channel's actor) or a **`user#<digits>`** name (the vanished-account fallback shape) answers 400 — an invitee could previously forge machine-channel entries in the append-only trail, and the documented `actor=system` filter silently mixed in human actions; a failed `QueryAudit` now logs like every other failure path in the file instead of erroring the admin dashboard without a trace
 
 - Scan-3 api hardening batch (#135): the API key name gained a 64-byte bound (400 beyond, the #83 oversized-row class); a failed login's DB-error log line clips the attacker-chosen username instead of writing up to 1 MiB per request; and `/api/info` now answers a TLS-fingerprint **lookup failure** with `tls_fingerprint_error: true` instead of being byte-identical to "no certificate configured" — a spoke admin is no longer told to skip `hub_pin` because of a transient DB error
