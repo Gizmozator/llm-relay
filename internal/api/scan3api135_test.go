@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 // [api.go:854] The key name was only checked for non-emptiness, so a client
@@ -59,5 +60,31 @@ func TestInfoTLSCertStates(t *testing.T) {
 	}
 	if out["tls_fingerprint_error"] != true {
 		t.Fatalf("tls_fingerprint_error = %v, want true on a lookup failure", out["tls_fingerprint_error"])
+	}
+}
+
+// [notices.go:56] parseNoticeExpiry validated at sub-second precision but
+// stored at second precision: an expiry inside the current wall second
+// passed the full-precision check, truncated to `...:00Z` on the way in,
+// and the store's string compare read it back as already expired — a 201
+// minting a notice that is never served and occupies a cap slot until the
+// sweep. The check must run on the stored shape.
+func TestNoticeExpiryCheckedAtStoredPrecision(t *testing.T) {
+	e := newTestEnv(t, nil)
+	tok := login(t, e)
+	// Mid-current-second expiry: truncates to the current second, which is
+	// not strictly after the second-granular clock.
+	exp := time.Now().UTC().Truncate(time.Second).Add(500 * time.Millisecond).Format(time.RFC3339Nano)
+	resp := e.do(t, "POST", "/api/admin/notices", `{"title":"tight","expires_at":"`+exp+`"}`, tok)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("notice with in-second expiry = %d, want 400", resp.StatusCode)
+	}
+	// A clearly-future expiry still lands, canonicalized.
+	exp = time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)
+	resp = e.do(t, "POST", "/api/admin/notices", `{"title":"fine","expires_at":"`+exp+`"}`, tok)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("notice with future expiry = %d, want 201", resp.StatusCode)
 	}
 }

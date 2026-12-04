@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Notice expiry is now validated at the precision it is stored at (#135): an `expires_at` inside the current wall second used to pass the full-precision future check, truncate to `...:00Z` on the way in, and be born already expired — a silent no-op 201 that occupied a cap slot until the sweep; the future check now runs on the exact second-granular shape the store compares
+
 - Fed perf page fixes (#135): `max_inflight` now reports the **effective** per-channel cap — a hub that raised `RELAY_PEER_MAX_INFLIGHT` no longer draws the capacity ceiling at the compile-time 16 and calls the channel saturated at half its real headroom — and the pong-RTT ring copy is bounded by the bucket axis instead of the window, so an `all=1` poll no longer copies every peer's entire ring out of the store only to discard it
 
 - Self-service federation hardening (#135): a peer name is bounded to the same 64 characters as every other federation name (uncapped, one call parked a ~1 MiB name in the row, the audit detail and every list); and a peer or hub connection deleted concurrently now answers **404** instead of a 500 — with the hub-connection teardown (dialer stop + materialized-row purge) still running on that path so a half-finished concurrent delete cannot leave an orphan dialer or routable ghost rows
