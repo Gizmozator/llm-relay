@@ -46,6 +46,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"errors"
+	"fmt"
 )
 
 // peerProofExporterLabel is the RFC 5705 exporter label. Both sides must
@@ -91,7 +92,11 @@ func sessionBinding(cs *tls.ConnectionState) ([]byte, error) {
 	}
 	bind, err := cs.ExportKeyingMaterial(peerProofExporterLabel, nil, 32)
 	if err != nil {
-		return nil, ErrNoExporter
+		// Keep the cause (scan-3 #138): "TLS 1.2 without extended master
+		// secret" and any future exporter failure must not collapse into
+		// the bare sentinel — the peering feature's contract is distinct
+		// reasons in the log. %w preserves errors.Is(ErrNoExporter).
+		return nil, fmt.Errorf("%w: %w", ErrNoExporter, err)
 	}
 	return bind, nil
 }

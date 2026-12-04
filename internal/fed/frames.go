@@ -17,7 +17,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"strings"
 )
 
 // Protocol is the wire protocol version negotiated in hello/hello_ack.
@@ -627,20 +626,40 @@ func hasDupKey(b []byte) bool {
 		if k >= len(b) || b[k] != '"' {
 			continue // not a key position (a value comma): nothing to match
 		}
-		key, _, ok := scanJSONString(b[k+1:])
-		if !ok || !isASCII(key) {
+		// Compare the candidate key IN PLACE (scan-3 #138): the two keys
+		// that matter are 1 and 2 bytes, so materializing a string here
+		// (scanJSONString's copy) would allocate once per comma-quoted
+		// position — ~20 small allocations per federated Req frame. The
+		// conservative arms match scanJSONString's old verdict exactly:
+		// unterminated, backslash-escaped or non-ASCII keys are refused.
+		rest := b[k+1:]
+		q := bytes.IndexByte(rest, '"')
+		if q < 0 {
+			return true // unterminated key: cannot cheaply unquote
+		}
+		key := rest[:q]
+		if bytes.IndexByte(key, '\\') >= 0 || !isASCII(key) {
 			return true // escaped or non-ASCII key: cannot cheaply unquote
 		} // or fold — refuse conservatively, full parse decides
-		if strings.EqualFold(key, "t") || strings.EqualFold(key, "id") {
-			return true
+		// ASCII-only, so the fold is an explicit two-case compare (a
+		// blanket |0x20 would fold digits and punctuation into letters).
+		switch len(key) {
+		case 1:
+			if key[0] == 't' || key[0] == 'T' {
+				return true
+			}
+		case 2:
+			if (key[0] == 'i' || key[0] == 'I') && (key[1] == 'd' || key[1] == 'D') {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-func isASCII(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 {
+func isASCII(s []byte) bool {
+	for _, c := range s {
+		if c >= 0x80 {
 			return false
 		}
 	}
