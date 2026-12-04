@@ -539,3 +539,67 @@ func TestSetPeerLinkShareDedupes(t *testing.T) {
 		t.Fatalf("share list = %v, want exactly [%d]", mIDs, m.ID)
 	}
 }
+
+// #136: URL canonicalization must not touch anything but the path. The old
+// whole-string TrimRight ran before parsing, so a trailing slash inside a
+// query ("...?via=a/") was silently stripped — changing the value that is
+// stored, audited, probed and dialed.
+func TestPeerLinkURLKeepsQuerySlash(t *testing.T) {
+	d := migratedDB(t)
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub, FedName: "relay-a"}); err != nil {
+		t.Fatal(err)
+	}
+	link, _, err := store.CreatePeerLink(d, "to-b", "https://relay-b.example", "tok", store.PeerDirListener)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "https://relay-b.example/v1?via=a/"
+	up, err := store.UpdatePeerLink(d, link.ID, store.PeerLinkPatch{PartnerURL: ptr(want)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if up.PartnerURL != want {
+		t.Fatalf("partner_url = %q, want %q (query slash must survive)", up.PartnerURL, want)
+	}
+	// The path tail still canonicalizes.
+	up, err = store.UpdatePeerLink(d, link.ID, store.PeerLinkPatch{PartnerURL: ptr("https://relay-b.example/v1/")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if up.PartnerURL != "https://relay-b.example/v1" {
+		t.Fatalf("partner_url = %q, want the path slash stripped", up.PartnerURL)
+	}
+}
+
+// #136 mirror of checkConnSlugFree on the link side: a fresh link claims the
+// fallback "partner" namespace, so a create is refused when a HANDSHAKED
+// link's partner_name already sanitizes to it — deleting either side would
+// sweep the survivor's <slug>/ groups. Never-handshaked links do not claim
+// the literal (the normal two-pending-link bootstrap stays legal, pinned by
+// the control below).
+func TestPeerLinkSlugVsHandshakedLink(t *testing.T) {
+	d := migratedDB(t)
+	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub, FedName: "relay-a"}); err != nil {
+		t.Fatal(err)
+	}
+	// Control: two pending links coexist (neither claims a namespace yet).
+	if _, _, err := store.CreatePeerLink(d, "to-b", "https://relay-b.example", "", store.PeerDirListener); err != nil {
+		t.Fatalf("second pending link err = %v, want success (bootstrap)", err)
+	}
+	// Stamp the first link with a partner whose name sanitizes to the
+	// fallback literal: it now OWNS "partner/".
+	var lid int64
+	if err := d.QueryRow(`SELECT id FROM peering_links ORDER BY id LIMIT 1`).Scan(&lid); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TouchPeerLink(d, lid, time.Now().UTC().Format(time.RFC3339), "v1", "Partner"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := store.CreatePeerLink(d, "to-c", "https://relay-c.example", "tok", store.PeerDirListener)
+	if !errors.Is(err, store.ErrPeerLinkConfig) {
+		t.Fatalf("create on a link-held namespace err = %v, want ErrPeerLinkConfig", err)
+	}
+	if !strings.Contains(err.Error(), `"partner"`) || !strings.Contains(err.Error(), "peering link") {
+		t.Errorf("error %q must name the colliding slug and the holding link", err)
+	}
+}

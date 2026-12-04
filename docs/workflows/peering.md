@@ -48,7 +48,11 @@ ledger: [fairness.md](fairness.md); tunnel frames: [tunnels.md](tunnels.md).
   Both tables mint `<slug>/…` federated rows into ONE flat namespace and each teardown prune
   (`connRemoved` / `linkRemoved`) sweeps a whole `<slug>/` prefix — two owners of one namespace
   would delete each other's groups the moment either side is torn down, until the survivor's next
-  frame. Residual (honest): the partner slug is the PARTNER's choice and arrives at the handshake —
+  frame. Link create also refuses against the OTHER links (#136): a handshaked link whose
+  `partner_name` sanitizes to the fresh link's fallback `partner` holds that namespace, and a
+  second create on it is refused — never-handshaked links do not count (their `partner` is a
+  placeholder with nothing materialized under it, and two pending links is the normal bootstrap).
+  Residual (honest): the partner slug is the PARTNER's choice and arrives at the handshake —
   a partner renaming its federation into a local connection's slug cannot be pre-empted by any
   local create door; repair by renaming or deleting one side (colliding rows stay PATCH-able, the
   guard only refuses writes that would MOVE a namespace into another's).
