@@ -7,7 +7,7 @@
 //     with fed_peer_id NULL was served by THIS relay's hardware, so the
 //     serving backend's owner is credited with the serving (hub-owner
 //     pass, ticket #12).
-//   - Hub-local cross-user traffic: a plain row (fed_direction '') whose
+//   - Hub-local cross-user traffic: a plain row (fed_direction ”) whose
 //     backend has an owner other than the consuming user — that owner's
 //     hardware served that user, so owner.served and consumer.consumed
 //     both grow, exactly like a cross-peer flow. This is what makes
@@ -777,10 +777,10 @@ type FedConsumedEntry struct {
 // FedUserTotals pass 4 (serverOwnedFreeWhereB). The per-request usage rows
 // still show the nominal cost as information (Usage page + CSV).
 //
-// #136: `u.fed_direction = ''` pins this to the UNSTAMPED rows the doc
+// #136: `u.fed_direction = ”` pins this to the UNSTAMPED rows the doc
 // above describes. A hub also has synthetic backends (its peers' and
 // spokes' rows), but its own consumption of them is STAMPED — pass 4 of
-// FedUserTotals filters `fed_direction = ''`, and this is that pass's
+// FedUserTotals filters `fed_direction = ”`, and this is that pass's
 // consumed view: without the same predicate the ledger net and this slice
 // disagree on a hub, double-counting stamped rows.
 func FedConsumedSlice(db *sql.DB, since, until string, userID int64) ([]FedConsumedEntry, error) {
