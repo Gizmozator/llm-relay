@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Peering hardening (#135): the share list is now patched **inside one store transaction** — two concurrent partial PUTs used to interleave a read-modify-write across two transactions and whichever committed last silently reverted the other half, invisible to both responses; deleting a link now purges the materialized rows under the same name the materializer used (partner fed_name, else the link name) instead of only `partner_name` — a partner whose handshake never persisted a fed name used to leave its rows routable after the link was gone; a concurrently-deleted link answers 404 instead of 500; and a soft TLS-probe warning on link edit is emitted before the live-reload check, so a failed reload no longer swallows the more actionable diagnostic
+
 - Notice expiry is now validated at the precision it is stored at (#135): an `expires_at` inside the current wall second used to pass the full-precision future check, truncate to `...:00Z` on the way in, and be born already expired — a silent no-op 201 that occupied a cap slot until the sweep; the future check now runs on the exact second-granular shape the store compares
 
 - Fed perf page fixes (#135): `max_inflight` now reports the **effective** per-channel cap — a hub that raised `RELAY_PEER_MAX_INFLIGHT` no longer draws the capacity ceiling at the compile-time 16 and calls the channel saturated at half its real headroom — and the pong-RTT ring copy is bounded by the bucket axis instead of the window, so an `all=1` poll no longer copies every peer's entire ring out of the store only to discard it

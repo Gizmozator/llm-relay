@@ -236,17 +236,20 @@ func (s *Server) AdminUpdatePeerLink(w http.ResponseWriter, r *http.Request, c *
 		s.Fed.PeerLinkStop(id)
 		s.Fed.KickPeerLink(id, "link config changed")
 	}
-	if err := s.reloadFedErr(); err != nil {
-		writeErr(w, http.StatusInternalServerError, "saved but live reload failed")
-		return
-	}
 	// Soft probe failure on an edited URL: not a refusal (the endpoint may be
 	// briefly down), but the operator gets a signal — a standard Warning
 	// header (the PATCH body stays the plain view the client expects) plus a
 	// loud server log, so a typo'd host is distinguishable from a down one.
+	// Emitted BEFORE the reload check: the 500 below must not swallow the
+	// more actionable diagnostic — the log line is the channel that survives
+	// the failed reload anyway (#135).
 	if softErr != nil {
 		w.Header().Set("Warning", `299 - "peering endpoint not reachable for the TLS probe: `+softErr.Error()+`; the dialer will retry"`)
 		log.Printf("api: peering link %d edited but TLS probe soft-failed: %v", id, softErr)
+	}
+	if err := s.reloadFedErr(); err != nil {
+		writeErr(w, http.StatusInternalServerError, "saved but live reload failed")
+		return
 	}
 	writeJSON(w, http.StatusOK, s.peerLinkView(*link))
 }
@@ -281,6 +284,21 @@ func (s *Server) AdminRotatePeerLinkToken(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"peer_token": plain})
 }
 
+// peerLinkPurgeSlug mirrors the materializer's name resolution
+// (fed.serve.go's peerLinkPartner → store.PeerLinkPartnerName): the partner
+// fed_name, else the LINK name, with PeerLinkSlug's own "partner" bucket
+// only when neither survives sanitizing. Purging only link.PartnerName hits
+// the fallback bucket while the rows live under the link-name slug whenever
+// the handshake never persisted a usable fed name — the deleted partner's
+// materialized models/groups would stay routable after the delete (#135).
+func peerLinkPurgeSlug(link *store.PeerLink) string {
+	name := link.PartnerName
+	if name == "" {
+		name = link.Name
+	}
+	return store.PeerLinkSlug(name)
+}
+
 // AdminDeletePeerLink serves DELETE /api/admin/peering/links/{id}: the row
 // goes, the live channel is kicked NOW (before the reconcile, so a failed
 // reconcile cannot leave an orphan dialer re-materializing purged rows),
@@ -301,7 +319,9 @@ func (s *Server) AdminDeletePeerLink(w http.ResponseWriter, r *http.Request, c *
 		return
 	}
 	if err := store.DeletePeerLink(s.DB, id); err != nil {
-		writeErr(w, http.StatusInternalServerError, "peering link delete failed")
+		// A link deleted concurrently (double-click, two admins) answers
+		// 404 like the rotate handler, not a 500 (#135).
+		peerLinkErr(w, err, "peering link delete failed")
 		return
 	}
 	s.audit(c, "peering.delete", link.Name, fmt.Sprintf("partner_url=%s", link.PartnerURL))
@@ -319,7 +339,7 @@ func (s *Server) AdminDeletePeerLink(w http.ResponseWriter, r *http.Request, c *
 	// materialized under <partnerSlug>/ and the row is already deleted
 	// here (same pre-read-slug pattern as the conn teardown).
 	if s.Fed != nil {
-		s.Fed.PeerLinkRemoved(id, store.PeerLinkSlug(link.PartnerName))
+		s.Fed.PeerLinkRemoved(id, peerLinkPurgeSlug(link))
 	}
 	if reloadErr != nil {
 		writeErr(w, http.StatusInternalServerError, "deleted but live reload failed")
@@ -444,23 +464,13 @@ func (s *Server) AdminSetPeerLinkShare(w http.ResponseWriter, r *http.Request, c
 	}
 	// Patch semantics: an omitted field keeps the stored half of the list
 	// (the editor PUTs both halves anyway; a script editing one half must
-	// not silently empty the other).
-	modelIDs, groupIDs, err := store.PeerLinkShare(s.DB, id)
-	if errors.Is(err, store.ErrNotFound) {
-		writeErr(w, http.StatusNotFound, "peering link not found")
-		return
-	}
+	// not silently empty the other). The defaulting happens INSIDE the
+	// store's transaction: reading here and writing there was a
+	// read-modify-write across two transactions, so two concurrent partial
+	// PUTs each merged a stale half and the last commit silently reverted
+	// the other — invisible to both responses (#135).
+	modelIDs, groupIDs, err := store.SetPeerLinkSharePatch(s.DB, id, in.ModelIDs, in.GroupIDs)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "share list read failed")
-		return
-	}
-	if in.ModelIDs != nil {
-		modelIDs = *in.ModelIDs
-	}
-	if in.GroupIDs != nil {
-		groupIDs = *in.GroupIDs
-	}
-	if err := store.SetPeerLinkShare(s.DB, id, modelIDs, groupIDs); err != nil {
 		peerLinkErr(w, err, "share list update failed")
 		return
 	}
