@@ -37,7 +37,8 @@ func TestPriceGateRenameMovesAcceptanceHistory(t *testing.T) {
 	// price and renames the row — the acceptance history must ride along.
 	if out := env.push(t, gateInput(func(in *store.FedModelInput) {
 		in.Name = "hub/alice/model2"
-		in.Alias = "model"; in.Owner = "alice"
+		in.Alias = "model"
+		in.Owner = "alice"
 		in.PriceIn = 999
 	})); out != store.PriceGatePending {
 		t.Fatalf("outcome = %v, want pending", out)
@@ -63,7 +64,8 @@ func TestPriceGateRekeyKeepsFullHistory(t *testing.T) {
 	// across a restart would re-gate a decision the admin made.
 	if out := env.push(t, gateInput(func(in *store.FedModelInput) {
 		in.Name = "hub/alice/model2"
-		in.Alias = "model"; in.Owner = "alice"
+		in.Alias = "model"
+		in.Owner = "alice"
 	})); out != store.PriceGateNone {
 		t.Fatalf("outcome = %v, want none", out)
 	}

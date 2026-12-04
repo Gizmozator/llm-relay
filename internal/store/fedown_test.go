@@ -196,9 +196,10 @@ func TestFedOwnUsageSpokeLocalBackends(t *testing.T) {
 	// incoming hub traffic (served row, no local user): not an account's usage.
 	insertFed(t, d, &store.UsageEvent{UserID: 0, ModelID: mOwned.ID,
 		FedDirection: "served", FedUser: "hub-alice", Prompt: 999})
-	// dangling model (row hard-deleted since): no synthetic backend exists,
-	// so the traffic still ran on this box's own engines — spoke Local keeps
-	// it (LEFT join); the hub variant drops it (no owner to match).
+	// dangling model (row hard-deleted since): the INNER join drops it
+	// (#136) — a deleted row cannot be PROVEN non-synthetic, and the usual
+	// cause of a dangling model_id IS a pruned materialized (hub-hosted)
+	// row, so claiming it as Own would book remote traffic as local.
 	insertFed(t, d, &store.UsageEvent{UserID: alice, ModelID: 999999, Prompt: 8})
 	// out-of-window.
 	insertFed(t, d, &store.UsageEvent{UserID: alice, ModelID: mOwned.ID,
@@ -217,9 +218,9 @@ func TestFedOwnUsageSpokeLocalBackends(t *testing.T) {
 		byName[e.User] = e
 	}
 	a := byName["alice"]
-	if a.UserID != alice || a.Counts.Requests != 3 || a.Counts.Prompt != 43 ||
+	if a.UserID != alice || a.Counts.Requests != 2 || a.Counts.Prompt != 35 ||
 		a.Counts.Completion != 12 || a.Counts.CostMicro != 350 {
-		t.Errorf("alice own = %+v, want 3req/43p/12c/350micro (dangling model counted)", a)
+		t.Errorf("alice own = %+v, want 2req/35p/12c/350micro (dangling model dropped)", a)
 	}
 	h := byName["host"]
 	if h.UserID != host || h.Counts.Prompt != 40 {

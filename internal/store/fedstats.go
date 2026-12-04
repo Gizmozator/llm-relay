@@ -219,10 +219,14 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 	// Folding only the served half here (or only the consumed half in
 	// pass 1) would push the self-hosting account's Net negative and let
 	// FedRedCheck punish serving yourself. The guard stays NULL-safe:
-	// spoke incoming rows carry no local consumer and must still credit
-	// the owner.
+	// spoke incoming rows carry no local consumer and must still credit the
+	// owner. #136: SYNTHETIC serving backends are excluded exactly as the
+	// local pass does — a materialized row wearing an owner (SetBackendOwner
+	// allows it) is REMOTE capacity, and crediting the local owner with
+	// served for it inflates their Net on capacity the partner provided.
 	ownerWhere := `u.fed_direction != '' AND u.fed_peer_id IS NULL AND b.owner_user_id IS NOT NULL AND u.ts >= ?
-			AND (u.user_id IS NULL OR u.user_id != b.owner_user_id)`
+			AND (u.user_id IS NULL OR u.user_id != b.owner_user_id)
+			AND NOT (` + syntheticWhereB + `)`
 	ownerArgs := []any{since}
 	ouClause, ouArgs := untilBound("u.ts", until)
 	ownerWhere += ouClause
@@ -357,20 +361,26 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 	// half of the double entry lands on THAT federation's account instead of
 	// one lump "Federation" bucket that hides which hub a debt belongs to.
 	// A row whose URL carries no connection (pre-#24 `hub://federation`,
-	// `peer://<id>`) keeps the plain FedVirtualUserID bucket.
-	connNames, err := HubConnectionNames(db)
-	if err != nil {
-		return nil, err
-	}
-	// Peering links (ticket #46): a consumed row that rode a link's
-	// synthetic backend (peer://p<link>, or the relayed peer://c<conn>.p<link>)
-	// spent the PARTNER ORG's capacity — the served half of the double
-	// entry lands on that link's virtual account, the exact mirror of the
-	// stamped rows the partner's consumption writes on this box. That
-	// pairing is what makes contribute-to-consume work across orgs.
-	linkNames, err := PeerLinkNames(db)
-	if err != nil {
-		return nil, err
+	// `peer://<id>`) keeps the plain FedVirtualUserID bucket. #136: both
+	// identity maps feed ONLY box-level folds (fedIdent runs inside the
+	// userID == 0 guard below, as does the incoming pass that reads
+	// connNames), so a personal-scope query skips both table scans.
+	var connNames, linkNames map[int64]string
+	if userID == 0 {
+		connNames, err = HubConnectionNames(db)
+		if err != nil {
+			return nil, err
+		}
+		// Peering links (ticket #46): a consumed row that rode a link's
+		// synthetic backend (peer://p<link>, or the relayed peer://c<conn>.p<link>)
+		// spent the PARTNER ORG's capacity — the served half of the double
+		// entry lands on that link's virtual account, the exact mirror of the
+		// stamped rows the partner's consumption writes on this box. That
+		// pairing is what makes contribute-to-consume work across orgs.
+		linkNames, err = PeerLinkNames(db)
+		if err != nil {
+			return nil, err
+		}
 	}
 	fedIdent := func(baseURL string) (int64, string) {
 		ref, ok := ParseSynthetic(baseURL)
@@ -766,8 +776,15 @@ type FedConsumedEntry struct {
 // the ledger's consumed view — it composes the SAME canonical predicate as
 // FedUserTotals pass 4 (serverOwnedFreeWhereB). The per-request usage rows
 // still show the nominal cost as information (Usage page + CSV).
+//
+// #136: `u.fed_direction = ”` pins this to the UNSTAMPED rows the doc
+// above describes. A hub also has synthetic backends (its peers' and
+// spokes' rows), but its own consumption of them is STAMPED — pass 4 of
+// FedUserTotals filters `fed_direction = ”`, and this is that pass's
+// consumed view: without the same predicate the ledger net and this slice
+// disagree on a hub, double-counting stamped rows.
 func FedConsumedSlice(db *sql.DB, since, until string, userID int64) ([]FedConsumedEntry, error) {
-	where := `(` + syntheticWhereB + `) AND ` + serverOwnedFreeWhereB + ` AND u.ts >= ?`
+	where := `u.fed_direction = '' AND (` + syntheticWhereB + `) AND ` + serverOwnedFreeWhereB + ` AND u.ts >= ?`
 	args := []any{since}
 	uClause, uArgs := untilBound("u.ts", until)
 	where += uClause

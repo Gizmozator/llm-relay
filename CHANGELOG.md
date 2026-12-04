@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Federation rollup honesty (#136): a spoke's OWN column no longer claims rows whose model or backend was hard-deleted (a pruned materialized row is hub-hosted traffic, not provable local); the hub-owner serving credit and the consumed slice now exclude SYNTHETIC backends and stamped rows exactly like the ledger passes they mirror, so a local owner is never credited for a partner's capacity and the consumed view cannot disagree with the net; the red-limit block is read in one statement (no torn limit/unit mix against a concurrent save); per-federation identity lookups are skipped for personal-scope queries
+
 - Durable price-acceptance records (#128) now follow a row through the CHANGE-gate rename (the acceptance used to stay under the stale name, so a restart re-gated an accepted price), keep their FULL history when re-keyed (a rename no longer drops older accepted prices a provider may walk back to), and are forgotten when a catalog prune frees a canonical name — closing the gap where a later stranger claiming that name inherited someone else's approval (#136)
 
 - Audit count memo hardening (#136): a tx-path audit insert now re-bumps the memo generation after its transaction COMMITS, so a page load that counted in the window between the statement-time bump and the commit can no longer serve a permanently too-low total; the arg-key encoder tags the string branch (a string can no longer collide with another type's tag encoding); and a degenerate cache cap (<=0) no longer spins the eviction loop with the memo lock held
