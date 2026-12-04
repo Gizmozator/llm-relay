@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Raw-entry and remote-TLS fixes (#136): truncation detection now keys on a stable immutable tag instead of the full marker text, so a marker reword or a future cap bump can no longer make already-stored truncated rows silently report whole (the marker wording also says "at most" — the prefix is the cap minus the marker); the remote-TLS admin PUT/DELETE/GET pass the request context, so a wedged connection pool cannot park admin requests forever; a dead assignment in CreateRemote dropped
+
 - Peer and relay-filter hardening (#136): a wire-name/canonical-name collision in the hub's relay-filter map now keeps the MORE RESTRICTIVE row (a price-gated or disabled row can no longer be silently overwritten by a stranger key and re-advertised); `CreatePeer` validates the name at the store boundary (trim, non-empty, 64-rune cap) with the API answering 400; stale/glued doc blocks in federation.go corrected
 
 - Retention and usage-read safety (#136): an oversized stored retention value (e.g. 99999) now reads as keep-forever instead of clamping down to 3650 days — the one clamp direction that could delete history the value asked to keep; a malformed usage row can no longer 500 the whole grouped Usage summary for viewers sending a tz offset (NULL-safe day buckets); the federation transit metering writes carry a 10s deadline instead of none, so a wedged write lock cannot park a pooled connection forever

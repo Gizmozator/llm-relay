@@ -77,7 +77,6 @@ func CreateRemoteBackend(db *sql.DB, name string) (*Backend, string, error) {
 	if err := tx.Commit(); err != nil {
 		return nil, "", err
 	}
-	b.ModelCount = 0
 	return b, plain, nil
 }
 

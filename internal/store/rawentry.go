@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"database/sql"
 	"fmt"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -28,15 +29,28 @@ import (
 // thousands of rows still costs single-digit megabytes at worst.
 const MaxRawEntryBytes = 8 << 10
 
+// rawEntryTruncationTag is the STABLE detection key inside the stored marker
+// (#136). Detection must never hinge on the marker's full display text: that
+// text quotes MaxRawEntryBytes, and a future edit — rewording the sentence
+// or raising the cap (a deliberately permitted change, see
+// TestMaxRawEntryBytesIsPinned) — would otherwise silently make every
+// already-stored truncated row report truncated:false, and the modal would
+// pretty-print a value the docs state is not valid JSON.
+const rawEntryTruncationTag = "[truncated:"
+
 // RawEntryTruncatedMarker replaces everything past the cap. It is part of the
 // stored text on purpose: whoever reads the entry (the modal, a pasted bug
 // report) sees that they are holding a prefix, not the engine's whole answer
 // — and a truncated entry is not valid JSON, so the modal must not pretend it
 // is. A var, not a const: it quotes the cap, and the number cannot drift from
-// the constant that enforces it.
+// the constant that enforces it. Detection reads only rawEntryTruncationTag,
+// never this text. "at most" (#136): the stored prefix is the cap MINUS the
+// marker, so the whole stored copy is at most MaxRawEntryBytes — "its first
+// N bytes" overstated by the marker's own length, in a string that ends up
+// pasted into bug reports.
 var RawEntryTruncatedMarker = fmt.Sprintf(
-	"\n…[truncated: the engine entry exceeded %d bytes; the stored copy is its first %d bytes]",
-	MaxRawEntryBytes, MaxRawEntryBytes)
+	"\n…%s the engine entry exceeded %d bytes; the stored copy is at most %d bytes]",
+	rawEntryTruncationTag, MaxRawEntryBytes, MaxRawEntryBytes)
 
 // BoundRawEntry turns one engine entry into the string to store: verbatim
 // when it fits, a marked prefix when it does not. The returned string is
@@ -75,7 +89,9 @@ func BoundRawEntry(raw []byte) (stored string, truncated bool) {
 // none of it. Rows the probe did not see keep their previous entry (the
 // engine may have stopped listing them — that is not evidence of nothing).
 // An entry that bounds to nothing is skipped rather than clearing the row.
-// Returns how many rows were written.
+// Returns how many UPDATEs were ISSUED (#136): an id the catalog lost
+// between the probe and this write still counts — the number says what this
+// call attempted, not what survived.
 func SetModelRawEntries(db *sql.DB, entries map[int64][]byte) (int, error) {
 	if len(entries) == 0 {
 		return 0, nil
@@ -128,8 +144,12 @@ func ModelRawEntry(db *sql.DB, id int64) (RawEntryView, error) {
 		return RawEntryView{}, nil
 	}
 	return RawEntryView{
-		Stored:    true,
-		Raw:       col.String,
-		Truncated: bytes.HasSuffix([]byte(col.String), []byte(RawEntryTruncatedMarker)),
+		Stored: true,
+		Raw:    col.String,
+		// #136: match the stable tag, not the full marker text (a stored row
+		// truncated under an older marker wording still reads truncated),
+		// and strings.Contains avoids copying the whole 8 KiB entry into a
+		// byte slice just to compare a suffix.
+		Truncated: strings.Contains(col.String, rawEntryTruncationTag),
 	}, nil
 }

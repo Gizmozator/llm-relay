@@ -47,7 +47,14 @@ func RemoteTLSGetContext(ctx context.Context, db *sql.DB) (*RemoteTLS, error) {
 // RemoteTLSPut replaces the certificate atomically (regenerate = one write:
 // no window where the row is missing and handshakes would fail).
 func RemoteTLSPut(db *sql.DB, t *RemoteTLS) error {
-	_, err := db.Exec(`INSERT INTO remote_tls (id, cert_pem, key_pem, fingerprint, sans, not_after, created_at)
+	return RemoteTLSPutContext(context.Background(), db, t)
+}
+
+// RemoteTLSPutContext is RemoteTLSPut with a caller context (#136): a bare
+// db.Exec parks forever on conn acquisition from the 4-conn pool — the same
+// wedge #49 was filed for, which the read side already guards against.
+func RemoteTLSPutContext(ctx context.Context, db *sql.DB, t *RemoteTLS) error {
+	_, err := db.ExecContext(ctx, `INSERT INTO remote_tls (id, cert_pem, key_pem, fingerprint, sans, not_after, created_at)
 		VALUES (1, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET cert_pem=excluded.cert_pem, key_pem=excluded.key_pem,
 			fingerprint=excluded.fingerprint, sans=excluded.sans,
@@ -61,6 +68,11 @@ func RemoteTLSPut(db *sql.DB, t *RemoteTLS) error {
 // unaffected — the listener's GetCertificate serves the row through a
 // short-TTL cache, so the delete applies within that TTL, #40).
 func RemoteTLSDelete(db *sql.DB) error {
-	_, err := db.Exec(`DELETE FROM remote_tls WHERE id=1`)
+	return RemoteTLSDeleteContext(context.Background(), db)
+}
+
+// RemoteTLSDeleteContext is RemoteTLSDelete with a caller context (#136).
+func RemoteTLSDeleteContext(ctx context.Context, db *sql.DB) error {
+	_, err := db.ExecContext(ctx, `DELETE FROM remote_tls WHERE id=1`)
 	return err
 }

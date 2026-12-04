@@ -48,7 +48,7 @@ func splitNonEmpty(s string) []string {
 
 // AdminGetTLS serves GET /api/admin/tls.
 func (s *Server) AdminGetTLS(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
-	t, err := store.RemoteTLSGet(s.DB)
+	t, err := store.RemoteTLSGetContext(r.Context(), s.DB)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeJSON(w, http.StatusOK, tlsView{})
@@ -80,7 +80,7 @@ func (s *Server) AdminGenerateTLS(w http.ResponseWriter, r *http.Request, c *aut
 		SANs: strings.Join(cert.SANs, ","), NotAfter: cert.NotAfter,
 		CreatedAt: time.Now().UTC().Format(time.RFC3339),
 	}
-	if err := store.RemoteTLSPut(s.DB, row); err != nil {
+	if err := store.RemoteTLSPutContext(r.Context(), s.DB, row); err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
@@ -94,7 +94,7 @@ func (s *Server) AdminGenerateTLS(w http.ResponseWriter, r *http.Request, c *aut
 // AdminDeleteTLS serves DELETE /api/admin/tls. Handshakes fail until a new
 // cert exists — deliberate: no silent fallback to anything else.
 func (s *Server) AdminDeleteTLS(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
-	if err := store.RemoteTLSDelete(s.DB); err != nil {
+	if err := store.RemoteTLSDeleteContext(r.Context(), s.DB); err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
