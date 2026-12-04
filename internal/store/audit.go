@@ -273,19 +273,16 @@ func QueryAudit(ctx context.Context, db *sql.DB, f AuditFilter) ([]AuditEntry, i
 						}
 					}
 					// #136: the FIFO loop must terminate even when the cap
-					// is degenerate (auditCountCacheCap <= 0, or every
-					// entry shares the live generation): with nothing left
-					// to evict, stop instead of spinning on an empty map
-					// with auditCountMu held.
+					// is degenerate (auditCountCacheCap <= 0): the
+					// len > 0 clause below is the spin guard — with
+					// nothing left to evict the loop stops instead of
+					// spinning on an empty map with auditCountMu held.
 					for len(auditCounts) >= auditCountCacheCap && len(auditCounts) > 0 {
 						oldest, oldestSeq, first := auditCountKey{}, uint64(0), true
 						for k, v := range auditCounts {
 							if first || v.seq < oldestSeq {
 								oldest, oldestSeq, first = k, v.seq, false
 							}
-						}
-						if first {
-							break
 						}
 						delete(auditCounts, oldest)
 					}

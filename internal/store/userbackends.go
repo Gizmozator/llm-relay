@@ -197,10 +197,11 @@ func UpdateBackendOwned(db *sql.DB, id, owner int64, name, baseURL *string, apiK
 // the owner guard, so nothing slips through even if state shifts in between.
 //
 // #136: guard, count and DELETE run in ONE tx. As three separate statements
-// a model added between the count and the DELETE left the backend deleted
-// while its catalog rows survived — models pointing at a backend that no
-// longer exists (no FK on models.backend_id). BEGIN IMMEDIATE serializes
-// against the model-add, so the count is true for the delete that follows.
+// a model added between the count and the DELETE made the DELETE abort on
+// the models.backend_id FK (enforced via the DSN) with a raw SQLite error —
+// the backend survived but the caller got an opaque 500 instead of the
+// documented 409. BEGIN IMMEDIATE serializes against the model-add, so the
+// count is true for the delete that follows and the answer is ErrConflict.
 func DeleteBackendOwned(db *sql.DB, id, owner int64) error {
 	tx, err := db.Begin()
 	if err != nil {
