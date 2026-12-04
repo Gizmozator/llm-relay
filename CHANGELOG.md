@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- The tier-1 rate-limit 429 is route-neutral now — "too many attempts" instead of "too many login attempts" (#135): the same wrapper guards the public signup route, and the old wording made clients and logs mis-attribute a signup throttle to the login endpoint
+
 - Invite expiry now requires a real margin over the **untruncated** wall clock (#135): the old compare ran on the truncated second, so a code expiring one second ahead could be stamped already-expired by the store's own INSERT clock — a 201 handing out a code that can never be redeemed, exactly the case the check exists to refuse
 
 - The red-limit audit line now records the limit at the full precision the store persists (#135): `%g`'s 6-significant-digit default could write `123456.78` into the append-only trail as `123457`, so the forensic record no longer diverges from the landed value
