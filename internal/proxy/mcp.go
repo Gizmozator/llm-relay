@@ -73,9 +73,30 @@ func (h *Handler) MCP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
+	// JSON-RPC ids are restricted to string/number (#137): accepting any
+	// JSON value echoes attacker-controlled structure back verbatim
+	// ("id": {}, "id": [1,2]) in a spec-invalid response. Reject before
+	// any handler echoes the id (id is reported as null, not echoed).
+	if c := req.ID[0]; c != '"' && c != '-' && (c < '0' || c > '9') {
+		writeJSON(w, http.StatusOK, mcpError(nil, -32600, "invalid request id"))
+		return
+	}
 	if req.JSONRPC != "2.0" || req.Method == "" {
 		writeJSON(w, http.StatusOK, mcpError(req.ID, -32600, "invalid request"))
 		return
+	}
+	// MCP-Protocol-Version (#137): the 2025-06-18 revision advertised here
+	// requires the header on every post-initialize HTTP request and a 400
+	// (not processing) for a value the server does not support. Absent is
+	// tolerated — the older revisions this server also speaks never sent the
+	// header, and the spec's migration guidance allows the assumption —
+	// but a present-but-unknown version must not silently get full tool
+	// results under a protocol it never negotiated.
+	if req.Method != "initialize" {
+		if v := r.Header.Get("MCP-Protocol-Version"); v != "" && !mcpSupportedVersions[v] {
+			http.Error(w, "unsupported MCP-Protocol-Version: "+v, http.StatusBadRequest)
+			return
+		}
 	}
 
 	switch req.Method {
@@ -162,6 +183,15 @@ func (h *Handler) mcpToolCall(w http.ResponseWriter, ctx context.Context, req js
 		if !ok {
 			writeJSON(w, http.StatusOK, mcpError(req.ID, -32602,
 				"model filter must be a string"))
+			return
+		}
+		if s == "" {
+			// Presence of the key is intent (#137): an explicit "" — an
+			// agent building the filter from an unset variable — must not
+			// silently return the FULL fleet, the exact failure the
+			// unknown-argument check above exists to prevent.
+			writeJSON(w, http.StatusOK, mcpError(req.ID, -32602,
+				"model filter must not be empty"))
 			return
 		}
 		filter = s
