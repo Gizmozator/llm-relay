@@ -294,9 +294,33 @@ func (e *Edge) forward(w http.ResponseWriter, r *http.Request) {
 	if ip, _, perr := net.SplitHostPort(r.RemoteAddr); perr == nil {
 		hdr = append(hdr, [2]string{"X-Forwarded-For", ip})
 	}
-	frame := &fed.Req{T: fed.TReq, ID: id, Method: r.Method, Path: r.URL.Path,
-		Query: r.URL.RawQuery, Headers: hdr, Body: body}
-	if err := conn.Send(frame); err != nil {
+	frame := &fed.Req{T: fed.TReq, ID: id, Method: r.Method,
+		// The ESCAPED path rides the frame (scan-3 #138): r.URL.Path is
+		// percent-DECODED, so a LAN client could smuggle URL structure
+		// into the relay's request rebuild (serve.go builds
+		// "http://edge" + req.Path + "?" + req.Query): a request for
+		// /v1/models/%3Fx%3D1 decodes to "/v1/models/?x=1" and the
+		// injected "?" becomes a query string the client never sent
+		// (%23 likewise truncates the path into a fragment). This is
+		// exactly the framing the rest of this file refuses to let a
+		// client control; EscapedPath is what httputil.ReverseProxy
+		// forwards for the same reason.
+		Path:    r.URL.EscapedPath(),
+		Query:   r.URL.RawQuery,
+		Headers: hdr, Body: body}
+	// The client may have hung up during the body read: sending the Req
+	// then would burn an upstream generation nobody waits for (the head-
+	// wait loop below cannot catch this — it never starts).
+	if r.Context().Err() != nil {
+		release()
+		return // the client is gone: nothing to answer
+	}
+	// Bounded queue wait (scan-3 #138): a bare Send is the one blocking
+	// call after the slot is claimed that is bound neither to the request
+	// nor to any deadline — a slow-reading relay would park this handler
+	// and its fed.MaxInflight slot for the writer's full WriteTimeout.
+	// The bound sheds with an honest 502 instead.
+	if err := conn.SendTimeout(frame, sendQueueBudget); err != nil {
 		release()
 		writeEdgeError(w, http.StatusBadGateway, "relay channel unavailable")
 		return
@@ -393,9 +417,14 @@ func (e *Edge) forward(w http.ResponseWriter, r *http.Request) {
 			writeEdgeError(w, http.StatusBadGateway, "relay channel lost")
 			return
 		case <-r.Context().Done():
-			// The local client hung up before the head.
-			_ = conn.Send(&fed.Cancel{T: fed.TCancel, ID: id})
+			// The local client hung up before the head. Release the
+			// tunnel slot FIRST (scan-3 #138, the head-timeout arm's
+			// rule): conn.Send can block on a stalled relay's write
+			// queue, and freeing the slot must never queue behind the
+			// Cancel. The Cancel tells the relay to stop serving a
+			// request nobody waits for; a failed send is harmless.
 			release()
+			_ = conn.Send(&fed.Cancel{T: fed.TCancel, ID: id})
 			return
 		}
 	}
@@ -459,8 +488,12 @@ func pumpEdgeResponse(w http.ResponseWriter, e *Edge, conn *fed.Conn, id string,
 					continue
 				}
 				if _, err := w.Write(t.Data); err != nil {
-					// Local client hung up mid-stream: tell the relay so
-					// its upstream call (and metering) sees the hang-up.
+					// Local client hung up mid-stream: release the slot
+					// FIRST (scan-3 #138 — the deferred release is
+					// Once-guarded; freeing the slot must never queue
+					// behind the Cancel), then tell the relay so its
+					// upstream call (and metering) sees the hang-up.
+					release()
 					_ = conn.Send(&fed.Cancel{T: fed.TCancel, ID: id})
 					return
 				}
@@ -511,6 +544,10 @@ func pumpEdgeResponse(w http.ResponseWriter, e *Edge, conn *fed.Conn, id string,
 		case <-conn.Done():
 			return
 		case <-ctx.Done():
+			// Client hung up: release before the Cancel (scan-3 #138),
+			// same rule as every other arm — the slot must not wait out
+			// a stalled relay's write queue.
+			release()
 			_ = conn.Send(&fed.Cancel{T: fed.TCancel, ID: id})
 			return
 		}

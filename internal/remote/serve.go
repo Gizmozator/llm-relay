@@ -216,6 +216,15 @@ func (r *Registry) serveEdgeReq(ctx context.Context, cancel context.CancelFunc, 
 			// and this frame crosses the tunnel to the connector box — the
 			// box gets a generic string; the full value stays in the log
 			// line above, server-side only (#84).
+			//
+			// Write a head first (scan-3 #138, the #39 rule for this
+			// branch): a panic BEFORE the handler's first WriteHeader
+			// would otherwise leave a bare ResEnd — the edge can only
+			// answer that as a 502 transport failure, while a genuine
+			// server-side panic deserves an honest 500. WriteHeader is
+			// once-guarded, so this is a no-op whenever the handler
+			// already wrote one.
+			w.WriteHeader(http.StatusInternalServerError)
 			_ = c.Send(&fed.ResEnd{T: fed.TResEnd, ID: req.ID, Error: "internal error"})
 			return
 		}
@@ -357,11 +366,26 @@ func edgeRequestHeaders(h http.Header) fed.Headers {
 // mux. The sender is an authenticated connector, but the framing strip is
 // kept as defense in depth: a compromised box must not smuggle framing
 // into the relay's pipeline. Credentials pass — that is the contract.
+//
+// The client-IP attribution headers get the same treatment as the
+// connector side (scan-3 #138): X-Real-IP and Forwarded are dropped here
+// too, so a compromised connector cannot poison them (with
+// TRUST_PROXY_HEADERS on, X-Real-IP/Forwarded would ride to the upstream
+// as connector-forged attribution). X-Forwarded-For is the ONE header the
+// contract attests: the honest edge listener emits exactly one line — the
+// socket peer it accepted — and the relay trusts it exactly as it trusts
+// any configured front proxy (a compromised connector lying about its own
+// direct peer is the same tolerated failure as a trusted proxy lying;
+// proxy.clientIP reads the rightmost entry of the last line).
 func edgeWireRequestHeader(h fed.Headers) http.Header {
 	out := http.Header{}
 	for _, kv := range h {
 		if edgeDropHeader(kv[0]) {
 			continue
+		}
+		switch strings.ToLower(kv[0]) {
+		case "x-real-ip", "forwarded":
+			continue // attribution outside the attested-XFF contract
 		}
 		out.Add(kv[0], kv[1])
 	}
