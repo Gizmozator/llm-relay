@@ -244,6 +244,12 @@ func (s *Server) CreatePeer(w http.ResponseWriter, r *http.Request, c *auth.Clai
 		return
 	}
 	p, plain, err := store.CreatePeer(s.DB, in.Name, c.UserID)
+	if errors.Is(err, store.ErrInvalid) {
+		// #136: the store re-validates the name (trim/cap) as the contract;
+		// answer 400 for it, not the generic 500 below.
+		writeErr(w, http.StatusBadRequest, "invalid peer name")
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "peer create failed")
 		return

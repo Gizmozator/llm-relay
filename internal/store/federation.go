@@ -210,11 +210,6 @@ func PutFederationSettings(db *sql.DB, in FederationSettings) error {
 	return tx.Commit()
 }
 
-// upsertPrimaryConnection writes the dial triple onto the primary connection,
-// creating it when the spoke has none. Re-pointing at a different URL
-// invalidates the last-known hub name: the previous hub's label must not
-// decorate the new hub's row until the new handshake reports the truth.
-// Runs on the caller's executor (PutFederationSettings' tx).
 // normHubDialURL mirrors validateHubDial's URL normalization (trim, strip
 // trailing slashes, lowercase the scheme) so the token-patch comparison
 // treats a cosmetic edit of the same hub as the same hub, and only a real
@@ -227,6 +222,17 @@ func normHubDialURL(raw string) string {
 	return s
 }
 
+// upsertPrimaryConnection writes the dial triple onto the primary connection,
+// creating it when the spoke has none. Runs on the caller's executor
+// (PutFederationSettings' tx). Two behaviours reviewers must not miss:
+// the legacy PUT expresses intent to BE connected, so it RE-ENABLES
+// (enabled=1) a primary a PATCH had disabled; and the slug follows the #40
+// stability rule — it is re-derived only when the row's own slug stopped
+// being a variant of its own base (the identity moved) or was never set,
+// so a token-only PUT can never re-mint a freed base and churn every
+// materialized name. Re-pointing at a different URL still invalidates the
+// last-known hub name: the previous hub's label must not decorate the new
+// hub's row until the new handshake reports the truth.
 func upsertPrimaryConnection(q dbExec, hubURL, token, pin string) error {
 	var id int64
 	var oldURL, oldName, label, curSlug string
@@ -354,6 +360,19 @@ const sharedModelsExpr = `(SELECT COUNT(*) FROM models m JOIN backends b ON b.id
 			AND b.owner_user_id IS NOT NULL AND b.owner_user_id = p.owner_user_id)`
 
 func CreatePeer(db *sql.DB, name string, ownerUserID int64) (*Peer, string, error) {
+	// #136: the same store-bound validation every other user-supplied label
+	// in this file gets (fed_name, the connection label): trim, non-empty,
+	// rune-capped. The API handler already trims, but the store is the
+	// contract — any other caller (or a loosened handler) must not be able
+	// to persist a whitespace-only or arbitrarily long peer name that then
+	// renders in the Servers table and the audit trail.
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, "", fmt.Errorf("%w: peer name required", ErrInvalid)
+	}
+	if utf8.RuneCountInString(name) > fedNameMaxLen {
+		return nil, "", fmt.Errorf("%w: peer name must be at most %d characters", ErrInvalid, fedNameMaxLen)
+	}
 	plain, hash, err := auth.GenerateServerToken()
 	if err != nil {
 		return nil, "", err
@@ -494,7 +513,11 @@ func SetPeerEnabled(db *sql.DB, id int64, enabled bool) error {
 	return nil
 }
 
-// DeletePeer drops the peer; fed_allowlist rows cascade away with it.
+// DeletePeer drops the peer. The peer-keyed share table is
+// fed_peer_allowlist (0034) — its rows cascade away with the peer. The
+// older fed_allowlist is keyed on (model_id, user_id) since 0018 and
+// cascades from users, so deleting a peer cascades nothing there (#136:
+// the old comment claimed that cascade; it never existed).
 func DeletePeer(db *sql.DB, id int64) error {
 	res, err := db.Exec(`DELETE FROM peers WHERE id=?`, id)
 	if err != nil {

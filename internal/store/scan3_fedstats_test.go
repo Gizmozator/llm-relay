@@ -6,6 +6,8 @@
 package store_test
 
 import (
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -114,5 +116,69 @@ func TestFedConsumedSliceSkipsStamped(t *testing.T) {
 	}
 	if len(all) != 1 || all[0].Counts.Prompt != 10 {
 		t.Fatalf("slice = %+v, want alice 10p only (stamped row excluded)", all)
+	}
+}
+
+// #136: the relay-filter map keys rows by BOTH the canonical name and the
+// provider-derived wire name, and those can collide across rows of one
+// origin (row A's wire name = row B's canonical name). The old unconditional
+// last-row-wins let the later row silently overwrite the earlier one's admin
+// state — a price-gated row could be re-advertised by a stranger key. The
+// merge now keeps the more restrictive entry.
+func TestFedBorrowedAdminCollisionKeepsRestrictive(t *testing.T) {
+	d := migratedDB(t)
+	be, err := store.CreateBackend(d, "peer-fed", store.PeerBackendURL(7), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Row A (lower id): canonical "beta", price-gated.
+	gated, err := store.CreateModel(d, be.ID, "u-g", "beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE models SET price_pending=1, fed_visibility='all' WHERE id=?`, gated.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Row B (higher id): canonical "alpha", wire name "beta" — its wire key
+	// collides with A's canonical key.
+	wire, err := store.CreateModel(d, be.ID, "u-w", "alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE models SET fed_wire_name='beta', fed_visibility='all' WHERE id=?`, wire.ID); err != nil {
+		t.Fatal(err)
+	}
+	flags, err := store.FedBorrowedAdmin(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := flags[7]["beta"]
+	if f == nil {
+		t.Fatal("collision key missing")
+	}
+	if !f.WithheldFor(9) {
+		t.Fatal("the gated row must win the collision (WithheldFor true), not the enabled wire-keyed row")
+	}
+	// The non-colliding keys still resolve to their own rows.
+	if flags[7]["alpha"] == nil || flags[7]["alpha"].WithheldFor(9) {
+		t.Error(`"alpha" must map to the enabled row`)
+	}
+}
+
+// #136: the store re-validates the peer name (trim, non-empty, rune cap)
+// like every other user label in federation.go — the handler trim is not
+// the contract, the store is.
+func TestCreatePeerNameValidated(t *testing.T) {
+	d := migratedDB(t)
+	u := fedUser(t, d, "owner")
+	if _, _, err := store.CreatePeer(d, "   ", u); !errors.Is(err, store.ErrInvalid) {
+		t.Fatalf("blank name err = %v, want ErrInvalid", err)
+	}
+	if _, _, err := store.CreatePeer(d, strings.Repeat("x", 65), u); !errors.Is(err, store.ErrInvalid) {
+		t.Fatalf("oversized name err = %v, want ErrInvalid", err)
+	}
+	p, _, err := store.CreatePeer(d, "  edge  ", u)
+	if err != nil || p.Name != "edge" {
+		t.Fatalf("padded name = %+v (%v), want stored trimmed", p, err)
 	}
 }
