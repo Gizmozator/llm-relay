@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
-import { api, errMsg, MIN_PASSWORD_LEN, passwordTooShort } from '../api';
+import { api, errMsg, MAX_PASSWORD_BYTES, MIN_PASSWORD_LEN, passwordTooLong, passwordTooShort } from '../api';
 import { DISPLAY_NAME_MAX_BYTES, utf8ByteLen } from '../format';
 import { useAuth } from '../auth';
 import { useToast } from './Toast';
@@ -54,6 +54,10 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
     setPwError(null);
     if (passwordTooShort(newPw)) {
       setPwError(`New password must be at least ${MIN_PASSWORD_LEN} characters.`);
+      return;
+    }
+    if (passwordTooLong(newPw)) {
+      setPwError(`New password must be at most ${MAX_PASSWORD_BYTES} bytes (the server hash limit).`);
       return;
     }
     if (newPw !== confirmPw) {

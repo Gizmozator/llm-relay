@@ -197,7 +197,7 @@ export default function ChatPage() {
           // The parser dropped an oversized un-terminated tail (#140): the
           // "body" was not line-terminated SSE, so say the reply is
           // incomplete instead of hiding the loss behind a silent gap.
-          setError('Stream carried more than 1 MiB without a line break — not an SSE stream; the oversized data was dropped.');
+          setError('Stream carried more than 1M characters without a line break — not an SSE stream; the oversized data was dropped.');
         }
         if (ev.done) {
           done = true;

@@ -1,7 +1,7 @@
 import { Suspense, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { api, errMsg, MIN_PASSWORD_LEN, passwordTooShort } from '../api';
+import { api, errMsg, MAX_PASSWORD_BYTES, MIN_PASSWORD_LEN, passwordTooLong, passwordTooShort } from '../api';
 import type { AdminUser, Role, User } from '../api';
 import { fmtDateTime } from '../format';
 import { useLoad } from '../useLoad';
@@ -66,7 +66,7 @@ export default function UsersPage() {
 
   const create = async (e: FormEvent) => {
     e.preventDefault();
-    if (!username.trim() || passwordTooShort(password)) return;
+    if (!username.trim() || passwordTooShort(password) || passwordTooLong(password)) return;
     setBusy(true);
     try {
       await api.createUser(username.trim(), password, role, displayName.trim() || undefined);
@@ -207,6 +207,9 @@ export default function UsersPage() {
         {password !== '' && passwordTooShort(password) && (
           <p className="dim">Password must be at least {MIN_PASSWORD_LEN} characters.</p>
         )}
+        {password !== '' && passwordTooLong(password) && (
+          <p className="dim">Password must be at most {MAX_PASSWORD_BYTES} bytes (the server hash limit).</p>
+        )}
         <Field label="Role">
           <select className="input" value={role} onChange={(e) => setRole(e.target.value as Role)}>
             <option value="user">user</option>
@@ -216,7 +219,7 @@ export default function UsersPage() {
         <button
           className="btn primary"
           type="submit"
-          disabled={busy || !username.trim() || passwordTooShort(password)}
+          disabled={busy || !username.trim() || passwordTooShort(password) || passwordTooLong(password)}
         >
           {busy ? 'Creating…' : 'Create user'}
         </button>
@@ -568,7 +571,7 @@ function ResetPasswordModal({
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (busy || passwordTooShort(password)) return;
+    if (busy || passwordTooShort(password) || passwordTooLong(password)) return;
     setBusy(true);
     setError(null);
     try {
@@ -599,6 +602,9 @@ function ResetPasswordModal({
         {password !== '' && passwordTooShort(password) && (
           <p className="dim">Password must be at least {MIN_PASSWORD_LEN} characters.</p>
         )}
+        {password !== '' && passwordTooLong(password) && (
+          <p className="dim">Password must be at most {MAX_PASSWORD_BYTES} bytes (the server hash limit).</p>
+        )}
         <div className="modal-actions">
           <button type="button" className="btn" onClick={onClose} disabled={busy}>
             Cancel
@@ -606,7 +612,7 @@ function ResetPasswordModal({
           <button
             type="submit"
             className="btn primary"
-            disabled={busy || passwordTooShort(password)}
+            disabled={busy || passwordTooShort(password) || passwordTooLong(password)}
           >
             {busy ? 'Saving…' : 'Set password'}
           </button>

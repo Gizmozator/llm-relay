@@ -7,7 +7,7 @@
 // synthetic-row locking are admin-only; the user table has none of them.
 // The health badge pair (#112) is shared read-only display: the dashboard and
 // the user Models page render the same online/offline (+draining) verdict.
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { FASTPASS_MODES, FED_VISIBILITIES } from '../api';
 import type { CatalogModel, FedVisibility, ModelPatch } from '../api';
 import { microToPerM } from '../format';
@@ -38,11 +38,17 @@ export function safePatch(
   id: number,
   p: ModelPatch,
   onError?: (e: unknown) => void,
-): void {
-  Promise.resolve(patch(id, p)).catch((e: unknown) => {
-    console.error('model patch failed:', e);
-    onError?.(e);
-  });
+): Promise<boolean> {
+  // Resolves false when the patch failed (rejected promise or a caller that
+  // catches and answers false) — controls like EnumSelect revert on that.
+  return Promise.resolve(patch(id, p)).then(
+    (ok) => ok !== false,
+    (e: unknown) => {
+      console.error('model patch failed:', e);
+      onError?.(e);
+      return false;
+    },
+  );
 }
 
 export const PRICE_FIELDS = [
@@ -174,16 +180,20 @@ function EnumSelect<T extends string>({
   ariaLabel: string;
   options: readonly T[];
   labels?: Record<T, string>;
-  onChange: (v: T) => void;
+  onChange: (v: T) => unknown;
 }) {
   // Pending value (#140): callers update the row only after the PATCH
   // round-trip, so a fully controlled select snaps back to the old option
   // the instant the user picks a new one and lands on the new value only
   // when the request resolves. The pending value shows the pick at once and
-  // follows the prop whenever the prop moves — including the revert when a
-  // PATCH fails and the reload re-renders the old value.
+  // follows the prop whenever the prop moves. On a FAILED patch the prop
+  // often never moves (the reload returns the same old value), so the
+  // revert cannot ride the prop: onChange's promise resolving false
+  // re-arms the stored value directly (review #140).
   const [pending, setPending] = useState(value);
+  const valueRef = useRef(value);
   useEffect(() => {
+    valueRef.current = value;
     setPending(value);
   }, [value]);
   return (
@@ -195,8 +205,11 @@ function EnumSelect<T extends string>({
         title={title}
         aria-label={ariaLabel}
         onChange={(e) => {
-          setPending(e.target.value as T);
-          onChange(e.target.value as T);
+          const next = e.target.value as T;
+          setPending(next);
+          void Promise.resolve(onChange(next)).then((ok) => {
+            if (ok === false) setPending(valueRef.current);
+          });
         }}
       >
         {options.map((v) => (

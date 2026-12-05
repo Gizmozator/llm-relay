@@ -24,7 +24,7 @@ export interface SseChunkResult {
   usage?: ChatUsage;
   /** The [DONE] sentinel arrived. */
   done: boolean;
-  /** The un-terminated buffer exceeded MAX_LINE_BYTES and was dropped: the
+  /** The un-terminated buffer exceeded MAX_LINE_CHARS and was dropped: the
    *  upstream is not line-terminating its stream (garbage body, runaway
    *  line), so some streamed data was lost. Only set when it happened. */
   dropped?: boolean;
@@ -39,6 +39,14 @@ export interface ChatStreamParser {
   flush(): SseChunkResult;
 }
 
+/** Cap on the un-terminated buffer (#140): a body with no newline at all
+ *  (a gzipped or HTML error page fed through the reader, a runaway line)
+ *  would otherwise grow buf forever and re-scan it on every push —
+ *  unbounded memory plus O(n²) work on a remote-data path. Past the cap the
+ *  tail is dropped and the result says so. Measured in UTF-16 code units
+ *  (buf.length), the unit the buffer actually grows in. */
+export const MAX_LINE_CHARS = 1_048_576;
+
 /**
  * Incremental parser for the SSE stream the relay forwards. Feed it decoded
  * text chunks via push; it keeps the partial line across pushes and answers
@@ -47,13 +55,6 @@ export interface ChatStreamParser {
  * relay's `: keepalive` lines), blank lines, and unparseable payloads (a
  * debug tool must not die on one odd engine line).
  */
-/** Cap on the un-terminated buffer (#140): a body with no newline at all
- *  (a gzipped or HTML error page fed through the reader, a runaway line)
- *  would otherwise grow buf forever and re-scan it on every push —
- *  unbounded memory plus O(n²) work on a remote-data path. Past the cap the
- *  tail is dropped and the result says so. */
-export const MAX_LINE_BYTES = 1_048_576;
-
 export function createChatStreamParser(): ChatStreamParser {
   let buf = '';
   const drain = (): SseChunkResult => {
@@ -118,7 +119,7 @@ export function createChatStreamParser(): ChatStreamParser {
       // remains over the cap is a tail with no newline in 1 MiB — not an
       // SSE stream. Drop it instead of buffering and rescanning forever,
       // and flag the loss so the page can say so (#140).
-      if (buf.length > MAX_LINE_BYTES) {
+      if (buf.length > MAX_LINE_CHARS) {
         buf = '';
         r.dropped = true;
       }
