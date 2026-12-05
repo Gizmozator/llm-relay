@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- `make help` now works on mawk/BSD awk (no gawk-only lazy quantifier), and `make docker-shell` refuses with an explanation instead of running two commands that cannot work on a scratch image (#139)
 - `make docker-release` now refuses a `dev`, `-dirty` or empty `VERSION` unless `FORCE=1`, and `dockerx-setup` fails fast when the named builder is not a docker-container driver (#139)
 - Every docker build path now stamps `main.version` identically: `make docker-build` honours `VERSION=`, and `make docker-up` passes the stamp through the compose `build.args` (#139)
 - `make css` now fetches base.css over HTTPS only and refuses to install it unless the fetched bytes match a required `BASE_STYLES_SHA256` pin; failed fetches no longer leave the unscrubbed temp copy in the tree (#139)

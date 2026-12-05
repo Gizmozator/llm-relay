@@ -37,7 +37,7 @@ export VERSION
 # ------------------------------------------------------------------ local
 
 help: ## list all targets
-	@awk 'BEGIN{FS=":.*?## "} /^[a-zA-Z0-9_.-]+:.*## /{printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@awk 'BEGIN{FS=":.*## "} /^[a-zA-Z0-9_.-]+:.*## /{printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 build: ## build the static binary -> $(BIN)
 	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=$(GIT_DESC)" -o $(BIN) ./cmd/$(BIN)
@@ -273,10 +273,10 @@ docker-down: ## stop the stack
 docker-logs: ## follow logs
 	docker compose logs -f
 
-docker-shell: ## shell in the running container (Go/scratch image: NOT available)
-	@echo "NOTE: the Go runtime image is 'scratch' — no sh/bash, so this cannot work."
+docker-shell: ## shell in the running container (NOT available: the runtime image is scratch)
+	@echo "docker-shell: the runtime image is 'scratch' — it contains no sh/bash, so this can never work."
 	@echo "Switch the runtime stage to gcr.io/distroless/base if you need a shell."
-	docker exec -it $(NAME) sh || docker exec -it $(NAME) bash
+	@exit 1
 
 docker-clean: ## stop and remove containers, network, volumes
 	docker compose down -v --remove-orphans
