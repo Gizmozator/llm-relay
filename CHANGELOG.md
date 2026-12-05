@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- the runtime image now `EXPOSE`s 8443 (the default machine-channel TLS listener), and the build hard-fails when `go.sum` is missing instead of globing it away (#139)
 - git now ignores SQLite `-wal`/`-shm` sidecars and the `make css` staging files, `/credentials*` no longer matches at any depth, and the web/dist commit rationale is corrected in `.gitignore` and `assets.go` (#139)
 - the Docker build context now excludes `web/node_modules` (the `**/` form), `local.mk`, keys/certificates, credentials, SQLite databases incl. `-wal`/`-shm` sidecars, and build artifacts — mirroring the .gitignore secret rules (`web/dist` stays in context) (#139)
 - `docker-compose.yml` no longer pins `TLS_PORT` in the container, so the documented `TLS_PORT=0` reverse-proxy escape works again (`PORT`/`ADMIN_PORT` stay pinned); the headless connector mode now points at its own stack (#139)

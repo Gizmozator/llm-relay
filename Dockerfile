@@ -30,10 +30,11 @@ ARG TARGETOS
 ARG TARGETARCH
 
 # Dependency layer first so code edits do not invalidate the module cache.
-# go.sum is globbed on purpose: it does not exist until the first external
-# dependency is added, and a hard COPY of a missing file fails the whole build.
-# (go.mod itself must still exist — create it in the first implementation commit.)
-COPY go.mod go.sum* ./
+# go.sum is copied explicitly (not globbed): the module has required
+# dependencies and go.sum is committed, so a missing go.sum must fail the COPY
+# loudly — a glob would let the build proceed and `go mod download` record
+# unverified hashes instead of checking them.
+COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
@@ -72,6 +73,9 @@ COPY --from=build /usr/share/zoneinfo /usr/share/zoneinfo
 
 EXPOSE 8080
 EXPOSE 8081
+# Machine channels (federation + remote backends) over TLS. The listener is on
+# by default (TLS_PORT=8443); TLS_PORT=0 disables it for reverse-proxy setups.
+EXPOSE 8443
 
 # NOTE: `scratch` has no /bin/sh and no /bin/bash, so `make docker-shell` cannot
 # work against this image. If you need an exec shell or a container HEALTHCHECK,
