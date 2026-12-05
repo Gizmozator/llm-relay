@@ -1,6 +1,6 @@
 # Plan: Model catalog — online/offline status + Backend column with owner
 
-- **Status:** active
+- **Status:** done
 - **Owner:** maintainer
 - **Started:** 2026-12-05
 - **Issue:** #144
@@ -91,17 +91,17 @@ engines are up and whose machine each model runs on.
 | 2 | Web: `CatalogModel` fields, Status column + badges + undefined-dash, 10 s poll | 1 | ☑ |
 | 3 | Web: "Backend" header + owner secondary cell via shared `ownerCellLabel`; JS source pins | — | ☑ |
 | 4 | Docs (`userguide/models.md`, `api-contract.md`) + CHANGELOG; this plan's Changelog | 1–3 | ☑ |
-| 5 | `make ci` green → reviewer vs plan → ocr gate → commit `Feat: … (#144)` → ticket comment + close | 4 | ☐ |
+| 5 | `make ci` green → reviewer vs plan → ocr gate → commit `Feat: … (#144)` → ticket comment + close | 4 | ☑ |
 
 ## Verification
 
-- [ ] `make ci` green (Go + JS suites).
-- [ ] Go test: `GET /api/admin/models` rows carry `online`/`draining` matching
+- [x] `make ci` green (Go + JS suites).
+- [x] Go test: `GET /api/admin/models` rows carry `online`/`draining` matching
       backend health + draining; a borrowed row with `fed_provider_online=false`
       reads offline; DISABLED model rows are still stamped (the live view skips
       them — the catalog must not).
-- [ ] The #112 public test stays green (`pubModel` wire shape unchanged).
-- [ ] Web pins: Status column present; `ModelStatusBadges` used; undefined →
+- [x] The #112 public test stays green (`pubModel` wire shape unchanged).
+- [x] Web pins: Status column present; `ModelStatusBadges` used; undefined →
       dash; header reads "Backend"; owner join semantics (username / `user #id`
       / "Server"); `.col-owner` class kept (CSS pin passes).
 - [ ] Manual: hub dashboard → Model catalog shows the gufo model online and the
@@ -134,3 +134,10 @@ engines are up and whose machine each model runs on.
   MyServers guard scans ModelCells.tsx for patch-key-shaped literals and the
   signature's `name:` read as one; the #47 pin in `serverowned.test.ts` now
   tracks the label at its single home (ModelCells.tsx).
+- 2026-12-05 — committed as `1db01ef` (rides `## Unreleased` into the next
+  release; no release cut); ticket #144 commented + closed on Gitea. Gate:
+  `make ci` green, reviewer APPROVE (round 2 — after restoring the #141
+  `min-height: 100dvh` local patch in `web/src/base.css` that a `make css`
+  rebuild had dropped; bundle rebuilt via `npm run build`, never `make web`),
+  complete ocr scan clean (7/7 files, 0 findings). Manual hub-dashboard check
+  left to the maintainer.
