@@ -730,6 +730,12 @@ func TestGroupClientCancelNoMetering(t *testing.T) {
 	if st != 200 {
 		t.Fatalf("warm-up status = %d (%s)", st, body)
 	}
+	// The usage recorder flushes asynchronously: wait for the warm-up's row
+	// to land BEFORE taking the baseline. Counting immediately could miss it,
+	// and the flush would then land inside the grace window below and read
+	// as "the cancelled request metered a row" — the #127 flake (the
+	// walk-abandon path itself records nothing).
+	gh.usageRow(t, 1)
 	var before int
 	if err := gh.db.QueryRow(`SELECT COUNT(*) FROM usage_log WHERE model_requested = 'pool'`).Scan(&before); err != nil {
 		t.Fatal(err)
@@ -744,6 +750,11 @@ func TestGroupClientCancelNoMetering(t *testing.T) {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+gh.key)
+	// Ride the SAME session as the warm-up: the pin sends this request to
+	// the member that holds it (#127 hardening — unpinned, the walk starts
+	// at the first-ranked member, which only coincidentally is the one
+	// that blocks).
+	req.Header.Set("X-Session-Id", "pin")
 	done := make(chan error, 1)
 	go func() {
 		resp, err := http.DefaultClient.Do(req)
