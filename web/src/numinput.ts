@@ -35,10 +35,15 @@ export function parseNumInput(raw: string): number | null {
   // committed number would differ from the digits on screen. Reject rather
   // than silently round (a pasted 21-digit id would "save" as a different
   // 21-digit id) (#50).
-  let sig = s.replace(/[.,]/, '').replace(/^0+/, '');
-  // Trailing zeros after the separator are not significant digits: a pasted
-  // "1.0000000000000000" is exactly 1 and must still commit (#50 ocr).
-  if (/[.,]/.test(s)) sig = sig.replace(/0+$/, '');
+  // Split on the separator so integer and fractional zeros are handled
+  // separately (#140): leading zeros are never significant, trailing zeros
+  // are only insignificant AFTER the separator. Stripping them from the
+  // whole digit string defeated this guard for any input with a separator:
+  // "100000000000000000000000.0" reduced to sig "1" and committed as 1e23,
+  // which a double cannot hold exactly ("1.0000000000000000" is exactly 1
+  // and must still commit, #50 ocr).
+  const [intPart, fracPart = ''] = s.split(/[.,]/);
+  const sig = intPart.replace(/^0+/, '') + fracPart.replace(/0+$/, '');
   if (sig.length > 15) return null;
   return n;
 }

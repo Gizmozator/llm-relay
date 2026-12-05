@@ -957,6 +957,14 @@ tr.row-click {
   height: 0;
 }
 
+/* Keyboard focus must be visible (WCAG 2.4.7, #140): the input itself is a
+   0×0 box, so any UA ring is clipped to nothing — the ring has to be drawn
+   on the painted track. */
+.switch input:focus-visible + span {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .switch span {
   position: absolute;
   inset: 0;
@@ -1057,8 +1065,10 @@ tr.row-click {
   background: #eff6ff;
 }
 .fed-chip-spoke {
-  color: #16a34a;
-  border-color: #16a34a;
+  /* green-700: ~4.8:1 on #f0fdf4. green-600 (#16a34a) sits at ~3.2:1 and
+     fails AA for this small chip text, unlike the hub/name siblings (#140). */
+  color: #15803d;
+  border-color: #15803d;
   background: #f0fdf4;
 }
 /* Federation name chip (ticket #22): sits beside the role chip while the

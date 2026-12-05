@@ -77,3 +77,18 @@ test('trailing fractional zeros are not significant digits (#50 ocr)', () => {
   // Still rejects what a double cannot hold exactly.
   assert.equal(parseNumInput('1.2345678901234567'), null);
 });
+
+test('only zeros AFTER the separator are stripped — integer zeros stay significant (#140)', () => {
+  // The old strip ran over the whole concatenated digit string, so a value
+  // with a separator and >15 integer digits reduced to a short sig and
+  // committed as a rounded neighbour: "100000000000000000000000.0" is 1e23,
+  // which a double cannot hold exactly (nearest is 99999999999999991611392).
+  assert.equal(parseNumInput('100000000000000000000000.0'), null);
+  assert.equal(parseNumInput('1'.repeat(40) + '.0'), null);
+  // The same digits WITHOUT the separator were always rejected — the two
+  // shapes must agree now.
+  assert.equal(parseNumInput('100000000000000000000000'), null);
+  // Exactly-representable integer + fractional zeros still commit.
+  assert.equal(parseNumInput('100000.0'), 100000);
+  assert.equal(parseNumInput('0000000000000000000123'), 123); // leading zeros never significant
+});
