@@ -243,6 +243,17 @@ func isUniqueErr(err error) bool {
 }
 
 func UpdateUser(db *sql.DB, id int64, passwordHash *string, disabled *bool, role *string, displayName *string, priceMultiplier *float64) (*User, error) {
+	return UpdateUserWithUsername(db, id, nil, passwordHash, disabled, role, displayName, priceMultiplier)
+}
+
+// UpdateUserWithUsername is UpdateUser plus the #134 rename in the SAME
+// transaction: a combined PATCH (rename + any other field) is all-or-nothing
+// — a taken name (ErrExists) or the last-admin guard (ErrLastAdmin) refuses
+// the WHOLE PATCH with nothing landed, instead of renaming first and failing
+// a later guard (review #134). username == nil leaves the name alone; a
+// rename to the account's current name is a no-op that must not stamp
+// previous_username with itself.
+func UpdateUserWithUsername(db *sql.DB, id int64, username *string, passwordHash *string, disabled *bool, role *string, displayName *string, priceMultiplier *float64) (*User, error) {
 	// One transaction: a mid-way failure must not leave a half-applied edit.
 	tx, err := db.Begin()
 	if err != nil {
@@ -270,6 +281,43 @@ func UpdateUser(db *sql.DB, id int64, passwordHash *string, disabled *bool, role
 			}
 			if others == 0 {
 				return nil, ErrLastAdmin
+			}
+		}
+	}
+	if username != nil {
+		// The rename rides this same tx (see UpdateUserWithUsername's
+		// contract). Collision semantics match LOGIN lookup exactly — see
+		// RenameUser's doc — and the UNIQUE constraint is the authority:
+		// the pre-check only maps a clash to the clean ErrExists sentinel,
+		// the unique-error mapping backstops the race the tx lock excludes.
+		var old string
+		var prev sql.NullString
+		if err := tx.QueryRow(`SELECT username, previous_username FROM users WHERE id=?`, id).
+			Scan(&old, &prev); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, ErrNotFound
+			}
+			return nil, err
+		}
+		if old != *username {
+			var taken int
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM users WHERE username=? AND id<>?`, *username, id).
+				Scan(&taken); err != nil {
+				return nil, err
+			}
+			if taken > 0 {
+				return nil, ErrExists
+			}
+			// The FIRST rename stamps previous_username with the old name;
+			// later renames keep it (COALESCE), so the original survives any
+			// number of renames. tokens_valid_after is NOT touched: a rename
+			// revokes nothing — sessions and API keys keep working.
+			if _, err := tx.Exec(`UPDATE users SET username=?, previous_username=COALESCE(previous_username,?) WHERE id=?`,
+				*username, old, id); err != nil {
+				if isUniqueErr(err) {
+					return nil, ErrExists
+				}
+				return nil, err
 			}
 		}
 	}
@@ -316,63 +364,13 @@ func UpdateUser(db *sql.DB, id int64, passwordHash *string, disabled *bool, role
 	return UserByID(db, id)
 }
 
-// RenameUser changes the account's username (#134). The collision check
-// matches LOGIN lookup semantics exactly: UserByName resolves with a plain
-// `username=?` — SQLite's default BINARY collation, case-sensitive — and the
-// UNIQUE index shares that collation, so an exact match is the only clash
-// (a case variant is a legal new name: login("Alice") can never reach the
-// "alice" account, so the two coexist without ambiguity). The UNIQUE
-// constraint is the authority; the pre-check inside this immediate-write tx
-// only turns the clash into the clean ErrExists sentinel that create
-// returns for a taken name, and the unique-error mapping backstops the race
-// the tx lock already excludes.
-//
-// The FIRST rename stamps previous_username with the old name; later renames
-// keep it (COALESCE), so the original survives any number of renames.
-// tokens_valid_after is NOT touched: a rename revokes nothing — existing
-// dashboard sessions and API keys keep working, and login uses the new name
-// immediately. Renaming to the account's current name is a no-op (it must
-// not stamp previous_username with itself).
+// RenameUser changes the account's username (#134) as its own transaction;
+// it is UpdateUserWithUsername with the other fields left alone, so collision
+// and original-name semantics live in exactly one place (see
+// UpdateUserWithUsername's doc for the rename contract: login-exact
+// collision check, COALESCE-preserved original name, untouched token epoch).
 func RenameUser(db *sql.DB, id int64, username string) (*User, error) {
-	tx, err := db.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	var old string
-	var prev sql.NullString
-	if err := tx.QueryRow(`SELECT username, previous_username FROM users WHERE id=?`, id).
-		Scan(&old, &prev); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrNotFound
-		}
-		return nil, err
-	}
-	if old == username {
-		if err := tx.Commit(); err != nil {
-			return nil, err
-		}
-		return UserByID(db, id)
-	}
-	var taken int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM users WHERE username=? AND id<>?`, username, id).
-		Scan(&taken); err != nil {
-		return nil, err
-	}
-	if taken > 0 {
-		return nil, ErrExists
-	}
-	if _, err := tx.Exec(`UPDATE users SET username=?, previous_username=COALESCE(previous_username,?) WHERE id=?`,
-		username, old, id); err != nil {
-		if isUniqueErr(err) {
-			return nil, ErrExists
-		}
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return UserByID(db, id)
+	return UpdateUserWithUsername(db, id, &username, nil, nil, nil, nil, nil)
 }
 
 // BumpUserTokenEpoch moves the user's token epoch to now(): every dashboard

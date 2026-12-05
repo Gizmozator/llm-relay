@@ -173,3 +173,55 @@ func TestRenameUserUnknownID(t *testing.T) {
 		t.Errorf("rename unknown id = %v, want ErrNotFound", err)
 	}
 }
+
+// Review #134 (non-blocking 1+2): a combined PATCH must be all-or-nothing.
+// The rename rides UpdateUser's tx, so a guard that fires later (the
+// last-admin rule) refuses the WHOLE write — the username never moves.
+func TestUpdateUserWithUsernameLastAdminRefusesRenameToo(t *testing.T) {
+	d := renameDB(t)
+	a, err := store.CreateUser(d, "soleadmin", "", "hash", "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	role := "user"
+	disp := "renamed anyway?"
+	_, err = store.UpdateUserWithUsername(d, a.ID, strptr("newadmin"), nil, nil, &role, &disp, nil)
+	if !errors.Is(err, store.ErrLastAdmin) {
+		t.Fatalf("combined rename+demote = %v, want ErrLastAdmin", err)
+	}
+	fresh, err := store.UserByID(d, a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh.Username != "soleadmin" {
+		t.Errorf("username = %q after refused PATCH, want soleadmin (nothing may land)", fresh.Username)
+	}
+	if fresh.DisplayName != "" {
+		t.Errorf("display_name = %q after refused PATCH, want empty (nothing may land)", fresh.DisplayName)
+	}
+}
+
+// Same contract for a collision: the ErrExists answer must leave the other
+// fields in the same PATCH untouched.
+func TestUpdateUserWithUsernameCollisionRefusesOtherFields(t *testing.T) {
+	d := renameDB(t)
+	a, err := store.CreateUser(d, "alice", "", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateUser(d, "bob", "", "hash", "user"); err != nil {
+		t.Fatal(err)
+	}
+	disp := "sneaked through"
+	_, err = store.UpdateUserWithUsername(d, a.ID, strptr("bob"), nil, nil, nil, &disp, nil)
+	if !errors.Is(err, store.ErrExists) {
+		t.Fatalf("rename onto a taken name = %v, want ErrExists", err)
+	}
+	fresh, err := store.UserByID(d, a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh.DisplayName != "" {
+		t.Errorf("display_name = %q after refused PATCH, want empty (nothing may land)", fresh.DisplayName)
+	}
+}

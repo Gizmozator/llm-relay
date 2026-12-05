@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- store: a username rename now rides the same transaction as the other user fields (`UpdateUserWithUsername`), so a combined PATCH that collides or trips the last-admin guard refuses the whole write — nothing lands (#134)
 - dashboard: the Account dialog gained a username field (self rename, byte-capped like the server, header updates without re-login) and the Users page row edits usernames directly, showing renamed accounts as "formerly known as X" to admins (#134)
 
 - users can rename their own username (`PATCH /api/me`) and admins any user (`PATCH /api/admin/users/{id}`): a taken name answers 409 using login's own case-sensitive lookup semantics, the original name is kept admin-only (`previous_username`), every rename is audited `old → new`, and sessions/API keys survive the rename untouched (#134)

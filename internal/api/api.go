@@ -789,6 +789,21 @@ func (s *Server) UpdateMe(w http.ResponseWriter, r *http.Request, c *auth.Claims
 		writeErr(w, http.StatusInternalServerError, "update failed")
 		return
 	}
+	// Validate every field BEFORE anything lands (same rule as the admin
+	// PATCH): a combined rename + display_name request that trips a later
+	// guard must not have renamed the account already. The rename itself
+	// rides one store tx with the display_name write, so even a collision
+	// discovered at write time refuses the whole PATCH (review #134).
+	var disp *string
+	if in.DisplayName != nil {
+		name := strings.TrimSpace(*in.DisplayName)
+		if len(name) > maxDisplayNameBytes {
+			writeErr(w, http.StatusBadRequest, errDisplayNameTooLong)
+			return
+		}
+		disp = &name
+	}
+	var rename *string
 	if in.Username != nil {
 		name, bad := validateUsername(*in.Username)
 		if bad != "" {
@@ -796,35 +811,30 @@ func (s *Server) UpdateMe(w http.ResponseWriter, r *http.Request, c *auth.Claims
 			return
 		}
 		if name != user.Username {
-			old := user.Username
-			renamed, err := store.RenameUser(s.DB, c.UserID, name)
-			switch {
-			case errors.Is(err, store.ErrExists):
-				writeErr(w, http.StatusConflict, "username taken")
-				return
-			case err != nil:
-				writeErr(w, http.StatusInternalServerError, "update failed")
-				return
-			}
-			user = renamed
-			// Actor snapshot = the OLD name: the identity that acted was
-			// that account until this very call renamed it; the detail
-			// carries old → new either way.
-			s.auditAs(old, "user.self.rename", name, old+" → "+name)
+			rename = &name
 		}
 	}
-	if in.DisplayName != nil {
-		name := strings.TrimSpace(*in.DisplayName)
-		if len(name) > maxDisplayNameBytes {
-			writeErr(w, http.StatusBadRequest, errDisplayNameTooLong)
+	if rename != nil || disp != nil {
+		old := user.Username
+		updated, err := store.UpdateUserWithUsername(s.DB, c.UserID, rename, nil, nil, nil, disp, nil)
+		switch {
+		case errors.Is(err, store.ErrExists):
+			writeErr(w, http.StatusConflict, "username taken")
 			return
-		}
-		user, err = store.UpdateUser(s.DB, c.UserID, nil, nil, nil, &name, nil)
-		if err != nil {
+		case err != nil:
 			writeErr(w, http.StatusInternalServerError, "update failed")
 			return
 		}
-		s.audit(c, "user.self.update", user.Username, "display_name")
+		user = updated
+		if rename != nil {
+			// Actor snapshot = the OLD name: the identity that acted was
+			// that account until this very call renamed it; the detail
+			// carries old → new either way.
+			s.auditAs(old, "user.self.rename", *rename, old+" → "+*rename)
+		}
+		if disp != nil {
+			s.audit(c, "user.self.update", user.Username, "display_name")
+		}
 	}
 	writeJSON(w, http.StatusOK, userView(user))
 }

@@ -212,14 +212,15 @@ func (s *Server) AdminUpdateUser(w http.ResponseWriter, r *http.Request, c *auth
 		}
 		in.Username = &name
 	}
-	// Rename first: a collision answers 409 with nothing else in this
-	// PATCH applied — the friendlier failure than landing the other fields
-	// and then refusing the name. The rename is its own store tx
-	// (collision-checked against login semantics, original name preserved
-	// in previous_username, token epoch untouched). A rename to the
-	// account's current name is a silent no-op, not an audit event.
+	// The rename rides the SAME store tx as every other field (review
+	// #134): a collision answers 409 and the last-admin guard answers 400
+	// with NOTHING landed — no rename-then-later-guard partial. The `before`
+	// read only exists to name the old username in the audit entry; a
+	// rename to the account's current name stays a silent no-op.
+	var before *store.User
 	if in.Username != nil {
-		before, berr := store.UserByID(s.DB, id)
+		var berr error
+		before, berr = store.UserByID(s.DB, id)
 		if berr != nil {
 			if errors.Is(berr, store.ErrNotFound) {
 				writeErr(w, http.StatusNotFound, "user not found")
@@ -228,28 +229,14 @@ func (s *Server) AdminUpdateUser(w http.ResponseWriter, r *http.Request, c *auth
 			}
 			return
 		}
-		if before.Username != *in.Username {
-			renamed, rerr := store.RenameUser(s.DB, id, *in.Username)
-			switch {
-			case errors.Is(rerr, store.ErrNotFound):
-				writeErr(w, http.StatusNotFound, "user not found")
-				return
-			case errors.Is(rerr, store.ErrExists):
-				writeErr(w, http.StatusConflict, "username taken")
-				return
-			case rerr != nil:
-				writeErr(w, http.StatusInternalServerError, "user update failed")
-				return
-			}
-			// Actor = the admin acting; target = the account's NEW name;
-			// the detail names both halves of the move.
-			s.audit(c, "user.rename", renamed.Username, before.Username+" → "+renamed.Username)
-		}
 	}
-	user, err := store.UpdateUser(s.DB, id, hash, in.Disabled, in.Role, in.DisplayName, in.PriceMultiplier)
+	user, err := store.UpdateUserWithUsername(s.DB, id, in.Username, hash, in.Disabled, in.Role, in.DisplayName, in.PriceMultiplier)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "user not found")
+		return
+	case errors.Is(err, store.ErrExists):
+		writeErr(w, http.StatusConflict, "username taken")
 		return
 	case errors.Is(err, store.ErrLastAdmin):
 		writeErr(w, http.StatusBadRequest, "this is the last enabled admin account")
@@ -257,6 +244,11 @@ func (s *Server) AdminUpdateUser(w http.ResponseWriter, r *http.Request, c *auth
 	case err != nil:
 		writeErr(w, http.StatusInternalServerError, "user update failed")
 		return
+	}
+	if before != nil && before.Username != user.Username {
+		// Actor = the admin acting; target = the account's NEW name;
+		// the detail names both halves of the move.
+		s.audit(c, "user.rename", user.Username, before.Username+" → "+user.Username)
 	}
 	// Audit detail: which fields actually moved (never the password
 	// itself). Built before the override write so the failure path below

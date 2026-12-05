@@ -9,6 +9,7 @@ package api_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -379,5 +380,53 @@ func TestSelfRenameWithDisplayName(t *testing.T) {
 	}
 	if !strings.Contains(body, `"username":"both2"`) || !strings.Contains(body, `"display_name":"Both"`) {
 		t.Errorf("combined PATCH did not apply both fields: %s", body)
+	}
+}
+
+// Review #134 (non-blocking 1): a combined self PATCH that trips the
+// display_name cap must answer 400 with the username UNTOUCHED — every
+// field is validated before anything lands.
+func TestSelfRenameAtomicWhenDisplayNameBad(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	admin := login(t, e)
+	tok, _ := createPlainUser(t, e, admin, "atomicself")
+	resp := e.do(t, "PATCH", "/api/me", `{"username":"freshname","display_name":"`+strings.Repeat("x", 65)+`"}`, tok)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("rename + oversized display_name = %d, want 400", resp.StatusCode)
+	}
+	me := e.do(t, "GET", "/api/me", "", tok)
+	body := readAll(t, me.Body)
+	me.Body.Close()
+	if !strings.Contains(body, `"username":"atomicself"`) {
+		t.Errorf("username moved despite the 400: %s", body)
+	}
+	if strings.Contains(body, `"username":"freshname"`) {
+		t.Errorf("renamed to freshname despite the 400: %s", body)
+	}
+}
+
+// Review #134 (non-blocking 2): an admin PATCH whose rename collides must
+// answer 409 with the other fields UNTOUCHED (the rename rides the same
+// store tx as the rest).
+func TestAdminRenameAtomicOnCollision(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	admin := login(t, e)
+	_, victimID := createPlainUser(t, e, admin, "victim")
+	_, _ = createPlainUser(t, e, admin, "taken")
+	resp := e.do(t, "PATCH", fmt.Sprintf("/api/admin/users/%d", victimID),
+		`{"username":"taken","display_name":"sneaked"}`, admin)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("rename onto a taken name = %d, want 409", resp.StatusCode)
+	}
+	list := e.do(t, "GET", "/api/admin/users", "", admin)
+	body := readAll(t, list.Body)
+	list.Body.Close()
+	if strings.Contains(body, "sneaked") {
+		t.Errorf("display_name landed despite the 409: %s", body)
+	}
+	if strings.Contains(body, `"username":"taken","previous_username"`) {
+		t.Errorf("victim renamed despite the 409: %s", body)
 	}
 }
