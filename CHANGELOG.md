@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- web core: chat cost estimates clamp to the safe integer range, secret truncation counts code points, `useLoad` logs superseded responses in dev, `useInstanceValue` gained an enable flag + refresh and now backs the price-gate fetch, localStorage access moved to one safe helper, and the page shell tells no-JS browsers what it needs (#141)
+
 - dashboard CSS: long modals scroll instead of clipping, the switch track raises its contrast, code blocks keep their header band on scroll, `prefers-reduced-motion` now suppresses transitions, the mobile viewport uses `dvh`, and modality chips brighten on hover (#141)
 
 - release.yml: an empty dispatch tag now fails with the intended message, uppercase prerelease tags are rejected (ghcr lowercases), a dispatch re-publish moves `:latest` only with the new `force` input, and the unneeded QEMU setup step is gone (#139)

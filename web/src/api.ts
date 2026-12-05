@@ -1067,6 +1067,11 @@ export function passwordTooShort(pw: string): boolean {
   return pw.length < MIN_PASSWORD_LEN;
 }
 
+/** Server-side password ceiling (internal/api maxPassBytes — bcrypt's hard
+ *  input limit; longer input is rejected with a 400): 72 BYTES. Shared so
+ *  the change-password form rejects before the round-trip (#141). */
+export const MAX_PASSWORD_BYTES = 72;
+
 // ---------- session storage ----------
 
 const TOKEN_KEY = 'llmrel…oken';
@@ -1356,7 +1361,8 @@ export const api = {
 
   // user model settings (models on the caller's own backends, ticket #36 —
   // same user_backends toggle gate as the backends above; the PATCH refuses
-  // platform fields: name, alias, bench speeds, backend_id, group)
+  // platform fields: name, bench speeds, backend_id, group — alias is a user
+  // field and is accepted, nil = leave alone, "" = clear, #52)
   myModels: () => request<{ models: CatalogModel[] }>('GET', '/api/models/mine'),
   patchMyModel: (id: number, patch: UserModelPatch) =>
     request<CatalogModel>('PATCH', `/api/models/${id}`, { body: patch }),

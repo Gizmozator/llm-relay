@@ -3,6 +3,13 @@
 // The rule every numeric editor here follows: free-typed text is either a
 // strict number or invalid — never silently truncated to its numeric prefix.
 
+/** Smallest normal IEEE-754 double (2^-1022 ≈ 2.2e-308): below it doubles
+ *  go subnormal and lose significant digits — the real precision-loss
+ *  boundary. JS has no Number.MIN_NORMAL, so the constant is spelled out
+ *  (#141; the old 1e-300 cut rejected representable values above the true
+ *  boundary while admitting others below it). */
+const MIN_NORMAL = 2 ** -1022;
+
 /**
  * Parse free-typed numeric input with ONE strict rule shared by every
  * numeric editor: ^\d+([.,]\d*)?$ | ^[.,]\d+$ — digits with at most ONE
@@ -30,7 +37,10 @@ export function parseNumInput(raw: string): number | null {
   // non-zero), or it underflows all the way to exactly 0, which the first
   // check alone lets through — so a parsed 0 is only honest if the input
   // carried no significant digit at all (#50 ocr).
-  if (n === 0 ? /[1-9]/.test(s) : Math.abs(n) < 1e-300) return null;
+  // MIN_NORMAL (~2.2e-308) is the real subnormal boundary; the old 1e-300 cut
+  // rejected exactly-representable values in [5e-324, 1e-300) as "underflowed"
+  // while admitting 1e-31 (#141).
+  if (n === 0 ? /[1-9]/.test(s) : Math.abs(n) < MIN_NORMAL) return null;
   // Beyond 15 significant digits a double cannot hold what was typed: the
   // committed number would differ from the digits on screen. Reject rather
   // than silently round (a pasted 21-digit id would "save" as a different

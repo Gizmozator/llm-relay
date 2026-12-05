@@ -34,7 +34,7 @@ export function FedRoleProvider({ children }: { children: ReactNode }) {
   const [fedName, setFedName] = useState('');
   const [error, setError] = useState<string | null>(null);
 
-  const invalidate = useInstanceValue({
+  const { invalidate } = useInstanceValue({
     load: () => api.fedRole(),
     apply: (r) => {
       // request() resolves null for a 200 whose body is not JSON (a proxy

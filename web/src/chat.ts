@@ -234,8 +234,13 @@ export function estimateCostMicro(
   prompt: number,
   completion: number,
 ): number {
-  const inCost = Math.round((prompt * priceIn) / 1e6);
-  const outCost = Math.round((completion * priceOut) / 1e6);
+  // Inputs arrive from a remote usage chunk and the catalog: a non-finite or
+  // negative value would render "≈ NaN EUR" in the transcript (and Math.round
+  // only rounds half-up for positives, so the billing-parity claim above
+  // needs non-negative operands). Clamp before dividing.
+  const n = (v: number) => (Number.isFinite(v) && v > 0 ? v : 0);
+  const inCost = Math.round((n(prompt) * n(priceIn)) / 1e6);
+  const outCost = Math.round((n(completion) * n(priceOut)) / 1e6);
   return inCost + outCost;
 }
 

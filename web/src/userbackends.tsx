@@ -29,7 +29,7 @@ const UserBackendsContext = createContext<UserBackendsContextValue | null>(null)
 export function UserBackendsProvider({ children }: { children: ReactNode }) {
   const [enabled, setEnabled] = useState(false);
 
-  const invalidate = useInstanceValue({
+  const { invalidate } = useInstanceValue({
     load: () => api.info(),
     apply: (i) => setEnabled(i.user_backends === true),
     reset: () => setEnabled(false),
