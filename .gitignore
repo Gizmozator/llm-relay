@@ -17,22 +17,41 @@
 local.mk
 *.pem
 *.key
-credentials*
+# anchored: an unanchored `credentials*` also swallows any future
+# credentials.go / credentials/ fixture at any depth (invisible to
+# git status, missing from clones — a nasty class of bug).
+/credentials*
 
 # --- runtime data / caches ---
 /data/
 
 # --- web dashboard build output ---
-# web/dist is committed (go:embed needs it on a fresh clone); rebuild via
-# `make web` refreshes it. The negation must come after the generic `dist/`
-# rule above to take effect.
+# web/dist is committed (go:embed needs it on a fresh clone); `make web`
+# refreshes it. No rule above ignores it: the only dist rule is `/dist/`,
+# which is root-anchored and never matches web/dist — so this negation is
+# currently inert. It is kept as a guard: if a future unanchored `dist/` rule
+# is added, git cannot re-include files under an excluded directory, so that
+# rule must be paired with `!web/dist/**` — a bare `!web/dist/` alone would
+# silently untrack the bundle and go:embed would ship it stale.
 !web/dist/
+# make css staging files: base.css.tmp is the UNSCRUBBED upstream copy (it may
+# name the private style host), so a failed/interrupted fetch must never leave
+# a committable file behind.
+web/src/base.css.tmp
+web/src/base.css.new
 /cache/
 /tmp/
 *.log
 *.sqlite
 *.sqlite3
 *.db
+# WAL sidecars: the relay opens SQLite in WAL mode, so every DB has -wal/-shm
+# siblings carrying the same secrets as the main file — and `*.db`/`*.sqlite*`
+# do not match them (the suffix is `-wal`, not `.wal`).
+*.db-wal
+*.db-shm
+*.sqlite*-wal
+*.sqlite*-shm
 # No trailing slash: matches the directory AND a symlink named node_modules
 # (a dev symlink into another checkout reads as a FILE to git, which the
 # `node_modules/` form would not match — that is how one slipped a commit).
