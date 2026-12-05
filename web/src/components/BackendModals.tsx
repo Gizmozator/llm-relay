@@ -204,73 +204,32 @@ export function BackendFormModal({
   );
 }
 
-// ---------- remote backends (rename, optional token rotate) ----------
+// ---------- remote backends (rename) ----------
 
 // A remote backend is addressed by its connect token, not a base_url — the
-// server refuses base_url changes on those rows — so editing one means
-// rename (+ owner, admin) and, for an admin, rotating the token. The self-
-// service surface passes neither users nor rotate: rename only.
+// server refuses base_url changes on those rows — so this self-service
+// surface is rename only. The owner selector and the admin-only token
+// rotate live in the admin drawer (Backends.tsx, #55); the copies this
+// modal carried were unreachable dead code duplicating that logic (#141).
 export function RemoteRenameModal({
   backend,
-  users,
-  usersNote,
-  rotate,
   onClose,
   onSave,
 }: {
   backend: Backend;
-  /** Owner-selector feed (admin only). */
-  users?: AdminUser[];
-  /** Why the owner feed is unusable (ticket #41), see BackendFormModal. */
-  usersNote?: string;
-  /** Connect-token rotation (admin-only endpoint): resolves to the fresh
-   *  token, which is shown exactly once. Omitted = plain rename. */
-  rotate?: () => Promise<string>;
   onClose: () => void;
-  onSave: (name: string, owner: number | null) => Promise<void>;
+  onSave: (name: string) => Promise<void>;
 }) {
   const [name, setName] = useState(backend.name);
-  // Fairness-credit owner (ticket #19): the plain modal's selector, same
-  // semantics — '' = no owner, else the user id. The API already accepts
-  // owner_user_id on remote rows; only base_url edits are refused there.
-  const [owner, setOwner] = useState<string>(backend.owner_user_id != null ? String(backend.owner_user_id) : '');
-  const [token, setToken] = useState<string | null>(null);
-  // A rotated token kills the old one server-side and is shown exactly once.
-  // Until the user copies it (or acknowledges they have), every path that
-  // closes this modal — ×, overlay click, Close, and a successful rename,
-  // which closes via the parent's save handler — would destroy the only copy
-  // and lock the remote box out until another rotation. So dismissal stays
-  // locked.
-  const [tokenAck, setTokenAck] = useState(false);
-  const tokenPending = token !== null && !tokenAck;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // The rotation REQUEST in flight counts too: rotate() has already killed
-  // the old token server-side, but setToken has not landed yet — closing
-  // during that window loses the new token before it was ever shown.
-  // Same idiom as ResetPasswordModal: busy also holds the dialog shut.
-  const locked = busy || tokenPending;
 
   const rename = async (e: FormEvent) => {
     e.preventDefault();
     setBusy(true);
     setError(null);
     try {
-      await onSave(name.trim(), owner === '' ? null : Number(owner));
-    } catch (err: unknown) {
-      setError(errMsg(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const rotateNow = async () => {
-    if (!rotate) return;
-    setBusy(true);
-    setError(null);
-    try {
-      setToken(await rotate());
-      setTokenAck(false); // a fresh rotation re-locks the modal until acknowledged
+      await onSave(name.trim());
     } catch (err: unknown) {
       setError(errMsg(err));
     } finally {
@@ -279,70 +238,17 @@ export function RemoteRenameModal({
   };
 
   return (
-    <Modal
-      title={`Edit remote backend — ${backend.name}`}
-      onClose={onClose}
-      dismissable={!locked}
-    >
+    <Modal title={`Edit remote backend — ${backend.name}`} onClose={onClose}>
       <form onSubmit={rename} className="form-stack">
         {error && <Banner>{error}</Banner>}
-        {token && (
-          <TokenReveal
-            // Keyed on the token value: a second rotation must remount the
-            // reveal, or its internal "Copied" state survives reconciliation
-            // and the fresh, never-copied token reads as already secured.
-            key={token}
-            token={token}
-            label="New connect token (the old one is dead)"
-            onAck={() => setTokenAck(true)}
-          />
-        )}
         <Field label="Name">
           <input className="input" value={name} onChange={(e) => setName(e.target.value)} />
         </Field>
-        {users && (
-          <>
-            <Field label="Owner">
-              <select className="input" value={owner} onChange={(e) => setOwner(e.target.value)}>
-                <option value="">Server — free to downstream</option>
-                {users.map((u) => (
-                  <option key={u.id} value={u.id}>
-                    {u.display_name || u.username}
-                  </option>
-                ))}
-              </select>
-            </Field>
-            {usersNote && <Banner kind="info">{usersNote}</Banner>}
-            <OwnerHelp subject="this remote box’s own hardware" />
-          </>
-        )}
         <div className="modal-actions">
-          {rotate && (
-            <button
-              type="button"
-              className="btn"
-              disabled={busy}
-              onClick={rotateNow}
-              title="Replaces the connect token and drops the live connection"
-            >
-              Rotate token
-            </button>
-          )}
-          <button
-            type="button"
-            className="btn"
-            onClick={onClose}
-            disabled={locked}
-            title={locked ? 'The connect token is being rotated or still needs copying — it is gone once this dialog closes' : undefined}
-          >
+          <button type="button" className="btn" onClick={onClose} disabled={busy}>
             Close
           </button>
-          <button
-            type="submit"
-            className="btn primary"
-            disabled={busy || !name.trim() || tokenPending}
-            title={tokenPending ? 'Saving closes this dialog — copy the new connect token first' : undefined}
-          >
+          <button type="submit" className="btn primary" disabled={busy || !name.trim()}>
             {busy ? 'Saving…' : 'Save'}
           </button>
         </div>
@@ -491,7 +397,9 @@ export function BackendSyncModal({
     // default anyway. Rows already in the catalog are skipped server-side.
     const seeds: Record<string, { input_modalities: string[]; output_modalities: string[] }> = {};
     for (const m of discovered) {
-      if (m.detected && m.input_modalities && m.output_modalities) {
+      // Only CHECKED rows are being added — a seed for a skipped row would
+      // put modality guesses for rows that are never created on the wire (#141).
+      if (m.detected && m.input_modalities && m.output_modalities && checked.has(m.id)) {
         seeds[m.id] = {
           input_modalities: m.input_modalities,
           output_modalities: m.output_modalities,

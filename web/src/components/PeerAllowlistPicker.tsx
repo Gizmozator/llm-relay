@@ -53,7 +53,10 @@ export function PeerAllowlistPicker(props: {
     const shown = q ? known.filter((p) => p.name.toLowerCase().includes(q)) : known;
     control = (
       <>
-        {known.length > SEARCH_AT && (
+        {/* The input also stays up while a query is active: if the list
+            shrinks below the threshold the query must remain clearable, not
+            keep filtering invisibly with no input on screen (#141). */}
+        {(known.length > SEARCH_AT || query !== '') && (
           <input
             className="input input-inline user-check-search"
             type="text"

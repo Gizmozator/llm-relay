@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
-import { api, errMsg, MIN_PASSWORD_LEN, passwordTooShort } from '../api';
+import { api, errMsg, MAX_PASSWORD_BYTES, MIN_PASSWORD_LEN } from '../api';
 import { DISPLAY_NAME_MAX_BYTES, utf8ByteLen } from '../format';
 import { useAuth } from '../auth';
 import { useToast } from './Toast';
@@ -52,8 +52,17 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
   const changePw = async (e: FormEvent) => {
     e.preventDefault();
     setPwError(null);
-    if (passwordTooShort(newPw)) {
+    // Byte measure, like the server: it compares UTF-8 bytes, so the old
+    // .length check rejected a 7-char password with one multi-byte char
+    // that the server would have accepted (#141).
+    if (utf8ByteLen(newPw) < MIN_PASSWORD_LEN) {
       setPwError(`New password must be at least ${MIN_PASSWORD_LEN} characters.`);
+      return;
+    }
+    // Upper bound too: the server rejects >72 bytes with a raw 400, the
+    // same failure mode the min-length gate above exists to avoid (#141).
+    if (utf8ByteLen(newPw) > MAX_PASSWORD_BYTES) {
+      setPwError(`New password must be at most ${MAX_PASSWORD_BYTES} bytes.`);
       return;
     }
     if (newPw !== confirmPw) {
@@ -94,7 +103,15 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
             maxLength={DISPLAY_NAME_MAX_BYTES}
             value={displayName}
             placeholder={user?.username ?? ''}
-            onChange={(e) => setDisplayName(e.target.value)}
+            // The PATCH captured `next` at submit time, so typing during the
+            // round-trip was silently discarded while the toast still claimed
+            // success — lock the field while it is in flight (#141).
+            disabled={nameBusy}
+            // A fixed input must not keep the old complaint on screen (#141).
+            onChange={(e) => {
+              setDisplayName(e.target.value);
+              setNameError(null);
+            }}
           />
         </Field>
         <div>
@@ -125,8 +142,14 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
             className="input"
             type="password"
             autoComplete="new-password"
+            // bcrypt's 72-byte input limit, so a long pasted passphrase is
+            // caught here instead of as a raw server 400 (#141).
+            maxLength={MAX_PASSWORD_BYTES}
             value={newPw}
-            onChange={(e) => setNewPw(e.target.value)}
+            onChange={(e) => {
+              setNewPw(e.target.value);
+              setPwError(null);
+            }}
           />
         </Field>
         <Field label="Confirm new password">
@@ -134,8 +157,12 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
             className="input"
             type="password"
             autoComplete="new-password"
+            maxLength={MAX_PASSWORD_BYTES}
             value={confirmPw}
-            onChange={(e) => setConfirmPw(e.target.value)}
+            onChange={(e) => {
+              setConfirmPw(e.target.value);
+              setPwError(null);
+            }}
           />
         </Field>
         <div>

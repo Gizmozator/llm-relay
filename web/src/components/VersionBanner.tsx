@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { VersionInfo } from '../api';
+import { readStored, writeStored } from '../storage';
 import { decideVersionBanner, DISMISS_STORAGE_KEY } from '../updatecheck';
 
 /** The newer version, linked when the server gave a safe (absolute https)
@@ -30,9 +31,9 @@ function VersionLink({ version, releasesHref }: { version: string; releasesHref:
  * hidden inside the red banner too (decide gates the ride-along on the same
  * dismissal). All show/escalation rules live in decideVersionBanner (pure,
  * pinned in updatecheck.test.ts); this component renders its decision and
- * owns the per-version dismissal store — localStorage wrapped in try/catch
- * like NoticeStack, so a browser that cannot store simply re-shows the
- * banner.
+ * owns the per-version dismissal store — localStorage goes through the shared
+ * safe wrapper (storage.ts, #141), so a browser that cannot store simply
+ * re-shows the banner.
  */
 export default function VersionBanner({ ver }: { ver: VersionInfo | null }) {
   // The dismissed version is read LAZILY in the useState initializer (#86):
@@ -41,13 +42,9 @@ export default function VersionBanner({ ver }: { ver: VersionInfo | null }) {
   // re-arms itself. The store is consulted through decideVersionBanner for
   // the GitHub fact in BOTH arms; the red notice itself is never dismissed
   // (admin mute only), so it stands whatever the store says.
-  const [dismissedUpdate, setDismissedUpdate] = useState<string | null>(() => {
-    try {
-      return window.localStorage.getItem(DISMISS_STORAGE_KEY);
-    } catch {
-      return null; // private-mode / quota throws: the banner just always shows
-    }
-  });
+  const [dismissedUpdate, setDismissedUpdate] = useState<string | null>(() =>
+    readStored(DISMISS_STORAGE_KEY),
+  );
   const decision = decideVersionBanner(ver, (v) => v === dismissedUpdate);
   if (!decision || !ver) return null;
 
@@ -81,11 +78,7 @@ export default function VersionBanner({ ver }: { ver: VersionInfo | null }) {
   // so the banner hides without a reload.
   const dismissUpdate = () => {
     const v = decision.version;
-    try {
-      window.localStorage.setItem(DISMISS_STORAGE_KEY, v);
-    } catch {
-      /* dismissal is best-effort: a throw still hides it for this session */
-    }
+    writeStored(DISMISS_STORAGE_KEY, v);
     setDismissedUpdate(v);
   };
   return (

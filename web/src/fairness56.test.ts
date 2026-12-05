@@ -39,15 +39,20 @@ test('the honest Local column exists beside Own — one header, server-owned fra
     'exactly one Local header');
   assert.match(fp, /<th className="num"[^>]*>\s*Local\s*<\/th>/);
   // The Local explanations must describe SERVER-OWNED capacity, per role.
-  assert.match(fp, /<b>Local<\/b> shows what the account consumed on the relay’s own\s+server-owned backends/);
-  assert.match(fp, /<b>Local<\/b> shows what the account consumed on the hub’s server-owned\s+capacity/);
+  // #141: the role-dependent phrase lives in ONE helper (serverOwnedPhrase)
+  // quoted by the header tooltip, the drawer section and the personal note —
+  // the three hand-written copies used to be able to drift.
+  assert.match(fp, /function serverOwnedPhrase\(side: FairnessRole\)[\s\S]{0,160}hub’s server-owned capacity[\s\S]{0,120}relay’s own server-owned backends/,
+    'the role-dependent server-owned phrase lives in one helper');
+  assert.match(fp, /<b>Local<\/b> shows what the account consumed on \{serverOwnedPhrase\(role\)\}/,
+    'the drawer Local section quotes the shared phrase');
   // #60 review: the drawer copy speaks as the section itself — the table-era
   // "The Own/Local column is…" framing must not come back.
   assert.doesNotMatch(fp, /The <b>(Own|Local)<\/b> column is/,
     'drawer copy speaks as the section, not as a table column');
   // The Local header tooltip is honest per role too (the drawer copy already
   // was): on a spoke the server-owned capacity is the hub's, not this box's.
-  assert.match(fp, /side === 'spoke'\s*\?[\s\S]{0,140}hub’s server-owned capacity[\s\S]{0,160}relay’s own server-owned backends/,
+  assert.match(fp, /Tokens \(cache included\) and cost on \$\{serverOwnedPhrase\(side\)\}/,
     'the Local header tooltip follows the role');
 });
 
@@ -91,8 +96,11 @@ test('#60 each fairness entry is ONE compact row — the two-row pair is gone', 
   // the keyboard/AT trigger (the Models #53 / Backends #55 affordance).
   assert.match(fp, /<tr key=\{u\.user_id\} className="row-click" onClick=\{\(\) => setOpenId\(u\.user_id\)\}>/,
     'one row-click row per user');
-  assert.match(fp, /className="model-name-link"[\s\S]{0,120}onClick=\{\(\) => setOpenId\(u\.user_id\)\}/,
-    'the name is a button that opens the drawer');
+  // The name is a plain button with NO handler of its own (#141): its click
+  // — and Enter/Space, which dispatch a bubbling click — reaches the row
+  // handler above; two handlers for one action only invite drift.
+  assert.match(fp, /<button type="button" className="model-name-link"/,
+    'the name is a button that opens the drawer (via the row handler)');
   // The #56 pair must stay dead: no split rows, no spanning identity cell,
   // no Net delta riding a row of its own.
   assert.doesNotMatch(fp, /fairness-main|fairness-sub/, 'the two-row pair classes are gone');

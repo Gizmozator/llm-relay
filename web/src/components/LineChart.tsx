@@ -86,7 +86,10 @@ export default function LineChart({ labels, values, label, format, series, legen
     if (!canvas) return;
     // Sparse rule (#61) rides the incoming data even on the first draw: the
     // update effect refills the empty datasets in the same commit.
-    const [r0, h0] = pointRadii((series ?? []).map((s) => s.values));
+    // A series whose values is missing/not an array (API drift, the #61 case)
+    // counts as empty here — pointRadii iterates each entry and would throw
+    // from inside the effect, taking the whole chart down (#141).
+    const [r0, h0] = pointRadii((series ?? []).map((s) => (Array.isArray(s.values) ? s.values : [])));
     chartRef.current = new Chart(canvas, {
       type: 'line',
       data: {
@@ -158,7 +161,8 @@ export default function LineChart({ labels, values, label, format, series, legen
       // Sparse rule (#61): points appear while the densest series is still
       // sparse (see pointdensity.ts) — recomputed with every data refresh, so
       // a chart grows out of the point look as samples accumulate.
-      const [r, h] = pointRadii(src.map((s) => s.values));
+      // Same non-array guard as the create effect (#141).
+      const [r, h] = pointRadii(src.map((s) => (Array.isArray(s.values) ? s.values : [])));
       if (chart.data.datasets.length !== src.length) {
         chart.data.datasets = src.map((s, i) => multiDataset(s.label, i, s.values, r, h));
       } else {

@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- dashboard components: the error screen takes focus, drawer rows group under their headings, copy buttons show an explicit failure verdict, name fields validate in bytes like the server and say so, and several panels flattened nested ternaries into early returns (#141)
+
 - web core: chat cost estimates clamp to the safe integer range, secret truncation counts code points, `useLoad` logs superseded responses in dev, `useInstanceValue` gained an enable flag + refresh and now backs the price-gate fetch, localStorage access moved to one safe helper, and the page shell tells no-JS browsers what it needs (#141)
 
 - dashboard CSS: long modals scroll instead of clipping, the switch track raises its contrast, code blocks keep their header band on scroll, `prefers-reduced-motion` now suppresses transitions, the mobile viewport uses `dvh`, and modality chips brighten on hover (#141)

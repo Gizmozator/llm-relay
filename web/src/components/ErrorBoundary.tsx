@@ -27,6 +27,15 @@ interface State {
 
 export class ErrorBoundary extends Component<Props, State> {
   state: State = { error: null, resetKey: this.props.resetKey };
+  // When the fallback replaces the crashed subtree the focused element is
+  // removed and focus silently falls back to <body> — keyboard and screen-
+  // reader users get no sign the view changed. A callback ref fires exactly
+  // when the fallback node enters the tree (the transition this guard exists
+  // for), so focus moves into it then — no lifecycle hook, and the #41 rule
+  // that the RESET stays in getDerivedStateFromProps stays untouched (#141).
+  private focusOnMount = (el: HTMLDivElement | null) => {
+    if (el) el.focus();
+  };
 
   static getDerivedStateFromError(e: unknown): Partial<State> {
     // Only the error: resetKey must survive untouched, or the next
@@ -54,7 +63,7 @@ export class ErrorBoundary extends Component<Props, State> {
   render(): ReactNode {
     if (this.state.error === null) return this.props.children;
     return (
-      <div className="error-boundary" role="alert">
+      <div className="error-boundary" role="alert" tabIndex={-1} ref={this.focusOnMount}>
         <h3>Something went wrong{this.props.label ? ` on ${this.props.label}` : ''}.</h3>
         <p className="dim">
           This screen hit an unexpected error and stopped rendering. Nothing on the

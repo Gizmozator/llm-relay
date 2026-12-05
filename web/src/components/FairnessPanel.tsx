@@ -10,7 +10,17 @@ import { Empty } from './ui';
 /** Sign class for a served−consumed delta: green when the row gave more than
  *  it took (net provider), red when it took more (net consumer), plain at 0. */
 function netClass(n: number): string {
-  return n > 0 ? 'net-pos' : n < 0 ? 'net-neg' : '';
+  if (n > 0) return 'net-pos';
+  if (n < 0) return 'net-neg';
+  return '';
+}
+
+/** The role-dependent name of the server-owned capacity (#141): on a spoke it
+ *  is the HUB's, on a hub it is the relay's own engines. One helper for the
+ *  three sites that quote it — the header tooltip, the drawer's Local section
+ *  and the personal note — so they cannot drift. */
+function serverOwnedPhrase(side: FairnessRole): string {
+  return side === 'spoke' ? 'the hub’s server-owned capacity' : 'the relay’s own server-owned backends';
 }
 
 /** The four figures one side of the ledger is made of (REQ / IN NEW / OUT /
@@ -53,7 +63,10 @@ function BreakdownSection({
   // the values (and color the signed ones), so only the sign class rides.
   const cell = (n: number | null, money = false) => {
     const cls = signed && n !== null ? netClass(n) : undefined;
-    return <dd className={cls}>{n === null ? '—' : money ? fmtMoney(n, currency) : fmtInt(n)}</dd>;
+    // Flattened from the old nested ternary (#141).
+    let text = '—';
+    if (n !== null) text = money ? fmtMoney(n, currency) : fmtInt(n);
+    return <dd className={cls}>{text}</dd>;
   };
   return (
     <section className="fairness-breakdown">
@@ -173,26 +186,26 @@ function OwnLocalSummary({
   );
 }
 
-/** What the Own and Local columns mean for the personal view, honest per role. */
 /** The three shapes the panel renders, and the two sides of a federation.
  *  Named once (#50 ocr): the whole point of the #50 refactor is that the two
  *  unions never drift, so adding a fourth variant must be a one-line edit. */
 export type FairnessVariant = 'hub' | 'spoke' | 'personal';
 export type FairnessRole = 'hub' | 'spoke';
 
+/** What the Own and Local columns mean for the personal view, honest per role. */
 function PersonalLocalNote({ role }: { role: FairnessRole }) {
   if (role === 'spoke') {
     return (
       <>
         Your own usage on this box’s own engines shows under <b>Own</b>; what you
-        spent on the hub’s server-owned capacity shows under <b>Local</b>.
+        spent on {serverOwnedPhrase(role)} shows under <b>Local</b>.
       </>
     );
   }
   return (
     <>
       Your own usage on hardware you own shows under <b>Own</b>; what you spent on
-      the relay’s own server-owned backends shows under <b>Local</b>.
+      {serverOwnedPhrase(role)} shows under <b>Local</b>.
     </>
   );
 }
@@ -312,22 +325,15 @@ function OwnColumnFootnote({ role }: { role: FairnessRole }) {
 }
 
 /** What the Local column means, honest per role (#56). Lives in the drawer's
- *  Local section (#60), beside the figures it explains. */
+ *  Local section (#60), beside the figures it explains. The role-dependent
+ *  phrase comes from the shared serverOwnedPhrase (#141) — the header tooltip
+ *  and the personal note quote the same words. */
 function LocalColumnFootnote({ role }: { role: FairnessRole }) {
-  if (role === 'spoke') {
-    return (
-      <>
-        <b>Local</b> shows what the account consumed on the hub’s server-owned
-        capacity — free inside the family, so the ledger never books it; shown for
-        context, it never enters served, consumed or Net.
-      </>
-    );
-  }
   return (
     <>
-      <b>Local</b> shows what the account consumed on the relay’s own
-      server-owned backends — free inside the family, so the ledger never books it;
-      shown for context, it never enters served, consumed or Net.
+      <b>Local</b> shows what the account consumed on {serverOwnedPhrase(role)} —
+      free inside the family, so the ledger never books it; shown for context, it
+      never enters served, consumed or Net.
     </>
   );
 }
@@ -379,12 +385,8 @@ export function FairnessPanel({ users, localOnly, own, local, winLabel, currency
   // carries one of its own (see the prop type).
   const side = variant === 'personal' ? role : variant;
   // The Local header tooltip is honest per role (#60 review), mirroring the
-  // drawer's LocalColumnFootnote: on a spoke the server-owned capacity is the
-  // hub's, on a hub it is the relay's own engines.
-  const localTitle =
-    side === 'spoke'
-      ? 'Tokens (cache included) and cost on the hub’s server-owned capacity — free inside the family, never in Net'
-      : 'Tokens (cache included) and cost on the relay’s own server-owned backends — free inside the family, never in Net';
+  // drawer's LocalColumnFootnote — both quote serverOwnedPhrase (#141).
+  const localTitle = `Tokens (cache included) and cost on ${serverOwnedPhrase(side)} — free inside the family, never in Net`;
   const state = fedLedgerState(users.length, localOnly.length);
   // Own/Local are keyed by user_id; the Federation virtual account (-1) is
   // not an account and has neither — its cells stay em-dashes.
@@ -418,15 +420,18 @@ export function FairnessPanel({ users, localOnly, own, local, winLabel, currency
       <p className="dim">
         <VariantIntro variant={variant} role={side} />
       </p>
-      {state === 'no-usage' ? (
-        <Empty label="No usage at all in this window." />
-      ) : state === 'no-fed-activity' ? (
+      {/* The three ledger states as mutually exclusive && branches (#141) —
+          fedLedgerState returns exactly one of the three, so no nested
+          ternary chain is needed to pick between them. */}
+      {state === 'no-usage' && <Empty label="No usage at all in this window." />}
+      {state === 'no-fed-activity' && (
         <>
           <Empty label="Nothing to attribute between accounts in this window." />
           <NoFedActivityNote variant={variant} localOnly={localOnly} hasSummary={summary.length > 0} />
           <OwnLocalSummary rows={summary} currency={currency} />
         </>
-      ) : (
+      )}
+      {state === 'rows' && (
         <>
           <div className="table-scroll">
             <table>
@@ -465,12 +470,12 @@ export function FairnessPanel({ users, localOnly, own, local, winLabel, currency
                     // affordance the Models (#53) / Backends (#55) tables use.
                     <tr key={u.user_id} className="row-click" onClick={() => setOpenId(u.user_id)}>
                       <td className="model-name">
-                        <button
-                          type="button"
-                          className="model-name-link"
-                          title="Open the full breakdown"
-                          onClick={() => setOpenId(u.user_id)}
-                        >
+                        {/* No onClick of its own (#141): the click bubbles to
+                            the row handler, and Enter/Space on the button
+                            dispatch a bubbling click too — two handlers for
+                            one action only invite drift. The button stays as
+                            the keyboard/AT trigger. */}
+                        <button type="button" className="model-name-link" title="Open the full breakdown">
                           {u.user}
                         </button>
                       </td>

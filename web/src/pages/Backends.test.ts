@@ -41,16 +41,9 @@ test('TokenReveal buttons all carry an explicit type (no implicit form submit)',
   }
 });
 
-test('RemoteRenameModal remounts TokenReveal per token (key={token})', () => {
-  const body = between('export function RemoteRenameModal(', '\n// ---------- model sync');
-  assert.match(body, /<TokenReveal[^>]*\bkey=\{token\}/);
-});
-
-test('RemoteRenameModal stays undismissable while a rotation is in flight or a token is unacknowledged', () => {
-  const body = between('export function RemoteRenameModal(', '\n// ---------- model sync');
-  assert.match(body, /dismissable=\{!locked\}/);
-  assert.match(body, /const locked = busy \|\| tokenPending/);
-});
+// The RemoteRenameModal token-lock pins are gone with the dead rotate block
+// (#141): the modal is rename-only now, and the same invariants are pinned on
+// the surface that actually rotates — the drawer test below.
 
 // ---------- #55: the Backends page is a scan layer + drawer ----------
 

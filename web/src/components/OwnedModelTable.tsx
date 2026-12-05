@@ -8,7 +8,7 @@
 // their own rows, so it gets an inline editor here. The PATCH goes through
 // the caller's patch fn so the parent owns the merge + toasts, typed
 // UserModelPatch so an admin-only field cannot be passed even at compile time.
-import { Fragment, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import { VISIBILITIES } from '../api';
 import type { CatalogModel, PublicUser, UserModelPatch, Visibility } from '../api';
 import { microToPerM } from '../format';
@@ -50,6 +50,18 @@ export function OwnedModelTable({
       else next.add(id);
       return next;
     });
+
+  // Prune ids whose row is gone: a model removed by a re-sync would otherwise
+  // stay "open" for the page's lifetime, and a later row reusing the id would
+  // silently render expanded (#141).
+  useEffect(() => {
+    setOpenRows((prev) => {
+      if (prev.size === 0) return prev;
+      const live = new Set(models.map((m) => m.id));
+      const next = new Set([...prev].filter((id) => live.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [models]);
 
   // Fire-and-forget PATCH for the controls with no commit contract (toggles,
   // selects). The contract says `patch` surfaces its own failures and
@@ -128,7 +140,7 @@ export function OwnedModelTable({
                   <button
                     className="btn small metrics-toggle"
                     aria-expanded={openRows.has(m.id)}
-                    title={openRows.has(m.id) ? 'Hide the editable values' : 'Edit prices, context and fast-pass'}
+                    title={openRows.has(m.id) ? 'Hide the editable values' : 'Edit prices, context, alias and sharing'}
                     onClick={() => toggleRow(m.id)}
                   >
                     {openRows.has(m.id) ? '▾' : '▸'} details

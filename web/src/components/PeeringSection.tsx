@@ -313,6 +313,9 @@ function LinkModal({
     }
   };
 
+  // The submit button's idle label (#141) — see the flattened button below.
+  const idleLabel = initial ? 'Save' : 'Create';
+
   return (
     <Modal
       title={initial ? `Edit link: ${initial.name}` : 'New peering link'}
@@ -342,7 +345,7 @@ function LinkModal({
             </p>
           )}
         </Field>
-        <Field label="Direction (fixed at setup: the CA-valid endpoint listens)">
+        <Field label="Direction (only flip this if this box's endpoint role actually changed)">
           <select
             className="input"
             value={direction}
@@ -378,7 +381,9 @@ function LinkModal({
             type="submit"
             disabled={busy || !name.trim() || (direction === 'dialer' && !url.trim())}
           >
-            {busy ? 'Saving…' : initial ? 'Save' : 'Create'}
+            {/* Flattened from a nested ternary (#141): the idle label first,
+                the in-flight label can never desync from it. */}
+            {busy ? 'Saving…' : idleLabel}
           </button>
         </div>
       </form>
