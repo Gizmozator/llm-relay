@@ -62,3 +62,49 @@ test('the owner details row edits the alias (#52)', () => {
   );
   assert.match(owner, /ariaLabel=\{`Alias of \$\{m\.name\}`\}/, 'the owner alias input must be labelled');
 });
+
+// Ticket #144: the catalog grows the health badge and an honest Backend
+// column. These pins guard the reviewed contracts: the Status column renders
+// the SHARED badge component with the user page's absence rule (version skew
+// dashes, never claims offline); the misleading "Owner" header is gone and
+// the column reads "Backend"; the owner sub-line rides the shared
+// ownerCellLabel (one implementation with the Backends page); the list polls
+// so badges stay fresh; and the PATCH merge keeps the stamp instead of
+// dropping the badge until the next poll.
+test('the catalog carries a Status column with the shared badges (#144)', () => {
+  assert.match(src, />\s*Status\s*<\/th>/, 'the models table must carry a Status header');
+  assert.match(
+    src,
+    /<ModelStatusBadges online=\{m\.online\} draining=\{m\.draining === true\} \/>/,
+    'the cell must render the shared badge component (#112), not a private copy',
+  );
+  assert.match(
+    src,
+    /m\.online === undefined \? \(\s*<span className="dim">—<\/span>/,
+    'absence (version skew) must dash, never claim offline',
+  );
+});
+
+test('the Owner header is gone; the column reads Backend with the shared owner label (#144)', () => {
+  assert.doesNotMatch(src, />\s*Owner\s*<\/th>/, 'the misleading Owner header must be gone');
+  assert.match(src, />\s*Backend\s*<\/th>/, 'the column must read Backend');
+  assert.match(src, /ownerCellLabel\(/, 'the owner sub-line rides the shared label');
+  assert.match(src, /ownerCellTitle\(/, 'the owner sub-line carries the fed-aware tooltip');
+  assert.match(src, /backendById\.get\(m\.backend_id\)/, 'ownership joins through the backend row');
+});
+
+test('the page polls the model list so the badges stay fresh (#144)', () => {
+  assert.match(
+    src,
+    /setInterval\(\(\) => models\.reload\(\), 10_000\)/,
+    'badges read last-known health — without a poll they freeze at mount (#112 lesson)',
+  );
+});
+
+test('the PATCH merge keeps the health stamp (#144)', () => {
+  assert.match(
+    src,
+    /\{ \.\.\.m, \.\.\.updated \}/,
+    'the PATCH answer is the raw store row (no stamp) — the merge must keep online/draining',
+  );
+});

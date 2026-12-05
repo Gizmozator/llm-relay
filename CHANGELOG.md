@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- dashboard: the admin Model catalog carries the online/offline Status column — the user page's verdict (#112), stamped server-side on GET /api/admin/models through the same shared health-cache read and #113 fold (one helper, disabled rows included) — and its misleading "Owner" column is now "Backend", showing the backend plus its owner user with the Backends page's own labels (#144)
 - benchmark: reasoning models are benchmarkable — a stream that spends its whole budget on `reasoning_content` thinking deltas (zero content deltas) now times like any decode, and content-part-array delta fields no longer fail the frame parse (which also lost the trailing usage) (#143)
 
 ## v0.4.2 — 2026-12-05

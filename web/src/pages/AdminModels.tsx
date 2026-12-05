@@ -9,6 +9,7 @@ import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, errMsg, isSyntheticBackendUrl, FASTPASS_MODES, FED_VISIBILITIES, VISIBILITIES } from '../api';
 import type {
+  Backend,
   CatalogModel,
   FastpassMode,
   FedPeer,
@@ -39,7 +40,14 @@ import { Drawer, DrawerRow } from '../components/Drawer';
 import { RawEntryModal } from '../components/RawEntryModal';
 import { UserAllowlistPicker } from '../components/UserAllowlistPicker';
 import { PeerAllowlistPicker } from '../components/PeerAllowlistPicker';
-import { FED_VISIBILITY_LABELS, fedShareTitle, safePatch } from '../components/ModelCells';
+import {
+  FED_VISIBILITY_LABELS,
+  fedShareTitle,
+  ModelStatusBadges,
+  ownerCellLabel,
+  ownerCellTitle,
+  safePatch,
+} from '../components/ModelCells';
 import type { ModelPatchFn } from '../components/ModelCells';
 
 // The fixed modality enum (#119) — same closed set the server gates on.
@@ -87,6 +95,38 @@ function ModalityChips({
   );
 }
 
+/** The Backend column cell (#144): the backend serving the row — federation
+ *  rows name the peer — plus the owner user as a dim sub-line. Ownership
+ *  rides the backend (model rows have no owner of their own), and the label
+ *  is the shared ownerCellLabel: ONE implementation with the Backends page,
+ *  so the "Server" / provider / `user #id` claims cannot drift between the
+ *  two tables. While the backend list is still loading the name stands
+ *  alone — absence renders nothing rather than a wrong claim. */
+function BackendCell({
+  m,
+  synthetic,
+  backendById,
+  userNames,
+}: {
+  m: CatalogModel;
+  synthetic: boolean;
+  backendById: Map<number, Backend>;
+  userNames: Map<number, string>;
+}) {
+  const b = backendById.get(m.backend_id);
+  const fed = b !== undefined && isSyntheticBackendUrl(b.base_url);
+  return (
+    <td className="col-owner">
+      <div>{synthetic ? `peer: ${m.backend_name}` : m.backend_name}</div>
+      {b && (
+        <div className="dim" title={ownerCellTitle(b, fed)}>
+          {ownerCellLabel(b, fed, b.owner_user_id != null ? userNames.get(b.owner_user_id) : undefined)}
+        </div>
+      )}
+    </td>
+  );
+}
+
 export default function AdminModelsPage() {
   const toast = useToast();
   const models = useLoad(() => api.models().then((r) => r.models), []);
@@ -101,6 +141,17 @@ export default function AdminModelsPage() {
     setRowsBase(models.data);
     setRows(models.data);
   }
+  // The Status column reads the server's LAST-KNOWN health (the shared cache
+  // never probes) — without a poll of its own the badges would freeze at
+  // mount (#112's lesson; the Backends/Models pattern: the cache caps real
+  // probes at one per backend per minute, so this poll is cheap). Row
+  // replacement is safe mid-edit: the table carries no inline text inputs
+  // (edits live in the drawer, whose drafts are component state keyed by the
+  // row id), and the PATCH merge below preserves the stamp.
+  useEffect(() => {
+    const t = setInterval(() => models.reload(), 10_000);
+    return () => clearInterval(t);
+  }, [models.reload]);
   // Id of the model whose benchmark is in flight; the server serializes
   // benchmarks, so while one runs the others would only get a 409.
   const [benching, setBenching] = useState<number | null>(null);
@@ -157,6 +208,19 @@ export default function AdminModelsPage() {
     () => new Set(syntheticBackends.map((b) => b.id)),
     [syntheticBackends],
   );
+  // The Backend column's owner sub-line (#144): ownership rides the backend
+  // (model rows have no owner of their own), and both lists the join needs
+  // are already loaded for the allowlist pickers — no new endpoint.
+  const backendById = useMemo(() => {
+    const m = new Map<number, Backend>();
+    for (const b of backends.data ?? []) m.set(b.id, b);
+    return m;
+  }, [backends.data]);
+  const userNames = useMemo(() => {
+    const m = new Map<number, string>();
+    for (const u of users.data ?? []) m.set(u.id, u.display_name || u.username);
+    return m;
+  }, [users.data]);
   const syntheticBackendNames = useMemo(
     () => new Set(syntheticBackends.map((b) => b.name)),
     [syntheticBackends],
@@ -254,7 +318,10 @@ export default function AdminModelsPage() {
   const patch = async (id: number, p: ModelPatch): Promise<boolean> => {
     try {
       const updated = await api.patchModel(id, p);
-      setRows((prev) => (prev ?? []).map((m) => (m.id === id ? updated : m)));
+      // Spread onto the existing row: the PATCH answer is the raw store row
+      // (no health stamp), so the merge must KEEP the row's online/draining
+      // instead of dropping the badge until the next list poll (#144).
+      setRows((prev) => (prev ?? []).map((m) => (m.id === id ? { ...m, ...updated } : m)));
       // A rename or an enabled flip must also refresh the groups payload:
       // the group chips and the member editor render model names and
       // model_enabled state from its member rows.
@@ -461,8 +528,19 @@ export default function AdminModelsPage() {
               <thead>
                 <tr>
                   <th>Model</th>
-                  <th className="col-owner" title="The backend serving this model; federation rows name the peer">
-                    Owner
+                  <th
+                    className="col-owner"
+                    title="The backend serving this model (federation rows name the peer) and the user who owns it — ownership rides the backend; model rows have no owner of their own"
+                  >
+                    Backend
+                  </th>
+                  {/* No shed class on purpose (#144): at narrow widths the
+                      table sheds owner/access/summary, but health is THE
+                      operational column — it stays visible. */}
+                  <th
+                    title="The engine's last-known health — the same verdict the user-facing Models page shows. Draining: no new sessions, running ones finish."
+                  >
+                    Status
                   </th>
                   <th>Enabled</th>
                   <th
@@ -528,8 +606,16 @@ export default function AdminModelsPage() {
                         </span>
                       )}
                     </td>
-                    <td className="col-owner">
-                      {isSynthetic(m) ? `peer: ${m.backend_name}` : m.backend_name}
+                    <BackendCell m={m} synthetic={isSynthetic(m)} backendById={backendById} userNames={userNames} />
+                    {/* Status (#144): the shared health verdict — absence
+                        (bundle/server version skew) dashes, never claims
+                        offline (the user page's rule, #112). */}
+                    <td>
+                      {m.online === undefined ? (
+                        <span className="dim">—</span>
+                      ) : (
+                        <ModelStatusBadges online={m.online} draining={m.draining === true} />
+                      )}
                     </td>
                     {/* The toggle cell stops propagation: flipping Enabled
                         must never pop the drawer open (row-click rule). */}

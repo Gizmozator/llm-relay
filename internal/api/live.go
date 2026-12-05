@@ -5,6 +5,7 @@
 package api
 
 import (
+	"log"
 	"math"
 	"net/http"
 	"sort"
@@ -140,6 +141,30 @@ func modelServable(m store.Model, backendOn map[int64]bool) bool {
 // alive, and local rows (flag always true) are unaffected.
 func effectiveOnline(backendOnline, providerOnline bool) bool {
 	return backendOnline && providerOnline
+}
+
+// modelHealthFolds is the per-backend health read both model-catalog
+// listings stamp rows through (#112 public, #144 admin): ONE backends read
+// and ONE cached health read for the whole listing — StatusCached never
+// probes (the dashboard's polling keeps the shared cache warm; a page load
+// must not dial anyone). A failed backends read degrades to "nothing known"
+// with a log line, never an error: display data, not a gate. One recipe, so
+// the public and admin badges can never drift apart.
+func (s *Server) modelHealthFolds() (online, draining map[int64]bool) {
+	backends, err := store.ListBackends(s.DB)
+	if err != nil {
+		log.Printf("api: model health fold backends lookup failed: %v", err)
+		backends = nil
+	}
+	draining = make(map[int64]bool, len(backends))
+	for _, b := range backends {
+		draining[b.ID] = b.Draining
+	}
+	online = map[int64]bool{}
+	for id, e := range s.healthStatus().StatusCached(backends) {
+		online[id] = e.Online
+	}
+	return online, draining
 }
 
 // addBusy stacks src's per-minute busy values onto dst. Series are

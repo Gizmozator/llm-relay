@@ -2,15 +2,31 @@
 
 ## Status column
 
-The user-facing **Models** page carries a **Status** column: an `online` /
-`offline` badge per model row, plus `draining` while online (a draining
-backend still serves running conversations but takes no new sessions). It is
-the dashboard's badge, same verdict and same fold: the server stamps each row
-from the shared backend-health cache (re-probed at most once a minute) and,
-for borrowed federation rows, folds in the provider's own health stamp — a row
-whose provider's engine is down reads offline on both pages even while the
-channel is up. Group rows show a dash: a pool has no single per-row status,
-and the page dashes instead of inventing an aggregate.
+Both model pages carry a **Status** column — the user-facing **Models** page
+and the admin **Model catalog** (#144): an `online` / `offline` badge per
+model row, plus `draining` while online (a draining backend still serves
+running conversations but takes no new sessions). It is the dashboard's
+badge, same verdict and same fold: the server stamps each row from the shared
+backend-health cache (re-probed at most once a minute) and, for borrowed
+federation rows, folds in the provider's own health stamp — a row whose
+provider's engine is down reads offline everywhere even while the channel is
+up. The admin catalog stamps disabled rows too (it lists them; the live
+view's skip-disabled rule is a routing concern, not a display one). Group
+rows show a dash: a pool has no single per-row status, and the page dashes
+instead of inventing an aggregate. The catalog re-reads the list every 10 s,
+so the badges stay fresh without a manual reload.
+
+## Backend column
+
+The admin catalog's second column is **Backend**: the engine serving the row
+(federation rows name the peer) with the owning user as a dim sub-line.
+Ownership rides the backends — a model row has no owner of its own — so the
+sub-line shows the backend owner's name, `Server` for a server-owned
+backend, or the neutral dash when a federation row's ownership lives with
+the provider: the same labels the Backends page uses (one implementation,
+the claims cannot drift). The column used to read **Owner** while showing
+the backend, which sent admins looking for a user that was never there
+(#144).
 
 ## Benchmark
 

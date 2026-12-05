@@ -9,7 +9,7 @@
 // the user Models page render the same online/offline (+draining) verdict.
 import { useEffect, useRef, useState } from 'react';
 import { FASTPASS_MODES, FED_VISIBILITIES } from '../api';
-import type { CatalogModel, FedVisibility, ModelPatch } from '../api';
+import type { Backend, CatalogModel, FedVisibility, ModelPatch } from '../api';
 import { microToPerM } from '../format';
 import { EditableNumber, EditableText } from './ui';
 
@@ -318,6 +318,26 @@ export function PoolStatusCell() {
       —
     </span>
   );
+}
+
+/** Owner cell label (#47, review round): the "Server" claim is LOCAL-only.
+ *  A federated row's ownership lives with the PROVIDER — on a spoke the
+ *  hub:// row has no local owner, and the free claim is per model
+ *  (models.server_owned from the catalog frame), not per backend — so a fed
+ *  row without a resolved owner keeps the neutral dash instead of claiming
+ *  the hub's capacity is this box's to give away. Shared with the Backends
+ *  page and the admin catalog's Backend cell (#144): one label, one meaning. */
+export function ownerCellLabel(b: Backend, fed: boolean, ownerName: string | undefined): string {
+  if (b.owner_user_id != null) return ownerName ?? `user #${b.owner_user_id}`;
+  return fed ? '—' : 'Server';
+}
+
+export function ownerCellTitle(b: Backend, fed: boolean): string {
+  if (b.owner_user_id != null)
+    return 'Federation fairness credit: usage this backend’s own hardware serves is credited to this user';
+  if (fed)
+    return 'Federated backend: ownership lives with the provider — its models are free here only where the provider declared them server-owned';
+  return 'Server-owned: free for this relay’s own users and, on a hub, for every spoke — usage crossing the family boundary is metered normally and earns fairness credit';
 }
 
 /** Federation share (#21): who may use the model across relays. The caller

@@ -350,6 +350,14 @@ export interface CatalogModel {
    *  its own endpoint (modelRawEntry) and rides no list payload. False on
    *  federated rows — the spoke never sees the origin engine's entry. */
   has_raw_entry: boolean;
+  /** Health stamp (#144): the dashboard's online/offline verdict — the same
+   *  shared-cache read and #113 fold (backend health AND the provider's
+   *  stamp on borrowed rows) the user-facing Models page carries (#112), so
+   *  the two pages can never disagree. Draining rides online (a draining
+   *  backend still serves running conversations). Absent (undefined) =
+   *  bundle/server version skew: dash the cell, never claim offline. */
+  online?: boolean;
+  draining?: boolean;
 }
 
 /** GET /api/admin/models/{id}/raw-entry (#132): the stored engine entry for

@@ -881,13 +881,36 @@ func (s *Server) serveAddBackendModels(w http.ResponseWriter, r *http.Request, i
 
 // ---------------------------------------------------------------- models
 
+// adminModelRow is the GET /api/admin/models row shape: the full
+// store.Model plus the health stamp (#144) the admin Model catalog renders
+// — the same cached read and #113 fold as the public listing (#112), via
+// the shared modelHealthFolds helper. The wrapper keeps the stamp off
+// store.Model itself: that struct is marshaled on wire paths (fed catalog
+// frames, /v1/models views) that must not grow admin-only display fields.
+// omitempty pointers = absent on version skew; the page dashes absence
+// rather than claiming offline (the user page's rule, Models.tsx).
+type adminModelRow struct {
+	store.Model
+	Online   *bool `json:"online,omitempty"`
+	Draining *bool `json:"draining,omitempty"`
+}
+
 func (s *Server) AdminListModels(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	models, err := store.ListModels(s.DB)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"models": models})
+	// Disabled rows are stamped too: the catalog shows them, and the live
+	// view's skip-disabled rule is a routing concern, not a display one.
+	online, draining := s.modelHealthFolds()
+	rows := make([]adminModelRow, 0, len(models))
+	for _, m := range models {
+		on := effectiveOnline(online[m.BackendID], m.FedProviderOnline)
+		dr := draining[m.BackendID]
+		rows = append(rows, adminModelRow{Model: m, Online: &on, Draining: &dr})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"models": rows})
 }
 
 // maxUserListMembers bounds the fed_user_ids / fastpass_user_ids allowlists

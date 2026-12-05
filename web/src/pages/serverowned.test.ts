@@ -14,6 +14,7 @@ import { readFileSync } from 'node:fs';
 
 const modals = readFileSync(new URL('../components/BackendModals.tsx', import.meta.url), 'utf8');
 const backends = readFileSync(new URL('./Backends.tsx', import.meta.url), 'utf8');
+const modelCells = readFileSync(new URL('../components/ModelCells.tsx', import.meta.url), 'utf8');
 const fairness = readFileSync(new URL('../components/FairnessPanel.tsx', import.meta.url), 'utf8');
 
 test('owner selector offers "Server — free to downstream" in the owner modal', () => {
@@ -52,7 +53,9 @@ test('the owner help paragraph exists ONCE (shared component, no drift)', () => 
 test('Owner column renders an unowned LOCAL backend as "Server"', () => {
   // The claim is local-only: a fed row (hub://c<conn> on a spoke) has no
   // local owner but is NOT this box's capacity — it keeps the neutral dash.
-  assert.match(backends, /return fed \? '—' : 'Server'/,
+  // The label lives in ModelCells since #144 (the admin catalog's Backend
+  // cell renders the SAME claim) — the pin follows the one implementation.
+  assert.match(modelCells, /return fed \? '—' : 'Server'/,
     'the Server label must be keyed on LOCAL backends only (fed rows keep the dash)');
   assert.match(backends, /title=\{ownerCellTitle\(b, fed\)\}/,
     'the Owner cell tooltip rides the same fed-aware helper');

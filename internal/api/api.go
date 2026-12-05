@@ -687,27 +687,13 @@ func (s *Server) PublicModels(w http.ResponseWriter, r *http.Request, c *auth.Cl
 			membersByGroup = mems
 		}
 	}
-	// Per-backend health and draining (#112): ONE backends read and ONE
-	// cached health read for the whole listing — the same constant-query
-	// shape as the ranges read above, and StatusCached never probes (the
-	// dashboard's polling keeps the shared cache warm; a page load must
-	// not dial anyone). A failed backends read degrades to "nothing
-	// known" with a log line, never a 500: ranges fall back to all
-	// members (ComputeGroupRanges) and rows render offline — display
-	// data, not a gate (same idiom as the fed marker above).
-	backends, err := store.ListBackends(s.DB)
-	if err != nil {
-		log.Printf("api: /api/models backends lookup failed: %v", err)
-		backends = nil
-	}
-	draining := map[int64]bool{}
-	for _, b := range backends {
-		draining[b.ID] = b.Draining
-	}
-	online := map[int64]bool{}
-	for id, e := range s.healthStatus().StatusCached(backends) {
-		online[id] = e.Online
-	}
+	// Per-backend health and draining (#112): the shared cached read —
+	// modelHealthFolds' comment carries the constant-query shape and the
+	// never-probes rule. A failed read degrades to "nothing known" with a
+	// log line, never a 500: ranges fall back to all members
+	// (ComputeGroupRanges) and rows render offline — display data, not a
+	// gate (same idiom as the fed marker above).
+	online, draining := s.modelHealthFolds()
 	out := make([]pubModel, 0, len(entries))
 	for _, en := range entries {
 		if en.Kind == store.TargetGroup {

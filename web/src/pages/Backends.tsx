@@ -24,6 +24,9 @@ import {
   BackendSyncModal,
   TokenReveal,
 } from '../components/BackendModals';
+// Owner cell label/title (#47): shared with the admin catalog's Backend cell
+// (#144) — one label, one meaning, cannot drift between the two pages.
+import { ownerCellLabel, ownerCellTitle } from '../components/ModelCells';
 
 /** Shared stem for the failed-users-feed message (page banner + modal note,
  *  #41 ocr round): the failure degrades BOTH the Owner selector and the
@@ -46,25 +49,6 @@ function usersFeedNote(
     return `${usersFeedError(error)} Close this dialog and retry; saving now leaves the owner ${flow === 'edit' ? 'unchanged' : 'server-owned'}.`;
   if (loading && !hasData) return 'The user list is still loading — the owner selector may be incomplete.';
   return undefined;
-}
-
-/** Owner cell label (#47, review round): the "Server" claim is LOCAL-only.
- *  A federated row's ownership lives with the PROVIDER — on a spoke the
- *  hub:// row has no local owner, and the free claim is per model
- *  (models.server_owned from the catalog frame), not per backend — so a fed
- *  row without a resolved owner keeps the neutral dash instead of claiming
- *  the hub's capacity is this box's to give away. */
-function ownerCellLabel(b: Backend, fed: boolean, name: string | undefined): string {
-  if (b.owner_user_id != null) return name ?? `user #${b.owner_user_id}`;
-  return fed ? '—' : 'Server';
-}
-
-function ownerCellTitle(b: Backend, fed: boolean): string {
-  if (b.owner_user_id != null)
-    return 'Federation fairness credit: usage this backend’s own hardware serves is credited to this user';
-  if (fed)
-    return 'Federated backend: ownership lives with the provider — its models are free here only where the provider declared them server-owned';
-  return 'Server-owned: free for this relay’s own users and, on a hub, for every spoke — usage crossing the family boundary is metered normally and earns fairness credit';
 }
 
 /** What the backend IS, in two words (scan summary + drawer meta): the three
