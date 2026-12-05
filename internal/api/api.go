@@ -188,10 +188,11 @@ func decode(r *http.Request, v any) error {
 // hash function, so reject it as plain input validation instead.
 const maxPassBytes = 72
 
-// maxUsernameBytes bounds the username at its two writers (#83): the public
-// signup and admin user create (AdminUpdateUser has no username field —
-// accounts cannot be renamed). Uncapped, a leaked invite code buys a
-// megabyte user row plus oversized audit copies; 64 bytes is generous for
+// maxUsernameBytes bounds the username at every writer (#83): the public
+// signup and admin user create, and — since #134 — the two rename paths
+// (self-service PATCH /api/me and admin PATCH /api/admin/users/{id}),
+// which route through validateUsername. Uncapped, a leaked invite code buys
+// a megabyte user row plus oversized audit copies; 64 bytes is generous for
 // any real account name.
 const maxUsernameBytes = 64
 
@@ -214,6 +215,24 @@ var (
 	errDisplayNameTooLong = fmt.Sprintf("display name must be at most %d bytes", maxDisplayNameBytes)
 	errKeyNameTooLong     = fmt.Sprintf("key name must be at most %d bytes", maxKeyNameBytes)
 )
+
+// validateUsername is the shared username gate for every writer: signup and
+// admin create applied these rules inline (#83 byte cap, #135 reserved
+// audit actors) and the #134 rename paths route through the same helper, so
+// a rename can never park a name create would refuse. Returns the trimmed
+// name and "" — or "" and the client-facing rejection text.
+func validateUsername(raw string) (string, string) {
+	name := strings.TrimSpace(raw)
+	switch {
+	case name == "":
+		return "", "username required"
+	case len(name) > maxUsernameBytes:
+		return "", errUsernameTooLong
+	case reservedActorName(name):
+		return "", "username is reserved"
+	}
+	return name, ""
+}
 
 // badEpochLogCap bounds badEpochLogged below: past the cap nothing new is
 // logged (the token is still rejected — only the line is suppressed), so a
@@ -484,6 +503,8 @@ func (s *Server) Login(w http.ResponseWriter, r *http.Request) {
 
 // userView is the user-facing shape of a user: price_multiplier is admin-only
 // and must never reach the user's own client (login, /api/me, PATCH /api/me).
+// Neither does previous_username (#134): the original name of a renamed
+// account is an admin-only fact.
 func userView(u *store.User) map[string]any {
 	return map[string]any{
 		"id": u.ID, "username": u.Username, "display_name": u.DisplayName,
@@ -742,29 +763,69 @@ func (s *Server) PublicModels(w http.ResponseWriter, r *http.Request, c *auth.Cl
 }
 
 // UpdateMe lets a user edit their own display name.
+// UpdateMe serves PATCH /api/me: the display name, and since #134 the
+// account's OWN username. A rename is validated with the same gate create
+// uses (400), collision-checked against login semantics (409 on a taken
+// name), keeps the original in previous_username — admin-visible only,
+// userView never carries it — and touches no token epoch: the caller's
+// session and API keys survive the rename, and login uses the new name
+// immediately. At least one field must be present; both may move in one
+// PATCH.
 func (s *Server) UpdateMe(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	var in struct {
 		DisplayName *string `json:"display_name"`
+		Username    *string `json:"username"`
 	}
 	if err := decode(r, &in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	if in.DisplayName == nil {
-		writeErr(w, http.StatusBadRequest, "display_name required")
+	if in.DisplayName == nil && in.Username == nil {
+		writeErr(w, http.StatusBadRequest, "display_name or username required")
 		return
 	}
-	name := strings.TrimSpace(*in.DisplayName)
-	if len(name) > maxDisplayNameBytes {
-		writeErr(w, http.StatusBadRequest, errDisplayNameTooLong)
-		return
-	}
-	user, err := store.UpdateUser(s.DB, c.UserID, nil, nil, nil, &name, nil)
+	user, err := store.UserByID(s.DB, c.UserID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "update failed")
 		return
 	}
-	s.audit(c, "user.self.update", user.Username, "display_name")
+	if in.Username != nil {
+		name, bad := validateUsername(*in.Username)
+		if bad != "" {
+			writeErr(w, http.StatusBadRequest, bad)
+			return
+		}
+		if name != user.Username {
+			old := user.Username
+			renamed, err := store.RenameUser(s.DB, c.UserID, name)
+			switch {
+			case errors.Is(err, store.ErrExists):
+				writeErr(w, http.StatusConflict, "username taken")
+				return
+			case err != nil:
+				writeErr(w, http.StatusInternalServerError, "update failed")
+				return
+			}
+			user = renamed
+			// Actor snapshot = the OLD name: the identity that acted was
+			// that account until this very call renamed it; the detail
+			// carries old → new either way.
+			s.auditAs(old, "user.self.rename", name, old+" → "+name)
+		}
+	}
+	if in.DisplayName != nil {
+		name := strings.TrimSpace(*in.DisplayName)
+		if len(name) > maxDisplayNameBytes {
+			writeErr(w, http.StatusBadRequest, errDisplayNameTooLong)
+			return
+		}
+		user, err = store.UpdateUser(s.DB, c.UserID, nil, nil, nil, &name, nil)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "update failed")
+			return
+		}
+		s.audit(c, "user.self.update", user.Username, "display_name")
+	}
 	writeJSON(w, http.StatusOK, userView(user))
 }
 

@@ -15,3 +15,19 @@ is stored. Signup rides the same per-IP rate limiter as login, so code
 guessing costs the same budget as password guessing. The
 `ADMIN_USERNAME`/`ADMIN_PASSWORD` bootstrap is untouched by all this: it
 still only applies on the very first run against an empty database.
+
+## Renaming an account
+
+Anyone can rename their own username in the **Account** dialog (the avatar
+menu): type the new name and save — the same rules as signup apply (no
+whitespace-only names, at most 64 bytes, audit-reserved names like `system`
+refused), and a name someone else already holds is refused with "username
+taken". An admin can rename **any** account from the **Users** page (edit
+the username cell in the row).
+
+A rename is safe by design: API keys, sessions and usage history all follow
+the account id, so nothing you had keeps working any less — and signing in
+uses the new name immediately (the old one stops working). The **original**
+name is kept for admins: the Users page shows "formerly known as X" under a
+renamed account (your own view never shows it). Every rename lands in the
+audit trail with actor and `old → new`.

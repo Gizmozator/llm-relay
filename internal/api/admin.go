@@ -58,17 +58,12 @@ func (s *Server) AdminCreateUser(w http.ResponseWriter, r *http.Request, c *auth
 		writeErr(w, http.StatusBadRequest, "password must be at most 72 bytes")
 		return
 	}
-	// Same cap as the public signup (#83): this is the other username
-	// writer, and an uncapped admin request buys the same oversized row.
-	if len(in.Username) > maxUsernameBytes {
-		writeErr(w, http.StatusBadRequest, errUsernameTooLong)
-		return
-	}
-	// The audit actor namespace is reserved (#135): an account named
-	// "system" or "user#7" would forge machine-channel / vanished-account
-	// actors in the append-only trail.
-	if reservedActorName(in.Username) {
-		writeErr(w, http.StatusBadRequest, "username is reserved")
+	// The shared username gate (#83 cap, #135 reserved actors) — the same
+	// rules the signup applies, now also guarding the #134 rename paths.
+	// An account named "system" or "user#7" would forge machine-channel /
+	// vanished-account actors in the append-only trail.
+	if _, bad := validateUsername(in.Username); bad != "" {
+		writeErr(w, http.StatusBadRequest, bad)
 		return
 	}
 	// display_name is the sibling free-text field on this request (#83
@@ -122,6 +117,15 @@ func (s *Server) AdminUpdateUser(w http.ResponseWriter, r *http.Request, c *auth
 		Role            *string  `json:"role"`
 		DisplayName     *string  `json:"display_name"`
 		PriceMultiplier *float64 `json:"price_multiplier"`
+		// Username renames the account (#134) — the admin lever over ANY
+		// user for what /api/me does to one's own account. The #83 note
+		// that this handler had no username field is superseded: rename is
+		// now a supported writer, guarded by the same validateUsername
+		// gate create uses and collision-checked against login semantics
+		// (409 on a taken name). The original name lands in
+		// previous_username (admin-visible only); sessions and API keys
+		// are untouched.
+		Username *string `json:"username"`
 		// FedRedLimit is the per-user fairness red-limit override
 		// (ticket #26), same tri-state as owner_user_id on backends:
 		// absent = unchanged; negative (e.g. -1) = clear the override and
@@ -196,6 +200,51 @@ func (s *Server) AdminUpdateUser(w http.ResponseWriter, r *http.Request, c *auth
 			return
 		}
 		in.DisplayName = &trimmed
+	}
+	// The rename (#134) gets the same trim + cap + reserved-actor gate as
+	// create; resolved here so a bad name fails the whole PATCH before
+	// anything lands.
+	if in.Username != nil {
+		name, bad := validateUsername(*in.Username)
+		if bad != "" {
+			writeErr(w, http.StatusBadRequest, bad)
+			return
+		}
+		in.Username = &name
+	}
+	// Rename first: a collision answers 409 with nothing else in this
+	// PATCH applied — the friendlier failure than landing the other fields
+	// and then refusing the name. The rename is its own store tx
+	// (collision-checked against login semantics, original name preserved
+	// in previous_username, token epoch untouched). A rename to the
+	// account's current name is a silent no-op, not an audit event.
+	if in.Username != nil {
+		before, berr := store.UserByID(s.DB, id)
+		if berr != nil {
+			if errors.Is(berr, store.ErrNotFound) {
+				writeErr(w, http.StatusNotFound, "user not found")
+			} else {
+				writeErr(w, http.StatusInternalServerError, "user update failed")
+			}
+			return
+		}
+		if before.Username != *in.Username {
+			renamed, rerr := store.RenameUser(s.DB, id, *in.Username)
+			switch {
+			case errors.Is(rerr, store.ErrNotFound):
+				writeErr(w, http.StatusNotFound, "user not found")
+				return
+			case errors.Is(rerr, store.ErrExists):
+				writeErr(w, http.StatusConflict, "username taken")
+				return
+			case rerr != nil:
+				writeErr(w, http.StatusInternalServerError, "user update failed")
+				return
+			}
+			// Actor = the admin acting; target = the account's NEW name;
+			// the detail names both halves of the move.
+			s.audit(c, "user.rename", renamed.Username, before.Username+" → "+renamed.Username)
+		}
 	}
 	user, err := store.UpdateUser(s.DB, id, hash, in.Disabled, in.Role, in.DisplayName, in.PriceMultiplier)
 	switch {

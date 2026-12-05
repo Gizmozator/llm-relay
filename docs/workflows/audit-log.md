@@ -14,7 +14,7 @@ Append-only trail of state changes + machine events. Code: `store/audit.go` (tab
 
 | category | actions |
 |---|---|
-| user | `user.create` `user.update` `user.delete` `user.signout` `user.self.update` `user.self.password` |
+| user | `user.create` `user.update` `user.rename` `user.delete` `user.signout` `user.self.update` `user.self.password` `user.self.rename` |
 | backend | `backend.create/update/delete` `backend.models.add` `backend.remote.create/rotate` |
 | model | `model.update` `model.benchmark` `model.delete` |
 | group | `group.create/update/delete` |
