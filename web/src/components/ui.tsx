@@ -123,7 +123,12 @@ export function Modal({
       const firstEl = items[0];
       const lastEl = items[items.length - 1];
       const active = document.activeElement;
-      const inside = box.contains(active);
+      // "Inside" means one of the dialog's tabbable controls, not "anywhere in
+      // the subtree" (#140): focus can sit on the container itself
+      // (tabIndex=-1, e.g. after a click on non-focusable body content), and
+      // Shift+Tab from there would otherwise walk out to the page behind the
+      // overlay.
+      const inside = items.includes(active as HTMLElement);
       if (e.shiftKey && (active === firstEl || !inside)) {
         e.preventDefault();
         lastEl.focus();
@@ -267,6 +272,10 @@ function useCopyButton(text: string) {
   // unmount schedules a timer the cleanup already ran past, and the "Copied ✓"
   // it arms vouches for a button that is gone (#50 ocr).
   const alive = useRef(true);
+  // Bumped whenever `text` changes: a copy promise in flight belongs to the
+  // text it started with, and a verdict for a superseded value must not land
+  // after the swap (#140). Checked in the .then alongside `alive`.
+  const gen = useRef(0);
   useEffect(() => {
     alive.current = true;
     return () => {
@@ -278,15 +287,20 @@ function useCopyButton(text: string) {
   // A value that changed under the button was never copied: drop the verdict
   // (and its timer) so "Copied ✓" only ever describes what is on screen —
   // SetupGuide fills RELAY_URL/RELAY_PIN in later, Settings swaps the PEM on
-  // regenerate, both while an older verdict is still showing (#50 ocr).
+  // regenerate, both while an older verdict is still showing (#50 ocr). The
+  // generation bump also drops a copy result still in flight for the old
+  // text (#140): resetting the state alone was not enough, the late .then
+  // would re-arm "Copied ✓" for text the user never copied.
   useEffect(() => {
+    gen.current++;
     if (timer.current !== null) window.clearTimeout(timer.current);
     timer.current = null;
     setState('idle');
   }, [text]);
   const copy = () => {
+    const at = gen.current;
     void copyToClipboard(text).then((ok) => {
-      if (!alive.current) return;
+      if (!alive.current || gen.current !== at) return;
       setState(ok ? 'copied' : 'failed');
       if (timer.current !== null) window.clearTimeout(timer.current);
       timer.current = window.setTimeout(() => {
@@ -588,7 +602,13 @@ function useEditable(stored: string, label: string) {
         e.preventDefault();
         (e.target as HTMLInputElement).blur();
       }
-      if (e.key === 'Escape') adopt();
+      if (e.key === 'Escape') {
+        adopt();
+        // The cell consumed Escape (#140): without this, the event also
+        // reaches an ancestor Modal's document-level Escape handler and
+        // closes the whole dialog while the user only cancelled one field.
+        e.stopPropagation();
+      }
     },
   });
 
