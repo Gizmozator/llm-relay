@@ -242,8 +242,24 @@ BUILDER   ?= llm-relay-xbuild
 dockerx-setup: ## create the multi-arch buildx builder once (docker-container driver)
 	docker buildx inspect $(BUILDER) >/dev/null 2>&1 \
 	  || docker buildx create --name $(BUILDER) --driver docker-container --bootstrap
+	# Existence is not enough: a builder left over with the default `docker`
+	# driver cannot emit multi-platform manifests, and the release build would
+	# fail late with a confusing error. Fail fast with the fix instead.
+	@docker buildx inspect $(BUILDER) 2>/dev/null | grep -Eq '^Driver:[[:space:]]*docker-container$$' \
+	  || { echo "dockerx-setup: builder '$(BUILDER)' exists but is not a docker-container driver — run 'docker buildx rm $(BUILDER)' and re-run"; exit 1; }
 
-docker-release: dockerx-setup ## cross-build $(PLATFORMS) + push :$(VERSION) and :latest (VERSION defaults to the git stamp)
+docker-release: dockerx-setup ## cross-build $(PLATFORMS) + push :$(VERSION) and :latest (VERSION must be an explicit clean tag; FORCE=1 to override)
+	# Publishing is irreversible, so a default stamp is not enough: `dev`
+	# (no git checkout), a `-dirty` stamp (uncommitted work) or an empty
+	# VERSION would push unreviewed code to :latest. Require an explicit
+	# clean tag (VERSION=vX.Y.Z) or an explicit FORCE=1 to override.
+	@case "$(VERSION)" in \
+	  ""|dev|*-dirty) \
+	    if [ -z '$(FORCE)' ]; then \
+	      echo "docker-release: refusing to publish VERSION='$(VERSION)' — pass an explicit clean tag (VERSION=vX.Y.Z) or FORCE=1 to override"; \
+	      exit 1; \
+	    fi ;; \
+	esac
 	docker buildx build --builder $(BUILDER) --platform $(PLATFORMS) \
 	  -t $(REGISTRY):$(VERSION) -t $(REGISTRY):latest \
 	  --build-arg VERSION=$(VERSION) --push .

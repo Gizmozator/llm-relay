@@ -6,11 +6,15 @@ and publish a new image version with `make docker-release` (Gitea registry;
 the GitHub mirror additionally publishes the same release tags to
 `ghcr.io/gizmozator/llm-relay` automatically on `v*` tags). That
 target cross-builds a multi-arch manifest (`linux/amd64` + `linux/arm64` by
-default, override with `PLATFORMS=…`), tags it with the git stamp (or your
-`VERSION=…`) **and** `:latest`, and pushes both in one step via BuildKit —
-the Go binary is a static cross-compile, so no emulation is needed. The
-first run auto-creates a `docker-container` buildx builder (`BUILDER=…` to
-name it). `make docker-build` remains the fast single-arch local build for
+default, override with `PLATFORMS=…`), tags it with your `VERSION=…` **and**
+`:latest`, and pushes both in one step via BuildKit — the Go binary is a
+static cross-compile, so no emulation is needed. Because publishing is
+irreversible, the target refuses a `dev`, `-dirty` or empty `VERSION` (the
+git-stamp default on an untagged or dirty tree): pass an explicit clean tag
+(`make docker-release VERSION=v0.2.0`) or `FORCE=1` to override. The first
+run auto-creates a `docker-container` buildx builder (`BUILDER=…` to name
+it); a pre-existing builder with a different driver fails fast.
+`make docker-build` remains the fast single-arch local build for
 development.
 
 Every binary carries its build version: `make build` stamps it with
@@ -92,7 +96,7 @@ hop upstream hung up — an app, a tunnel and a proxy all look the same).
 | run locally | `make run` (relay `:PORT`, dashboard `:ADMIN_PORT`) |
 | build container | `make docker-build` |
 | start / stop local stack | `make docker-up` / `make docker-down` |
-| publish container image | `make docker-release` (tags `:<git-stamp>` + `:latest`; `VERSION=x.y.z` to name it) |
+| publish container image | `make docker-release VERSION=vX.Y.Z` (tags `:vX.Y.Z` + `:latest`; a `dev`/`-dirty`/empty stamp is refused unless `FORCE=1`) |
 | federation e2e (manual, localhost 18xxx) | `scripts/e2e-federation.sh` |
 
 `make ci` runs `-race` on the packages whose tests exercise shared state
