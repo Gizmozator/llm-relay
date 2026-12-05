@@ -263,6 +263,17 @@ test('estimateCostMicro mirrors the relay per-1M billing', () => {
   assert.equal(estimateCostMicro(0, 0, 123, 456), 0);
 });
 
+test('estimateCostMicro clamps inputs AND the sum to the safe integer range (#141)', () => {
+  // Input clamp: non-finite or negative operands render as 0, never NaN.
+  assert.equal(estimateCostMicro(NaN, 200, 1000, 1000), 0);
+  assert.equal(estimateCostMicro(100, -5, 1000, 1000), 0);
+  // Result clamp: each component is finite and passes the input guard, but
+  // the SUM exceeds Number.MAX_SAFE_INTEGER — it must clamp, not overflow.
+  const huge = Number.MAX_SAFE_INTEGER; // per-1M price: component ≈ 9e15
+  assert.ok(estimateCostMicro(huge, huge, 1e6, 1e6) === Number.MAX_SAFE_INTEGER);
+  assert.ok(Number.isSafeInteger(estimateCostMicro(1e12, 1e12, 1e6, 1e6)));
+});
+
 test('costLabel says free from the PRICE, never the rounded estimate (#89)', () => {
   // A free model (catalog price 0/0) must not read "≈ 0.0000 EUR".
   assert.ok(isFreeModel(0, 0));

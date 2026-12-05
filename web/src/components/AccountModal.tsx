@@ -59,13 +59,6 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
     }
     if (passwordTooLong(newPw)) {
       setPwError(`New password must be at most ${MAX_PASSWORD_BYTES} bytes (the server hash limit).`);
-
-      return;
-    }
-    // Upper bound too: the server rejects >72 bytes with a raw 400, the
-    // same failure mode the min-length gate above exists to avoid (#141).
-    if (utf8ByteLen(newPw) > MAX_PASSWORD_BYTES) {
-      setPwError(`New password must be at most ${MAX_PASSWORD_BYTES} bytes.`);
       return;
     }
     if (newPw !== confirmPw) {

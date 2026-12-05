@@ -262,7 +262,10 @@ export function estimateCostMicro(
   const n = (v: number) => (Number.isFinite(v) && v > 0 ? v : 0);
   const inCost = Math.round((n(prompt) * n(priceIn)) / 1e6);
   const outCost = Math.round((n(completion) * n(priceOut)) / 1e6);
-  return inCost + outCost;
+  // The sum too: two finite-but-huge components each pass the input clamp
+  // and add past Number.MAX_SAFE_INTEGER (or to Infinity), which would
+  // render as a garbage or "Infinity" money string (#141 review).
+  return Math.min(inCost + outCost, Number.MAX_SAFE_INTEGER);
 }
 
 /** A model is free when the catalog price is zero on BOTH sides (#89 fix
