@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+## v0.4.2 — 2026-12-05
+
 - build: the `web-fresh` gate now also compares HEAD against its first parent, so a commit that changes web sources but ships a stale `web/dist` fails ci even on a clean working tree (#142)
 - store: a username rename now rides the same transaction as the other user fields (`UpdateUserWithUsername`), so a combined PATCH that collides or trips the last-admin guard refuses the whole write — nothing lands (#134)
 - dashboard: the Account dialog gained a username field (self rename, byte-capped like the server, header updates without re-login) and the Users page row edits usernames directly, showing renamed accounts as "formerly known as X" to admins (#134)
