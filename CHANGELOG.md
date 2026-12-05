@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- store: `users.previous_username` (migration 0039) + `RenameUser` — a collision-checked username rename that keeps the original name and leaves the token epoch untouched (#134)
+
 - dashboard pages: login returns to the page you asked for and clears secrets on mode switch, the audit filters no longer snap to page 1 on a no-op edit, chat autoscroll sticks to the bottom and surfaces a failed currency read, key/server removals await their refresh before claiming success, the federation currency loads only when a role needs it, unlabeled inputs got accessible names, and nested ternaries became early-return render helpers (#141)
 
 - dashboard components: the error screen takes focus, drawer rows group under their headings, copy buttons show an explicit failure verdict, name fields validate in bytes like the server and say so, and several panels flattened nested ternaries into early returns (#141)
