@@ -7,7 +7,7 @@
 .pi
 .vscode
 .idea
-*.log
+**/*.log
 *.md
 !README.md
 docs/
@@ -15,15 +15,49 @@ data/
 cache/
 tmp/
 bin/
+# `dist/` stays ROOT-anchored on purpose: web/dist is committed and embedded
+# (`go:embed all:web/dist`), so a `**/dist` rule would starve the Go build.
 dist/
 out/
 .env
 .env.*
-node_modules/
-__pycache__/
-.venv/
-coverage/
+# `**/` matters: a bare `node_modules` is anchored to the context root, so a
+# locally installed web/node_modules would be uploaded and merged OVER the
+# container's `npm ci` install (host-arch native packages, broken .bin
+# symlinks). Same for anything else that can appear in a subdirectory.
+**/node_modules
+**/__pycache__
+**/.venv
+**/coverage
 vendor/
+
+# --- secrets / local overrides (mirror of .gitignore) ---
+# The build stage does `COPY . .`, so anything not listed here lands in an
+# intermediate layer (reachable via --target build or a BuildKit cache export).
+local.mk
+/credentials*
+**/*.pem
+**/*.key
+
+# --- SQLite databases + WAL sidecars (mirror of .gitignore) ---
+# A stray relay DB holds password hashes and backend keys; DB_PATH is
+# configurable, so a local run with a relative path can drop one anywhere in
+# the tree. The -wal/-shm sidecars carry the same secrets as the main file.
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.sqlite
+**/*.sqlite3
+**/*.sqlite3-wal
+**/*.sqlite3-shm
+
+# --- build artifacts (mirror of .gitignore) ---
+/llm-relay
+/build/
+*.exe
+*.out
+*.test
+*.prof
 
 # NOTE: *_test.go is deliberately NOT ignored. Excluding test files makes
 # `go test ./...` (or any in-container test run) find zero tests and PASS
