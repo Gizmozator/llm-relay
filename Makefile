@@ -24,17 +24,20 @@ GIT_DESC := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev
 # Export so child processes see these. Make variables are NOT exported by
 # default, and `docker compose` is a child process rather than a sub-make:
 # without this, `make docker-up PORT=9100` is silently ignored and the compose
-# default is used instead.
+# default is used instead. VERSION is exported so `make docker-up` stamps the
+# composed image with the same build stamp as `make build` (the compose build
+# block reads it via `args: VERSION:`).
 export PORT
 export ADMIN_PORT
 export IMAGE
+export VERSION
 
 .DEFAULT_GOAL := help
 
 # ------------------------------------------------------------------ local
 
 help: ## list all targets
-	@awk 'BEGIN{FS=":.*?## "} /^[a-zA-Z0-9_.-]+:.*## /{printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@awk 'BEGIN{FS=":.*## "} /^[a-zA-Z0-9_.-]+:.*## /{printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 build: ## build the static binary -> $(BIN)
 	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=$(GIT_DESC)" -o $(BIN) ./cmd/$(BIN)
@@ -44,20 +47,33 @@ build: ## build the static binary -> $(BIN)
 # build context, so no network access to Gitea is needed there.
 BASE_STYLES_TAG ?= v1.0.0
 BASE_STYLES_REPO ?= styles.example.com/base-styles
-BASE_STYLES_URL := http://$(BASE_STYLES_REPO)/raw/tag/$(BASE_STYLES_TAG)
+BASE_STYLES_URL := https://$(BASE_STYLES_REPO)/raw/tag/$(BASE_STYLES_TAG)
+# sha256 of the upstream base.css at BASE_STYLES_TAG. The vendored CSS ships
+# inside the dashboard bundle (web/dist + go:embed), so the fetch is https-only
+# AND the payload must match this digest before anything is replaced — a
+# network-position attacker or a redirecting style host cannot inject CSS that
+# ships to every user. Set the pin in local.mk (or pass BASE_STYLES_SHA256=...);
+# the recipe refuses to fetch without it and prints the observed digest on a
+# mismatch, so a deliberate upstream bump is a one-line pin update.
+BASE_STYLES_SHA256 ?=
 # Bare home host (first path segment of the repo, minus a leading "gitea.") —
 # used only by the css scrub gate below, so the real domain is never spelled here.
 BASE_STYLES_HOME := $(word 1,$(subst /, ,$(BASE_STYLES_REPO:gitea.%=%)))
 
 # Public-repo rule (AGENTS.md): the upstream header names the bare home domain;
 # re-apply the scrubbed provenance line after every fetch so a refresh never
-# reintroduces it (matches the scrub in 3afb222). Fetch+scrub+validate run on a
-# temp file so a failed gate leaves the committed copy untouched. Two gates:
-# the scrub must have matched, and the fetched file must not name the bare
-# home host (derived from BASE_STYLES_REPO — the bare form is never spelled
-# in this file).
-css: ## Fetch shared base.css from base-styles
-	curl -fsSL $(BASE_STYLES_URL)/base.css -o web/src/base.css.tmp
+# reintroduces it (matches the scrub in 3afb222). Fetch+verify+scrub+validate
+# run on a temp file so a failed gate leaves the committed copy untouched, and
+# every failure path removes the temp files (a leftover .tmp is the UNSCRUBBED
+# upstream copy — it must never sit in the tree). Three gates: the fetched
+# bytes must match BASE_STYLES_SHA256, the scrub must have matched, and the
+# fetched file must not name the bare home host (derived from BASE_STYLES_REPO
+# — the bare form is never spelled in this file).
+css: ## Fetch shared base.css from base-styles (requires the BASE_STYLES_SHA256 pin)
+	@[ -n '$(BASE_STYLES_SHA256)' ] || { echo 'css: BASE_STYLES_SHA256 is not set — pin the sha256 of the upstream base.css (in local.mk, or BASE_STYLES_SHA256=<hex> make css)'; exit 1; }
+	@rm -f web/src/base.css.tmp web/src/base.css.new
+	curl -fsSL --proto '=https' --tlsv1.2 $(BASE_STYLES_URL)/base.css -o web/src/base.css.tmp || { rm -f web/src/base.css.tmp web/src/base.css.new; exit 1; }
+	@printf '%s  %s\n' '$(BASE_STYLES_SHA256)' web/src/base.css.tmp | sha256sum -c - >/dev/null || { echo "css: fetched base.css does not match BASE_STYLES_SHA256 (observed $$(sha256sum web/src/base.css.tmp | cut -d' ' -f1)) — update the pin only if the upstream change was deliberate"; rm -f web/src/base.css.tmp web/src/base.css.new; exit 1; }
 	sed 's|^   Shared design-system core.*$$|   Shared design-system core, vendored from the base-styles repo.|' web/src/base.css.tmp > web/src/base.css.new
 	@grep -q 'vendored from the base-styles repo' web/src/base.css.new || { rm -f web/src/base.css.tmp web/src/base.css.new; echo 'css: provenance scrub did not match the fetched header — update the sed rule'; exit 1; }
 	@! grep -q '$(BASE_STYLES_HOME)' web/src/base.css.new || { rm -f web/src/base.css.tmp web/src/base.css.new; echo 'css: fetched file still names the home host — scrub missed'; exit 1; }
@@ -215,7 +231,7 @@ clean: ## remove build artifacts
 # ------------------------------------------------------------------ docker
 
 docker-build: ## build the container image locally for the host arch ($(IMAGE))
-	docker build -t $(IMAGE) --build-arg VERSION=$(GIT_DESC) .
+	docker build -t $(IMAGE) --build-arg VERSION=$(VERSION) .
 
 # Multi-arch release needs a container-driver builder (the default `docker`
 # driver cannot emit a multi-platform manifest). PLATFORMS is the common
@@ -226,8 +242,24 @@ BUILDER   ?= llm-relay-xbuild
 dockerx-setup: ## create the multi-arch buildx builder once (docker-container driver)
 	docker buildx inspect $(BUILDER) >/dev/null 2>&1 \
 	  || docker buildx create --name $(BUILDER) --driver docker-container --bootstrap
+	# Existence is not enough: a builder left over with the default `docker`
+	# driver cannot emit multi-platform manifests, and the release build would
+	# fail late with a confusing error. Fail fast with the fix instead.
+	@docker buildx inspect $(BUILDER) 2>/dev/null | grep -Eq '^Driver:[[:space:]]*docker-container$$' \
+	  || { echo "dockerx-setup: builder '$(BUILDER)' exists but is not a docker-container driver — run 'docker buildx rm $(BUILDER)' and re-run"; exit 1; }
 
-docker-release: dockerx-setup ## cross-build $(PLATFORMS) + push :$(VERSION) and :latest (VERSION defaults to the git stamp)
+docker-release: dockerx-setup ## cross-build $(PLATFORMS) + push :$(VERSION) and :latest (VERSION must be an explicit clean tag; FORCE=1 to override)
+	# Publishing is irreversible, so a default stamp is not enough: `dev`
+	# (no git checkout), a `-dirty` stamp (uncommitted work) or an empty
+	# VERSION would push unreviewed code to :latest. Require an explicit
+	# clean tag (VERSION=vX.Y.Z) or an explicit FORCE=1 to override.
+	@case "$(VERSION)" in \
+	  ""|dev|*-dirty) \
+	    if [ -z '$(FORCE)' ]; then \
+	      echo "docker-release: refusing to publish VERSION='$(VERSION)' — pass an explicit clean tag (VERSION=vX.Y.Z) or FORCE=1 to override"; \
+	      exit 1; \
+	    fi ;; \
+	esac
 	docker buildx build --builder $(BUILDER) --platform $(PLATFORMS) \
 	  -t $(REGISTRY):$(VERSION) -t $(REGISTRY):latest \
 	  --build-arg VERSION=$(VERSION) --push .
@@ -241,10 +273,10 @@ docker-down: ## stop the stack
 docker-logs: ## follow logs
 	docker compose logs -f
 
-docker-shell: ## shell in the running container (Go/scratch image: NOT available)
-	@echo "NOTE: the Go runtime image is 'scratch' — no sh/bash, so this cannot work."
+docker-shell: ## shell in the running container (NOT available: the runtime image is scratch)
+	@echo "docker-shell: the runtime image is 'scratch' — it contains no sh/bash, so this can never work."
 	@echo "Switch the runtime stage to gcr.io/distroless/base if you need a shell."
-	docker exec -it $(NAME) sh || docker exec -it $(NAME) bash
+	@exit 1
 
 docker-clean: ## stop and remove containers, network, volumes
 	docker compose down -v --remove-orphans

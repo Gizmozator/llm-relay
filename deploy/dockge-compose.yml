@@ -1,9 +1,11 @@
 # llm-relay — example Dockge stack.
 # Paste into Dockge as a new stack; create the .env next to it with the values
-# below before the first start. Data persists in /docker/llm-proxy/data.
+# below before the first start. Data persists in /docker/llm-relay/data.
 #
 # Required .env keys:
 #   JWT_SECRET        openssl rand -hex 32
+# Optional first-run bootstrap admin (created once on an empty database;
+# leave unset to create the first account via signup/invite instead):
 #   ADMIN_USERNAME    first-run bootstrap admin
 #   ADMIN_PASSWORD    first-run bootstrap admin password
 # Optional: RELAY_PORT / DASHBOARD_PORT overrides if 8080/8081 are taken on the host.
@@ -13,7 +15,10 @@
 
 services:
   llm-relay:
-    image: ghcr.io/gizmozator/llm-relay:latest
+    # IMAGE from .env pins the version (rollback = change the tag); the default
+    # is the published multi-arch image. No healthcheck: the runtime image is
+    # `scratch` (no shell, no curl) — see the root docker-compose.yml note.
+    image: ${IMAGE:-ghcr.io/gizmozator/llm-relay:latest}
     container_name: llm-relay
     restart: unless-stopped
     # Every key in .env reaches the container — compose's .env alone only
@@ -32,14 +37,16 @@ services:
       # .env is the documented reverse-proxy escape (no TLS listener).
       PORT: "8080"
       ADMIN_PORT: "8081"
-      TZ: Europe/Helsinki
+      TZ: "${TZ:-Europe/Helsinki}"
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required — openssl rand -hex 32}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
-      # Keep false: the relay port is published directly to users, so
+      # Default false: the relay port is published directly to users, so
       # X-Forwarded-For there is client-controlled and spoofable. Only enable
-      # if BOTH ports are reachable exclusively through your trusted proxy.
-      TRUST_PROXY_HEADERS: "false"
+      # in .env if BOTH ports are reachable exclusively through your trusted
+      # proxy. Passed through (not pinned) so the documented .env knob actually
+      # reaches the container (#131 class).
+      TRUST_PROXY_HEADERS: "${TRUST_PROXY_HEADERS:-false}"
       # URLs shown in the dashboard copy buttons and interpolated into the
       # agent guide (GET /v1/agent-guide). Include the scheme; a hostname or
       # a plain IP:port both work — direct LAN hosting is fine, e.g.
@@ -49,4 +56,4 @@ services:
       PUBLIC_RELAY_URL: ${PUBLIC_RELAY_URL:-}
       PUBLIC_DASHBOARD_URL: ${PUBLIC_DASHBOARD_URL:-}
     volumes:
-      - /docker/llm-proxy/data:/data
+      - /docker/llm-relay/data:/data
