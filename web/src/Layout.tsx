@@ -20,8 +20,13 @@ import type { ReactNode } from 'react';
 
 export function RequireAuth({ children }: { children: ReactNode }) {
   const { ready, user } = useAuth();
+  const location = useLocation();
   if (!ready) return <Loading label="Checking session…" />;
-  if (!user) return <Navigate to={ROUTES.login} replace />;
+  if (!user)
+    // Carry the attempted path so the login page can return there after a
+    // successful sign-in — a logged-out deep link used to dead-end at the
+    // dashboard (#141).
+    return <Navigate to={ROUTES.login} replace state={{ from: location.pathname }} />;
   return <>{children}</>;
 }
 

@@ -58,9 +58,12 @@ test('#53 quick toggles stay one-click in the table (Enabled only)', () => {
   );
   // Enabled: the switch itself, not a drawer trip.
   assert.match(table, /<Toggle[\s\S]*?ariaLabel=\{`Enable \$\{m\.name\}`\}/);
-  // Its cell stops propagation: flipping Enabled must never pop the drawer
-  // open (whole-row-click contract, owner round 2).
-  assert.match(table, /<td onClick=\{\(e\) => e\.stopPropagation\(\)\}>/);
+  // Its cell stops propagation while the toggle can actually flip: flipping
+  // Enabled must never pop the drawer open (whole-row-click contract, owner
+  // round 2). A read-only row (locked, not hub-borrowed) has nothing to flip,
+  // so its click bubbles and the row opens the drawer (#141, the group-table
+  // rule from review #53 applied to model rows).
+  assert.match(table, /if \(!\(isLocked\(m\) && !hubBorrowed\(m\)\)\) e\.stopPropagation\(\)/);
   // Share moved OUT of the table into the drawer (owner round 2): no
   // editable control may sit in the table slice anymore (the read-only
   // Access badges print the value but change nothing)…

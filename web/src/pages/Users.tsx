@@ -3,13 +3,14 @@ import type { FormEvent } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { api, errMsg, MIN_PASSWORD_LEN, passwordTooShort } from '../api';
 import type { AdminUser, Role, User } from '../api';
-import { fmtDateTime } from '../format';
+import { fmtDateTime, DISPLAY_NAME_MAX_BYTES, utf8ByteLen } from '../format';
 import { useLoad } from '../useLoad';
 import { useToast } from '../components/Toast';
 import { Banner, ConfirmButton, EditableNumber, EditableText, Empty, Field, Loading, Modal } from '../components/ui';
 import { useAuth } from '../auth';
 import { Drawer } from '../components/Drawer';
 import { ErrorBoundary } from '../components/ErrorBoundary';
+import { MAX_LIMIT } from '../components/RedLimitPanel';
 import { lazyPage } from '../lazyPage';
 
 /**
@@ -30,6 +31,10 @@ export default function UsersPage() {
 
   const [username, setUsername] = useState('');
   const [displayName, setDisplayName] = useState('');
+  // Byte (not code-unit) gate on the display name — the server counts UTF-8
+  // bytes, so maxLength alone lets a 64-CJK-character name through to a
+  // rejected PATCH (#141).
+  const nameTooLong = utf8ByteLen(displayName) > DISPLAY_NAME_MAX_BYTES;
   const [password, setPassword] = useState('');
   const [role, setRole] = useState<Role>('user');
   const [busy, setBusy] = useState(false);
@@ -66,7 +71,7 @@ export default function UsersPage() {
 
   const create = async (e: FormEvent) => {
     e.preventDefault();
-    if (!username.trim() || passwordTooShort(password)) return;
+    if (!username.trim() || passwordTooShort(password) || nameTooLong) return;
     setBusy(true);
     try {
       await api.createUser(username.trim(), password, role, displayName.trim() || undefined);
@@ -191,10 +196,20 @@ export default function UsersPage() {
           <input
             className="input"
             value={displayName}
-            maxLength={64}
+            // maxLength counts UTF-16 code units; the server caps at BYTES
+            // (DISPLAY_NAME_MAX_BYTES, mirrored from maxDisplayNameBytes) —
+            // so this is only a coarse cap and the byte check below is the
+            // real gate (#141).
+            maxLength={DISPLAY_NAME_MAX_BYTES}
             onChange={(e) => setDisplayName(e.target.value)}
           />
         </Field>
+        {nameTooLong && (
+          <p className="dim">
+            Display name must fit in {DISPLAY_NAME_MAX_BYTES} bytes — CJK and emoji take up to
+            4 bytes each.
+          </p>
+        )}
         <Field label="Password">
           <input
             className="input"
@@ -216,7 +231,7 @@ export default function UsersPage() {
         <button
           className="btn primary"
           type="submit"
-          disabled={busy || !username.trim() || passwordTooShort(password)}
+          disabled={busy || !username.trim() || passwordTooShort(password) || nameTooLong}
         >
           {busy ? 'Creating…' : 'Create user'}
         </button>
@@ -520,7 +535,9 @@ function RedLimitCell({
           // Mid-flight from inherit/exempt the column does not hold a limit
           // yet — show the 0 the switch just committed, not "null".
           display={user.fed_red_limit !== null && user.fed_red_limit >= 0 ? String(user.fed_red_limit) : '0'}
-          max={1e12}
+          // The shared server-ceiling constant, not a bare literal that can
+          // drift from fedRedLimitMax (#141).
+          max={MAX_LIMIT}
           ariaLabel={`Red limit of ${user.username}`}
           onCommit={(n) => onPatch({ fed_red_limit: n })}
         />

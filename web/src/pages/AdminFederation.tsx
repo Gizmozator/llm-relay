@@ -71,7 +71,6 @@ export default function AdminFederationPage() {
   const toast = useToast();
   const fedRole = useFedRole();
   const settings = useLoad(() => api.fedSettings(), []);
-  const currency = useLoad(() => api.settings(), []).data?.currency ?? '';
   const [role, setRole] = useState<FedRole | null>(null);
   const [fedName, setFedName] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -110,6 +109,19 @@ export default function AdminFederationPage() {
   // panels preview as you switch role before saving.
   const persistedRole = fedRole.role ?? cur?.role ?? 'standalone';
   const curRole = role ?? persistedRole;
+  // Currency for the money columns — fetched only once the role is known to
+  // be federated (#141): a standalone renders neither RedLimitPanel nor the
+  // Ledger, and the old unconditional load fired a full settings GET on
+  // every mount of every role. The failure is no longer swallowed either:
+  // the columns silently lose their unit suffix, so the read is loud.
+  const currencyFeed = useLoad(
+    () => (curRole === 'standalone' ? Promise.resolve(null) : api.settings()),
+    [curRole],
+  );
+  const currency = currencyFeed.data?.currency ?? '';
+  useEffect(() => {
+    if (currencyFeed.error) console.warn('currency unavailable:', currencyFeed.error);
+  }, [currencyFeed.error]);
   const curName = fedName ?? cur?.fed_name ?? '';
   // "Dirty" is always measured against what the SERVER has (the settings
   // payload), never the context echo, so Save offers exactly the pending edit.
@@ -131,6 +143,15 @@ export default function AdminFederationPage() {
   useEffect(() => {
     if (persistedRole !== 'hub') setPeeringOpen(false);
   }, [persistedRole]);
+
+  // #141: the Fed-performance drawer mirrors the #90 peering contract. Its
+  // head button is gated on the role, but the drawer itself rendered on the
+  // open flag alone — if the role moves to standalone while it is open (this
+  // admin's save, or another admin's change on the reload), it stayed
+  // mounted on its "this instance is standalone" empty state.
+  useEffect(() => {
+    if (curRole === 'standalone') setPerfOpen(false);
+  }, [curRole]);
 
   // #90 review: a hub saved BEFORE the required-name rule can load with an
   // empty fed_name — the field is required, and the switch-to-hub prefill
@@ -411,6 +432,378 @@ export default function AdminFederationPage() {
   // hub-side share filter is the authority).
   const shared = (models.data ?? []).filter((m) => m.fed_visibility === 'all' && m.enabled);
 
+  // The Hub-connections section's load states, same early-return shape
+  // as renderPeersSection below (#141).
+  const renderConnsSection = () => {
+    if (conns.loading && !conns.data) return <Loading />;
+    if (conns.error && !conns.data)
+      return <Banner>Could not load hub connections: {conns.error}</Banner>;
+    return (
+        <>
+          {(conns.data ?? []).length === 0 ? (
+            <Empty label="This spoke has no hub connections yet — add one below to start sharing models over federation." />
+          ) : (
+            <div className="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Label</th>
+                    <th>Hub URL</th>
+                    <th>Namespace</th>
+                    <th>Hub name</th>
+                    <th>Status</th>
+                    <th title="Publish state of the shared catalog. The publish set is spoke-global — every hub connection receives the same list — so the badge combines the channel state with that one verdict.">
+                        Publish
+                    </th>
+                    <th>Token</th>
+                    <th>Enabled</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(conns.data ?? []).map((c) => {
+                    // #107: the spoke's mirror of the hub's Servers expand —
+                    // what THIS connection brought us (map reads on the
+                    // memoized index). The hub's own catalog rides
+                    // hub://c<conn>; catalogs the hub relays onward (other
+                    // spokes, peering partners) ride peer://c<conn>.* and are
+                    // labeled apart — they arrive on this channel but are not
+                    // the hub's own capacity. Outbound is deliberately not
+                    // repeated here: the spoke's publish set is spoke-global
+                    // (every connection receives the same list), so it lives
+                    // in the Publish badge and the Shared models section, not
+                    // per row.
+                    const own = inboundIndex.fromHub(c.id);
+                    const relayed = inboundIndex.relayedVia(c.id);
+                    return (
+                    <Fragment key={c.id}>
+                    <tr>
+                      <td>
+                        <button
+                          className="btn small"
+                          title="Show which models this hub shares with you and what it relays onward"
+                          aria-expanded={expandedConn === c.id}
+                          aria-label={`Show models shared by ${connLabel(c)}`}
+                          onClick={() => setExpandedConn(expandedConn === c.id ? null : c.id)}
+                        >
+                          {expandedConn === c.id ? '▾' : '▸'}
+                        </button>{' '}
+                        {connLabel(c)}
+                      </td>
+                      <td className="mono">{c.hub_url}</td>
+                      <td className="mono" title="models from this hub appear as <namespace>/<owner>/<model>">
+                        {c.slug}/
+                      </td>
+                      <td>{c.hub_name || '—'}</td>
+                      <td>
+                        {c.connected ? (
+                          <span className="badge ok" title={c.hub_version ? `hub version ${c.hub_version}` : undefined}>
+                            connected
+                          </span>
+                        ) : (
+                          <span className="badge err">offline</span>
+                        )}
+                      </td>
+                      <td>
+                        <PublishBadge
+                          connected={c.connected}
+                          publishKnown={publishKnown}
+                          problems={publishProblems}
+                        />
+                      </td>
+                      <td>
+                        {c.token_set ? (
+                          <span className="badge ok">set</span>
+                        ) : (
+                          <span className="badge err">missing</span>
+                        )}
+                      </td>
+                      <td>
+                        <Toggle
+                          checked={c.enabled}
+                          ariaLabel={`Enable hub connection ${connLabel(c)}`}
+                          disabled={pendingTags.has(`conn-${c.id}`)}
+                          onChange={(v) => withPending(`conn-${c.id}`, () => patchConn(c, v))}
+                        />
+                      </td>
+                      <td className="actions">
+                        <button
+                          className="btn small"
+                          onClick={() =>
+                            setConnModal({
+                              id: c.id,
+                              label: c.label,
+                              hub_url: c.hub_url,
+                              fed_token: '',
+                              hub_pin: c.hub_pin,
+                              enabled: c.enabled,
+                            })
+                          }
+                        >
+                          Edit
+                        </button>
+                        <ConfirmButton label="Delete" onConfirm={() => removeConn(c)} />
+                      </td>
+                    </tr>
+                    {expandedConn === c.id && (
+                      <tr className="sub-row">
+                        <td colSpan={9}>
+                          {catalogPlaceholder(models, backends) ?? (
+                            <>
+                              <div className="share-group">
+                                <span className="share-group-label">Shared by this hub:</span>{' '}
+                                {own.length === 0 ? (
+                                  <span className="dim">Nothing shared by this hub yet.</span>
+                                ) : (
+                                  own.map((m) => <ShareChip key={m.id} m={m} inbound />)
+                                )}
+                              </div>
+                              {relayed.length > 0 && (
+                                <div className="share-group">
+                                  <span className="share-group-label">Relayed through this hub:</span>{' '}
+                                  {relayed.map((m) => <ShareChip key={m.id} m={m} inbound />)}
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </td>
+                      </tr>
+                    )}
+                    </Fragment>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {conns.error && conns.data && (
+            <Banner>Refresh failed: {conns.error}</Banner>
+          )}
+          <div className="modal-actions">
+            <button
+              className="btn primary"
+              onClick={() =>
+                setConnModal({ id: null, label: '', hub_url: '', fed_token: '', hub_pin: '', enabled: true })
+              }
+            >
+              Add hub
+            </button>
+          </div>
+          <p className="dim">
+            The <b>namespace</b> is the prefix every model this hub shares with you
+            carries here (<code className="mono">slug/owner/model</code>) — two hubs
+            offering the same model never collide. The hub token is a secret: paste
+            the <code className="mono">fed-…</code> token from the hub’s My keys page;
+            it is stored on save and never shown again (the row’s token badge confirms
+            it is set) — edit the row to replace it.
+          </p>
+          {spokeStatus && !spokeStatus.connected && (conns.data ?? []).some((c) => c.enabled) && (
+            <Banner kind="info">
+              No live connection to any hub right now — the spoke keeps retrying
+              with backoff; check a hub URL, that its cert pin matches, and that
+              your token is still enabled on the hub.
+            </Banner>
+          )}
+        </>
+    );
+  };
+
+  // The Servers section's load states as early returns (#141) — the old
+  // loading → error → empty → table ternary chain nested four deep in the
+  // JSX. A local function (not a module component): the table branch reads
+  // a dozen page-local bindings (expanded row, pending tags, patch/rotate/
+  // remove handlers), so a <PeersTable> would only move the problem into
+  // a prop list.
+  const renderPeersSection = () => {
+    if (peers.loading && !peers.data) return <Loading />;
+    if (peers.error && !peers.data) return <Banner>{peers.error}</Banner>;
+    if (!peers.data || peers.data.length === 0) {
+      return (
+        <>
+          {/* A registry that loaded empty and then failed to refresh is
+              not an authoritative empty list (#50 ocr): the failure has
+              to survive the empty branch, or an outage reads as truth. */}
+          {peers.error && (
+            <Banner>
+              Refresh failed — the server list may be incomplete. {peers.error}
+            </Banner>
+          )}
+          <Empty label="No servers enrolled yet. Users create server tokens on their My keys page." />
+        </>
+      );
+    }
+    return (
+        <>
+          {/* A failed reload keeps the table (#50): the rows are the
+              last known truth and the banner says what happened —
+              swapping the registry for a banner hid every peer. */}
+          {peers.error && (
+            <Banner>Refresh failed — showing the last loaded list. {peers.error}</Banner>
+          )}
+          <div className="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Owner</th>
+                <th>Status</th>
+                <th>Last seen</th>
+                <th>Version</th>
+                <th
+                  className="num"
+                  title="→ models this hub shares with the peer · ← models the peer shares with this hub. Expand a row for the names."
+                >
+                  Shared
+                </th>
+                <th>Enabled</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {peers.data.map((p) => {
+                const names = sharedNames(p, models.data ?? []);
+                // #107: inbound = the rows this spoke pushed to us, materialized
+                // on its peer://<id> backend (fedinbound.ts index — a map read
+                // per row). The join needs both loads; until they are in, the
+                // count column stays outbound-only rather than claiming a false
+                // zero.
+                const inboundKnown = !!models.data && !!backends.data;
+                const inbound = inboundIndex.fromPeer(p.id);
+                // #109: what this hub relays TO this peer from the other
+                // spokes' catalogs — the union of every OTHER ONLINE peer's
+                // materialized rows. Self-exclusion mirrors the server's
+                // relay set (catalogCtl.others, internal/fed/catalog.go:
+                // the destination is the only spoke excluded), and offline
+                // sources are skipped because a dead peer's relay set is
+                // cleared server-side (manager.go cats.set(peerID, nil)) —
+                // its rows linger disabled but are not being relayed. Honest
+                // caveat: the live relay set is the hub's in-memory spoke
+                // cache; these materialized rows are the client-visible
+                // proxy — they persist while the provider shares. Only the
+                // open row pays the union; the Shared column stays the
+                // share-list →/← counts (relayed rows are not folded in).
+                const relayedTo =
+                  expanded === p.id
+                    ? inboundIndex.relayedTo(
+                        (peers.data ?? []).filter((o) => o.id !== p.id && o.online).map((o) => o.id),
+                      )
+                    : [];
+                return (
+                  <Fragment key={p.id}>
+                    <tr>
+                      <td>
+                        <button
+                          className="btn small"
+                          title="Show which models this peer may see, which it shares with you and what this hub relays to it"
+                          aria-expanded={expanded === p.id}
+                          aria-label={`Show shared models for ${p.name}`}
+                          onClick={() => setExpanded(expanded === p.id ? null : p.id)}
+                        >
+                          {expanded === p.id ? '▾' : '▸'}
+                        </button>{' '}
+                        {p.name}
+                      </td>
+                      <td>{p.owner_name}</td>
+                      <td>
+                        {p.online ? (
+                          <span className="badge ok">online</span>
+                        ) : (
+                          <span className="badge err">offline</span>
+                        )}
+                      </td>
+                      <td className="nowrap" title={p.last_seen ? fmtDateTime(p.last_seen) : undefined}>
+                        {p.last_seen ? fmtAgo(p.last_seen) : 'never'}
+                      </td>
+                      <td className="mono">
+                        {p.version || '—'}
+                        {/* Small note (plan 2026-11-25-version-awareness):
+                            a connected peer running an older build than
+                            this hub — the peer's owner should update. */}
+                        {p.online && p.version_state === 'older' && (
+                          <span className="dim" title={`${p.version} is older than this server`}>
+                            {' '}
+                            old
+                          </span>
+                        )}
+                      </td>
+                      <td className="num">
+                        {inboundKnown
+                          ? `${p.shared_models} → / ${inbound.length} ←`
+                          : p.shared_models}
+                      </td>
+                      <td>
+                        <Toggle
+                          checked={p.enabled}
+                          ariaLabel={`Enable server ${p.name}`}
+                          disabled={pendingTags.has(`peer-${p.id}`)}
+                          onChange={(v) => withPending(`peer-${p.id}`, () => patch(p.id, v))}
+                        />
+                      </td>
+                      <td className="actions">
+                        <button className="btn small" onClick={() => rotate(p)}>
+                          Rotate token
+                        </button>
+                        <ConfirmButton label="Delete" onConfirm={() => remove(p)} />
+                      </td>
+                    </tr>
+                    {expanded === p.id && (
+                      <tr className="sub-row">
+                        <td colSpan={8}>
+                          {/* A failed catalog/backend load must never read
+                              as “nothing shared” — both lists need both. */}
+                          {catalogPlaceholder(models, backends) ?? (
+                            <>
+                              <div className="share-group">
+                                <span className="share-group-label">Shared to them:</span>{' '}
+                                {names.length === 0 ? (
+                                  <span className="dim">Nothing shared to this peer.</span>
+                                ) : (
+                                  names.map((m) => (
+                                    <ShareChip key={m.id} m={m} inbound={false} />
+                                  ))
+                                )}
+                              </div>
+                              <div className="share-group">
+                                <span className="share-group-label">Shared by them:</span>{' '}
+                                {inbound.length === 0 ? (
+                                  <span className="dim">Nothing shared by this peer.</span>
+                                ) : (
+                                  inbound.map((m) => (
+                                    <ShareChip key={m.id} m={m} inbound />
+                                  ))
+                                )}
+                              </div>
+                              {/* #109: hidden when empty — unlike the two
+                                  share directions there is nothing to say
+                                  about a peer the hub relays nothing to. */}
+                              {relayedTo.length > 0 && (
+                                <div className="share-group">
+                                  <span className="share-group-label">Relayed to them:</span>{' '}
+                                  {relayedTo.map(({ model: m, originPeerId }) => (
+                                    <ShareChip
+                                      key={m.id}
+                                      m={m}
+                                      inbound
+                                      title={`relayed from ${peerNameById.get(originPeerId) ?? `peer ${originPeerId}`}`}
+                                    />
+                                  ))}
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                );
+              })}
+            </tbody>
+          </table>
+          </div>
+        </>
+    );
+  };
+
   return (
     <div className="page">
       <div className="page-head">
@@ -551,178 +944,7 @@ export default function AdminFederationPage() {
           {curRole === 'spoke' && (
             <section className="panel">
               <h3>Hub connections</h3>
-              {conns.loading && !conns.data ? (
-                <Loading />
-              ) : conns.error && !conns.data ? (
-                <Banner>Could not load hub connections: {conns.error}</Banner>
-              ) : (
-                <>
-                  {(conns.data ?? []).length === 0 ? (
-                    <Empty label="This spoke has no hub connections yet — add one below to start sharing models over federation." />
-                  ) : (
-                    <div className="table-scroll">
-                      <table>
-                        <thead>
-                          <tr>
-                            <th>Label</th>
-                            <th>Hub URL</th>
-                            <th>Namespace</th>
-                            <th>Hub name</th>
-                            <th>Status</th>
-                            <th title="Publish state of the shared catalog. The publish set is spoke-global — every hub connection receives the same list — so the badge combines the channel state with that one verdict.">
-                                Publish
-                            </th>
-                            <th>Token</th>
-                            <th>Enabled</th>
-                            <th></th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {(conns.data ?? []).map((c) => {
-                            // #107: the spoke's mirror of the hub's Servers expand —
-                            // what THIS connection brought us (map reads on the
-                            // memoized index). The hub's own catalog rides
-                            // hub://c<conn>; catalogs the hub relays onward (other
-                            // spokes, peering partners) ride peer://c<conn>.* and are
-                            // labeled apart — they arrive on this channel but are not
-                            // the hub's own capacity. Outbound is deliberately not
-                            // repeated here: the spoke's publish set is spoke-global
-                            // (every connection receives the same list), so it lives
-                            // in the Publish badge and the Shared models section, not
-                            // per row.
-                            const own = inboundIndex.fromHub(c.id);
-                            const relayed = inboundIndex.relayedVia(c.id);
-                            return (
-                            <Fragment key={c.id}>
-                            <tr>
-                              <td>
-                                <button
-                                  className="btn small"
-                                  title="Show which models this hub shares with you and what it relays onward"
-                                  aria-expanded={expandedConn === c.id}
-                                  aria-label={`Show models shared by ${connLabel(c)}`}
-                                  onClick={() => setExpandedConn(expandedConn === c.id ? null : c.id)}
-                                >
-                                  {expandedConn === c.id ? '▾' : '▸'}
-                                </button>{' '}
-                                {connLabel(c)}
-                              </td>
-                              <td className="mono">{c.hub_url}</td>
-                              <td className="mono" title="models from this hub appear as <namespace>/<owner>/<model>">
-                                {c.slug}/
-                              </td>
-                              <td>{c.hub_name || '—'}</td>
-                              <td>
-                                {c.connected ? (
-                                  <span className="badge ok" title={c.hub_version ? `hub version ${c.hub_version}` : undefined}>
-                                    connected
-                                  </span>
-                                ) : (
-                                  <span className="badge err">offline</span>
-                                )}
-                              </td>
-                              <td>
-                                <PublishBadge
-                                  connected={c.connected}
-                                  publishKnown={publishKnown}
-                                  problems={publishProblems}
-                                />
-                              </td>
-                              <td>
-                                {c.token_set ? (
-                                  <span className="badge ok">set</span>
-                                ) : (
-                                  <span className="badge err">missing</span>
-                                )}
-                              </td>
-                              <td>
-                                <Toggle
-                                  checked={c.enabled}
-                                  ariaLabel={`Enable hub connection ${connLabel(c)}`}
-                                  disabled={pendingTags.has(`conn-${c.id}`)}
-                                  onChange={(v) => withPending(`conn-${c.id}`, () => patchConn(c, v))}
-                                />
-                              </td>
-                              <td className="actions">
-                                <button
-                                  className="btn small"
-                                  onClick={() =>
-                                    setConnModal({
-                                      id: c.id,
-                                      label: c.label,
-                                      hub_url: c.hub_url,
-                                      fed_token: '',
-                                      hub_pin: c.hub_pin,
-                                      enabled: c.enabled,
-                                    })
-                                  }
-                                >
-                                  Edit
-                                </button>
-                                <ConfirmButton label="Delete" onConfirm={() => removeConn(c)} />
-                              </td>
-                            </tr>
-                            {expandedConn === c.id && (
-                              <tr className="sub-row">
-                                <td colSpan={9}>
-                                  {catalogPlaceholder(models, backends) ?? (
-                                    <>
-                                      <div className="share-group">
-                                        <span className="share-group-label">Shared by this hub:</span>{' '}
-                                        {own.length === 0 ? (
-                                          <span className="dim">Nothing shared by this hub yet.</span>
-                                        ) : (
-                                          own.map((m) => <ShareChip key={m.id} m={m} inbound />)
-                                        )}
-                                      </div>
-                                      {relayed.length > 0 && (
-                                        <div className="share-group">
-                                          <span className="share-group-label">Relayed through this hub:</span>{' '}
-                                          {relayed.map((m) => <ShareChip key={m.id} m={m} inbound />)}
-                                        </div>
-                                      )}
-                                    </>
-                                  )}
-                                </td>
-                              </tr>
-                            )}
-                            </Fragment>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                  {conns.error && conns.data && (
-                    <Banner>Refresh failed: {conns.error}</Banner>
-                  )}
-                  <div className="modal-actions">
-                    <button
-                      className="btn primary"
-                      onClick={() =>
-                        setConnModal({ id: null, label: '', hub_url: '', fed_token: '', hub_pin: '', enabled: true })
-                      }
-                    >
-                      Add hub
-                    </button>
-                  </div>
-                  <p className="dim">
-                    The <b>namespace</b> is the prefix every model this hub shares with you
-                    carries here (<code className="mono">slug/owner/model</code>) — two hubs
-                    offering the same model never collide. The hub token is a secret: paste
-                    the <code className="mono">fed-…</code> token from the hub’s My keys page;
-                    it is stored on save and never shown again (the row’s token badge confirms
-                    it is set) — edit the row to replace it.
-                  </p>
-                  {spokeStatus && !spokeStatus.connected && (conns.data ?? []).some((c) => c.enabled) && (
-                    <Banner kind="info">
-                      No live connection to any hub right now — the spoke keeps retrying
-                      with backoff; check a hub URL, that its cert pin matches, and that
-                      your token is still enabled on the hub.
-                    </Banner>
-                  )}
-                </>
-              )}
+              {renderConnsSection()}
               {/* The publish diagnosis rides the SETTINGS payload, not the
                   connections one: a first-load failure of the connections
                   endpoint must not swallow it. Rendered from settings state
@@ -776,192 +998,7 @@ export default function AdminFederationPage() {
           {curRole === 'hub' && (
             <section className="panel">
               <h3>Servers</h3>
-              {peers.loading && !peers.data ? (
-                <Loading />
-              ) : peers.error && !peers.data ? (
-                <Banner>{peers.error}</Banner>
-              ) : !peers.data || peers.data.length === 0 ? (
-                <>
-                  {/* A registry that loaded empty and then failed to refresh is
-                      not an authoritative empty list (#50 ocr): the failure has
-                      to survive the empty branch, or an outage reads as truth. */}
-                  {peers.error && (
-                    <Banner>
-                      Refresh failed — the server list may be incomplete. {peers.error}
-                    </Banner>
-                  )}
-                  <Empty label="No servers enrolled yet. Users create server tokens on their My keys page." />
-                </>
-              ) : (
-                <>
-                  {/* A failed reload keeps the table (#50): the rows are the
-                      last known truth and the banner says what happened —
-                      swapping the registry for a banner hid every peer. */}
-                  {peers.error && (
-                    <Banner>Refresh failed — showing the last loaded list. {peers.error}</Banner>
-                  )}
-                  <div className="table-scroll">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Name</th>
-                        <th>Owner</th>
-                        <th>Status</th>
-                        <th>Last seen</th>
-                        <th>Version</th>
-                        <th
-                          className="num"
-                          title="→ models this hub shares with the peer · ← models the peer shares with this hub. Expand a row for the names."
-                        >
-                          Shared
-                        </th>
-                        <th>Enabled</th>
-                        <th></th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {peers.data.map((p) => {
-                        const names = sharedNames(p, models.data ?? []);
-                        // #107: inbound = the rows this spoke pushed to us, materialized
-                        // on its peer://<id> backend (fedinbound.ts index — a map read
-                        // per row). The join needs both loads; until they are in, the
-                        // count column stays outbound-only rather than claiming a false
-                        // zero.
-                        const inboundKnown = !!models.data && !!backends.data;
-                        const inbound = inboundIndex.fromPeer(p.id);
-                        // #109: what this hub relays TO this peer from the other
-                        // spokes' catalogs — the union of every OTHER ONLINE peer's
-                        // materialized rows. Self-exclusion mirrors the server's
-                        // relay set (catalogCtl.others, internal/fed/catalog.go:
-                        // the destination is the only spoke excluded), and offline
-                        // sources are skipped because a dead peer's relay set is
-                        // cleared server-side (manager.go cats.set(peerID, nil)) —
-                        // its rows linger disabled but are not being relayed. Honest
-                        // caveat: the live relay set is the hub's in-memory spoke
-                        // cache; these materialized rows are the client-visible
-                        // proxy — they persist while the provider shares. Only the
-                        // open row pays the union; the Shared column stays the
-                        // share-list →/← counts (relayed rows are not folded in).
-                        const relayedTo =
-                          expanded === p.id
-                            ? inboundIndex.relayedTo(
-                                (peers.data ?? []).filter((o) => o.id !== p.id && o.online).map((o) => o.id),
-                              )
-                            : [];
-                        return (
-                          <Fragment key={p.id}>
-                            <tr>
-                              <td>
-                                <button
-                                  className="btn small"
-                                  title="Show which models this peer may see, which it shares with you and what this hub relays to it"
-                                  aria-expanded={expanded === p.id}
-                                  aria-label={`Show shared models for ${p.name}`}
-                                  onClick={() => setExpanded(expanded === p.id ? null : p.id)}
-                                >
-                                  {expanded === p.id ? '▾' : '▸'}
-                                </button>{' '}
-                                {p.name}
-                              </td>
-                              <td>{p.owner_name}</td>
-                              <td>
-                                {p.online ? (
-                                  <span className="badge ok">online</span>
-                                ) : (
-                                  <span className="badge err">offline</span>
-                                )}
-                              </td>
-                              <td className="nowrap" title={p.last_seen ? fmtDateTime(p.last_seen) : undefined}>
-                                {p.last_seen ? fmtAgo(p.last_seen) : 'never'}
-                              </td>
-                              <td className="mono">
-                                {p.version || '—'}
-                                {/* Small note (plan 2026-11-25-version-awareness):
-                                    a connected peer running an older build than
-                                    this hub — the peer's owner should update. */}
-                                {p.online && p.version_state === 'older' && (
-                                  <span className="dim" title={`${p.version} is older than this server`}>
-                                    {' '}
-                                    old
-                                  </span>
-                                )}
-                              </td>
-                              <td className="num">
-                                {inboundKnown
-                                  ? `${p.shared_models} → / ${inbound.length} ←`
-                                  : p.shared_models}
-                              </td>
-                              <td>
-                                <Toggle
-                                  checked={p.enabled}
-                                  ariaLabel={`Enable server ${p.name}`}
-                                  disabled={pendingTags.has(`peer-${p.id}`)}
-                                  onChange={(v) => withPending(`peer-${p.id}`, () => patch(p.id, v))}
-                                />
-                              </td>
-                              <td className="actions">
-                                <button className="btn small" onClick={() => rotate(p)}>
-                                  Rotate token
-                                </button>
-                                <ConfirmButton label="Delete" onConfirm={() => remove(p)} />
-                              </td>
-                            </tr>
-                            {expanded === p.id && (
-                              <tr className="sub-row">
-                                <td colSpan={8}>
-                                  {/* A failed catalog/backend load must never read
-                                      as “nothing shared” — both lists need both. */}
-                                  {catalogPlaceholder(models, backends) ?? (
-                                    <>
-                                      <div className="share-group">
-                                        <span className="share-group-label">Shared to them:</span>{' '}
-                                        {names.length === 0 ? (
-                                          <span className="dim">Nothing shared to this peer.</span>
-                                        ) : (
-                                          names.map((m) => (
-                                            <ShareChip key={m.id} m={m} inbound={false} />
-                                          ))
-                                        )}
-                                      </div>
-                                      <div className="share-group">
-                                        <span className="share-group-label">Shared by them:</span>{' '}
-                                        {inbound.length === 0 ? (
-                                          <span className="dim">Nothing shared by this peer.</span>
-                                        ) : (
-                                          inbound.map((m) => (
-                                            <ShareChip key={m.id} m={m} inbound />
-                                          ))
-                                        )}
-                                      </div>
-                                      {/* #109: hidden when empty — unlike the two
-                                          share directions there is nothing to say
-                                          about a peer the hub relays nothing to. */}
-                                      {relayedTo.length > 0 && (
-                                        <div className="share-group">
-                                          <span className="share-group-label">Relayed to them:</span>{' '}
-                                          {relayedTo.map(({ model: m, originPeerId }) => (
-                                            <ShareChip
-                                              key={m.id}
-                                              m={m}
-                                              inbound
-                                              title={`relayed from ${peerNameById.get(originPeerId) ?? `peer ${originPeerId}`}`}
-                                            />
-                                          ))}
-                                        </div>
-                                      )}
-                                    </>
-                                  )}
-                                </td>
-                              </tr>
-                            )}
-                          </Fragment>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                  </div>
-                </>
-              )}
+              {renderPeersSection()}
             </section>
           )}
 
@@ -1063,7 +1100,7 @@ export default function AdminFederationPage() {
       {/* Fed-performance drawer (#88): the whole old page, same data and
           actions, behind one button in the page head. Escape / the × close
           it (Drawer's contract); the body loads on first open. */}
-      {perfOpen && (
+      {perfOpen && curRole !== 'standalone' && (
         <Drawer title="Federation performance" onClose={() => setPerfOpen(false)} wide>
           <Suspense fallback={<Loading label="Loading performance…" />}>
             <FedPerfContent />

@@ -161,9 +161,12 @@ test('#88 the Fed-performance drawer opens from the page head and closes back', 
   assert.match(fed, /onClick=\{\(\) => setPerfOpen\(true\)\}/);
   assert.match(
     fed,
-    /\{perfOpen && \(\s*<Drawer title="Federation performance" onClose=\{\(\) => setPerfOpen\(false\)\} wide>/,
-    'the drawer renders only while open and its onClose clears the flag',
+    /\{perfOpen && curRole !== 'standalone' && \(\s*<Drawer title="Federation performance" onClose=\{\(\) => setPerfOpen\(false\)\} wide>/,
+    'the drawer renders only while open (and the role still owns it, #141) and its onClose clears the flag',
   );
+  // #141: the role guard mirrors the #90 peering contract — the drawer must
+  // not stay mounted when the role moves to standalone under it.
+  assert.match(fed, /if \(curRole === 'standalone'\) setPerfOpen\(false\);/);
   // The body is the whole old page, code-split behind Suspense.
   assert.match(
     fed,

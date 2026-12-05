@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useLayoutEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api } from '../api';
 import type { FedPerfStats } from '../api';
@@ -66,7 +66,11 @@ export default function FedPerfContent() {
     win,
     data: null,
   });
-  useEffect(() => {
+  // useLayoutEffect, not useEffect (#141): a passive effect runs AFTER the
+  // browser paints, so the commit where a fresh payload lands would render
+  // the new figures under the previous window's label for one paint — the
+  // exact disagreement this `shown` pair exists to prevent.
+  useLayoutEffect(() => {
     const next = nextShownWindow(shown, win, perf.data, perf.stale);
     if (next) setShown(next);
   }, [shown, win, perf.data, perf.stale]);
@@ -157,6 +161,33 @@ function PerfPanel({
 }
 
 /** The charts + the per-peer headline cards, from one hub payload. */
+/** The stat picker shared by both latency panels (#141): one option list
+ *  kept in step with the LatencyStat union instead of two verbatim copies,
+ *  carrying its own accessible name (the wrapping <label> holds no text). */
+function LatencyStatSelect({
+  value,
+  onChange,
+  ariaLabel,
+}: {
+  value: LatencyStat;
+  onChange: (s: LatencyStat) => void;
+  ariaLabel: string;
+}) {
+  return (
+    <select
+      className="input"
+      aria-label={ariaLabel}
+      value={value}
+      onChange={(e) => onChange(e.target.value as LatencyStat)}
+    >
+      <option value="min">min</option>
+      <option value="avg">avg</option>
+      <option value="p95">p95</option>
+      <option value="max">max</option>
+    </select>
+  );
+}
+
 function Body({
   perf,
   winLabel,
@@ -193,6 +224,12 @@ function Body({
       <div className="cards">
         {perf.peers.map((p) => {
           const h = perfHeadline(p.peak_concurrency, perf.max_inflight);
+          // The no-cap branch must degrade a drifted (non-finite/negative)
+          // peak the same way perfHeadline does for the capped one — a raw
+          // print would render "NaN peak concurrent" on exactly the payload
+          // shape the helper was written to survive (#141).
+          const peakOk = Number.isFinite(p.peak_concurrency) && p.peak_concurrency >= 0;
+          const peakText = peakOk ? fmtInt(p.peak_concurrency) : '—';
           return (
             <Card
               key={p.peer_id}
@@ -202,7 +239,7 @@ function Body({
                 capSet
                   ? `${fmtInt(p.requests)} requests ${winLabel} · peak ${p.peak_concurrency}/${perf.max_inflight} concurrent` +
                     ' · the cap is instantaneous, so bucketed charts read at or below it'
-                  : `${fmtInt(p.requests)} requests ${winLabel} · peak ${p.peak_concurrency} concurrent · no channel cap configured`
+                  : `${fmtInt(p.requests)} requests ${winLabel} · peak ${peakText} concurrent · no channel cap configured`
               }
               value={
                 capSet ? (
@@ -214,7 +251,7 @@ function Body({
                   </>
                 ) : (
                   <>
-                    {p.peak_concurrency} <span className="card-value-sub">peak concurrent</span>
+                    {peakText} <span className="card-value-sub">peak concurrent</span>
                     <div className="card-value-sub">no cap configured</div>
                   </>
                 )
@@ -262,16 +299,7 @@ function Body({
         title={`Request latency — fed-served vs local (${winLabel})`}
         note={
           <label className="field">
-            <select
-              className="input"
-              value={stat}
-              onChange={(e) => setStat(e.target.value as LatencyStat)}
-            >
-              <option value="min">min</option>
-              <option value="avg">avg</option>
-              <option value="p95">p95</option>
-              <option value="max">max</option>
-            </select>
+            <LatencyStatSelect value={stat} onChange={setStat} ariaLabel="Latency statistic" />
           </label>
         }
         labels={labels}
@@ -294,16 +322,11 @@ function Body({
           title={`Link latency (ms) (${winLabel})`}
           note={
             <label className="field">
-              <select
-                className="input"
+              <LatencyStatSelect
                 value={linkStat}
-                onChange={(e) => setLinkStat(e.target.value as LatencyStat)}
-              >
-                <option value="min">min</option>
-                <option value="avg">avg</option>
-                <option value="p95">p95</option>
-                <option value="max">max</option>
-              </select>
+                onChange={setLinkStat}
+                ariaLabel="Link latency statistic"
+              />
             </label>
           }
           labels={labels}
@@ -333,8 +356,12 @@ function Body({
         <b>including queue wait</b>, so the fed-vs-local {stat} gap is effectively the WAN + tunnel
         cost, not tunnel overhead alone. Concurrency reconstructs each request’s busy window
         [ts − latency, ts] and counts simultaneous overlaps per bucket; the ceilings (
-        {perf.max_inflight} concurrent per channel, {fmtInt(perf.req_per_min_ceiling)}/min
-        sustained per peer) are policy, not physics.
+        {/* The cards above say "no cap configured" when none is set — the
+            footnote must not then state a ceiling of 0 (#141). */}
+        {capSet
+          ? `${perf.max_inflight} concurrent per channel, ${fmtInt(perf.req_per_min_ceiling)}/min sustained per peer`
+          : `${fmtInt(perf.req_per_min_ceiling)}/min sustained per peer, no channel cap configured`}
+        ) are policy, not physics.
       </p>
     </>
   );

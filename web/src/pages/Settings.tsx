@@ -1,8 +1,9 @@
 import { useState } from 'react';
-import type { FormEvent } from 'react';
+import type { FormEvent, ReactNode } from 'react';
 import { api, errMsg } from '../api';
 import type { TlsView } from '../api';
 import { useLoad } from '../useLoad';
+import type { LoadState } from '../useLoad';
 import { retentionOptions } from '../retention';
 import { apiBaseUrl } from '../relayurl';
 import { buildSettingsPut } from '../settingsPut';
@@ -101,142 +102,138 @@ export default function SettingsPage() {
         <h2>Settings</h2>
       </div>
 
-      {settings.loading && !settings.data ? (
-        <Loading />
-      ) : !settings.data ? (
-        <Banner>{settings.error ?? 'Could not load settings.'}</Banner>
-      ) : (
-        <>
-          {/* A failed re-read must not swap the form for a bare banner
-              (#41 ocr round): keep the last loaded values with an inline
-              warning + retry, the Backends pattern. */}
-          {settings.error && (
-            <Banner>
-              Refresh failed — showing the last loaded settings: {settings.error}{' '}
-              <button className="btn small" onClick={() => settings.reload()}>
-                Retry
-              </button>
-            </Banner>
-          )}
-          <form className="panel form-stack settings-form settings-form-wide" onSubmit={save}>
-            <Field label="Currency code (ISO 4217, shown with every cost)">
+      <LoadGate load={settings} errorText="Could not load settings.">
+        {/* A failed re-read must not swap the form for a bare banner
+            (#41 ocr round): keep the last loaded values with an inline
+            warning + retry, the Backends pattern. */}
+        {settings.error && (
+          <Banner>
+            Refresh failed — showing the last loaded settings: {settings.error}{' '}
+            <button className="btn small" onClick={() => settings.reload()}>
+              Retry
+            </button>
+          </Banner>
+        )}
+        <form className="panel form-stack settings-form settings-form-wide" onSubmit={save}>
+          <Field label="Currency code (ISO 4217, shown with every cost)">
+            <input
+              className="input"
+              maxLength={5}
+              value={current}
+              onChange={(e) => setCurrency(e.target.value.toUpperCase())}
+            />
+          </Field>
+          <Field label="Usage data retention">
+            <select
+              className="input"
+              value={currentRetention}
+              onChange={(e) => setRetention(Number(e.target.value))}
+            >
+              {/* The server may hold a window outside the presets (the API
+                  accepts any 30..3650); retentionOptions keeps it visible
+                  instead of rendering the select blank. */}
+              {retentionOptions(currentRetention).map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+          </Field>
+          <p className="dim">
+            Usage rows older than the retention window are deleted once a day (and
+            right after you lower it here). Keep forever never deletes anything; the
+            database file keeps the space freed by purged rows for reuse.
+          </p>
+          {/* CheckboxField, not Field: Field renders a <label>, and a
+              checkbox-line <label> nested inside it is invalid HTML with
+              double activation — clicking the caption toggles twice
+              (ticket #41). */}
+          <CheckboxField label="Warn when this relay is out of date">
+            <label className="checkbox-line">
               <input
-                className="input"
-                maxLength={5}
-                value={current}
-                onChange={(e) => setCurrency(e.target.value.toUpperCase())}
+                type="checkbox"
+                checked={currentVersionWarn}
+                onChange={(e) => setVersionWarn(e.target.checked)}
               />
-            </Field>
-            <Field label="Usage data retention">
-              <select
-                className="input"
-                value={currentRetention}
-                onChange={(e) => setRetention(Number(e.target.value))}
-              >
-                {/* The server may hold a window outside the presets (the API
-                    accepts any 30..3650); retentionOptions keeps it visible
-                    instead of rendering the select blank. */}
-                {retentionOptions(currentRetention).map((o) => (
-                  <option key={o.value} value={o.value}>
-                    {o.label}
-                  </option>
-                ))}
-              </select>
-            </Field>
-            <p className="dim">
-              Usage rows older than the retention window are deleted once a day (and
-              right after you lower it here). Keep forever never deletes anything; the
-              database file keeps the space freed by purged rows for reuse.
-            </p>
-            {/* CheckboxField, not Field: Field renders a <label>, and a
-                checkbox-line <label> nested inside it is invalid HTML with
-                double activation — clicking the caption toggles twice
-                (ticket #41). */}
-            <CheckboxField label="Warn when this relay is out of date">
-              <label className="checkbox-line">
-                <input
-                  type="checkbox"
-                  checked={currentVersionWarn}
-                  onChange={(e) => setVersionWarn(e.target.checked)}
-                />
-                <span>
-                  Show a red banner to all users when a connected server runs a newer
-                  version than this relay
-                </span>
-              </label>
-            </CheckboxField>
-            <CheckboxField label="Let users register their own backends">
-              <label className="checkbox-line">
-                <input
-                  type="checkbox"
-                  checked={currentUserBackends}
-                  onChange={(e) => setUserBackends(e.target.checked)}
-                />
-                <span>
-                  Users get a “My backends” page to register and sync their own
-                  backends (owned by them, credited in the fairness ledger).
-                  Meant for spoke / standalone boxes — on a hub keep this off:
-                  user capacity arrives through federation instead.
-                </span>
-              </label>
-            </CheckboxField>
-            <CheckboxField label="Allow private targets for user backends">
-              <label className="checkbox-line">
-                <input
-                  type="checkbox"
-                  // Gated on the master toggle: while user registration is off
-                  // this flag means nothing, and letting it be armed early
-                  // would pre-disable the SSRF guard for the moment someone
-                  // enables the feature. Disabled + visually off; a save that
-                  // turns the master off disarms it too (see settingsPut.ts).
-                  checked={currentUserBackends && currentUbAllowPrivate}
-                  disabled={!currentUserBackends}
-                  title={
-                    currentUserBackends
-                      ? undefined
-                      : 'Turn on user backend registration first — while that is off this flag is kept off'
-                  }
-                  onChange={(e) => setUbAllowPrivate(e.target.checked)}
-                />
-                <span>
-                  By default user-supplied backend URLs may not point at link-local
-                  or cloud-metadata addresses (169.254.0.0/16, fe80::/10 — cheap
-                  SSRF defence; private LAN ranges and localhost are always
-                  allowed). Check this to drop that block entirely. Only
-                  meaningful while user registration is on.
-                </span>
-              </label>
-            </CheckboxField>
-            <div>
-              <button className="btn primary" type="submit" disabled={busy || !dirty}>
-                {busy ? 'Saving…' : 'Save'}
-              </button>
-            </div>
-          </form>
+              <span>
+                Show a red banner to all users when a connected server runs a newer
+                version than this relay
+              </span>
+            </label>
+          </CheckboxField>
+          <CheckboxField label="Let users register their own backends">
+            <label className="checkbox-line">
+              <input
+                type="checkbox"
+                checked={currentUserBackends}
+                onChange={(e) => setUserBackends(e.target.checked)}
+              />
+              <span>
+                Users get a “My backends” page to register and sync their own
+                backends (owned by them, credited in the fairness ledger).
+                Meant for spoke / standalone boxes — on a hub keep this off:
+                user capacity arrives through federation instead.
+              </span>
+            </label>
+          </CheckboxField>
+          <CheckboxField label="Allow private targets for user backends">
+            {/* The why-this-is-disabled note rides the LABEL, not the input
+                (#141): disabled form controls do not dispatch pointer
+                events, so a title on the checkbox is never shown in
+                Chromium/Safari — the flag would just look broken. */}
+            <label
+              className="checkbox-line"
+              title={
+                currentUserBackends
+                  ? undefined
+                  : 'Turn on user backend registration first — while that is off this flag is kept off'
+              }
+            >
+              <input
+                type="checkbox"
+                // Gated on the master toggle: while user registration is off
+                // this flag means nothing, and letting it be armed early
+                // would pre-disable the SSRF guard for the moment someone
+                // enables the feature. Disabled + visually off; a save that
+                // turns the master off disarms it too (see settingsPut.ts).
+                checked={currentUserBackends && currentUbAllowPrivate}
+                disabled={!currentUserBackends}
+                onChange={(e) => setUbAllowPrivate(e.target.checked)}
+              />
+              <span>
+                By default user-supplied backend URLs may not point at link-local
+                or cloud-metadata addresses (169.254.0.0/16, fe80::/10 — cheap
+                SSRF defence; private LAN ranges and localhost are always
+                allowed). Check this to drop that block entirely. Only
+                meaningful while user registration is on.
+              </span>
+            </label>
+          </CheckboxField>
+          <div>
+            <button className="btn primary" type="submit" disabled={busy || !dirty}>
+              {busy ? 'Saving…' : 'Save'}
+            </button>
+          </div>
+        </form>
 
-          <section className="panel">
-            <h3>Public URLs</h3>
-            {info.loading && !info.data ? (
-              <Loading />
-            ) : info.error ? (
-              <Banner>{info.error}</Banner>
-            ) : (
-              <div className="form-stack">
-                <CopyField
-                  label="Relay URL (what users put in their apps)"
-                  value={apiBaseUrl(info.data?.relay_url)}
-                  hint="Not configured by the admin (PUBLIC_RELAY_URL)."
-                />
-                <CopyField
-                  label="Dashboard URL"
-                  value={info.data?.dashboard_url ?? ''}
-                  hint="Not configured by the admin (PUBLIC_DASHBOARD_URL)."
-                />
-              </div>
-            )}
-          </section>
-        </>
-      )}
+        <section className="panel">
+          <h3>Public URLs</h3>
+          <LoadGate load={info} errorText="Could not load the public URLs.">
+            <div className="form-stack">
+              <CopyField
+                label="Relay URL (what users put in their apps)"
+                value={apiBaseUrl(info.data?.relay_url)}
+                hint="Not configured by the admin (PUBLIC_RELAY_URL)."
+              />
+              <CopyField
+                label="Dashboard URL"
+                value={info.data?.dashboard_url ?? ''}
+                hint="Not configured by the admin (PUBLIC_DASHBOARD_URL)."
+              />
+            </div>
+          </LoadGate>
+        </section>
+      </LoadGate>
 
       <TlsPanel />
     </div>
@@ -249,6 +246,35 @@ export default function SettingsPage() {
  * this cert; peers pin its fingerprint. A relay behind a TLS-terminating
  * reverse proxy with a real cert needs none of this — the note says so.
  */
+/**
+ * One useLoad feed rendered as early returns instead of a nested ternary
+ * (#141): spinner while the first payload is in flight, a banner with a
+ * retry when there is nothing to show, children once data exists. A failed
+ * refresh that still has the previous payload keeps showing it — the same
+ * degrade the settings form above already does with its own banner.
+ */
+function LoadGate({
+  load,
+  errorText,
+  children,
+}: {
+  load: Pick<LoadState<unknown>, 'loading' | 'data' | 'error' | 'reload'>;
+  errorText: string;
+  children: ReactNode;
+}) {
+  if (load.loading && !load.data) return <Loading />;
+  if (!load.data)
+    return (
+      <Banner>
+        {load.error ?? errorText}{' '}
+        <button className="btn small" onClick={() => load.reload()}>
+          Retry
+        </button>
+      </Banner>
+    );
+  return <>{children}</>;
+}
+
 function TlsPanel() {
   const toast = useToast();
   const tls = useLoad(() => api.tls(), []);

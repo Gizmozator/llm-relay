@@ -102,10 +102,15 @@ export default function FairnessPage() {
                   </table>
                 </div>
               )}
-              <p className="dim footnote">
-                This is part of your <b>Consumed</b> column above — the fairness table adds it to
-                what you spent on other local accounts’ hardware.
-              </p>
+              {/* The footnote explains the table — under the empty state it
+                  would point at nothing and contradict the "you spent
+                  nothing" line above it (#141). */}
+              {d.consumed.length > 0 && (
+                <p className="dim footnote">
+                  This is part of your <b>Consumed</b> column above — the fairness table adds it to
+                  what you spent on other local accounts’ hardware.
+                </p>
+              )}
             </section>
           )}
         </>
