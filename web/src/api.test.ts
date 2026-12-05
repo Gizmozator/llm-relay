@@ -11,6 +11,8 @@ import {
   DEFAULT_REQUEST_TIMEOUT_MS,
   EXPORT_TIMEOUT_MS,
   api,
+  passwordTooLong,
+  passwordTooShort,
   request,
 } from './api.ts';
 import { buildSettingsPut } from './settingsPut.ts';
@@ -222,4 +224,24 @@ test('putSettings drops untouched fields — the tri-state reaches the wire', as
   );
   assert.ok(sent, 'the PUT must reach fetch');
   assert.deepEqual(sent, { currency: 'EUR', version_warn: false });
+});
+
+// ---- password policy mirrors the server's byte rule (#140) ----------------
+
+test('passwordTooShort counts UTF-8 bytes, not UTF-16 code units (#140)', () => {
+  assert.equal(passwordTooShort('abc'), true); // 3 bytes < 8
+  assert.equal(passwordTooShort('1234567'), true); // 7 bytes < 8
+  assert.equal(passwordTooShort('12345678'), false); // exactly 8
+  // 5 CJK characters are 15 bytes: valid server-side (Go len() counts
+  // bytes), yet the old .length check rejected them client-side.
+  assert.equal(passwordTooShort('パスワード'), false);
+});
+
+test('passwordTooLong mirrors the server 72-byte bcrypt cap (#140)', () => {
+  assert.equal(passwordTooLong('a'.repeat(72)), false);
+  assert.equal(passwordTooLong('a'.repeat(73)), true);
+  // 24 CJK characters are 72 bytes and fit; 25 are 75 bytes and would only
+  // fail after a round-trip without this client-side mirror.
+  assert.equal(passwordTooLong('あ'.repeat(24)), false);
+  assert.equal(passwordTooLong('あ'.repeat(25)), true);
 });

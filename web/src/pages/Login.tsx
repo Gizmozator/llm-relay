@@ -4,7 +4,7 @@ import type { FormEvent } from 'react';
 import { Navigate } from 'react-router-dom';
 import { useAuth } from '../auth';
 import { brandName } from '../brand';
-import { errMsg, MIN_PASSWORD_LEN, passwordTooShort } from '../api';
+import { errMsg, MAX_PASSWORD_BYTES, MIN_PASSWORD_LEN, passwordTooLong, passwordTooShort } from '../api';
 import { Banner, Field } from '../components/ui';
 
 type Mode = 'signin' | 'signup';
@@ -40,8 +40,8 @@ export default function LoginPage() {
     e.preventDefault();
     // Same shared policy the admin user forms gate on (api.ts) — signup
     // only: signing in with an old short password stays allowed.
-    if (mode === 'signup' && passwordTooShort(password)) {
-      setError(`password must be at least ${MIN_PASSWORD_LEN} characters`);
+    if (mode === 'signup' && (passwordTooShort(password) || passwordTooLong(password))) {
+      setError(`password must be ${MIN_PASSWORD_LEN}–${MAX_PASSWORD_BYTES} bytes`);
       return;
     }
     if (busyRef.current) return;
