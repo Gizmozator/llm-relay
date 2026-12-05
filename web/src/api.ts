@@ -114,6 +114,10 @@ export interface AdminUser {
   role: Role;
   disabled: boolean;
   created_at: string;
+  /** The name this account was created with, kept from the first rename on
+   *  (#134). Admin-only like price_multiplier — never on /api/me or the
+   *  login response. Absent when the account has never been renamed. */
+  previous_username?: string;
   /** Admin-only: never exposed on /api/me. */
   price_multiplier: number;
   /** Per-user fairness red-limit override (ticket #26): the maximum red
@@ -1316,7 +1320,8 @@ export const api = {
   signup: (username: string, password: string, code: string) =>
     request<Session>('POST', '/api/signup', { body: { username, password, code } }),
   me: () => request<User>('GET', '/api/me'),
-  patchMe: (display_name: string) => request<User>('PATCH', '/api/me', { body: { display_name } }),
+  patchMe: (patch: { display_name?: string; username?: string }) =>
+    request<User>('PATCH', '/api/me', { body: patch }),
   changePassword: (old_password: string, new_password: string) =>
     request<void>('POST', '/api/auth/change_password', {
       body: { old_password, new_password },
@@ -1414,6 +1419,10 @@ export const api = {
       disabled?: boolean;
       role?: Role;
       display_name?: string;
+      /** Rename the account (#134): create's rules apply server-side, a
+       *  taken name rejects with "username taken"; the original name moves
+       *  to previous_username and sessions/keys keep working. */
+      username?: string;
       price_multiplier?: number;
       /** Fairness red-limit override (ticket #26): ≥ 0 sets it, a negative
        *  value clears it back to inherit; absent leaves it unchanged. */

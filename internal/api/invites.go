@@ -234,15 +234,11 @@ func (s *Server) Signup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "password must be at most 72 bytes")
 		return
 	}
-	if len(in.Username) > maxUsernameBytes {
-		writeErr(w, http.StatusBadRequest, errUsernameTooLong)
-		return
-	}
-	// The audit actor namespace is reserved (#135): the invite flow's
-	// user.create/invite.use pair would land under an actor no human may
-	// own, and the trail can never be corrected later.
-	if reservedActorName(in.Username) {
-		writeErr(w, http.StatusBadRequest, "username is reserved")
+	// The shared username gate (#83 cap, #135 reserved actors): the invite
+	// flow's user.create/invite.use pair would land under a reserved actor
+	// no human may own, and the trail can never be corrected later.
+	if _, bad := validateUsername(in.Username); bad != "" {
+		writeErr(w, http.StatusBadRequest, bad)
 		return
 	}
 	hash, err := auth.HashPassword(in.Password)

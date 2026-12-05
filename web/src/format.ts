@@ -156,6 +156,14 @@ export function utf8ByteLen(s: string): number {
  *  an input's maxLength counts UTF-16 characters, a different unit. */
 export const DISPLAY_NAME_MAX_BYTES = 64;
 
+/**
+ * Server cap on a username in UTF-8 bytes (maxUsernameBytes in api.go, #83).
+ * The rename fields mirror it client-side (#134) so an over-long name is
+ * caught before the round-trip; same single-source rule as
+ * DISPLAY_NAME_MAX_BYTES.
+ */
+export const USERNAME_MAX_BYTES = 64;
+
 export async function copyToClipboard(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);

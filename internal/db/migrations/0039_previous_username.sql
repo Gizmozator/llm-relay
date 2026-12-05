@@ -1,0 +1,18 @@
+-- 0039: keep the ORIGINAL username across renames (#134).
+--
+-- users.previous_username — the name the account was created with. The
+-- FIRST rename stamps it with the old name and later renames never rewrite
+-- it (store.RenameUser COALESCEs the column), so an admin can always see
+-- what a renamed account was originally called, however many times it has
+-- moved since. NULL = never renamed.
+--
+-- Admin-only surface: the column rides store.User (the admin user list and
+-- the admin create/update responses). It is deliberately absent from
+-- userView — the shape login, GET /api/me and PATCH /api/me serve the
+-- account's own client — and federation never carries spoke-local usernames
+-- at all, so no federated surface can leak it.
+--
+-- No UNIQUE constraint: an original name is not unique. "al" renames away
+-- and a fresh account later takes "al" and renames too — two rows then
+-- share the original name, which is exactly what the trail should show.
+ALTER TABLE users ADD COLUMN previous_username TEXT;

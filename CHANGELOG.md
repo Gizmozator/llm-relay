@@ -7,6 +7,12 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- dashboard: the Account dialog gained a username field (self rename, byte-capped like the server, header updates without re-login) and the Users page row edits usernames directly, showing renamed accounts as "formerly known as X" to admins (#134)
+
+- users can rename their own username (`PATCH /api/me`) and admins any user (`PATCH /api/admin/users/{id}`): a taken name answers 409 using login's own case-sensitive lookup semantics, the original name is kept admin-only (`previous_username`), every rename is audited `old → new`, and sessions/API keys survive the rename untouched (#134)
+
+- store: `users.previous_username` (migration 0039) + `RenameUser` — a collision-checked username rename that keeps the original name and leaves the token epoch untouched (#134)
+
 - dashboard pages: login returns to the page you asked for and clears secrets on mode switch, the audit filters no longer snap to page 1 on a no-op edit, chat autoscroll sticks to the bottom and surfaces a failed currency read, key/server removals await their refresh before claiming success, the federation currency loads only when a role needs it, unlabeled inputs got accessible names, and nested ternaries became early-return render helpers (#141)
 
 - dashboard components: the error screen takes focus, drawer rows group under their headings, copy buttons show an explicit failure verdict, name fields validate in bytes like the server and say so, and several panels flattened nested ternaries into early returns (#141)

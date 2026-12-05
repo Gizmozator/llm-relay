@@ -1085,8 +1085,9 @@ func TestPasswordLengthCap(t *testing.T) {
 }
 
 // #83: the username cap guards admin create (the signup twin is
-// TestSignupUsernameCap). AdminUpdateUser has no username field — accounts
-// are not renamed — so create is the only admin-side username writer.
+// TestSignupUsernameCap). #134 later gave AdminUpdateUser a username field
+// (rename) — the rename paths route through the same validateUsername gate,
+// pinned in rename134_test.go.
 func TestUsernameLengthCap(t *testing.T) {
 	e := newTestEnv(t, http.NotFoundHandler())
 	admin := login(t, e)

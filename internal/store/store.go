@@ -71,23 +71,35 @@ type User struct {
 	// account is never cut off (#58). Admins are exempt and never consult
 	// it.
 	FedRedLimit *float64 `json:"fed_red_limit"`
+	// PreviousUsername is the name the account was created with, stamped on
+	// the FIRST rename and preserved through every later one (#134).
+	// ADMIN-ONLY: it rides the admin user payloads (ListUsers, admin
+	// create/update responses) and must never enter userView — the shape
+	// login and /api/me serve the account's own client — nor any federated
+	// surface. nil = never renamed.
+	PreviousUsername *string `json:"previous_username,omitempty"`
 }
 
 const userCols = `id, username, display_name, role, disabled, created_at, price_multiplier,
-	COALESCE(pass_changed_at,''), COALESCE(tokens_valid_after,''), fed_red_limit`
+	COALESCE(pass_changed_at,''), COALESCE(tokens_valid_after,''), fed_red_limit, previous_username`
 
 func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 	u := &User{}
 	var dis int
 	var red sql.NullFloat64
+	var prev sql.NullString
 	if err := row.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &dis, &u.CreatedAt,
-		&u.PriceMultiplier, &u.PassChangedAt, &u.TokensValidAfter, &red); err != nil {
+		&u.PriceMultiplier, &u.PassChangedAt, &u.TokensValidAfter, &red, &prev); err != nil {
 		return nil, err
 	}
 	u.Disabled = dis != 0
 	if red.Valid {
 		v := red.Float64
 		u.FedRedLimit = &v
+	}
+	if prev.Valid {
+		v := prev.String
+		u.PreviousUsername = &v
 	}
 	return u, nil
 }
@@ -297,6 +309,65 @@ func UpdateUser(db *sql.DB, id int64, passwordHash *string, disabled *bool, role
 		if _, err := tx.Exec(`UPDATE users SET role=?, tokens_valid_after=? WHERE id=?`, *role, now(), id); err != nil {
 			return nil, err
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return UserByID(db, id)
+}
+
+// RenameUser changes the account's username (#134). The collision check
+// matches LOGIN lookup semantics exactly: UserByName resolves with a plain
+// `username=?` — SQLite's default BINARY collation, case-sensitive — and the
+// UNIQUE index shares that collation, so an exact match is the only clash
+// (a case variant is a legal new name: login("Alice") can never reach the
+// "alice" account, so the two coexist without ambiguity). The UNIQUE
+// constraint is the authority; the pre-check inside this immediate-write tx
+// only turns the clash into the clean ErrExists sentinel that create
+// returns for a taken name, and the unique-error mapping backstops the race
+// the tx lock already excludes.
+//
+// The FIRST rename stamps previous_username with the old name; later renames
+// keep it (COALESCE), so the original survives any number of renames.
+// tokens_valid_after is NOT touched: a rename revokes nothing — existing
+// dashboard sessions and API keys keep working, and login uses the new name
+// immediately. Renaming to the account's current name is a no-op (it must
+// not stamp previous_username with itself).
+func RenameUser(db *sql.DB, id int64, username string) (*User, error) {
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var old string
+	var prev sql.NullString
+	if err := tx.QueryRow(`SELECT username, previous_username FROM users WHERE id=?`, id).
+		Scan(&old, &prev); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if old == username {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		return UserByID(db, id)
+	}
+	var taken int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM users WHERE username=? AND id<>?`, username, id).
+		Scan(&taken); err != nil {
+		return nil, err
+	}
+	if taken > 0 {
+		return nil, ErrExists
+	}
+	if _, err := tx.Exec(`UPDATE users SET username=?, previous_username=COALESCE(previous_username,?) WHERE id=?`,
+		username, old, id); err != nil {
+		if isUniqueErr(err) {
+			return nil, ErrExists
+		}
+		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
