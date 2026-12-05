@@ -33,9 +33,6 @@ export default function InvitesSection() {
   const toast = useToast();
   const invites = useLoad(() => api.invites().then((r) => r.invites), []);
   const [creating, setCreating] = useState(false);
-  // The minted code lives only in this state: the server never returns it
-  // again, so closing the dialog is the point of no return.
-  const [shown, setShown] = useState<{ code: string; label: string } | null>(null);
   // In-flight bookkeeping feeds only ConfirmButton's disabled prop (the
   // two-step arm/confirm lives inside ConfirmButton — no hand-rolled label).
   const [revoking, setRevoking] = useState<Record<number, boolean>>({});
@@ -129,32 +126,35 @@ export default function InvitesSection() {
       )}
 
       {creating && (
-        <CreateInviteModal
-          onClose={() => setCreating(false)}
-          onCreated={(inv, code) => {
-            setCreating(false);
-            setShown({ code, label: inv.label });
-            invites.reload();
-          }}
-        />
+        <CreateInviteModal onClose={() => setCreating(false)} onListChanged={() => invites.reload()} />
       )}
-      {shown && <ShownCodeModal code={shown.code} label={shown.label} onClose={() => setShown(null)} />}
     </section>
   );
 }
 
 function CreateInviteModal({
   onClose,
-  onCreated,
+  onListChanged,
 }: {
   onClose: () => void;
-  onCreated: (inv: Invite, code: string) => void;
+  /** Re-reads the invite table: after a successful mint, and after a failed
+   *  one whose POST may still have landed server-side (#140). */
+  onListChanged: () => void;
 }) {
   const toast = useToast();
   const [label, setLabel] = useState('');
   const [expiry, setExpiry] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The minted code lives only in this state: the server never returns it
+  // again, so closing the dialog is the point of no return. It is held
+  // INSIDE this dialog — the reveal switches the body of the same mounted
+  // Modal instead of unmounting this one and mounting a second: the swap
+  // commit would capture the second dialog's opener as the submit button
+  // of the dialog being unmounted, and Done would restore focus to a
+  // detached node, dumping it on <body> (#140). One dialog, one opener:
+  // the still-mounted "New invite code" button.
+  const [shown, setShown] = useState<{ code: string; label: string } | null>(null);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -183,12 +183,48 @@ function CreateInviteModal({
     try {
       const r = await api.createInvite(label.trim() || undefined, iso);
       toast.push('success', 'Invite code created.');
-      onCreated(r.invite, r.code);
+      setShown({ code: r.code, label: r.invite.label });
+      onListChanged();
     } catch (err: unknown) {
-      setError(errMsg(err));
+      // A POST that reached the server but lost its reply (network drop,
+      // proxy 502, non-JSON body) already minted a code whose plaintext
+      // exists only in the lost response. Treating every failure as
+      // "nothing happened" hid that; re-read the list so the orphan row is
+      // at least visible for revoke (#140).
+      setError(
+        `${errMsg(err)} — if the code was created before the reply was lost it is in the list but can never be shown again; revoke it and mint a new one.`,
+      );
       setBusy(false);
+      onListChanged();
     }
   };
+
+  if (shown) {
+    return (
+      // Not dismissable: this code is shown exactly once and cannot be
+      // recovered. An overlay click or a stray Escape on the way to Copy
+      // used to destroy it permanently (scan2 #53) — Done is the only
+      // exit. autoFocus on Done: the form branch (and the focused submit
+      // button) is gone with this swap, so focus needs a new home inside
+      // the dialog.
+      <Modal title={shown.label ? `Invite — ${shown.label}` : 'Invite code'} onClose={onClose} dismissable={false}>
+        <div className="form-stack">
+          <Banner kind="info">
+            Copy this code now — it is shown exactly once and cannot be recovered. If it is lost,
+            revoke the row and mint a new one.
+          </Banner>
+          {/* hint renders only when value is empty — the code is always here,
+              so pass "" (same as the shown-once token on AdminFederation). */}
+          <CopyField label="Invite code" value={shown.code} hint="" />
+          <div className="modal-actions">
+            <button className="btn primary" autoFocus onClick={onClose}>
+              Done
+            </button>
+          </div>
+        </div>
+      </Modal>
+    );
+  }
 
   return (
     <Modal title="New invite code" onClose={onClose} dismissable={!busy}>
@@ -227,38 +263,6 @@ function CreateInviteModal({
           </button>
         </div>
       </form>
-    </Modal>
-  );
-}
-
-function ShownCodeModal({
-  code,
-  label,
-  onClose,
-}: {
-  code: string;
-  label: string;
-  onClose: () => void;
-}) {
-  return (
-    // Not dismissable: this code is shown exactly once and cannot be
-    // recovered. An overlay click or a stray Escape on the way to Copy used
-    // to destroy it permanently (scan2 #53) — Done is the only exit.
-    <Modal title={label ? `Invite — ${label}` : 'Invite code'} onClose={onClose} dismissable={false}>
-      <div className="form-stack">
-        <Banner kind="info">
-          Copy this code now — it is shown exactly once and cannot be recovered. If it is lost,
-          revoke the row and mint a new one.
-        </Banner>
-        {/* hint renders only when value is empty — the code is always here,
-            so pass "" (same as the shown-once token on AdminFederation). */}
-        <CopyField label="Invite code" value={code} hint="" />
-        <div className="modal-actions">
-          <button className="btn primary" onClick={onClose}>
-            Done
-          </button>
-        </div>
-      </div>
     </Modal>
   );
 }
