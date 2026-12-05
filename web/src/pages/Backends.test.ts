@@ -163,6 +163,22 @@ test('#55 the connect-token rotation keeps the one-time-token lock on the drawer
   assert.match(page, /disabled=\{tokenPending\}/);
 });
 
+test('#140 the token lock releases when the issuing row vanishes; the created token gates dismissal', () => {
+  // The Ack control lives in the drawer: if the issuing row disappears
+  // (deleted by another admin/tab, un-materialized by federation on the
+  // 10 s poll) the drawer unmounts with the only Ack control, so the lock
+  // must release — otherwise every later openDrawer() stays blocked until
+  // a full page reload.
+  assert.match(page, /issued !== null && drawerBackend\?\.id !== issued\.id/);
+  assert.match(page, /setIssued\(null\);\s*setTokenAck\(true\);/);
+  // The created-token reveal: the server stores only the hash, so the
+  // modal must not close (scrim, × or Escape — all route to onCreated)
+  // until the token is explicitly acknowledged.
+  const modal = page.slice(page.indexOf('function RemoteCreateModal'));
+  assert.match(modal, /<Modal[^>]*dismissable=\{tokenAcked\}/);
+  assert.match(modal, /<TokenReveal[^>]*onAck=\{\(\) => setTokenAcked\(true\)\}/);
+});
+
 test('#55 creation stays a one-shot modal; the drawer owns editing afterwards', () => {
   // The owner-approved lean: Add (plain + remote) are modals; the Edit
   // modals are gone from this page (My backends keeps its own copy).
