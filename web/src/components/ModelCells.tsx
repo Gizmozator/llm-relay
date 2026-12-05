@@ -16,8 +16,9 @@ import { EditableNumber, EditableText } from './ui';
 /** Keys the catalog row AND the PATCH body both carry. Constraining the
  *  table-driven field lists to this is what makes them safe: a key the PATCH
  *  layer cannot carry is a compile error at the table, not a field silently
- *  dropped on the wire (#50). */
-type PatchableKey = Extract<keyof CatalogModel, keyof ModelPatch>;
+ *  dropped on the wire (#50). Exported for the pending-PATCH reconcile
+ *  (pendingPatches.ts), which keys its held edits through the same union. */
+export type PatchableKey = Extract<keyof CatalogModel, keyof ModelPatch>;
 
 /** Single-field PATCH built through a checked key instead of an object
  *  literal cast to ModelPatch (the old `as` let any key through). The VALUE is

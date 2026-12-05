@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- dashboard: editing a model no longer gets silently reverted when the health poll's list fetch races the field PATCH — confirmed edits are held and re-applied over the fresh list (only the patched fields; health stamps and untouched fields still flow from the server), retired once the server reflects it or it ages out, and released when a server-side action (re-detect, price accept, group membership) rewrites the field (#144 review)
 - dashboard: the admin Model catalog carries the online/offline Status column — the user page's verdict (#112), stamped server-side on GET /api/admin/models through the same shared health-cache read and #113 fold (one helper, disabled rows included) — and its misleading "Owner" column is now "Backend", showing the backend plus its owner user with the Backends page's own labels (#144)
 - benchmark: reasoning models are benchmarkable — a stream that spends its whole budget on `reasoning_content` thinking deltas (zero content deltas) now times like any decode, and content-part-array delta fields no longer fail the frame parse (which also lost the trailing usage) (#143)
 

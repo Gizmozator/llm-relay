@@ -48,7 +48,9 @@ import {
   ownerCellTitle,
   safePatch,
 } from '../components/ModelCells';
-import type { ModelPatchFn } from '../components/ModelCells';
+import type { ModelPatchFn, PatchableKey } from '../components/ModelCells';
+import { mergePendingPatches, releasePendingKeys, PENDING_TTL_MS } from '../pendingPatches';
+import type { PendingEdit } from '../pendingPatches';
 
 // The fixed modality enum (#119) — same closed set the server gates on.
 const MODALITIES = ['text', 'image', 'video', 'audio'] as const;
@@ -137,9 +139,37 @@ export default function AdminModelsPage() {
   // other inputs of the table. Re-synced whenever a fresh list arrives.
   const [rows, setRows] = useState<CatalogModel[] | null>(null);
   const [rowsBase, setRowsBase] = useState<CatalogModel[] | null>(null);
-  if (models.data !== rowsBase) {
-    setRowsBase(models.data);
-    setRows(models.data);
+  // Confirmed PATCHes held against the health poll's list resets: a poll whose
+  // fetch raced a field PATCH lands a snapshot from before the edit, and the
+  // re-sync below would silently revert the row for up to one interval. The
+  // reconcile re-applies ONLY the patched fields over the fresh list (the health
+  // stamp and untouched fields still flow from the server) and retires each
+  // entry once the fresh list reflects it — or once it ages out
+  // (PENDING_TTL_MS), so a field the server changes again after our PATCH still
+  // wins eventually and the client never pins a value forever (#144 review;
+  // logic pinned in pendingPatches.ts). State, not a ref: the reconcile runs
+  // during render (StrictMode double-invokes it), and a ref mutated there
+  // would survive a discarded concurrent render and lose the held edit.
+  const [pendingEdits, setPendingEdits] = useState<ReadonlyMap<number, PendingEdit>>(
+    () => new Map(),
+  );
+  const fresh = models.data;
+  if (fresh !== null && fresh !== rowsBase) {
+    setRowsBase(fresh);
+    const { rows: next, retired } = mergePendingPatches(
+      fresh,
+      pendingEdits,
+      Date.now(),
+      PENDING_TTL_MS,
+    );
+    if (retired.length > 0) {
+      setPendingEdits((prev) => {
+        const next = new Map(prev);
+        for (const id of retired) next.delete(id);
+        return next;
+      });
+    }
+    setRows(next);
   }
   // The Status column reads the server's LAST-KNOWN health (the shared cache
   // never probes) — without a poll of its own the badges would freeze at
@@ -318,6 +348,20 @@ export default function AdminModelsPage() {
   const patch = async (id: number, p: ModelPatch): Promise<boolean> => {
     try {
       const updated = await api.patchModel(id, p);
+      // Hold the confirmed edit against the poll's resets (pendingEdits):
+      // accumulate the patched field names so a stale list cannot revert them,
+      // and reconcile only those over the fresh row so the health stamp survives
+      // (#144 review). heldAt restarts on every edit — the TTL counts from the
+      // LAST confirmed PATCH, so rapid successive edits stay protected.
+      setPendingEdits((prev) => {
+        const held = prev.get(id);
+        const keys = [
+          ...new Set([...(held?.keys ?? []), ...(Object.keys(p) as PatchableKey[])]),
+        ];
+        const next = new Map(prev);
+        next.set(id, { row: updated, keys, heldAt: Date.now() });
+        return next;
+      });
       // Spread onto the existing row: the PATCH answer is the raw store row
       // (no health stamp), so the merge must KEEP the row's online/draining
       // instead of dropping the badge until the next list poll (#144).
@@ -371,6 +415,12 @@ export default function AdminModelsPage() {
         'success',
         `Re-detected “${m.name}”: in ${upd.input_modalities.join(', ')} · out ${upd.output_modalities.join(', ')}`,
       );
+      // Re-detect re-seeded the modality pair server-side: release any held
+      // modality edit so the fresh list's values flow through instead of being
+      // pinned over the re-detect for the TTL (#144 review, ocr round 2 #9).
+      setPendingEdits((prev) =>
+        releasePendingKeys(prev, m.id, ['input_modalities', 'output_modalities']),
+      );
       models.reload();
     } catch (e: unknown) {
       toast.push('error', errMsg(e));
@@ -392,6 +442,20 @@ export default function AdminModelsPage() {
     }
   };
 
+  // A group write re-applies member visibility server-side (membership: join
+  // → internal, leave → public; expose → members public; delete: members
+  // released → public). Release any held visibility edit on the affected rows
+  // so the group-driven change flows through instead of being pinned over it
+  // for the TTL — the same server-wins rule re-detect and price accept follow
+  // (#144 review, ocr round 3). releasePendingKeys is a per-id no-op when the
+  // row holds no visibility edit, so this is cheap when nothing is held.
+  const releaseMemberVisibility = (ids: Iterable<number>) =>
+    setPendingEdits((prev) => {
+      let next = prev;
+      for (const id of ids) next = releasePendingKeys(next, id, ['visibility']);
+      return next;
+    });
+
   // Group membership flips member visibility (join → internal, leave →
   // public), so membership changes reload the model table too; name/enable
   // edits touch only the group row.
@@ -403,8 +467,16 @@ export default function AdminModelsPage() {
       // server-side (join → internal, leave → public; exposed pool → public
       // members), so the model table must follow — otherwise its Visibility
       // column keeps showing the pre-patch values until some unrelated
-      // reload. Success only: a failed PATCH changed nothing server-side.
-      if (p.members !== undefined || p.expose_members !== undefined) models.reload();
+      // reload. Success only: a failed PATCH changed nothing server-side. The
+      // door rewrote member visibility — release any held edit on the affected
+      // rows (the group's old members plus the new list) so the group-driven
+      // value flows through instead of being pinned (#144 review, ocr round 3).
+      if (p.members !== undefined || p.expose_members !== undefined) {
+        const ids = new Set<number>(g.members.map((m) => m.model_id));
+        for (const m of p.members ?? []) ids.add(m.model_id);
+        releaseMemberVisibility(ids);
+        models.reload();
+      }
       return true;
     } catch (e: unknown) {
       // e.g. enabling an empty group → 409; the reload reverts the toggle.
@@ -428,7 +500,10 @@ export default function AdminModelsPage() {
       return;
     }
     // Deleting a group releases its members (visibility flips back), so the
-    // model table follows as well.
+    // model table follows as well — and any held visibility edit on those rows
+    // is released so the flip flows through instead of being pinned for the
+    // TTL (#144 review, ocr round 3).
+    releaseMemberVisibility(g.members.map((m) => m.model_id));
     groups.reload();
     models.reload();
     // If the members editor was open on this group, close it: editGroup
@@ -821,7 +896,18 @@ export default function AdminModelsPage() {
           onReport={(m) => setReportForId(m.id)}
           onCalc={setCalcFor}
           onDelete={remove}
-          onPriceDecided={() => models.reload()}
+          onPriceDecided={() => {
+            // A price accept applied the provider's proposal server-side:
+            // release any held price edit so the fresh list's values flow
+            // through instead of being pinned over the accept for the TTL
+            // (#144 review, ocr round 2 #9). The drawer's model is the one
+            // whose prices were just decided.
+            const dm = drawerModel;
+            if (dm !== null) {
+              setPendingEdits((prev) => releasePendingKeys(prev, dm.id, PRICE_KEYS));
+            }
+            models.reload();
+          }}
           onClose={() => setDrawerModelId(null)}
         />
       )}
