@@ -45,3 +45,27 @@ are stored exactly like admin-created backends and never echoed back.
 Remote backends (`/api/admin/backends/remote`) stay admin-only — but an admin
 can *assign* one to a user (`owner_user_id`), and it then earns fairness
 credit for that user like any owned backend.
+
+**Same-host engine under Docker.** All of the above pass the relay's SSRF
+check, but there is a networking trap when the relay itself is containerised
+and the engine runs on the *same host*: the stock compose stack is on a
+**bridge** network, where `localhost` / `127.0.0.1` inside the container is the
+container's own loopback, **not** the host's — so a backend URL of
+`http://localhost:PORT` dials the container's empty port space and never
+reaches the engine. Three ways out:
+
+- **`host.docker.internal`** — a special name that resolves to the host from
+  inside the container; use `http://host.docker.internal:PORT`. On Linux add
+  `extra_hosts: ["host.docker.internal:host-gateway"]` to the service (Docker
+  Desktop provides it automatically).
+- **The host's LAN IP** — always works, but hard-codes the address into every
+  backend URL.
+- **`network_mode: host`** — the container shares the host's network namespace,
+  so `localhost` *is* the host loopback; this is exactly what
+  `deploy/remote-backend/docker-compose.yml` already does for its
+  `ENGINE_URL=http://localhost:PORT`. The trade-off: `ports:` mappings are
+  **ignored** (the process binds the host's real listeners directly — compose
+  still pins `PORT=8080` / `ADMIN_PORT=8081`, so those remain the host ports),
+  so to keep the dashboard loopback-only set `ADMIN_ADDR=127.0.0.1:8081` (the
+  `LISTEN_ADDR` / `TLS_ADDR` overrides work the same way). Host networking is
+  Linux-first; on Docker Desktop (Mac/Windows) prefer `host.docker.internal`.
