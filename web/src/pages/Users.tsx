@@ -205,7 +205,7 @@ export default function UsersPage() {
           />
         </Field>
         {password !== '' && passwordTooShort(password) && (
-          <p className="dim">Password must be at least {MIN_PASSWORD_LEN} characters.</p>
+          <p className="dim">Password must be at least {MIN_PASSWORD_LEN} bytes.</p>
         )}
         {password !== '' && passwordTooLong(password) && (
           <p className="dim">Password must be at most {MAX_PASSWORD_BYTES} bytes (the server hash limit).</p>
@@ -600,7 +600,7 @@ function ResetPasswordModal({
           />
         </Field>
         {password !== '' && passwordTooShort(password) && (
-          <p className="dim">Password must be at least {MIN_PASSWORD_LEN} characters.</p>
+          <p className="dim">Password must be at least {MIN_PASSWORD_LEN} bytes.</p>
         )}
         {password !== '' && passwordTooLong(password) && (
           <p className="dim">Password must be at most {MAX_PASSWORD_BYTES} bytes (the server hash limit).</p>

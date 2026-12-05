@@ -53,7 +53,7 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
     e.preventDefault();
     setPwError(null);
     if (passwordTooShort(newPw)) {
-      setPwError(`New password must be at least ${MIN_PASSWORD_LEN} characters.`);
+      setPwError(`New password must be at least ${MIN_PASSWORD_LEN} bytes.`);
       return;
     }
     if (passwordTooLong(newPw)) {
@@ -124,7 +124,7 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
         </Field>
         {/* The limit is the imported constant, not a hand-typed 8 that would
             keep lying after the server rule moves (#50). */}
-        <Field label={`New password (min ${MIN_PASSWORD_LEN} chars)`}>
+        <Field label={`New password (min ${MIN_PASSWORD_LEN} bytes)`}>
           <input
             className="input"
             type="password"

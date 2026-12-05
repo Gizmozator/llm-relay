@@ -1,4 +1,4 @@
-import{n as e}from"./chunk-YDNE64FV-CN099zpk.js";import{a as t,s as n}from"./index-COQ5k217.js";import{I as r,U as i,d as a,i as o,o as s,t as c}from"./ui-Df9VsgCu.js";import{a as l}from"./relayurl-Ckqmk_T6.js";import{n as u}from"./auth-ryHH8wGV.js";var d=`# llm-relay — remote-backend connector: expose one local engine to a relay
+import{n as e}from"./chunk-YDNE64FV-CN099zpk.js";import{a as t,s as n}from"./index-BumJKoZP.js";import{I as r,U as i,d as a,i as o,o as s,t as c}from"./ui-Df9VsgCu.js";import{a as l}from"./relayurl-Ckqmk_T6.js";import{n as u}from"./auth-ryHH8wGV.js";var d=`# llm-relay — remote-backend connector: expose one local engine to a relay
 # over an outbound WebSocket. No published ports, no volumes, no state.
 # Copy this file and .env.example (as .env) onto the machine that runs your
 # engine, fill in .env, then:  docker compose up -d
@@ -74,11 +74,26 @@ services:
     restart: unless-stopped
     ports:
       - "8080:8080"   # relay API (/v1/*) — apps point here
-      - "8081:8081"   # dashboard + admin API
+      - "8081:8081"   # dashboard + admin API over PLAIN HTTP — front it with a
+                      # reverse proxy (TLS), or bind it to loopback
+                      # ("127.0.0.1:8081:8081") and publish on all interfaces
+                      # only on a trusted/firewalled network: on a public box
+                      # this exposes the admin login and every token unencrypted
       - "8443:8443"   # machine channels over TLS (federation + remote backends);
                       # drop this line and set TLS_PORT=0 in .env when a reverse
                       # proxy terminates TLS instead
     env_file: .env
+    environment:
+      # Container-internal listen ports stay pinned: the published ports above
+      # forward to these fixed values, so a PORT/ADMIN_PORT sitting in .env
+      # (a copied .env.example carries them) must NOT move the listeners
+      # inside the container — that would leave the mappings above pointing at
+      # nothing. environment: wins over env_file. To publish on different host
+      # ports, edit the LEFT side of the mappings above. TLS_PORT is
+      # deliberately NOT pinned — TLS_PORT=0 in .env is the documented
+      # reverse-proxy escape (no TLS listener; drop the 8443 mapping above).
+      PORT: "8080"
+      ADMIN_PORT: "8081"
     volumes:
       - ./data:/data
 `,m=`# llm-relay — full relay server env. Copy to .env, fill in, restart to change.

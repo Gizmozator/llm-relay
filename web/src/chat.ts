@@ -116,7 +116,7 @@ export function createChatStreamParser(): ChatStreamParser {
       buf += chunk;
       const r = drain();
       // Cap AFTER draining: complete lines were already consumed, so what
-      // remains over the cap is a tail with no newline in 1 MiB — not an
+      // remains over the cap is a tail with no newline in 1M chars — not an
       // SSE stream. Drop it instead of buffering and rescanning forever,
       // and flag the loss so the page can say so (#140).
       if (buf.length > MAX_LINE_CHARS) {
