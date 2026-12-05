@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   createChatStreamParser,
+  MAX_LINE_BYTES,
   computeSpeeds,
   estimateCostMicro,
   costLabel,
@@ -66,6 +67,29 @@ test('flush parses a final line the upstream never terminated', () => {
   assert.equal(tail.usage, undefined); // still buffered, no newline yet
   const flushed = p.flush();
   assert.deepEqual(flushed.usage, { prompt: 9, completion: 4 });
+});
+
+test('#140 an un-terminated buffer over the cap is dropped, not buffered forever', () => {
+  // A garbage body with no newline (gzipped/HTML error page through the
+  // reader) must not grow the buffer and re-scan it on every push.
+  const p = createChatStreamParser();
+  const out = p.push('x'.repeat(MAX_LINE_BYTES + 1));
+  assert.equal(out.dropped, true);
+  assert.equal(out.content, '');
+  // The tail was dropped, not wedged: real lines after it still parse.
+  const next = p.push('data: {"choices":[{"delta":{"content":"back"}}]}\n\n');
+  assert.equal(next.content, 'back');
+  assert.equal(next.dropped, undefined);
+});
+
+test('#140 a large but line-terminated stream is never dropped', () => {
+  // The cap guards the un-terminated tail only: complete lines are drained
+  // before it is checked, so a legitimately huge payload passes through.
+  const p = createChatStreamParser();
+  const big = 'data: {"choices":[{"delta":{"content":"' + 'a'.repeat(MAX_LINE_BYTES) + '"}}]}\n\n';
+  const out = p.push(big);
+  assert.equal(out.dropped, undefined);
+  assert.equal(out.content.length, MAX_LINE_BYTES);
 });
 
 test('flush also recovers an unterminated [DONE] and is idempotent', () => {
