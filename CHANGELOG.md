@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- dashboard: the Account dialog gained a username field (self rename, byte-capped like the server, header updates without re-login) and the Users page row edits usernames directly, showing renamed accounts as "formerly known as X" to admins (#134)
+
 - users can rename their own username (`PATCH /api/me`) and admins any user (`PATCH /api/admin/users/{id}`): a taken name answers 409 using login's own case-sensitive lookup semantics, the original name is kept admin-only (`previous_username`), every rename is audited `old → new`, and sessions/API keys survive the rename untouched (#134)
 
 - store: `users.previous_username` (migration 0039) + `RenameUser` — a collision-checked username rename that keeps the original name and leaves the token epoch untouched (#134)

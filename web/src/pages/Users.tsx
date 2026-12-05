@@ -94,6 +94,9 @@ export default function UsersPage() {
       disabled?: boolean;
       role?: Role;
       display_name?: string;
+      /** Rename (#134): the server refuses a taken name (409) with create's
+       *  rules; the original name lands in previous_username. */
+      username?: string;
       price_multiplier?: number;
       fed_red_limit?: number;
       fed_red_exempt?: boolean;
@@ -286,8 +289,22 @@ export default function UsersPage() {
                       <tr key={u.id}>
                         <td className="num">{u.id}</td>
                         <td>
-                          {u.username}
+                          {/* Admin rename (#134): the row edits the username
+                              like it edits the display name — the server
+                              refuses a taken name (409 toast) and EditableText
+                              reverts the cell on failure. */}
+                          <EditableText
+                            value={u.username}
+                            ariaLabel={`Username of ${u.username}`}
+                            onCommit={(v) => patch(u.id, { username: v })}
+                          />
                           {isSelf && <span className="tag">you</span>}
+                          {/* The original name, admin surface only (#134):
+                              previous_username never reaches a non-admin
+                              payload, so rendering it here leaks nothing. */}
+                          {u.previous_username && (
+                            <div className="dim">formerly known as {u.previous_username}</div>
+                          )}
                         </td>
                         <td>
                           <EditableText
