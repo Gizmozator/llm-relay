@@ -27,9 +27,12 @@ export default function MyServersPage() {
   // Toggle-off detection (#9): with user_backends off the whole surface
   // answers the plain 404 — that is not a transient error to retry, it is
   // the feature being off (e.g. a bookmark opened after the admin turned it
-  // off). Recognise it, show a calm state, and stop the poll: hammering a
-  // disabled endpoint every 10 s helps nobody. A later success (admin flips
-  // it back on while the page is open) clears the state.
+  // off). Recognise it and show a calm state; the poll slows to a minute
+  // instead of stopping — hammering a disabled endpoint every 10 s helps
+  // nobody, but stopping it entirely made the state terminal: the loader's
+  // setDisabled(false) below is the only recovery path this page has, and
+  // it needs a poll to fire (admin flips it back on while the page is
+  // open) (#140).
   const [disabled, setDisabled] = useState(false);
   const backends = useLoad(
     () =>
@@ -48,9 +51,13 @@ export default function MyServersPage() {
 
   // Live status badge honesty (same shared health cache as the admin page,
   // one real probe per backend per minute max). Modals hold their own copies.
+  // The poll keeps running while disabled (slower cadence): the plain 404
+  // flips back to a 200 when the admin re-enables the toggle, and the
+  // loader's setDisabled(false) is the only recovery path this page has —
+  // the old early return made the disabled view a dead end until a
+  // navigation away and back (#140).
   useEffect(() => {
-    if (disabled) return;
-    const t = setInterval(() => backends.reload(), 10_000);
+    const t = setInterval(() => backends.reload(), disabled ? 60_000 : 10_000);
     return () => clearInterval(t);
   }, [backends.reload, disabled]);
 
@@ -182,10 +189,18 @@ export default function MyServersPage() {
 
       {backends.loading && !backends.data ? (
         <Loading />
-      ) : backends.error ? (
-        <Banner>{backends.error}</Banner>
+      ) : backends.error && !backends.data ? (
+        <Banner>{backends.error ?? 'Could not load backends.'}</Banner>
       ) : (
-        <section className="panel">
+        <>
+          {/* A failed background poll must not replace the retained table
+              (#140, the admin Backends two-case pattern): useLoad keeps
+              `data` across a failed reload, so the error rides as a note
+              above the rows; only the no-data case replaces the panel. */}
+          {backends.error && (
+            <Banner>Refresh failed — showing the last loaded list: {backends.error}</Banner>
+          )}
+          <section className="panel">
           {list.length === 0 ? (
             <Empty label="You have no backends registered yet." />
           ) : (
@@ -278,20 +293,32 @@ export default function MyServersPage() {
                             // ("No models yet") while the list is still
                             // arriving (#36 review).
                             <Loading />
-                          ) : models.error ? (
+                          ) : models.error && !models.data ? (
                             <Banner>Model list unavailable: {models.error}</Banner>
-                          ) : (rows ?? []).filter((m) => m.backend_id === b.id).length === 0 ? (
-                            <Empty label="No models on this backend yet — use Sync models to add some." />
                           ) : (
-                            <OwnedModelTable
-                              models={(rows ?? []).filter((m) => m.backend_id === b.id)}
-                              users={users.data}
-                              usersLoading={users.loading}
-                              usersError={users.error}
-                              currency={currency}
-                              shareTitle={fedRole.data ? fedShareTitle(fedRole.data.role) : null}
-                              patch={patchModel}
-                            />
+                            <>
+                              {/* Same two-case rule as the backends table
+                                  above (#140): a failed refetch rides as a
+                                  note, it does not replace retained rows. */}
+                              {models.error && (
+                                <Banner>
+                                  Model list refresh failed — showing the last loaded rows: {models.error}
+                                </Banner>
+                              )}
+                              {(rows ?? []).filter((m) => m.backend_id === b.id).length === 0 ? (
+                                <Empty label="No models on this backend yet — use Sync models to add some." />
+                              ) : (
+                                <OwnedModelTable
+                                  models={(rows ?? []).filter((m) => m.backend_id === b.id)}
+                                  users={users.data}
+                                  usersLoading={users.loading}
+                                  usersError={users.error}
+                                  currency={currency}
+                                  shareTitle={fedRole.data ? fedShareTitle(fedRole.data.role) : null}
+                                  patch={patchModel}
+                                />
+                              )}
+                            </>
                           )}
                         </td>
                       </tr>
@@ -302,7 +329,8 @@ export default function MyServersPage() {
               </table>
             </div>
           )}
-        </section>
+          </section>
+        </>
       )}
 
       {showAdd && (
