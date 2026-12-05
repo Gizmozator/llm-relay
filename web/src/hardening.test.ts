@@ -197,7 +197,11 @@ test('#24 missing #root renders a visible message, not just a console line', () 
 
 test('#25 auth cleanup restores the handler and never stores an empty token', () => {
   const auth = src('./auth.tsx');
-  assert.match(auth, /restoreHandler\(\)/);
+  // #140: setUnauthorizedHandler returns the PREVIOUS handler, not a
+  // restore thunk, so the cleanup re-installs it — the old restoreHandler()
+  // call invoked the default hard redirect and left the global path on the
+  // dead provider's setUser.
+  assert.match(auth, /setUnauthorizedHandler\(prevHandler\)/);
   assert.match(auth, /if \(!token\) \{/);
   assert.doesNotMatch(auth, /getToken\(\) \?\? ''/);
   // A stored user without a token (the ''-token half-session older builds
