@@ -9,8 +9,8 @@ target cross-builds a multi-arch manifest (`linux/amd64` + `linux/arm64` by
 default, override with `PLATFORMS=…`), tags it with your `VERSION=…` **and**
 `:latest`, and pushes both in one step via BuildKit — the Go binary is a
 static cross-compile, so no emulation is needed. Because publishing is
-irreversible, the target refuses a `dev`, `-dirty` or empty `VERSION` (the
-git-stamp default on an untagged or dirty tree): pass an explicit clean tag
+irreversible, the target refuses a `dev`, `-dirty` or empty `VERSION`
+(the stamps a dirty or tag-less tree produces): pass an explicit clean tag
 (`make docker-release VERSION=v0.2.0`) or `FORCE=1` to override. The first
 run auto-creates a `docker-container` buildx builder (`BUILDER=…` to name
 it); a pre-existing builder with a different driver fails fast.

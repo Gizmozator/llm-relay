@@ -248,7 +248,7 @@ dockerx-setup: ## create the multi-arch buildx builder once (docker-container dr
 	@docker buildx inspect $(BUILDER) 2>/dev/null | grep -Eq '^Driver:[[:space:]]*docker-container$$' \
 	  || { echo "dockerx-setup: builder '$(BUILDER)' exists but is not a docker-container driver — run 'docker buildx rm $(BUILDER)' and re-run"; exit 1; }
 
-docker-release: dockerx-setup ## cross-build $(PLATFORMS) + push :$(VERSION) and :latest (VERSION must be an explicit clean tag; FORCE=1 to override)
+docker-release: dockerx-setup ## cross-build $(PLATFORMS) + push :$(VERSION) and :latest (refuses dev/-dirty/empty VERSION; FORCE=1 to override)
 	# Publishing is irreversible, so a default stamp is not enough: `dev`
 	# (no git checkout), a `-dirty` stamp (uncommitted work) or an empty
 	# VERSION would push unreviewed code to :latest. Require an explicit
