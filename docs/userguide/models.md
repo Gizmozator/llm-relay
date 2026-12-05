@@ -21,6 +21,14 @@ the upstream. A **remote backend** is benchmarked through its live channel, exac
 like the probe — the tunnel carries the timed stream, so the numbers measure the
 engine, not a refused `remote://` dial.
 
+**Reasoning models are measured too.** A thinking engine streams its reasoning as
+`reasoning_content` deltas before any answer text, and a short benchmark budget can
+be spent entirely on thinking — so a healthy run can stream zero `content` deltas.
+Reasoning tokens decode at the same rate as answer tokens, so they count toward TG
+exactly like content does; the benchmark never refuses a model for "thinking too
+much". (The old behaviour answered `502 …too few streamed tokens` on precisely those
+engines.)
+
 ## Price calculator
 
 The **Calc prices** calculator prefills both speeds from the last benchmark run;

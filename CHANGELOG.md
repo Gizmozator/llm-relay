@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- benchmark: reasoning models are benchmarkable — a stream that spends its whole budget on `reasoning_content` thinking deltas (zero content deltas) now times like any decode, and content-part-array delta fields no longer fail the frame parse (which also lost the trailing usage) (#143)
+
 ## v0.4.2 — 2026-12-05
 
 - build: the `web-fresh` gate now also compares HEAD against its first parent, so a commit that changes web sources but ships a stale `web/dist` fails ci even on a clean working tree (#142)

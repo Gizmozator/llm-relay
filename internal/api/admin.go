@@ -1694,12 +1694,33 @@ func benchFillerWords(tokens int64) string {
 
 // benchRun is one timed streaming exchange with the upstream: start is when
 // the request was sent; firstChunk/firstTok/lastTok mark the first chunk
-// with choices, and the first and last non-empty content delta; prompt and
-// completion token counts come from the trailing usage chunk.
+// with choices, and the first and last delta carrying generated text
+// (content or reasoning_content); prompt and completion token counts come
+// from the trailing usage chunk.
 type benchRun struct {
 	start                         time.Time
 	firstChunk, firstTok, lastTok time.Time
 	prompt, completion            int64
+}
+
+// benchDeltaHasText reports whether a delta field (content or
+// reasoning_content) carried generated text. RawMessage because either
+// field may arrive as a plain string or as a content-part array (#54
+// shape): a non-empty string or a non-empty array is a streamed token;
+// null, "" and [] are not.
+func benchDeltaHasText(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s != ""
+	}
+	var parts []json.RawMessage
+	if err := json.Unmarshal(raw, &parts); err == nil {
+		return len(parts) > 0
+	}
+	return false
 }
 
 // errRemoteNotWired is the local wiring state (no remote registry attached),
@@ -1782,7 +1803,14 @@ func (s *Server) benchStreamRun(ctx context.Context, b *store.Backend, body map[
 			} `json:"usage"`
 			Choices []struct {
 				Delta struct {
-					Content string `json:"content"`
+					// RawMessage, not string (the #54 lesson from the
+					// forwarding path): content or reasoning_content may
+					// arrive as a content-part array — a string field would
+					// fail the whole frame unmarshal, and a frame carrying
+					// both a delta and the trailing usage would lose the
+					// usage with it.
+					Content   json.RawMessage `json:"content"`
+					Reasoning json.RawMessage `json:"reasoning_content"`
 				} `json:"delta"`
 			} `json:"choices"`
 		}
@@ -1798,7 +1826,13 @@ func (s *Server) benchStreamRun(ctx context.Context, b *store.Backend, body map[
 			if r.firstChunk.IsZero() {
 				r.firstChunk = now
 			}
-			if chunk.Choices[0].Delta.Content != "" {
+			// Reasoning models stream thinking as reasoning_content
+			// deltas before any content — and a small max_tokens budget
+			// can be spent entirely on thinking, leaving the stream with
+			// zero content deltas. Those tokens decode at the same rate
+			// as content, so they time exactly like content does.
+			if benchDeltaHasText(chunk.Choices[0].Delta.Content) ||
+				benchDeltaHasText(chunk.Choices[0].Delta.Reasoning) {
 				if r.firstTok.IsZero() {
 					r.firstTok = now
 				}
@@ -1917,9 +1951,10 @@ func (s *Server) AdminBenchmarkModel(w http.ResponseWriter, r *http.Request, c *
 	case pp.prompt <= 0:
 		ppErrMsg = "prefill pass returned no prompt token count"
 	default:
-		// The first content delta is the true first token; an engine that
-		// streams no content field at all has still finished prefill once
-		// any choices chunk arrived, so fall back to that.
+		// The first generated-token delta (content or reasoning_content)
+		// is the true first token; an engine that streams no text delta
+		// at all has still finished prefill once any choices chunk
+		// arrived, so fall back to that.
 		first := pp.firstTok
 		if first.IsZero() {
 			first = pp.firstChunk
