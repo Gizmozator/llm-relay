@@ -44,20 +44,33 @@ build: ## build the static binary -> $(BIN)
 # build context, so no network access to Gitea is needed there.
 BASE_STYLES_TAG ?= v1.0.0
 BASE_STYLES_REPO ?= styles.example.com/base-styles
-BASE_STYLES_URL := http://$(BASE_STYLES_REPO)/raw/tag/$(BASE_STYLES_TAG)
+BASE_STYLES_URL := https://$(BASE_STYLES_REPO)/raw/tag/$(BASE_STYLES_TAG)
+# sha256 of the upstream base.css at BASE_STYLES_TAG. The vendored CSS ships
+# inside the dashboard bundle (web/dist + go:embed), so the fetch is https-only
+# AND the payload must match this digest before anything is replaced — a
+# network-position attacker or a redirecting style host cannot inject CSS that
+# ships to every user. Set the pin in local.mk (or pass BASE_STYLES_SHA256=...);
+# the recipe refuses to fetch without it and prints the observed digest on a
+# mismatch, so a deliberate upstream bump is a one-line pin update.
+BASE_STYLES_SHA256 ?=
 # Bare home host (first path segment of the repo, minus a leading "gitea.") —
 # used only by the css scrub gate below, so the real domain is never spelled here.
 BASE_STYLES_HOME := $(word 1,$(subst /, ,$(BASE_STYLES_REPO:gitea.%=%)))
 
 # Public-repo rule (AGENTS.md): the upstream header names the bare home domain;
 # re-apply the scrubbed provenance line after every fetch so a refresh never
-# reintroduces it (matches the scrub in 3afb222). Fetch+scrub+validate run on a
-# temp file so a failed gate leaves the committed copy untouched. Two gates:
-# the scrub must have matched, and the fetched file must not name the bare
-# home host (derived from BASE_STYLES_REPO — the bare form is never spelled
-# in this file).
-css: ## Fetch shared base.css from base-styles
-	curl -fsSL $(BASE_STYLES_URL)/base.css -o web/src/base.css.tmp
+# reintroduces it (matches the scrub in 3afb222). Fetch+verify+scrub+validate
+# run on a temp file so a failed gate leaves the committed copy untouched, and
+# every failure path removes the temp files (a leftover .tmp is the UNSCRUBBED
+# upstream copy — it must never sit in the tree). Three gates: the fetched
+# bytes must match BASE_STYLES_SHA256, the scrub must have matched, and the
+# fetched file must not name the bare home host (derived from BASE_STYLES_REPO
+# — the bare form is never spelled in this file).
+css: ## Fetch shared base.css from base-styles (requires the BASE_STYLES_SHA256 pin)
+	@[ -n '$(BASE_STYLES_SHA256)' ] || { echo 'css: BASE_STYLES_SHA256 is not set — pin the sha256 of the upstream base.css (in local.mk, or BASE_STYLES_SHA256=<hex> make css)'; exit 1; }
+	@rm -f web/src/base.css.tmp web/src/base.css.new
+	curl -fsSL --proto '=https' --tlsv1.2 $(BASE_STYLES_URL)/base.css -o web/src/base.css.tmp || { rm -f web/src/base.css.tmp web/src/base.css.new; exit 1; }
+	@printf '%s  %s\n' '$(BASE_STYLES_SHA256)' web/src/base.css.tmp | sha256sum -c - >/dev/null || { echo "css: fetched base.css does not match BASE_STYLES_SHA256 (observed $$(sha256sum web/src/base.css.tmp | cut -d' ' -f1)) — update the pin only if the upstream change was deliberate"; rm -f web/src/base.css.tmp web/src/base.css.new; exit 1; }
 	sed 's|^   Shared design-system core.*$$|   Shared design-system core, vendored from the base-styles repo.|' web/src/base.css.tmp > web/src/base.css.new
 	@grep -q 'vendored from the base-styles repo' web/src/base.css.new || { rm -f web/src/base.css.tmp web/src/base.css.new; echo 'css: provenance scrub did not match the fetched header — update the sed rule'; exit 1; }
 	@! grep -q '$(BASE_STYLES_HOME)' web/src/base.css.new || { rm -f web/src/base.css.tmp web/src/base.css.new; echo 'css: fetched file still names the home host — scrub missed'; exit 1; }

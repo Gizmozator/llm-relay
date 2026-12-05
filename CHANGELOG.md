@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- `make css` now fetches base.css over HTTPS only and refuses to install it unless the fetched bytes match a required `BASE_STYLES_SHA256` pin; failed fetches no longer leave the unscrubbed temp copy in the tree (#139)
 - The MCP endpoint rejects JSON-RPC ids that are not string/number, refuses an unsupported `MCP-Protocol-Version` header with 400, and refuses an explicit empty `model` filter; the agent guide substitutes only clean absolute http(s) public URLs (#137)
 
 - Dashboard chat no longer slips past the drain gate (a new conversation is refused on a draining backend; the gate follows the conversation, not the key+model affinity key); a client hang-up while a non-stream reply is buffered meters as 499 instead of 500; a refused 3xx keeps its `Location`; an all-fail group 502 row names the last-attempted member; the upstream transport ages idle connections after 90 s; a malformed Responses `output` item no longer discards a good `output_text` (#137)
