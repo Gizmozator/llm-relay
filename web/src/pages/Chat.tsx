@@ -167,6 +167,10 @@ export default function ChatPage() {
         }
         setError(msg);
         setMessages(rollbackTurn); // roll back the turn (empty placeholder only)
+        // The prompt died with the turn — put it back so a retry is a click,
+        // not a retype (#140). The functional form keeps a newer draft: if
+        // the user already typed the next message, that one stays.
+        setInput((cur) => (cur === '' ? text : cur));
         return;
       }
       const backend = resp.headers.get('X-Relay-Backend') ?? 'unknown box';
@@ -189,6 +193,12 @@ export default function ChatPage() {
         if (ev.reasoning && !ev.content) setMessages(markThinking);
         if (ev.content) appendContent(ev.content);
         if (ev.usage) usage = ev.usage;
+        if (ev.dropped) {
+          // The parser dropped an oversized un-terminated tail (#140): the
+          // "body" was not line-terminated SSE, so say the reply is
+          // incomplete instead of hiding the loss behind a silent gap.
+          setError('Stream carried more than 1 MiB without a line break — not an SSE stream; the oversized data was dropped.');
+        }
         if (ev.done) {
           done = true;
           break;
@@ -226,6 +236,9 @@ export default function ChatPage() {
       if (ctrl.signal.aborted) return; // intentional cancel (Clear / unmount): no error, no rollback noise
       setError(errMsg(e));
       setMessages(rollbackTurn); // keep a streamed partial (it was metered), drop an empty turn
+      // Same restore as the !ok path: the failed send's prompt returns to
+      // the box unless a newer draft already occupies it (#140).
+      setInput((cur) => (cur === '' ? text : cur));
     } finally {
       if (abortRef.current === ctrl) abortRef.current = null;
       setSending(false);

@@ -7,6 +7,7 @@
 // synthetic-row locking are admin-only; the user table has none of them.
 // The health badge pair (#112) is shared read-only display: the dashboard and
 // the user Models page render the same online/offline (+draining) verdict.
+import { useEffect, useState } from 'react';
 import { FASTPASS_MODES, FED_VISIBILITIES } from '../api';
 import type { CatalogModel, FedVisibility, ModelPatch } from '../api';
 import { microToPerM } from '../format';
@@ -175,15 +176,28 @@ function EnumSelect<T extends string>({
   labels?: Record<T, string>;
   onChange: (v: T) => void;
 }) {
+  // Pending value (#140): callers update the row only after the PATCH
+  // round-trip, so a fully controlled select snaps back to the old option
+  // the instant the user picks a new one and lands on the new value only
+  // when the request resolves. The pending value shows the pick at once and
+  // follows the prop whenever the prop moves — including the revert when a
+  // PATCH fails and the reload re-renders the old value.
+  const [pending, setPending] = useState(value);
+  useEffect(() => {
+    setPending(value);
+  }, [value]);
   return (
     <span className="metric" title={title}>
       <span className="metric-label">{label}</span>
       <select
         className="input input-inline"
-        value={value}
+        value={pending}
         title={title}
         aria-label={ariaLabel}
-        onChange={(e) => onChange(e.target.value as T)}
+        onChange={(e) => {
+          setPending(e.target.value as T);
+          onChange(e.target.value as T);
+        }}
       >
         {options.map((v) => (
           <option key={v} value={v}>

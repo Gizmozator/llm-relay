@@ -674,7 +674,10 @@ export function BackendSyncModal({
           )}
 
           <div className="modal-actions">
-            <button className="btn" onClick={onClose}>
+            {/* Gated like the overlay/× (dismissable={!adding} on the Modal):
+                closing mid-batch unmounts the modal and loses the committed
+                POST's result and its toast (#140). */}
+            <button className="btn" onClick={onClose} disabled={adding}>
               Close
             </button>
             <button

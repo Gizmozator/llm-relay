@@ -143,6 +143,18 @@ export default function BackendsPage() {
   const [tokenAck, setTokenAck] = useState(false);
   const tokenPending = rotating || (issued !== null && !tokenAck);
 
+  // The Ack control lives inside the drawer: if the issuing row vanishes
+  // (deleted by another admin/tab, un-materialized by federation on the
+  // 10 s poll) the drawer unmounts with the only Ack control, so release
+  // the lock instead of blocking every later openDrawer() until a page
+  // reload (#140).
+  useEffect(() => {
+    if (issued !== null && drawerBackend?.id !== issued.id) {
+      setIssued(null);
+      setTokenAck(true);
+    }
+  }, [issued, drawerBackend]);
+
   const openDrawer = (id: number) => {
     if (tokenPending) return; // copy the pending token first — see above
     setDrawerBackendId(id);
@@ -726,6 +738,11 @@ function RemoteCreateModal({
   const [token, setToken] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The reveal's explicit acknowledgement: until it fires, the modal is
+  // undismissable (scrim, × and Escape all route to onCreated, which would
+  // destroy the only copy of a hash-only-stored token — the rotate flow in
+  // this file pins the same invariant, #140).
+  const [tokenAcked, setTokenAcked] = useState(false);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -743,9 +760,9 @@ function RemoteCreateModal({
 
   if (token) {
     return (
-      <Modal title={`Remote backend created — ${name}`} onClose={onCreated}>
+      <Modal title={`Remote backend created — ${name}`} onClose={onCreated} dismissable={tokenAcked}>
         <div className="form-stack">
-          <TokenReveal token={token} label="Connect token" />
+          <TokenReveal token={token} label="Connect token" onAck={() => setTokenAcked(true)} />
           <p className="dim">
             Put it in the remote box’s env as <code>RELAY_TOKEN</code>, together with{' '}
             <code>HEADLESS=true</code>, <code>RELAY_URL</code> (this relay’s public URL,

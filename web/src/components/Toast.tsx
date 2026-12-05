@@ -51,21 +51,21 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 
   const dismiss = useCallback((id: number) => drop(id), [drop]);
 
-  const push = useCallback(
-    (kind: ToastKind, text: string) => {
-      const id = ++seq.current;
-      // Capped FIFO (ticket #41): past the cap the oldest toast falls off.
-      // Pure updater; the evicted toast's timer is pruned by the effect
-      // watching the stack, not inline.
-      setToasts((cur) => pushCapped(cur, { id, kind, text }).items);
-      const timer = window.setTimeout(() => drop(id), TOAST_TTL_MS);
-      timers.current.set(id, timer);
-    },
-    [drop],
-  );
+  const push = useCallback((kind: ToastKind, text: string) => {
+    const id = ++seq.current;
+    // Capped FIFO (ticket #41): past the cap the oldest toast falls off.
+    // Pure updater; the evicted toast's timer is pruned by the effect
+    // watching the stack. The expiry timer is NOT armed here — the effect
+    // below owns timers (#140): arming here raced the prune when a push
+    // landed during an effect flush.
+    setToasts((cur) => pushCapped(cur, { id, kind, text }).items);
+  }, []);
 
-  // Prune the expiry timers of toasts that left the stack (expired or
-  // evicted): a timer for a gone toast is dead weight until it fires.
+  // Single timer owner (#140): prune the expiry timers of toasts that left
+  // the stack (expired or evicted) AND arm timers for live toasts that have
+  // none. Splitting ownership with push() was racy — a timer armed during an
+  // effect flush could be pruned before its toast was committed, leaving it
+  // on screen forever.
   useEffect(() => {
     const live = new Set(toasts.map((t) => t.id));
     for (const [id, t] of timers.current) {
@@ -74,7 +74,12 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         timers.current.delete(id);
       }
     }
-  }, [toasts]);
+    for (const t of toasts) {
+      if (!timers.current.has(t.id)) {
+        timers.current.set(t.id, window.setTimeout(() => drop(t.id), TOAST_TTL_MS));
+      }
+    }
+  }, [toasts, drop]);
 
   // Stable context value (ticket #41): a fresh object literal every render
   // re-renders every useToast consumer whenever any toast arrives or goes.

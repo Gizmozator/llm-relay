@@ -3,7 +3,11 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="dark" />
+    <!-- The stylesheet (base.css) declares `color-scheme: light dark` and
+         ships a full light token set; pinning "dark" here disagreed with it
+         — light-preference users got dark browser chrome until the CSS
+         landed, and native controls autofilled dark afterwards (#140). -->
+    <meta name="color-scheme" content="light dark" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>llm-relay</title>
   </head>

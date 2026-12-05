@@ -52,8 +52,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     // Restore the previous handler on unmount (ticket #41): without the
     // cleanup, HMR or a test teardown leaves the global 401 path wired to
-    // this dead provider's setUser.
-    const restoreHandler = setUnauthorizedHandler(() => setUser(null));
+    // this dead provider's setUser. setUnauthorizedHandler returns the
+    // PREVIOUS handler, not a restore thunk (#140), so cleanup must
+    // re-install it — calling it would run the default hard redirect to
+    // /login and leave the global path pointing at this dead setUser.
+    const prevHandler = setUnauthorizedHandler(() => setUser(null));
     let cancelled = false;
     if (!getToken()) {
       // A stored user without a token is the ''-token half-session older
@@ -64,10 +67,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       clearSession();
       setUser(null);
       setReady(true);
-      return () => {
-        cancelled = true;
-        restoreHandler();
-      };
+      // No async work was started on this path, so there is nothing to
+      // cancel — only the handler needs putting back.
+      return () => setUnauthorizedHandler(prevHandler);
     }
     // Revalidate the stored token and refresh the role.
     api
@@ -103,7 +105,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       });
     return () => {
       cancelled = true;
-      restoreHandler();
+      setUnauthorizedHandler(prevHandler);
     };
   }, []);
 

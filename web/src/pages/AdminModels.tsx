@@ -420,7 +420,7 @@ export default function AdminModelsPage() {
 
       {models.loading && !models.data ? (
         <Loading />
-      ) : models.error ? (
+      ) : models.error && (!rows || rows.length === 0) ? (
         <Banner>{models.error}</Banner>
       ) : !rows || rows.length === 0 ? (
         <section className="panel">
@@ -428,6 +428,19 @@ export default function AdminModelsPage() {
         </section>
       ) : (
         <section className="panel">
+          {/* A failed refetch must not wipe the retained catalog (ticket #140,
+              the groups section's contract and the backends.error two-case
+              pattern above): useLoad keeps `data` across a failed reload, so
+              the error rides as a banner above the rows with a retry; only
+              the no-data case replaces the panel. */}
+          {models.error && (
+            <Banner>
+              Refresh failed — showing the last loaded catalog: {models.error}{' '}
+              <button className="btn small" onClick={() => models.reload()}>
+                Retry
+              </button>
+            </Banner>
+          )}
           {pendingPriceCount > 0 && (
             <Banner kind="info">
               {pendingPriceCount} materialized model{pendingPriceCount === 1 ? ' awaits' : 's await'}{' '}

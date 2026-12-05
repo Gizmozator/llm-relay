@@ -79,7 +79,10 @@ test('#41 AdminModels fails closed on unknown backends and revalidates them', ()
 
 test('#53 the one-time invite code modal cannot be dismissed by accident', () => {
   const inv = src('./components/InvitesSection.tsx');
-  const shown = inv.slice(inv.indexOf('function ShownCodeModal'));
+  // #140: the reveal is now the code-view branch of the create dialog (one
+  // mounted Modal keeps the focus opener alive) — the branch must still
+  // render its Modal undismissable, Done is the only exit.
+  const shown = inv.slice(inv.indexOf('if (shown)'));
   assert.match(shown, /<Modal[^>]*dismissable=\{false\}/);
   // The invite label shares the byte cap: a CJK label must not die on POST.
   assert.match(inv, /utf8ByteLen\(label\.trim\(\)\) > DISPLAY_NAME_MAX_BYTES/);

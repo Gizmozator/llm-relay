@@ -81,7 +81,9 @@ export default function FairnessPage() {
                   <table>
                     <thead>
                       <tr>
-                        <th>Federated models</th>
+                        {/* The column holds user names (c.user), not model
+                            names — same label the admin copy uses (#140). */}
+                        <th>User</th>
                         <th className="num">Requests</th>
                         <th className="num">In new</th>
                         <th className="num">Out</th>

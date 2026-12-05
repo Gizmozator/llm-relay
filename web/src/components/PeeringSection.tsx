@@ -13,7 +13,7 @@
 // lazyPage needs; the panel, its data fetch and every control are the old
 // page's, unchanged.
 import { useState } from 'react';
-import type { FormEvent } from 'react';
+import type { FormEvent, ReactNode } from 'react';
 import { api, errMsg } from '../api';
 import type { PeerLink } from '../api';
 import { fmtDateTime } from '../format';
@@ -403,10 +403,16 @@ function ShareModal({
   const [groupIds, setGroupIds] = useState<number[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  if (share.loading && !share.data) return <Loading />;
-  if (!share.data) return <Banner>{share.error ?? 'Share list unavailable.'}</Banner>;
-  const models = modelIds ?? share.data.model_ids;
-  const groups = groupIds ?? share.data.group_ids;
+  // Intersect with the candidate lists (#140): an id the server still has in
+  // model_ids/group_ids but no longer offers as a candidate (row deleted,
+  // became federated/materialized) is invisible in the checkbox lists, yet
+  // the verbatim PUT made SetPeerLinkShare reject the WHOLE write — every
+  // save failed with no checkbox to uncheck. Dropped ids leave the share;
+  // the visible checkboxes are exactly what is submitted.
+  const candModelIds = new Set((share.data?.candidate_models ?? []).map((m) => m.id));
+  const candGroupIds = new Set((share.data?.candidate_groups ?? []).map((g) => g.id));
+  const models = (modelIds ?? share.data?.model_ids ?? []).filter((id) => candModelIds.has(id));
+  const groups = (groupIds ?? share.data?.group_ids ?? []).filter((id) => candGroupIds.has(id));
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -425,8 +431,17 @@ function ShareModal({
     }
   };
 
-  return (
-    <Modal title={`Share with ${link.name}`} onClose={onClose} dismissable={!busy}>
+  // Loading and error render INSIDE the Modal shell (#140): the old early
+  // returns put a bare spinner/banner outside any dialog — no title bar, no
+  // Cancel — so the only way out of a failed share load was to click Share
+  // on another row (clicking the same row re-rendered the same error).
+  let body: ReactNode;
+  if (share.loading && !share.data) {
+    body = <Loading />;
+  } else if (!share.data) {
+    body = <Banner>{share.error ?? 'Share list unavailable.'}</Banner>;
+  } else {
+    body = (
       <form onSubmit={submit} className="form-stack">
         {error && <Banner>{error}</Banner>}
         <p className="dim">
@@ -477,6 +492,11 @@ function ShareModal({
           </button>
         </div>
       </form>
+    );
+  }
+  return (
+    <Modal title={`Share with ${link.name}`} onClose={onClose} dismissable={!busy}>
+      {body}
     </Modal>
   );
 }

@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { api } from '../api';
 import type { MemberRange } from '../api';
 import { fmtDateTime, fmtInt, fmtMoney } from '../format';
@@ -40,6 +41,17 @@ export default function ModelsPage() {
   const info = useLoad(() => api.info(), []);
   const currency = info.data?.currency ?? '';
 
+  // The status badges read the server's LAST-KNOWN health (StatusCached
+  // never probes) — the polling pages are what keep that cache warm, and
+  // without a poll of its own this page showed a one-shot snapshot from
+  // mount, "online"/"offline" frozen for as long as the tab stayed open
+  // (#140, the Backends/MyServers pattern; the shared health cache caps
+  // real probes at one per backend per minute, so this poll is cheap).
+  useEffect(() => {
+    const t = setInterval(() => models.reload(), 10_000);
+    return () => clearInterval(t);
+  }, [models.reload]);
+
   return (
     <div className="page">
       <div className="page-head">
@@ -62,12 +74,20 @@ export default function ModelsPage() {
       <section className="panel">
         {models.loading && !models.data ? (
           <Loading />
-        ) : models.error ? (
+        ) : models.error && (!models.data || models.data.length === 0) ? (
           <Banner>{models.error}</Banner>
         ) : !models.data || models.data.length === 0 ? (
           <Empty label="No models available yet." />
         ) : (
-          <div className="table-scroll">
+          <>
+            {/* A failed poll rides as a note above the retained rows
+                (#140, the two-case pattern): useLoad keeps `data` across
+                a failed reload, so the table stays; only the no-data
+                case above replaces the panel with the bare banner. */}
+            {models.error && (
+              <Banner>Refresh failed — showing the last loaded catalog: {models.error}</Banner>
+            )}
+            <div className="table-scroll">
             <table>
               <thead>
                 <tr>
@@ -179,7 +199,8 @@ export default function ModelsPage() {
                 })}
               </tbody>
             </table>
-          </div>
+            </div>
+          </>
         )}
       </section>
     </div>

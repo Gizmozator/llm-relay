@@ -24,6 +24,10 @@ export interface SseChunkResult {
   usage?: ChatUsage;
   /** The [DONE] sentinel arrived. */
   done: boolean;
+  /** The un-terminated buffer exceeded MAX_LINE_BYTES and was dropped: the
+   *  upstream is not line-terminating its stream (garbage body, runaway
+   *  line), so some streamed data was lost. Only set when it happened. */
+  dropped?: boolean;
 }
 
 export interface ChatStreamParser {
@@ -43,6 +47,13 @@ export interface ChatStreamParser {
  * relay's `: keepalive` lines), blank lines, and unparseable payloads (a
  * debug tool must not die on one odd engine line).
  */
+/** Cap on the un-terminated buffer (#140): a body with no newline at all
+ *  (a gzipped or HTML error page fed through the reader, a runaway line)
+ *  would otherwise grow buf forever and re-scan it on every push —
+ *  unbounded memory plus O(n²) work on a remote-data path. Past the cap the
+ *  tail is dropped and the result says so. */
+export const MAX_LINE_BYTES = 1_048_576;
+
 export function createChatStreamParser(): ChatStreamParser {
   let buf = '';
   const drain = (): SseChunkResult => {
@@ -102,7 +113,16 @@ export function createChatStreamParser(): ChatStreamParser {
   return {
     push: (chunk: string) => {
       buf += chunk;
-      return drain();
+      const r = drain();
+      // Cap AFTER draining: complete lines were already consumed, so what
+      // remains over the cap is a tail with no newline in 1 MiB — not an
+      // SSE stream. Drop it instead of buffering and rescanning forever,
+      // and flag the loss so the page can say so (#140).
+      if (buf.length > MAX_LINE_BYTES) {
+        buf = '';
+        r.dropped = true;
+      }
+      return r;
     },
     flush: () => {
       if (buf !== '') buf += '\n'; // terminate the trailing line, then drain

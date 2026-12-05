@@ -1060,11 +1060,18 @@ export function errMsg(e: unknown): string {
 }
 
 /** Server-side password rule (internal/api: create user, reset, change
- *  own password): at least 8 characters. Shared so every form rejects the
- *  same way before a round-trip. */
+ *  own password): at least 8 and at most 72 BYTES (Go len(); 72 is bcrypt's
+ *  hard input limit). The client counts UTF-8 bytes too — a .length check
+ *  counts UTF-16 code units and would reject valid multi-byte passwords
+ *  while missing the byte ceiling for long ones (#140). Shared so every
+ *  form rejects the same way before a round-trip. */
 export const MIN_PASSWORD_LEN = 8;
+export const MAX_PASSWORD_BYTES = 72;
 export function passwordTooShort(pw: string): boolean {
-  return pw.length < MIN_PASSWORD_LEN;
+  return new TextEncoder().encode(pw).length < MIN_PASSWORD_LEN;
+}
+export function passwordTooLong(pw: string): boolean {
+  return new TextEncoder().encode(pw).length > MAX_PASSWORD_BYTES;
 }
 
 // ---------- session storage ----------

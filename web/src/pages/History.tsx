@@ -9,6 +9,7 @@ import { api, downloadUsageRequestsCsv, errMsg } from '../api';
 import type { AdminUser, UsageDetail, UsageRequestQuery } from '../api';
 import { daysAgoISO, fmtDateTime, fmtInt, fmtMoney, inNewTokens } from '../format';
 import { useLoad } from '../useLoad';
+import { debounce } from '../debounce';
 import { clampPage, pageCount } from '../pagination';
 import { dateRangeBanner, dateRangeProblem } from '../dateRange';
 import {
@@ -24,6 +25,12 @@ import { Banner, Empty, Loading } from '../components/ui';
 
 const PAGE_SIZE = 100;
 
+/** Typing pause after which the free-text Session box commits its filter
+ *  (same rule AdminAudit set in #41: one request per keystroke hammers the
+ *  endpoint; the generation guard discards the losers but does not avoid
+ *  sending them). */
+const FILTER_DEBOUNCE_MS = 300;
+
 export default function HistoryPage({ admin }: { admin: boolean }) {
   const toast = useToast();
   const [from, setFrom] = useState(daysAgoISO(29));
@@ -36,6 +43,10 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
   // possible on the admin view too.
   const [keyId, setKeyId] = useState('');
   const [modelFilter, setModelFilter] = useState('');
+  // Session box (#140): raw box text is input state; only the debounced
+  // value enters the query, so typing a long opaque session id no longer
+  // fires one paged request per keystroke (AdminAudit's pattern).
+  const [sessionInput, setSessionInput] = useState('');
   const [sessionFilter, setSessionFilter] = useState('');
   const [page, setPage] = useState(1);
   const [exporting, setExporting] = useState(false);
@@ -52,6 +63,19 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
     setPage(1);
     setExportNote(null);
   }, []);
+
+  // The Session box commits through a trailing debounce (#140); changeFilter
+  // keeps the same-commit page reset (#50) on the debounced commit too.
+  const commitSession = useMemo(
+    () => debounce((v: string) => changeFilter(() => setSessionFilter(v)), FILTER_DEBOUNCE_MS),
+    [changeFilter],
+  );
+  useEffect(
+    () => () => {
+      commitSession.cancel();
+    },
+    [commitSession],
+  );
 
   // ISO dates compare lexicographically; the shared rule (dateRange.ts)
   // rejects inverted ranges AND cleared bounds — an empty bound would drop
@@ -200,7 +224,7 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
     }
   }
 
-  const clearSessionFilter = sessionFilter !== '';
+  const clearSessionFilter = sessionInput !== '';
 
   return (
     <div className="page">
@@ -311,12 +335,25 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
           <input
             className="input"
             placeholder="exact session id"
-            value={sessionFilter}
-            onChange={(e) => changeFilter(() => setSessionFilter(e.target.value))}
+            value={sessionInput}
+            onChange={(e) => {
+              setSessionInput(e.target.value);
+              commitSession(e.target.value);
+            }}
           />
         </label>
         {clearSessionFilter && (
-          <button className="btn small" onClick={() => changeFilter(() => setSessionFilter(''))} title="clear the session filter">
+          <button
+            className="btn small"
+            onClick={() => {
+              // Cancel first: a pending debounced commit of the old text
+              // would otherwise re-arm the filter right after the clear.
+              commitSession.cancel();
+              setSessionInput('');
+              changeFilter(() => setSessionFilter(''));
+            }}
+            title="clear the session filter"
+          >
             Clear session
           </button>
         )}
