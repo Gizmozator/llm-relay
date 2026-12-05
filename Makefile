@@ -184,15 +184,20 @@ test-js: ## run web unit tests (node --test on *.test.ts)
 # that rebuilds a byte-identical bundle passes (vite output is content-
 # hashed), and a touched-but-not-rebuilt dist does not. web/src/**/*.test.ts
 # are NOT build inputs (node --test only) and are excluded — a test-only
-# commit must not trip the gate. When npm or the installed deps are missing
-# the build cannot run, so the check says so and skips rather than blocking
-# on an unverifiable tree. A tree with no git checkout (tarball build) or no
-# commits yet has nothing to compare — it passes.
+# commit must not trip the gate. The trigger ALSO covers HEAD against its
+# first parent (#142): a commit that changes web sources but ships a stale
+# web/dist leaves a clean working tree, so the working-tree diff alone never
+# fires and the stale bundle passes ci — exactly how #140's round-1 commit
+# slipped through. On a merge the first parent is the branch that was merged
+# INTO, so the diff is the incoming change set. When npm or the installed
+# deps are missing the build cannot run, so the check says so and skips
+# rather than blocking on an unverifiable tree. A tree with no git checkout
+# (tarball build) or no commits yet has nothing to compare — it passes.
 web-fresh: ## fail if the committed web/dist does not match a fresh build of the changed web sources
 	@set -eu; \
 	git rev-parse --git-dir >/dev/null 2>&1 || exit 0; \
 	git rev-parse HEAD >/dev/null 2>&1 || exit 0; \
-	changed=$$( { git diff --name-only HEAD; git ls-files --others --exclude-standard; } | sort -u); \
+	changed=$$( { git diff --name-only HEAD^ HEAD 2>/dev/null || true; git diff --name-only HEAD; git ls-files --others --exclude-standard; } | sort -u); \
 	src=$$(printf '%s\n' "$$changed" | grep -E '^web/(src/|public/|index\.html|package[^/]*\.json|vite\.config\.|tsconfig)' | grep -vE '\.test\.tsx?$$' || true); \
 	[ -n "$$src" ] || exit 0; \
 	command -v npm >/dev/null 2>&1 || { echo "web-fresh: web sources changed but npm is unavailable — cannot verify the bundle, skipping"; exit 0; }; \
