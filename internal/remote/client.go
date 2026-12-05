@@ -122,7 +122,7 @@ func runOnce(ctx context.Context, c ClientConfig, o fed.Options, logf func(strin
 	// authenticated nothing yet, and the Conn's own SetReadLimit only lands
 	// after the handshake.
 	ws.SetReadLimit(fed.ReadLimit)
-	if err := handshakeClient(ctx, ws, o, c); err != nil {
+	if err := handshakeClient(ctx, ws, o, logf); err != nil {
 		_ = ws.Close(websocket.StatusPolicyViolation, "handshake failed")
 		return err
 	}
@@ -160,9 +160,20 @@ func runOnce(ctx context.Context, c ClientConfig, o fed.Options, logf func(strin
 	return conn.Serve(ctx)
 }
 
+// sendQueueBudget bounds one connector-side shed/forward send's wait for
+// queue space (scan-3 #138, the fed pushSendBudget rule at a tighter
+// scale): the rejection paths run ON the read pump (dispatch is
+// synchronous), so a bare Send on a full out lane parks the pump — inbound
+// Cancels for other streams go unprocessed until the writer's WriteTimeout
+// kills the Conn. A shed frame that never ships is harmless: the relay's
+// own request deadline/failover covers it.
+const sendQueueBudget = time.Second
+
 // handshakeClient sends hello and waits for a matching hello_ack (raw reads
-// — the Conn pumps start after this returns).
-func handshakeClient(ctx context.Context, ws *websocket.Conn, o fed.Options, c ClientConfig) error {
+// — the Conn pumps start after this returns). logf is the connector's log
+// sink (scan-3 #138): the version warning must land in the caller's log,
+// not the log.Default() that fed.Options.withDefaults fills o.Log with.
+func handshakeClient(ctx context.Context, ws *websocket.Conn, o fed.Options, logf func(string, ...any)) error {
 	hello, err := fed.Encode(&fed.Hello{T: fed.THello, Proto: fed.Protocol,
 		Name: o.InstanceName, Version: o.Version})
 	if err != nil {
@@ -196,9 +207,9 @@ func handshakeClient(ctx context.Context, ws *websocket.Conn, o fed.Options, c C
 	// the matching note/banner).
 	switch st := buildver.State(o.Version, ack.Version); st {
 	case buildver.Newer:
-		o.Log.Printf("VERSION WARNING: hub %q runs %s, newer than this server (%s) - update this relay", ack.Name, ack.Version, o.Version)
+		logf("VERSION WARNING: hub %q runs %s, newer than this server (%s) - update this relay", ack.Name, ack.Version, o.Version)
 	case buildver.Older:
-		o.Log.Printf("remote: hub %q runs %s, older than this server (%s)", ack.Name, ack.Version, o.Version)
+		logf("remote: hub %q runs %s, older than this server (%s)", ack.Name, ack.Version, o.Version)
 	}
 	return nil
 }
@@ -225,16 +236,15 @@ func (s *engineServer) cancelAll() {
 
 // servedPaths gates what the relay may ask this connector to do: the OpenAI
 // surface plus the health endpoint. Anything else (LAN hosts, other ports,
-// file paths) is refused — the tunnel must never become a proxy into this
-// box's network. Dot segments are rejected outright: req.Path arrives
-// decoded (URL.Path), so "/v1/%2e%2e/admin" is already "/v1/../admin" here,
-// and Go's http.Client forwards dot segments verbatim — an engine behind a
-// normalizing front (nginx, ServeMux) would serve the escaped path.
-// An honest relay can only send decoded paths, but a hostile one can
-// pre-encode (%2e%2e survives the gate verbatim and the engine front
-// decodes it), so the unescaped form is checked too. path.Clean equality
-// is too strict (it would reject a legitimate trailing slash); the segment
-// check is exact.
+// file paths) are refused — the tunnel must never become a proxy into this
+// box's network. Dot segments are rejected outright in BOTH forms: req.Path
+// may arrive decoded ("/v1/../admin" — a relay rebuilding from URL.Path) or
+// escaped ("/v1/%2e%2e/admin" — what the edge listener forwards since the
+// EscapedPath fix, scan-3 #138), and Go's http.Client forwards dot segments
+// verbatim, so an engine behind a normalizing front (nginx, ServeMux) would
+// serve either. The gate therefore checks the raw path AND its unescaped
+// form. path.Clean equality is too strict (it would reject a legitimate
+// trailing slash); the segment check is exact.
 func servedPathOK(method, path string) bool {
 	if !strings.HasPrefix(path, "/") || !noDotSegments(path) {
 		return false
@@ -263,13 +273,16 @@ func (s *engineServer) onReq(_ *fed.Conn, f fed.Frame) {
 		return
 	}
 	if !servedPathOK(req.Method, req.Path) {
-		_ = s.conn.Send(&fed.ResEnd{T: fed.TResEnd, ID: req.ID,
-			Error: fmt.Sprintf("path %q not served by this connector", req.Path)})
+		// SendTimeout, not Send (scan-3 #138): this handler runs ON the
+		// read pump (dispatch is synchronous) — a full out lane would
+		// park the pump and stall inbound Cancels for every other stream.
+		_ = s.conn.SendTimeout(&fed.ResEnd{T: fed.TResEnd, ID: req.ID,
+			Error: fmt.Sprintf("path %q not served by this connector", req.Path)}, sendQueueBudget)
 		return
 	}
 	if len(req.Body) > fed.MaxBody {
-		_ = s.conn.Send(&fed.ResEnd{T: fed.TResEnd, ID: req.ID,
-			Error: fmt.Sprintf("request body %d bytes over the %d cap", len(req.Body), fed.MaxBody)})
+		_ = s.conn.SendTimeout(&fed.ResEnd{T: fed.TResEnd, ID: req.ID,
+			Error: fmt.Sprintf("request body %d bytes over the %d cap", len(req.Body), fed.MaxBody)}, sendQueueBudget)
 		return
 	}
 	s.mu.Lock()
@@ -293,8 +306,8 @@ func (s *engineServer) onReq(_ *fed.Conn, f fed.Frame) {
 	// and sheds the excess instead of being resource-exhausted.
 	if len(s.served) >= fed.MaxInflight {
 		s.mu.Unlock()
-		_ = s.conn.Send(&fed.ResEnd{T: fed.TResEnd, ID: req.ID,
-			Error: fmt.Sprintf("connector at capacity (%d in flight)", fed.MaxInflight)})
+		_ = s.conn.SendTimeout(&fed.ResEnd{T: fed.TResEnd, ID: req.ID,
+			Error: fmt.Sprintf("connector at capacity (%d in flight)", fed.MaxInflight)}, sendQueueBudget)
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -336,7 +349,11 @@ func (s *engineServer) serveFrame(ctx context.Context, req *fed.Req) {
 	httpReq, err := http.NewRequestWithContext(ctx, req.Method, url,
 		bytes.NewReader(req.Body))
 	if err != nil {
-		w.fail("bad request: " + err.Error())
+		// The parse error embeds the target — the local EngineURL. Log
+		// the detail here, send a stable reason over the tunnel
+		// (scan-3 #138, same rule as the two arms below).
+		s.logf("headless: bad request for %s%s: %v", req.Path, req.Query, err)
+		w.fail("bad request")
 		return
 	}
 	httpReq.Header = fed.WireRequestHeader(req.Headers)
@@ -352,7 +369,13 @@ func (s *engineServer) serveFrame(ctx context.Context, req *fed.Req) {
 			w.fail("cancelled")
 			return
 		}
-		w.fail("engine request failed: " + err.Error())
+		// The transport error embeds the local dial target (host, port,
+		// proxy/DNS detail — the box's network topology), and a hostile
+		// relay is in scope (see the onReq capacity comment): the detail
+		// stays in this box's log, the frame carries a stable reason
+		// (scan-3 #138). The relay's failover only needs an honest error.
+		s.logf("headless: engine request %s %s failed: %v", req.Method, req.Path, err)
+		w.fail("engine request failed")
 		return
 	}
 	defer resp.Body.Close()
@@ -374,7 +397,10 @@ func (s *engineServer) serveFrame(ctx context.Context, req *fed.Req) {
 			if ctx.Err() != nil {
 				w.fail("cancelled")
 			} else {
-				w.fail("engine stream failed: " + rerr.Error())
+				// Same rule as the Do arm: raw stream errors stay local
+				// (scan-3 #138).
+				s.logf("headless: engine stream %s %s failed: %v", req.Method, req.Path, rerr)
+				w.fail("engine stream failed")
 			}
 			return
 		}

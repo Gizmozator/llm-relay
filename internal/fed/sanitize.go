@@ -23,7 +23,11 @@ const maxVersionRunes = 64
 // version.State compare — sees one bounded, single-line value. Control
 // characters (CR/LF included) are dropped; the result is cut at
 // maxVersionRunes runes without splitting a UTF-8 rune, the same rune-safe
-// clip #75 introduced for log values.
+// clip #75 introduced for log values. A string that runs past the cap comes
+// back as exactly maxVersionRunes runes PLUS a one-rune "…" marker (so
+// maxVersionRunes+1 runes, scan-3 #138): the marker is deliberate — a
+// silently clipped value would be indistinguishable from a complete one —
+// so a bound-check must allow the extra rune.
 func SanitizeVersion(s string) string {
 	s = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {

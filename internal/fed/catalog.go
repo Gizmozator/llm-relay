@@ -525,9 +525,17 @@ func (cc *catalogCtl) pushHubCatalog(peerID int64, pre hubPushData) bool {
 			// frame reads as "no data" on the spoke (prune skipped) while []
 			// legitimately prunes — and prune is what removes the borrowed
 			// rows from the destination's catalog.
+			//
+			// A failed send ABANDONS the destination (scan-3 #138): a
+			// timed-out send means the queue is full for at least
+			// sendBudget, so every remaining frame to this peer — the
+			// other origins AND the hub's own frame — would burn another
+			// budget while pushMu head-of-line-blocks every other
+			// destination and stop() waits. The drop is not data loss: the
+			// failure re-arm re-pushes the full catalog next window.
 			if err := conn.SendTimeout(&Catalog{T: TCatalog, Origin: origin, Models: relayed}, cc.sendBudget); err != nil {
-				cc.mgr.opts.Log.Printf("fed: relay catalog origin %d → peer %d: %v", origin, peerID, err)
-				ok = false
+				cc.mgr.opts.Log.Printf("fed: relay catalog origin %d → peer %d: %v (destination abandoned, re-push next window)", origin, peerID, err)
+				return false
 			}
 		}
 	}
@@ -551,7 +559,7 @@ func (cc *catalogCtl) pushHubCatalog(peerID int64, pre hubPushData) bool {
 		Groups: visibleGroups(pre.groups, peerID, vis)}
 	if err := conn.SendTimeout(frame, cc.sendBudget); err != nil {
 		cc.mgr.opts.Log.Printf("fed: hub catalog → peer %d: %v", peerID, err)
-		ok = false
+		return false
 	}
 	return ok
 }

@@ -513,7 +513,13 @@ func TestSetPeerOnlineSerializesWithMaterialization(t *testing.T) {
 // so pushAll skipped the re-arm for exactly this path). The lever: origin 5
 // advertises a model the JSON encoder cannot render (NaN bench), so the
 // relayed frame's Send fails while the destination channel itself stays
-// healthy and the hub's own frame still delivers — the partial-push case.
+// healthy.
+//
+// [scan-3 #138 update] The failed send now ABANDONS the destination: the
+// hub's own frame is not sent either (a timed-out queue would make every
+// remaining frame burn another budget; the re-arm re-pushes the full
+// catalog next window). This test pins both halves: the re-arm fires AND
+// nothing reaches the wire.
 func TestCatalogRelaySendFailureRearms(t *testing.T) {
 	d := scanDB(t)
 	mgr := NewManager(d, &Options{Log: log.New(io.Discard, "", 0),
@@ -545,31 +551,12 @@ func TestCatalogRelaySendFailureRearms(t *testing.T) {
 	if !armed {
 		t.Fatal("failed relayed send did not re-arm the debounce (shadowed ok?)")
 	}
-	// The hub's own frame still went out (partial push, not abort) and it is
-	// the ONLY frame: the relayed one failed at encode, before the wire.
-	deadline := time.Now().Add(10 * time.Second)
-	for got := false; !got; {
-		if time.Now().After(deadline) {
-			t.Fatal("hub's own frame never arrived")
-		}
-		rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_, data, err := client.Read(rctx)
-		rcancel()
-		if err != nil {
-			continue
-		}
-		f, err := Decode(data)
-		if err != nil {
-			continue
-		}
-		cat, ok := f.(*Catalog)
-		if !ok {
-			continue
-		}
-		if cat.Origin != 0 {
-			t.Fatalf("relayed frame reached the wire: origin %d", cat.Origin)
-		}
-		got = true
+	// The destination was abandoned (scan-3 #138): no frame reaches the
+	// wire at all — neither the failed relayed frame nor the hub's own.
+	rctx, rcancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer rcancel()
+	if _, data, err := client.Read(rctx); err == nil {
+		t.Fatalf("abandoned destination received a frame: %s", data)
 	}
 }
 

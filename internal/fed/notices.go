@@ -175,6 +175,18 @@ func (nc *noticesCtl) pushAll() {
 	}
 	failed := false
 	for _, p := range peers {
+		// Re-check stopped per iteration (scan-3 #138): stop() blocks on
+		// pushMu, so without this the shutdown wait is the SUM of every
+		// remaining send — N wedged peers ≈ N×sendBudget of Manager.Close
+		// stall (which also holds reloadMu). Abandoning the remaining
+		// destinations is safe: a stopped loop must not re-arm anyway, and
+		// a skipped peer gets the set on its next channel-up/event push.
+		nc.mu.Lock()
+		stopped := nc.stopped
+		nc.mu.Unlock()
+		if stopped {
+			return
+		}
 		// Bounded queue wait (the #29 rule catalogCtl runs, and the one
 		// protection this loop previously claimed but did not mirror):
 		// Hub.Send → Conn.Send blocks on the out queue with NO deadline, so

@@ -10,6 +10,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
 	"sync"
 	"time"
@@ -240,10 +241,20 @@ func (h *Hub) CloseAllAndWait(reason string) {
 			continue
 		default:
 		}
+		budget := time.Until(deadline)
 		select {
 		case <-c.Done():
-		case <-time.After(time.Until(deadline)):
-			h.opts.Log.Printf("fed: CloseAllAndWait: a channel did not quiesce within %v — left behind, continuing", quiesceWait)
+		case <-time.After(budget):
+			// Report the budget THIS channel was actually given (scan-3
+			// #138): the deadline is absolute and shared, so once one stuck
+			// pump has consumed it every later check fires after ~0 ns —
+			// logging quiesceWait there would claim N phantom 7s stalls
+			// instead of the one real one.
+			if budget > time.Second {
+				h.opts.Log.Printf("fed: CloseAllAndWait: a channel did not quiesce within %v — left behind, continuing", budget.Round(time.Millisecond))
+			} else {
+				h.opts.Log.Printf("fed: CloseAllAndWait: a channel did not quiesce — no wait budget was left for it (the bound was already spent by an earlier channel) — left behind, continuing")
+			}
 		}
 	}
 }
@@ -385,7 +396,13 @@ func (h *Hub) handshake(ws *websocket.Conn, peer *store.Peer, fedName string) (s
 	case r := <-reads:
 		if r.err != nil {
 			_ = ws.Close(websocket.StatusPolicyViolation, "hello required")
-			return "", errors.New("hello not received")
+			// Keep the cause (scan-3 #138): r.err distinguishes a transport
+			// failure, a read-limit kill (the oversized-hello case #71 the
+			// SetReadLimit above guards) and a plain disconnect — every
+			// other handshake failure below preserves its cause too, and
+			// ServeConn only logs this string, so nothing depends on the
+			// bare constant.
+			return "", fmt.Errorf("hello not received: %w", r.err)
 		}
 		data = r.data
 	case <-time.After(h.opts.HelloTimeout):

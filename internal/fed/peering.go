@@ -83,7 +83,12 @@ func ProbePeerEndpoint(rawURL string) error {
 	if h, p, err := net.SplitHostPort(hostPort); err == nil {
 		host, port = h, p
 	} else if h := strings.TrimSuffix(hostPort, "/"); h != "" {
-		host = h
+		// Strip brackets from a bracketed IPv6 literal that carries no
+		// explicit port (scan-3 #138): JoinHostPort below re-brackets on
+		// seeing a colon, so keeping them would dial the undialable
+		// [[::1]]:443 and hand ServerName a value x509 can no longer
+		// match as an IP.
+		host = strings.Trim(h, "[]")
 	}
 	// An empty host would make JoinHostPort yield ":443" (or ":<port>"), and
 	// Go resolves an empty host to LOOPBACK — the probe would then dial THIS
@@ -304,6 +309,21 @@ func (m *Manager) ServePeerLink(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusForbidden)
 		_, _ = w.Write([]byte(`{"error":{"message":"peering requires direct TLS at the relay (channel binding)"}}`))
+		return
+	}
+	// Bound concurrent handshakes (scan-3 #138): matchPeerLink runs one
+	// ListPeerLinks read plus one own-hash read per enabled link on a
+	// socket whose proof has not verified yet — the only DB work reachable
+	// pre-authentication on this route. The semaphore caps the multiplication;
+	// a flood finds a shed, not a queue (the dialer's backoff is the queue).
+	select {
+	case m.peerHSem <- struct{}{}:
+		defer func() { <-m.peerHSem }()
+	default:
+		m.opts.Log.Printf("fed peering: handshake over the concurrent bound — shedding")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"message":"peering listener busy"}}`))
 		return
 	}
 	// InsecureSkipVerify: the client is a server (no browser Origin); the

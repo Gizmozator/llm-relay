@@ -56,6 +56,14 @@ type Manager struct {
 	peerLinks  atomic.Pointer[map[int64]*peerLinkState]
 	peerLinkMu sync.Mutex
 
+	// peerHSem bounds concurrent inbound peering handshakes (scan-3
+	// #138): matchPeerLink runs ListPeerLinks + one PeerLinkOwnHash per
+	// enabled link on a socket whose proof has NOT verified yet — the only
+	// DB work reachable pre-authentication on that route. The semaphore
+	// caps how many handshakes may be in flight at once; beyond it the
+	// listener sheds with 503 (the dialer's backoff is the queue).
+	peerHSem chan struct{}
+
 	// redGate gates hub transit frames with the fairness red limit
 	// (ticket #26 review): transit is consumption for the origin peer's
 	// hub-side owner, exactly what meterTransit charges. Wired once at
@@ -124,6 +132,12 @@ type peerEventMsg struct {
 // rather than stalling the registry.
 const peerEventQueue = 64
 
+// peerHandshakeSlots bounds concurrent inbound peering handshakes (see
+// Manager.peerHSem). Handshakes are rare (link connects/reconnects) and
+// each is bounded by HelloTimeout + a handful of reads; 8 is far above any
+// honest churn, so the bound only ever bites a flood.
+const peerHandshakeSlots = 8
+
 // NewManager builds the singleton. opts == nil means production defaults.
 func NewManager(db *sql.DB, opts *Options) *Manager {
 	o := Options{}
@@ -153,6 +167,7 @@ func NewManager(db *sql.DB, opts *Options) *Manager {
 		hub:        NewHub(db, o, o.InstanceName, o.Version),
 		dialers:    map[int64]*dialer{},
 		peerDial:   map[int64]*peerDialer{},
+		peerHSem:   make(chan struct{}, peerHandshakeSlots),
 		served:     map[string]context.CancelFunc{},
 		transit:    map[string]*transitRoute{},
 		events:     make(chan peerEventMsg, peerEventQueue),
@@ -310,6 +325,13 @@ func (m *Manager) Reload() error {
 		token string
 	}
 	var peerSpecs []peerDialSpec
+	// keepLive: links whose secret read failed while a dialer is already
+	// running (scan-3 #138). The running dialer holds its token in memory,
+	// so a transient read failure — the row deleted between the list read
+	// and this read, or lock contention — must not tear down a healthy
+	// peering channel: the link is kept exactly as it runs and only links
+	// with no live dialer are skipped as broken config.
+	keepLive := map[int64]bool{}
 	if f.Role == store.FedRoleHub {
 		links, perr := store.ListDialablePeerLinks(m.db)
 		if perr != nil {
@@ -318,12 +340,35 @@ func (m *Manager) Reload() error {
 		for _, l := range links {
 			tok, terr := store.PeerLinkPeerToken(m.db, l.ID)
 			if terr != nil {
-				// A link whose secret row vanished is broken config, not a
-				// reason to fail the whole reconcile: skip it loudly.
-				m.opts.Log.Printf("fed peering: link %d token read: %v (dialer not started)", l.ID, terr)
+				m.opts.Log.Printf("fed peering: link %d token read: %v (keeping the live dialer if there is one)", l.ID, terr)
+				keepLive[l.ID] = true
 				continue
 			}
 			peerSpecs = append(peerSpecs, peerDialSpec{l, tok})
+		}
+	}
+
+	// Spoke-side quiesce before the purge (scan-3 #138): the teardown block
+	// below proves the hub/peering channels are gone before the purge runs,
+	// but the spoke's own dialers were stopped only AFTER it — on a
+	// spoke→X transition a dying spoke channel whose onCatalog guards still
+	// pass (the role is committed after the purge, and the channel is live
+	// until the swap below) could re-materialize exactly the rows the purge
+	// just deleted, and nothing would ever prune them again. Pop the dying
+	// dialers out of the registry and stop them HERE (stops run outside
+	// m.mu — Reload's locking rule); the reuse/start bookkeeping stays
+	// after the purge so a failed purge still leaves the running set
+	// untouched. When the new role is not spoke every spoke dialer dies,
+	// and when it is spoke the old set is already empty on a transition
+	// INTO spoke (hub/standalone roles run no spoke dialers), so popping
+	// all of them here loses nothing the reconcile below would have kept.
+	if f.Role != store.FedRoleSpoke {
+		m.mu.Lock()
+		dying := m.dialers
+		m.dialers = map[int64]*dialer{}
+		m.mu.Unlock()
+		for _, d := range dying {
+			d.stop()
 		}
 	}
 
@@ -421,6 +466,16 @@ func (m *Manager) Reload() error {
 	oldp := m.peerDial
 	m.peerDial = map[int64]*peerDialer{}
 	var pstart []*peerDialer
+	// Links whose secret read failed keep their running dialer untouched
+	// (see keepLive above): move them out of oldp so the teardown below
+	// cannot touch them. A link with no live dialer stays skipped — that
+	// one really cannot dial.
+	for id, d := range oldp {
+		if keepLive[id] {
+			delete(oldp, id)
+			m.peerDial[id] = d
+		}
+	}
 	for _, sp := range peerSpecs {
 		if d, ok := oldp[sp.link.ID]; ok && d.sameLink(sp.link, sp.token) {
 			delete(oldp, sp.link.ID)

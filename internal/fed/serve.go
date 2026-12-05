@@ -315,6 +315,19 @@ func (m *Manager) onReq(c *Conn, peer *store.Peer, connID int64, f Frame) {
 // pumps the answer back as frames on c. connID is the spoke's hub-connection
 // row the request arrived on (0 on a hub channel), stamped on the served row.
 func (m *Manager) serveFrame(c *Conn, peer *store.Peer, origin int64, connID int64, req *Req) {
+	// Defense in depth (scan-3 #138): dispatched with `go` from onReq, so
+	// this goroutine runs OUTSIDE dispatch's recover — the same reason
+	// transitFrame carries its own entry guard (#41). runServed's guard
+	// only installs after the owner lookups and the request rebuild; a
+	// panic anywhere before it must answer the peer, not take the process.
+	// runServed's inner guard catches handler panics first, so a covered
+	// panic never double-answers.
+	defer func() {
+		if r := recover(); r != nil {
+			m.opts.Log.Printf("fed: serve %s panicked: %v\n%s", req.ID, r, debug.Stack())
+			_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: "internal error"})
+		}
+	}()
 	fs := &proxy.FedServe{OriginPeer: origin}
 	if peer != nil {
 		// Hub side: meter against the peer's owner user with a synthetic
@@ -357,6 +370,15 @@ func (m *Manager) serveFrame(c *Conn, peer *store.Peer, origin int64, connID int
 // FedUser is IGNORED here: usernames never cross a link, so the identity
 // is derived from the local link row, never from anything the wire carries.
 func (m *Manager) servePeerFrame(c *Conn, linkID int64, req *Req) {
+	// Entry guard (scan-3 #138): same window as serveFrame's — this
+	// goroutine is dispatched with `go` from onPeerReq, outside dispatch's
+	// recover, and the link lookup runs before runServed's own guard.
+	defer func() {
+		if r := recover(); r != nil {
+			m.opts.Log.Printf("fed peering: serve %s panicked: %v\n%s", req.ID, r, debug.Stack())
+			_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: "internal error"})
+		}
+	}()
 	name, err := store.PeerLinkPartnerName(m.db, linkID)
 	if err != nil {
 		m.opts.Log.Printf("fed peering: link %d partner name lookup: %v", linkID, err)
@@ -604,7 +626,7 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 			return
 		}
 	}
-	ch, rel, err := m.openOnTarget(req.TargetPeer, req.ID)
+	ch, rel, target, err := m.openOnTarget(req.TargetPeer, req.ID)
 	if err != nil {
 		m.unregisterTransit(req.ID)
 		_ = m.hub.Send(fromPeer, &ResEnd{T: TResEnd, ID: req.ID, Error: err.Error()})
@@ -688,9 +710,13 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 	// Done). If the target's channel drops mid-stream nothing can ever
 	// arrive on ch again — without this handle the pump blocks forever and
 	// leaks the goroutine, the target's in-flight slot and the transit
-	// registration. Captured ONCE: a later reconnect swaps the Conn, and
-	// the death that matters is the one on the channel that owns ch.
-	targetDone := m.targetDone(req.TargetPeer)
+	// registration. Derived from the SAME Conn that owns ch (scan-3 #138,
+	// mirroring the requester-side pairing of ocr #48-low7): a second
+	// registry lookup could land on a reconnect that replaced the channel
+	// between the two, pairing the dead ch with the NEW channel's live
+	// Done — the pump would park forever and leak exactly what this
+	// handle exists to prevent.
+	targetDone := target.Done()
 	// Captured ONCE for exactly the same reason (scan-2 #43): a requester
 	// reconnect swaps a fresh open channel into the registry, and a
 	// per-iteration re-resolve would watch the NEW channel — the death
@@ -764,7 +790,13 @@ func (m *Manager) pumpTransit(from *Conn, fromPeer int64, req *Req, ch <-chan Fr
 			}
 		case <-fromDone:
 			// The requester died mid-flight: tell the target to stop.
-			_ = m.hub.Send(req.TargetPeer, &Cancel{T: TCancel, ID: req.ID})
+			// sendToTarget, not hub.Send: req.TargetPeer may be negative
+			// (a peering link, -linkID) and hub.Send resolves only the
+			// spoke registry — a hub.Send here would answer ErrNotOnline
+			// for a link target and the partner would keep generating
+			// (and be metered) for a requester that is gone. Every other
+			// cancel in this function routes through sendToTarget.
+			_ = m.sendToTarget(req.TargetPeer, &Cancel{T: TCancel, ID: req.ID})
 			return
 		case <-targetDone:
 			// The target died mid-flight: ch is dead, so close the
@@ -1155,31 +1187,26 @@ func (m *Manager) sendToTarget(target int64, f Frame) error {
 
 // openOnTarget opens a request-id stream on a transit target's channel
 // (see sendToTarget for the id bands): the link channel for -linkID, the
-// spoke channel for a positive peer id.
-func (m *Manager) openOnTarget(target int64, id string) (<-chan Frame, func(), error) {
+// spoke channel for a positive peer id. It also returns the Conn that
+// owns the returned channel: a request channel receives no sentinel when
+// its Conn dies, so the consumer must watch the Done() of THIS Conn —
+// a fresh registry lookup could resolve a reconnect that replaced it
+// (scan-3 #138).
+func (m *Manager) openOnTarget(target int64, id string) (<-chan Frame, func(), *Conn, error) {
+	var c *Conn
 	if target < 0 {
-		c := m.peerLinkConn(-target)
-		if c == nil {
-			return nil, nil, ErrNotOnline
-		}
-		return c.OpenRequest(id)
+		c = m.peerLinkConn(-target)
+	} else {
+		c = m.hub.connFor(target)
 	}
-	return m.hub.OpenRequest(target, id)
-}
-
-// targetDone reports the death channel of a transit target (see
-// sendToTarget for the id bands).
-func (m *Manager) targetDone(target int64) <-chan struct{} {
-	if target < 0 {
-		c := m.peerLinkConn(-target)
-		if c == nil {
-			ch := make(chan struct{})
-			close(ch)
-			return ch
-		}
-		return c.Done()
+	if c == nil {
+		return nil, nil, nil, ErrNotOnline
 	}
-	return m.hub.connDone(target)
+	ch, rel, err := c.OpenRequest(id)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return ch, rel, c, nil
 }
 
 // ------------------------------------------------------------- registries
