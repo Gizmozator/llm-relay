@@ -16,7 +16,9 @@ export default function PriceGateBanner({ count }: { count: number | null }) {
   return (
     <div className="banner banner-info price-gate-banner" role="status">
       <span>
-        {count} materialized model{count === 1 ? '' : 's'} await price acceptance —{' '}
+        {/* Noun and verb agree off one check (#141): "1 materialized model
+            awaits", "3 materialized models await". */}
+        {count} materialized model{count === 1 ? ' awaits' : 's await'} price acceptance —{' '}
         <Link to={ROUTES.adminModels}>review in the model catalog</Link>
       </span>
     </div>

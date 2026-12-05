@@ -32,12 +32,16 @@ export interface LoadState<T> {
  *
  * `deps` must keep a FIXED length (a tuple whose shape never changes) —
  * React diffs it positionally, and a length change silently reorders the
- * comparison. `data` is deliberately kept across a dep change and after a
+ * comparison. Entries must also be primitives or referentially stable
+ * values: the array is spread raw into the effect's dependency list, so a
+ * freshly built object on every render re-fires the loader every render —
+ * a request loop with no lint signal (the disable below covers this array).
+ * `data` is deliberately kept across a dep change and after a
  * failed refetch: consumers must surface `stale` rather than pretend the
  * rows are fresh (the documented contract since #41; the pages that ignored
  * it were fixed in this batch).
  */
-export function useLoad<T>(loader: () => Promise<T>, deps: unknown[]): LoadState<T> {
+export function useLoad<T>(loader: () => Promise<T>, deps: readonly unknown[]): LoadState<T> {
   const [data, setData] = useState<T | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -123,8 +127,12 @@ export function useLoad<T>(loader: () => Promise<T>, deps: unknown[]): LoadState
         } else if (!cancelled) {
           // Superseded: the newer load owns the state and reports its own
           // outcome, so nothing is hidden from the user — but a rejection
-          // that vanishes is a debugging black hole (#50).
-          console.warn('useLoad: a superseded load rejected:', errMsg(e));
+          // that vanishes is a debugging black hole (#50). Dev-only: a
+          // failing backend plus a polling page supersedes a rejection on
+          // every tick, which must not become production console spam (#141).
+          if (import.meta.env.DEV) {
+            console.warn('useLoad: a superseded load rejected:', errMsg(e));
+          }
         }
       });
     return () => {

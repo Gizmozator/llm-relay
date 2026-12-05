@@ -254,9 +254,11 @@ test('#86 dismissal is read LAZILY so the first paint is already correct', () =>
   assert.match(banner, /useState<string \| null>\(\(\) =>/);
   assert.doesNotMatch(banner, /useEffect\(\(\) => \{\s*const v = /);
   // Read on init (to hide an already-dismissed release) and write on dismiss,
-  // both through the single prefixed key.
-  assert.match(banner, /localStorage\.getItem\(DISMISS_STORAGE_KEY\)/);
-  assert.match(banner, /localStorage\.setItem\(DISMISS_STORAGE_KEY, v\)/);
+  // both through the single prefixed key — via the shared safe wrapper
+  // (storage.ts, #141), which owns the try/catch so the policy lives once.
+  assert.match(banner, /readStored\(DISMISS_STORAGE_KEY\)/);
+  assert.match(banner, /writeStored\(DISMISS_STORAGE_KEY, v\)/);
+  assert.doesNotMatch(banner, /window\.localStorage/, 'the banner must not hand-roll storage access');
 });
 
 test('#86 the API type carries the update fields (optional for drift)', () => {

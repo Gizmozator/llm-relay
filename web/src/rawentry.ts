@@ -77,7 +77,13 @@ export function detectionIssue(m: CatalogModel): IssueDraft {
     'Expected: (what this model actually accepts / produces)',
   ].join('\n');
   return {
-    title: title.length > ISSUE_TITLE_MAX ? title.slice(0, ISSUE_TITLE_MAX - 1) + '…' : title,
+    // Truncate over code points: .length counts UTF-16 units, so an emoji in
+    // a model name could be cut mid-surrogate-pair and reach the issue form as
+    // a replacement character (#141).
+    title:
+      Array.from(title).length > ISSUE_TITLE_MAX
+        ? Array.from(title).slice(0, ISSUE_TITLE_MAX - 1).join('') + '…'
+        : title,
     body,
   };
 }

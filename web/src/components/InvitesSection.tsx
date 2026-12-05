@@ -234,7 +234,9 @@ function CreateInviteModal({
           <input
             className="input"
             value={label}
-            maxLength={64}
+            // The shared constant, not a literal that drifts when the server
+            // cap moves (#141).
+            maxLength={DISPLAY_NAME_MAX_BYTES}
             placeholder="who is it for"
             autoFocus
             onChange={(e) => setLabel(e.target.value)}

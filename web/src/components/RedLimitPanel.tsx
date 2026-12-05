@@ -31,6 +31,9 @@ export function RedLimitPanel({ currency }: { currency: string }) {
   const [unit, setUnit] = useState<FedRedLimit['unit']>('eur');
   const [window_, setWindow] = useState<FedRedLimit['window']>('30d');
   const [busy, setBusy] = useState(false);
+  // Synchronous mirror of busy for the submit guard (#141): state flips on
+  // the next render, the ref flips before the first await.
+  const busyRef = useRef(false);
   // Local-edit counter (ticket #41): every keystroke/select on the form
   // bumps it. A PUT response may only overwrite the inputs when nothing was
   // edited after the request left — a slow response must not silently undo
@@ -58,6 +61,10 @@ export function RedLimitPanel({ currency }: { currency: string }) {
 
   const save = async (e: FormEvent) => {
     e.preventDefault();
+    // Synchronous re-entry guard (#141, the #14/#15 submit convention): busy
+    // is state and flips only on the next render, so two submits dispatched
+    // before the re-render (Enter racing a click) would both PUT.
+    if (busyRef.current) return;
     // The button stays enabled for invalid input on purpose: this message
     // IS the feedback path (a disabled submit would also swallow Enter).
     if (parsed === null) {
@@ -71,6 +78,7 @@ export function RedLimitPanel({ currency }: { currency: string }) {
       toast.push('error', `Limit is too large — the maximum is ${MAX_LIMIT.toLocaleString('en-US')}.`);
       return;
     }
+    busyRef.current = true;
     setBusy(true);
     const editMark = edits.current;
     try {
@@ -93,6 +101,7 @@ export function RedLimitPanel({ currency }: { currency: string }) {
     } catch (err: unknown) {
       toast.push('error', errMsg(err));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };

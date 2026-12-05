@@ -3,7 +3,7 @@ import { ROUTES } from '../routes';
 import type { FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { api, errMsg } from '../api';
-import { copyToClipboard, fmtAgo, fmtDateTime } from '../format';
+import { fmtAgo, fmtDateTime } from '../format';
 import { apiBaseUrl } from '../relayurl';
 import { useLoad } from '../useLoad';
 import { useToast } from '../components/Toast';
@@ -15,6 +15,7 @@ import {
   Field,
   Loading,
   Modal,
+  useCopyButton,
 } from '../components/ui';
 
 /** A secret shown exactly once (API key or server token share this modal). */
@@ -69,16 +70,18 @@ export default function KeysPage() {
     });
   };
   const [shown, setShown] = useState<ShownSecret | null>(null);
-  const [copied, setCopied] = useState(false);
+  // The shared copy-button state (#141): an explicit "Copy failed" label
+  // carries the verdict on the button itself — a missed toast no longer
+  // leaves "Copy" reading as untried next to a secret shown only once —
+  // and the verdict resets when the secret changes (modal close included).
+  const { copy: copySecret, label: copySecretLabel } = useCopyButton(shown?.secret ?? '');
 
   const effectiveType: CredType = isHub ? credType : 'key';
   const creating = pending.create !== undefined;
-  const submitLabel =
-    creating
-      ? 'Creating…'
-      : effectiveType === 'peer'
-        ? 'Create server token'
-        : 'Create key';
+  // Flattened from a nested ternary (#141): the in-flight label cannot
+  // desync from the idle one.
+  const idleLabel = effectiveType === 'peer' ? 'Create server token' : 'Create key';
+  const submitLabel = creating ? 'Creating…' : idleLabel;
 
   const create = async (e: FormEvent) => {
     e.preventDefault();
@@ -98,7 +101,6 @@ export default function KeysPage() {
         setShown({ title: `Key created — ${k.name}`, secret: k.key });
         keys.reload();
       }
-      setCopied(false);
       setName('');
     } catch (err: unknown) {
       toast.push('error', errMsg(err));
@@ -111,8 +113,16 @@ export default function KeysPage() {
     if (!begin(`key-${id}`, 'revoke')) return;
     try {
       await api.deleteKey(id);
-      toast.push('success', 'Key revoked.');
-      keys.reload();
+      // Await the refresh before declaring success (#141, the #41
+      // reloadAsync contract): a failed refetch must not read as a clean
+      // revoke over a stale table — and its failure is a REFRESH failure,
+      // not a failed mutation.
+      try {
+        await keys.reloadAsync();
+        toast.push('success', 'Key revoked.');
+      } catch {
+        toast.push('error', 'Key revoked, but the list could not be refreshed — reload to confirm.');
+      }
     } catch (err: unknown) {
       toast.push('error', errMsg(err));
     } finally {
@@ -127,7 +137,6 @@ export default function KeysPage() {
     try {
       const r = await api.rotateMyPeer(id);
       setShown({ title: `Token rotated — ${peerName}`, secret: r.token });
-      setCopied(false);
       peers.reload();
     } catch (err: unknown) {
       toast.push('error', errMsg(err));
@@ -140,20 +149,18 @@ export default function KeysPage() {
     if (!begin(`peer-${id}`, 'delete')) return;
     try {
       await api.deleteMyPeer(id);
-      toast.push('success', 'Server removed.');
-      peers.reload();
+      // Awaited refresh before plain success, same contract as revoke (#141).
+      try {
+        await peers.reloadAsync();
+        toast.push('success', 'Server removed.');
+      } catch {
+        toast.push('error', 'Server removed, but the list could not be refreshed — reload to confirm.');
+      }
     } catch (err: unknown) {
       toast.push('error', errMsg(err));
     } finally {
       end(`peer-${id}`);
     }
-  };
-
-  const copy = async () => {
-    if (!shown) return;
-    const ok = await copyToClipboard(shown.secret);
-    setCopied(ok);
-    toast.push(ok ? 'success' : 'error', ok ? 'Copied to clipboard.' : 'Copy failed — select the value manually.');
   };
 
   return (
@@ -168,7 +175,7 @@ export default function KeysPage() {
       {fedRole.error && (
         <Banner>
           Could not load the federation role ({fedRole.error}) — assuming this relay is
-          not a hub, so server-token controls are hidden.
+          not a hub, so server-token creation is hidden.
         </Banner>
       )}
 
@@ -363,8 +370,8 @@ export default function KeysPage() {
           </Banner>
           <div className="key-box">
             <code className="key-text mono">{shown.secret}</code>
-            <button className="btn" onClick={copy}>
-              {copied ? 'Copied ✓' : 'Copy'}
+            <button className="btn" onClick={copySecret}>
+              {copySecretLabel}
             </button>
           </div>
           <div className="modal-actions">

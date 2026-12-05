@@ -1,12 +1,12 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useAuth } from './auth';
 
 /**
  * The shared machinery behind the instance-scoped providers (fedrole,
- * userbackends), which were near-verbatim clones of each other (#50).
+ * userbackends, pricegate), which were near-verbatim clones of each other (#50).
  *
- * Contract, identical for both:
+ * Contract, identical for all:
  *  - the value loads once a session exists and is re-checked on navigation,
  *    so a change made out of band still lands on the next click without
  *    polling;
@@ -17,15 +17,24 @@ import { useAuth } from './auth';
  *  - with no session the value resets. A role or flag carried over from the
  *    previous login would otherwise be what the next session sees until its
  *    own load lands (#50).
+ *  - `enabled` (default true) is an extra caller-side gate: while false the
+ *    value resets and nothing loads (e.g. pricegate's admin-only read, #141);
+ *  - `refresh()` dispatches a real reload now — the counterpart of
+ *    invalidate(), which only suppresses the next response (#141).
  */
 export function useInstanceValue<T>(opts: {
+  /** Extra gate beyond `ready && user`; the value resets while false. */
+  enabled?: boolean;
   load: () => Promise<T>;
   apply: (v: T) => void;
   reset: () => void;
   onError: (e: unknown) => void;
-}): () => void {
+}): { invalidate: () => void; refresh: () => void } {
   const { ready, user } = useAuth();
   const location = useLocation();
+  const enabled = opts.enabled ?? true;
+  // Bumped by refresh() to re-run the load outside the navigation cadence.
+  const [nonce, setNonce] = useState(0);
   // Monotonic write counter: bumped by invalidate() every time the server
   // confirms a value we just wrote. Loads record it at dispatch and drop
   // their response if a write landed in the meantime.
@@ -38,7 +47,7 @@ export function useInstanceValue<T>(opts: {
   });
 
   useEffect(() => {
-    if (!ready || !user) {
+    if (!ready || !user || !enabled) {
       cb.current.reset();
       return;
     }
@@ -70,15 +79,26 @@ export function useInstanceValue<T>(opts: {
         }
       },
       (e: unknown) => {
-        if (!cancelled && writeSeq.current === seen) cb.current.onError(e);
+        if (cancelled) {
+          // The effect was superseded (unmount / session change / navigation)
+          // and the newer run owns the state — but a rejection that vanishes
+          // is a debugging black hole; useLoad logs the same case (#141).
+          console.warn('useInstanceValue: a superseded load rejected:', e);
+          return;
+        }
+        // A write landed while this load was in flight: it is pre-write truth
+        // and the write owns the state now, so it is dropped silently.
+        if (writeSeq.current === seen) cb.current.onError(e);
       },
     );
     return () => {
       cancelled = true;
     };
-  }, [ready, user, location.pathname]);
+  }, [ready, user, enabled, location.pathname, nonce]);
 
-  return useCallback(() => {
+  const invalidate = useCallback(() => {
     writeSeq.current += 1;
   }, []);
+  const refresh = useCallback(() => setNonce((n) => n + 1), []);
+  return { invalidate, refresh };
 }

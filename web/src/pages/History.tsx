@@ -430,7 +430,16 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
                   <th className="num">Cached</th>
                   <th className="num">Cache write</th>
                   <th className="num">Out</th>
-                  <th className="num">Cost</th>
+                  <th
+                    className="num"
+                    // The currency rides the model-summary feed, which can
+                    // fail while the rows feed succeeds — then fmtMoney drops
+                    // the unit and the column is unlabeled numbers; say why
+                    // beside the header (#141).
+                    title={modelSummary.error ? `Currency unknown — model summary failed: ${modelSummary.error}` : undefined}
+                  >
+                    Cost{modelSummary.error && !currency ? ' (unit unknown)' : ''}
+                  </th>
                   <th className="num">Status</th>
                   <th className="num">Latency</th>
                   <th>Flags</th>

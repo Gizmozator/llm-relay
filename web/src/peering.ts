@@ -22,10 +22,10 @@ export function toggleId(ids: number[], id: number): number[] {
   return ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id];
 }
 
-/** Whether the create/rotate response's mint-once token still needs to be
- *  handed over: always after a fresh mint (the caller passes it), and a
- *  dialer link without the PARTNER's token cannot dial yet — the swap is
- *  the bootstrap step the docs call the out-of-band handover. */
+/** Whether the UI should nag about the out-of-band handover: a dialer link
+ *  cannot dial until the PARTNER's token has been swapped in (the create
+ *  response's mint-once token is ours, not theirs, so it never satisfies
+ *  this). A listener accepts without it, so it never awaits one. */
 export function awaitsPartnerToken(l: Pick<PeerLink, 'direction' | 'peer_token_set'>): boolean {
   return l.direction === 'dialer' && !l.peer_token_set;
 }

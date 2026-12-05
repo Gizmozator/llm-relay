@@ -1,8 +1,8 @@
-import { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { createContext, useContext, useState } from 'react';
 import type { ReactNode } from 'react';
-import { useLocation } from 'react-router-dom';
 import { api, errMsg } from './api';
 import { useAuth } from './auth';
+import { useInstanceValue } from './useInstanceValue';
 
 interface PriceGateContextValue {
   /** Materialized rows awaiting price acceptance — the global banner's
@@ -24,36 +24,30 @@ const PriceGateContext = createContext<PriceGateContextValue | null>(null);
  * out-of-band changes land on the next click without any timer), plus on
  * explicit refresh() after the admin accepts. Non-admin sessions never
  * call the admin endpoint; the count stays null and the banner hides.
+ *
+ * The cadence is useInstanceValue's own (#141): the admin gate is its
+ * `enabled` option and refresh() is its reload, so this provider no longer
+ * re-implements the load loop inline.
  */
 export function PriceGateProvider({ children }: { children: ReactNode }) {
-  const { ready, user } = useAuth();
-  const location = useLocation();
+  const { user } = useAuth();
   const [count, setCount] = useState<number | null>(null);
-  const [tick, setTick] = useState(0);
-  useEffect(() => {
-    if (!ready || !user || user.role !== 'admin') {
-      setCount(null);
-      return;
-    }
-    let cancelled = false;
+  const { refresh } = useInstanceValue<number | null>({
+    enabled: user?.role === 'admin',
     // window=5: the smallest window the endpoint accepts — the banner wants
     // one number, not the dashboard's charts.
-    api
-      .live(true, 5)
-      .then((r) => {
-        if (cancelled) return;
-        setCount(typeof r.price_pending_count === 'number' ? r.price_pending_count : null);
-      })
-      .catch((e: unknown) => {
-        // A failed read keeps the last known count (a transient blip must
-        // not silently drop a true warning); loud, like the version load.
-        console.warn('pending-price count unavailable:', errMsg(e));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [ready, user, location.pathname, tick]);
-  const refresh = useCallback(() => setTick((t) => t + 1), []);
+    load: () =>
+      api.live(true, 5).then((r) =>
+        typeof r.price_pending_count === 'number' ? r.price_pending_count : null,
+      ),
+    apply: setCount,
+    reset: () => setCount(null),
+    onError: (e: unknown) => {
+      // A failed read keeps the last known count (a transient blip must
+      // not silently drop a true warning); loud, like the version load.
+      console.warn('pending-price count unavailable:', errMsg(e));
+    },
+  });
   return <PriceGateContext.Provider value={{ count, refresh }}>{children}</PriceGateContext.Provider>;
 }
 

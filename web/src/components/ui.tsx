@@ -2,7 +2,18 @@ import { useEffect, useId, useRef, useState } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
 import { copyToClipboard } from '../format';
 import { parseNumInput } from '../numinput';
+import { STATS_DAY_CHOICES, monthOffset, weekOffset, windowLabel } from '../statswindow';
+import type { StatsWindow } from '../statswindow';
 import { useToast } from './Toast'; // one-way: Toast.tsx imports only React, no cycle
+
+// The window model itself is pure TS (unit-tested, shared with the API
+// client); ui.tsx re-exports it so pages keep importing from one place.
+export { STATS_DAY_CHOICES, windowToQuery, windowLabel, isoWeekOf } from '../statswindow';
+export type { StatsWindow } from '../statswindow';
+
+// The strict shared parser lives in numinput.ts (pure, unit-tested); ui.tsx
+// re-exports it so existing importers keep one home for the editor kit.
+export { parseNumInput } from '../numinput';
 
 /** Inline error/info banner. */
 export function Banner({ kind = 'error', children }: { kind?: 'error' | 'info'; children: ReactNode }) {
@@ -264,8 +275,15 @@ export function ConfirmButton({
  * changes and a late copy result is discarded after unmount, so "Copied ✓"
  * never vouches for something the user did not copy (#50 ocr). A failed copy
  * says so for the same window instead of silently reading "Copy".
+ * Exported (#141) so the Keys secret modal rides the same verdict contract.
  */
-function useCopyButton(text: string) {
+const COPY_LABELS: Record<'idle' | 'copied' | 'failed', string> = {
+  idle: 'Copy',
+  copied: 'Copied ✓',
+  failed: 'Copy failed',
+};
+
+export function useCopyButton(text: string) {
   const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const timer = useRef<number | null>(null);
   // copyToClipboard is async: without this, a copy that lands after the
@@ -309,7 +327,8 @@ function useCopyButton(text: string) {
       }, 2000);
     });
   };
-  const label = state === 'copied' ? 'Copied ✓' : state === 'failed' ? 'Copy failed' : 'Copy';
+  // Lookup instead of the old nested ternary (#141): every state has a label.
+  const label = COPY_LABELS[state];
   return { copy, label };
 }
 
@@ -405,12 +424,7 @@ export function CheckboxField({
   );
 }
 
-// The window model itself is pure TS (unit-tested, shared with the API
-// client); ui.tsx re-exports it so pages keep importing from one place.
-import { STATS_DAY_CHOICES, monthOffset, weekOffset, windowLabel } from '../statswindow';
-import type { StatsWindow } from '../statswindow';
-export { STATS_DAY_CHOICES, windowToQuery, windowLabel, isoWeekOf } from '../statswindow';
-export type { StatsWindow } from '../statswindow';
+
 
 /** "Stats window" select (rolling days + calendar months + ISO weeks +
  *  all-time), shared by the federation pages. */
@@ -426,22 +440,21 @@ export function StatsWindowSelect({
   const lastMonth = monthOffset(now, -1);
   const thisWeek = weekOffset(now, 0);
   const lastWeek = weekOffset(now, -1);
-  const enc = (w: StatsWindow): string =>
-    w.kind === 'days'
-      ? `d${w.days}`
-      : w.kind === 'month'
-        ? `m:${w.ym}`
-        : w.kind === 'week'
-          ? `w:${w.yw}`
-          : 'all';
-  const dec = (s: string): StatsWindow =>
-    s === 'all'
-      ? { kind: 'all' }
-      : s.startsWith('m:')
-        ? { kind: 'month', ym: s.slice(2) }
-        : s.startsWith('w:')
-          ? { kind: 'week', yw: s.slice(2) }
-          : { kind: 'days', days: Number(s.slice(1)) };
+  // Flattened from nested ternaries (#141); dec also survives an unexpected
+  // option value instead of committing NaN days.
+  const enc = (w: StatsWindow): string => {
+    if (w.kind === 'days') return `d${w.days}`;
+    if (w.kind === 'month') return `m:${w.ym}`;
+    if (w.kind === 'week') return `w:${w.yw}`;
+    return 'all';
+  };
+  const dec = (s: string): StatsWindow => {
+    if (s === 'all') return { kind: 'all' };
+    if (s.startsWith('m:')) return { kind: 'month', ym: s.slice(2) };
+    if (s.startsWith('w:')) return { kind: 'week', yw: s.slice(2) };
+    const days = Number(s.slice(1));
+    return { kind: 'days', days: Number.isFinite(days) ? days : STATS_DAY_CHOICES[0] };
+  };
   return (
     <Field label="Stats window">
       <select className="input" value={enc(value)} onChange={(e) => onChange(dec(e.target.value))}>
@@ -459,10 +472,6 @@ export function StatsWindowSelect({
     </Field>
   );
 }
-
-// The strict shared parser lives in numinput.ts (pure, unit-tested); ui.tsx
-// re-exports it so existing importers keep one home for the editor kit.
-export { parseNumInput } from '../numinput';
 
 /**
  * Shared machinery for the inline editors (EditableText, EditableNumber):

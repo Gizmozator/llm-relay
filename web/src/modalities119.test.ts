@@ -54,7 +54,9 @@ test('#119 the sync modal shows detected modalities and sends the seeds', () => 
   assert.match(bm, /in \{m\.input_modalities\?\.join\(','\)\} · out \{m\.output_modalities\?\.join\(','\)\}/);
   // The add call carries the seed map built from the detected entries.
   assert.match(bm, /res = await addModels\(backend\.id, ids, seeds\)/);
-  assert.match(bm, /if \(m\.detected && m\.input_modalities && m\.output_modalities\)/);
+  // Only CHECKED rows seed the map (#141) — the payload describes exactly
+  // the rows being created.
+  assert.match(bm, /if \(m\.detected && m\.input_modalities && m\.output_modalities && checked\.has\(m\.id\)\)/);
 });
 
 test('#130 unselected modality chips stay legible on the dark drawer in both themes', () => {

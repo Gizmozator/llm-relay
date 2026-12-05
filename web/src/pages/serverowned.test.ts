@@ -16,9 +16,11 @@ const modals = readFileSync(new URL('../components/BackendModals.tsx', import.me
 const backends = readFileSync(new URL('./Backends.tsx', import.meta.url), 'utf8');
 const fairness = readFileSync(new URL('../components/FairnessPanel.tsx', import.meta.url), 'utf8');
 
-test('owner selector offers "Server — free to downstream" in both modals', () => {
+test('owner selector offers "Server — free to downstream" in the owner modal', () => {
+  // RemoteRenameModal lost its dead owner block (#141) — the admin drawer is
+  // the remote owner surface now, so only BackendFormModal carries it here.
   const options = modals.match(/<option value="">Server — free to downstream<\/option>/g) ?? [];
-  assert.equal(options.length, 2, 'BackendFormModal and RemoteRenameModal both carry the option');
+  assert.equal(options.length, 1, 'BackendFormModal carries the option');
 });
 
 test('the old "No owner (usage uncredited)" label is gone', () => {
@@ -38,12 +40,13 @@ test('selector help text states the server-owned semantics (#47)', () => {
 });
 
 test('the owner help paragraph exists ONCE (shared component, no drift)', () => {
-  // The paragraph lives in one <OwnerHelp> component used by both modals;
-  // two hand-copied <p> blocks would drift (the usersFeedError precedent).
+  // The paragraph lives in one <OwnerHelp> component; two hand-copied <p>
+  // blocks would drift (the usersFeedError precedent). RemoteRenameModal's
+  // dead owner block — the second renderer — was deleted (#141).
   assert.equal((modals.match(/Every backend has an owner/g) ?? []).length, 1,
-    'the help text must be defined exactly once (OwnerHelp) and rendered by both modals');
-  assert.equal((modals.match(/<OwnerHelp subject=/g) ?? []).length, 2,
-    'both modals render the shared OwnerHelp');
+    'the help text must be defined exactly once (OwnerHelp)');
+  assert.equal((modals.match(/<OwnerHelp subject=/g) ?? []).length, 1,
+    'only the owner modal (BackendFormModal) renders the shared OwnerHelp');
 });
 
 test('Owner column renders an unowned LOCAL backend as "Server"', () => {

@@ -76,8 +76,12 @@ test('#7 the deep ternary chains became early-return components', () => {
 
 test('#8/#9 audit filters debounce and the page reset batches with the filter', () => {
   const audit = src('./pages/AdminAudit.tsx');
-  assert.match(audit, /debounce\(\(v: string\) => \{ setActor\(v\); setPage\(1\); \}/);
-  assert.match(audit, /debounce\(\(v: string\) => \{ setQ\(v\); setPage\(1\); \}/);
+  // Ref-held debounced instances with a same-value guard (#141): the commit
+  // still batches setFilter + setPage(1) in one update (#41).
+  assert.match(audit, /debounce\(\(v: string\) => \{[\s\S]{0,120}setActor\(v\);\s*\n\s*setPage\(1\);/);
+  assert.match(audit, /debounce\(\(v: string\) => \{[\s\S]{0,120}setQ\(v\);\s*\n\s*setPage\(1\);/);
+  assert.match(audit, /if \(v === actorCommitted\.current\) return;/, 'a no-change commit must not reset the page');
+  assert.match(audit, /if \(v === qCommitted\.current\) return;/);
   // The old after-render reset (throwaway request at page>1) must stay gone.
   assert.doesNotMatch(audit, /useEffect\(\(\) => setPage\(1\)/);
   assert.match(audit, /clampPage\(page, data\.data\.total, PAGE_SIZE\)/);
@@ -123,10 +127,11 @@ test('#18 settings mutations await their refresh; the form survives a failed re-
   assert.match(settings, /await settings\.reloadAsync\(\)/);
   assert.match(settings, /await tls\.reloadAsync\(\)/);
   assert.match(src('./useLoad.ts'), /reloadAsync/);
-  // A failed re-read keeps the form (error branch gated on !data) with an
-  // inline banner + retry — the toast's "values shown may be stale" must
-  // describe a form that is actually on screen (#41 ocr round).
-  assert.match(settings, /!settings\.data \? \(\n\s+<Banner>\{settings\.error \?\? 'Could not load settings\.'\}<\/Banner>/);
+  // A failed re-read keeps the form (the LoadGate early-returns on !data,
+  // #141) with an inline banner + retry — the toast's "values shown may be
+  // stale" must describe a form that is actually on screen (#41 ocr round).
+  assert.match(settings, /<LoadGate load=\{settings\} errorText="Could not load settings\.">/);
+  assert.match(settings, /if \(!load\.data\)\s*return \(\s*<Banner>\s*\{load\.error \?\? errorText\}/);
   assert.match(settings, /Refresh failed — showing the last loaded settings/);
   // One shared stale-refresh helper, error logged not discarded. It moved
   // to components/Toast.tsx in the #51 review (the notices admin delete
@@ -336,14 +341,17 @@ test('#50[24]/[25]/[26] dialog focus set, copy timer, confirm backstop', () => {
 
 test('#50[35]/[62]/[64]/[65]/[78]/[79] shared provider machinery and useLoad paths', () => {
   const div = src('./useInstanceValue.ts');
-  // The providers are one contract now: neither clones the writeSeq gate.
-  for (const f of ['./fedrole.tsx', './userbackends.tsx']) {
+  // The providers are one contract now: none clones the writeSeq gate
+  // (pricegate folded in with the enabled gate, #141).
+  for (const f of ['./fedrole.tsx', './userbackends.tsx', './pricegate.tsx']) {
     const s = src(f);
-    assert.match(s, /useInstanceValue\(/);
+    // pricegate passes an explicit generic: useInstanceValue<T>({...}).
+    assert.match(s, /useInstanceValue[<(]/);
     assert.doesNotMatch(s, /const writeSeq = useRef/);
   }
-  // No session ⇒ the value resets (a stale role must not survive a logout).
-  assert.match(div, /if \(!ready \|\| !user\) \{\n\s*cb\.current\.reset\(\);/);
+  // No session (or a disabled gate) ⇒ the value resets (a stale role must
+  // not survive a logout).
+  assert.match(div, /if \(!ready \|\| !user \|\| !enabled\) \{\n\s*cb\.current\.reset\(\);/);
   // useLoad: one loader closure for both paths, superseded rejections
   // logged, a length-changing deps array called out.
   const ul = src('./useLoad.ts');

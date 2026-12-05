@@ -53,7 +53,7 @@ export function fmtDateTime(iso: string | null | undefined): string {
   const d = new Date(iso);
   if (isNaN(d.getTime())) return iso;
   // hourCycle h23, not hour12:false: the latter can print "24:00" for
-  // midnight on some engines (the same trap fmtHourMinuteUTC documents) —
+  // midnight on some engines (the same trap fmtHourMinuteLocal documents) —
   // h23 pins midnight to 00:00 everywhere (#50).
   return `${d.toLocaleDateString(DATE_LOCALE)} ${d.toLocaleTimeString(DATE_LOCALE, { hourCycle: 'h23' })}`;
 }
@@ -69,8 +69,11 @@ export function fmtDateTime(iso: string | null | undefined): string {
  * ("…Z" or "±HH:MM"), appending "Z" would corrupt it into an unparseable
  * string and the fallback would print the raw digits — offset-local digits
  * on a browser-local clock. Only append "Z" when no offset is present.
+ * Named …Local, not …UTC (#141): the digits printed are browser-local — the
+ * "Z" only makes the instant parse correctly, toLocaleTimeString re-localises
+ * it — so a …UTC name invited a wrong "fix" of the double conversion.
  */
-export function fmtHourMinuteUTC(minute: string | null | undefined): string {
+export function fmtHourMinuteLocal(minute: string | null | undefined): string {
   if (!minute) return '—';
   const hasOffset = /(?:Z|[+-]\d{2}:?\d{2})$/.test(minute);
   const d = new Date(hasOffset ? minute : `${minute}Z`);
@@ -165,9 +168,15 @@ export async function copyToClipboard(text: string): Promise<boolean> {
       ta.style.position = 'fixed';
       ta.style.opacity = '0';
       document.body.appendChild(ta);
-      ta.select();
-      const ok = document.execCommand('copy');
-      document.body.removeChild(ta);
+      let ok = false;
+      try {
+        // execCommand is deprecated and can throw (detached document); the
+        // textarea must not leak into the DOM when it does (#141).
+        ta.select();
+        ok = document.execCommand('copy');
+      } finally {
+        document.body.removeChild(ta);
+      }
       return ok;
     } catch {
       return false;

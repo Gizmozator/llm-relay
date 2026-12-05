@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import type { AuditEntry } from '../api';
 import { fmtDateTime } from '../format';
 import { useLoad } from '../useLoad';
 import { debounce } from '../debounce';
+import type { Debounced } from '../debounce';
 import { clampPage, pageCount } from '../pagination';
 import { Banner, Empty, Loading } from '../components/ui';
 
@@ -49,14 +50,35 @@ export default function AdminAuditPage() {
   // (ticket #41): the old setPage(1) effect ran after the render, so a
   // filter change at page>1 first fired one throwaway request for the new
   // filter at the old page.
-  const commitActor = useMemo(
-    () => debounce((v: string) => { setActor(v); setPage(1); }, FILTER_DEBOUNCE_MS),
-    [],
-  );
-  const commitQ = useMemo(
-    () => debounce((v: string) => { setQ(v); setPage(1); }, FILTER_DEBOUNCE_MS),
-    [],
-  );
+  //
+  // The instances live in refs, not useMemo (#141): React may drop memoized
+  // values, and a dropped instance silently loses the pending timer — a ref
+  // holding the instance is the stable-callback idiom. Each commit also
+  // remembers the last value it committed: a commit whose value equals the
+  // current filter (type "ab", backspace back to "") must not snap the view
+  // to page 1 and discard a Next/Prev click that raced the timer.
+  const actorCommitted = useRef('');
+  const qCommitted = useRef('');
+  const commitActorRef = useRef<Debounced<[string]> | null>(null);
+  const commitQRef = useRef<Debounced<[string]> | null>(null);
+  if (commitActorRef.current === null) {
+    commitActorRef.current = debounce((v: string) => {
+      if (v === actorCommitted.current) return;
+      actorCommitted.current = v;
+      setActor(v);
+      setPage(1);
+    }, FILTER_DEBOUNCE_MS);
+  }
+  if (commitQRef.current === null) {
+    commitQRef.current = debounce((v: string) => {
+      if (v === qCommitted.current) return;
+      qCommitted.current = v;
+      setQ(v);
+      setPage(1);
+    }, FILTER_DEBOUNCE_MS);
+  }
+  const commitActor = commitActorRef.current;
+  const commitQ = commitQRef.current;
   useEffect(
     () => () => {
       commitActor.cancel();
@@ -124,6 +146,9 @@ export default function AdminAuditPage() {
           <input
             className="input"
             placeholder="Actor (username)"
+            // Placeholder is not a reliable accessible name (it vanishes on
+            // input) — the select next door already has an aria-label (#141).
+            aria-label="Actor (username)"
             value={actorInput}
             onChange={(e) => {
               setActorInput(e.target.value);
@@ -133,6 +158,7 @@ export default function AdminAuditPage() {
           <input
             className="input"
             placeholder="Search target / detail…"
+            aria-label="Search target or detail"
             value={qInput}
             onChange={(e) => {
               setQInput(e.target.value);

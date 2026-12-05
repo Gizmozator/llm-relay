@@ -120,6 +120,13 @@ export default function App() {
                         />
                       ))}
                     </Route>
+                    {/* Unmatched URLs redirect to the dashboard on purpose:
+                        a stale link should land somewhere usable. Deep links
+                        to real routes survive the login round-trip (RequireAuth
+                        carries the path, #141).
+                        TODO(#141): a real NotFound page inside Layout would make
+                        a stale/typo'd link visible instead of looking like the
+                        dashboard; see ROUTES table in routes.ts. */}
                     <Route path="*" element={<Navigate to={ROUTES.dashboard} replace />} />
                   </Routes>
                 </Suspense>

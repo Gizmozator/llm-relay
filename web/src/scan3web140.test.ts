@@ -27,7 +27,7 @@ test('#140r the 72-byte password gate guards every writer, not just signup', () 
   assert.match(users, /passwordTooShort\(password\) \|\| passwordTooLong\(password\)\}/);
   assert.match(users, /at most \{MAX_PASSWORD_BYTES\} bytes/);
   // create() gate + reset-modal submit gate: two submit gates total.
-  assert.equal((users.match(/passwordTooLong\(password\)\) return/g) ?? []).length, 2);
+  assert.equal((users.match(/passwordTooLong\(password\)[^)@]*\) return/g) ?? []).length, 2);
   // Account change-password path.
   const am = src('./components/AccountModal.tsx');
   assert.match(am, /if \(passwordTooLong\(newPw\)\)/);

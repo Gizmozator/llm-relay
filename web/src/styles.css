@@ -602,7 +602,9 @@ td.net-neg,
 
 .code-block pre {
   margin: 0;
-  padding: 10px 12px;
+  /* Top band reserved for the absolutely-positioned copy button so it can
+     never sit over the first line of the snippet (#141). */
+  padding: 34px 12px 10px;
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -633,7 +635,8 @@ td.net-neg,
   font-weight: 400;
   text-transform: none;
   font-size: 10px;
-  opacity: 0.75;
+  /* No opacity: the inherited --muted is already the dim tone, and dimming
+     it again dropped 10px header text below AA contrast (#141). */
 }
 
 .actions {
@@ -968,7 +971,10 @@ tr.row-click {
 .switch span {
   position: absolute;
   inset: 0;
-  background: var(--border);
+  /* --border is ~1.1:1 against the panel, so the off state had no visible
+     boundary; a slate tone (same family as --muted) gives the track a real
+     edge in both themes (#141, WCAG 1.4.11). */
+  background: #334155;
   border-radius: 19px;
   transition: background 0.15s;
   cursor: pointer;
@@ -1227,6 +1233,19 @@ tr.row-click {
   }
 }
 
+/* The infinite spinner runs continuously next to reading content and the
+   drawer slide is a repeated motion; neither was guarded (#141). The spinner
+   keeps a slow turn so "working" still reads as working. */
+@media (prefers-reduced-motion: reduce) {
+  .spinner {
+    animation-duration: 2.4s;
+  }
+
+  .drawer {
+    animation: none;
+  }
+}
+
 .empty {
   color: var(--muted);
   padding: 18px 4px;
@@ -1243,6 +1262,9 @@ tr.row-click {
   align-items: flex-start;
   justify-content: center;
   padding: 60px 16px 16px;
+  /* 60px padding + head + 65vh body + actions overflows short viewports;
+     without this the action row is clipped and unreachable (#141). */
+  overflow: auto;
   z-index: 50;
 }
 
@@ -1541,8 +1563,10 @@ tr.row-click {
 
 .modality-chip:not(.chip-highlight):hover {
   color: var(--text);
-  background: color-mix(in srgb, var(--primary) 12%, transparent);
-  border-color: var(--border-accent);
+  /* --accent, not base.css's --primary/--border-accent: those flip with the
+     OS theme, which is what the pinning above exists to avoid (#141). */
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
 }
 
 .modality-source-row {

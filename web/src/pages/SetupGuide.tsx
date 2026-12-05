@@ -46,7 +46,17 @@ export default function SetupGuidePage() {
   if (hubPin) connectorEnv = connectorEnv.replace(/^#?[ \t]*RELAY_PIN=.*$/m, () => `RELAY_PIN=${hubPin}`);
 
   if (role.loading && !role.data) return <Loading />;
-  if (role.error) return <Banner>Could not load federation role: {role.error}</Banner>;
+  // Same page wrapper as the sibling branches (#141) — a bare Banner would
+  // render unstyled and flush to the layout instead of as a page.
+  if (role.error)
+    return (
+      <div className="page">
+        <div className="page-head">
+          <h2>Connect your server</h2>
+        </div>
+        <Banner>Could not load federation role: {role.error}</Banner>
+      </div>
+    );
   if (role.data?.role !== 'hub') {
     return (
       <div className="page">
@@ -132,10 +142,13 @@ export default function SetupGuidePage() {
             </Banner>
           )}
           {hubPin ? (
+            // hint="" — CopyField only renders a hint when value is empty,
+            // and this branch only renders when the pin exists: the old hint
+            // was unreachable and wrong for this field anyway (#141).
             <CopyField
               label="Hub pin (this hub uses a self-signed cert — paste as hub_pin)"
               value={hubPin}
-              hint="No certificate configured."
+              hint=""
             />
           ) : null}
         </div>
@@ -205,6 +218,15 @@ export default function SetupGuidePage() {
             flight, or after it failed, an empty hubUrl says nothing about
             PUBLIC_RELAY_URL — blaming the hub admin would be a wrong
             diagnosis. Only a successful load with no URL proves it unset. */}
+        {/* Failed load: the .env above still carries the placeholder host and
+            the only other signal is far up in step 2 — say it here too (#141). */}
+        {info.error && (
+          <p className="dim">
+            Could not read this relay’s URL ({info.error}), so{' '}
+            <code className="mono">RELAY_URL</code> above is still the example host —
+            replace it with this relay’s URL before starting.
+          </p>
+        )}
         {info.data && !hubUrl && (
           <p className="dim">
             The hub admin has not set <code className="mono">PUBLIC_RELAY_URL</code>,

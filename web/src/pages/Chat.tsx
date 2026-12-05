@@ -114,9 +114,23 @@ export default function ChatPage() {
     };
   }, [model]);
 
-  // Keep the newest reply in view while it streams.
+  // Keep the newest reply in view while it streams — but only while the view
+  // was already at the bottom: force-scrolling on every streamed token made
+  // it impossible to scroll up and read earlier messages mid-reply (#141).
+  // The stick flag rides the list's own scroll events, so it describes where
+  // the USER left the view, not where the last chunk pushed the layout.
+  const stickBottom = useRef(true);
   useEffect(() => {
-    listRef.current?.scrollTo({ top: listRef.current.scrollHeight });
+    const list = listRef.current;
+    if (!list) return;
+    const onScroll = () => {
+      stickBottom.current = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+    };
+    list.addEventListener('scroll', onScroll);
+    return () => list.removeEventListener('scroll', onScroll);
+  }, []);
+  useEffect(() => {
+    if (stickBottom.current) listRef.current?.scrollTo({ top: listRef.current.scrollHeight });
   }, [messages]);
 
   const selectedModel: PublicModel | undefined = (models.data ?? []).find((m) => m.name === model);
@@ -288,7 +302,10 @@ export default function ChatPage() {
   // empty; failures get their own banner with a retry.
   const noKeys = !keys.loading && !keys.error && liveKeys.length === 0;
   const noModels = !models.loading && !models.error && (models.data?.length ?? 0) === 0;
-  const loadError = keys.error || models.error || '';
+  // info feeds the currency every cost label prints — its failure used to be
+  // invisible (labels silently lost the unit); it rides the same banner and
+  // the same Retry now (#141).
+  const loadError = keys.error || models.error || info.error || '';
 
   return (
     <div className="page">
@@ -352,6 +369,7 @@ export default function ChatPage() {
               onClick={() => {
                 keys.reload();
                 models.reload();
+                info.reload();
               }}
             >
               Retry
@@ -391,7 +409,7 @@ export default function ChatPage() {
           <input
             className="input chat-input"
             value={input}
-            placeholder={loadError ? 'Load failed — retry above…' : noKeys || noModels ? 'Pick setup above first…' : 'Type a message…'}
+            placeholder={inputPlaceholder(!!loadError, noKeys, noModels)}
             disabled={sending || !!loadError || noKeys || noModels}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
@@ -408,6 +426,14 @@ export default function ChatPage() {
       </section>
     </div>
   );
+}
+
+/** The input placeholder (#141): extracted so the JSX holds no nested
+ *  ternary — the same convention as chatBody. */
+function inputPlaceholder(loadFailed: boolean, noKeys: boolean, noModels: boolean): string {
+  if (loadFailed) return 'Load failed — retry above…';
+  if (noKeys || noModels) return 'Pick setup above first…';
+  return 'Type a message…';
 }
 
 /** The message body (#89 fix round): while the newest reply waits for its

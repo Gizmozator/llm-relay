@@ -120,6 +120,54 @@ export default function MyServersPage() {
     }
   };
 
+  // The open row's models panel: loading / error / empty / table as early
+  // returns (#141) — the old chain was a four-level nested ternary inside
+  // the row map. A plain function (not a component) so the table keeps its
+  // remount identity while the row stays open.
+  const renderModelsPanel = (b: Backend) => {
+    if (models.loading && !models.data)
+      // In flight: the empty branch below would lie ("No models yet")
+      // while the list is still arriving (#36 review).
+      return <Loading />;
+    if (models.error && !models.data)
+      return <Banner>Model list unavailable: {models.error}</Banner>;
+    const mine = (rows ?? []).filter((m) => m.backend_id === b.id);
+    // Same two-case rule as the backends table above (#140): a failed
+    // refetch rides as a note above retained rows, it does not replace them.
+    if (models.error)
+      return (
+        <>
+          <Banner>Model list refresh failed — showing the last loaded rows: {models.error}</Banner>
+          {mine.length === 0 ? (
+            <Empty label="No models on this backend yet — use Sync models to add some." />
+          ) : (
+            <OwnedModelTable
+              models={mine}
+              users={users.data}
+              usersLoading={users.loading}
+              usersError={users.error}
+              currency={currency}
+              shareTitle={fedRole.data ? fedShareTitle(fedRole.data.role) : null}
+              patch={patchModel}
+            />
+          )}
+        </>
+      );
+    if (mine.length === 0)
+      return <Empty label="No models on this backend yet — use Sync models to add some." />;
+    return (
+      <OwnedModelTable
+        models={mine}
+        users={users.data}
+        usersLoading={users.loading}
+        usersError={users.error}
+        currency={currency}
+        shareTitle={fedRole.data ? fedShareTitle(fedRole.data.role) : null}
+        patch={patchModel}
+      />
+    );
+  };
+
   const patch = async (id: number, p: { enabled?: boolean }) => {
     try {
       await api.patchMyBackend(id, p);
@@ -287,40 +335,8 @@ export default function MyServersPage() {
                     </tr>
                     {modelsOpen.has(b.id) && (
                       <tr className="sub-row">
-                        <td colSpan={8}>
-                          {models.loading && !models.data ? (
-                            // In flight: the empty branch below would lie
-                            // ("No models yet") while the list is still
-                            // arriving (#36 review).
-                            <Loading />
-                          ) : models.error && !models.data ? (
-                            <Banner>Model list unavailable: {models.error}</Banner>
-                          ) : (
-                            <>
-                              {/* Same two-case rule as the backends table
-                                  above (#140): a failed refetch rides as a
-                                  note, it does not replace retained rows. */}
-                              {models.error && (
-                                <Banner>
-                                  Model list refresh failed — showing the last loaded rows: {models.error}
-                                </Banner>
-                              )}
-                              {(rows ?? []).filter((m) => m.backend_id === b.id).length === 0 ? (
-                                <Empty label="No models on this backend yet — use Sync models to add some." />
-                              ) : (
-                                <OwnedModelTable
-                                  models={(rows ?? []).filter((m) => m.backend_id === b.id)}
-                                  users={users.data}
-                                  usersLoading={users.loading}
-                                  usersError={users.error}
-                                  currency={currency}
-                                  shareTitle={fedRole.data ? fedShareTitle(fedRole.data.role) : null}
-                                  patch={patchModel}
-                                />
-                              )}
-                            </>
-                          )}
-                        </td>
+                        <td colSpan={8}>{renderModelsPanel(b)}</td>
+
                       </tr>
                     )}
                     </Fragment>

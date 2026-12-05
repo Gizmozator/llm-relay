@@ -11,24 +11,16 @@ import {
   serializeDismissed,
   visibleNotices,
 } from '../notices';
+import { readStored, writeStored } from '../storage';
 
-/** localStorage is wrapped: private-mode / quota throws must not take the
- *  shell down — a browser that cannot store dismissals simply re-shows
- *  them (the documented accepted degradation for per-browser dismissal). */
+// localStorage goes through the shared safe wrapper (#141): a browser that
+// cannot store dismissals simply re-shows them.
 function readDismissed(): string[] {
-  try {
-    return parseDismissed(window.localStorage.getItem(DISMISS_STORAGE_KEY));
-  } catch {
-    return [];
-  }
+  return parseDismissed(readStored(DISMISS_STORAGE_KEY));
 }
 
 function writeDismissed(keys: string[]): void {
-  try {
-    window.localStorage.setItem(DISMISS_STORAGE_KEY, serializeDismissed(keys));
-  } catch {
-    /* dismissal still applies for this session */
-  }
+  writeStored(DISMISS_STORAGE_KEY, serializeDismissed(keys));
 }
 
 /** The stack's live region. It must exist in the DOM BEFORE any notice
@@ -97,7 +89,7 @@ export default function NoticeStack() {
     writeDismissed(next);
   };
 
-  const collapseable = hiddenCount > 0 || expanded;
+  const collapsible = hiddenCount > 0 || expanded;
   return (
     <StackRegion>
       {shown.map((n) => (
@@ -129,7 +121,7 @@ export default function NoticeStack() {
           {n.body && <div className="notice-body">{n.body}</div>}
         </div>
       ))}
-      {collapseable && (
+      {collapsible && (
         <button type="button" className="notice-more" onClick={() => setExpanded((x) => !x)}>
           {expanded ? 'Show fewer' : `+${hiddenCount} more`}
         </button>

@@ -193,6 +193,11 @@ body {
     overflow-x: hidden;
     position: relative;
     min-height: 100vh;
+    /* dvh tracks the visible viewport on mobile (vh excludes the URL bar, so
+       full-height layouts overflowed and hid the footer); vh stays as the
+       fallback for engines without dvh. LOCAL PATCH (#141): base.css is
+       vendored — re-apply this line (or land it upstream) after `make css`. */
+    min-height: 100dvh;
 }
 
 a {

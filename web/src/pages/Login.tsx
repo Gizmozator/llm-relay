@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import { ROUTES } from '../routes';
 import type { FormEvent } from 'react';
-import { Navigate } from 'react-router-dom';
+import { Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../auth';
 import { brandName } from '../brand';
 import { errMsg, MAX_PASSWORD_BYTES, MIN_PASSWORD_LEN, passwordTooLong, passwordTooShort } from '../api';
@@ -32,9 +32,14 @@ export default function LoginPage() {
   // would fire two logins before it applies. The ref flips synchronously.
   const busyRef = useRef(false);
 
+  // RequireAuth carries the attempted path (same-app pathname only, never an
+  // external URL); a deep link now returns to where the user meant to go
+  // instead of dead-ending at the dashboard (#141).
+  const from = (useLocation().state as { from?: string } | null)?.from ?? ROUTES.dashboard;
+
   // Wait until the stored token is revalidated, otherwise a hard load with a
   // stale token flashes /login → / → /login.
-  if (ready && user) return <Navigate to={ROUTES.dashboard} replace />;
+  if (ready && user) return <Navigate to={from} replace />;
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -67,6 +72,12 @@ export default function LoginPage() {
   const switchMode = (next: Mode) => {
     setMode(next);
     setError(null);
+    // The two flows have unrelated secrets: leaving the freshly chosen
+    // ("new-password") value in the field meant Enter right after
+    // signup → signin attempted a sign-in with a password the account does
+    // not have; the invite code belongs to signup only (#141).
+    setPassword('');
+    setCode('');
   };
 
   return (

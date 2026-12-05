@@ -232,7 +232,10 @@ export function Drawer({
  * sit under the control, not behind a hover tooltip). Not a <label> wrapper:
  * a row may hold several controls (the price row has four inputs), and a
  * label may associate with only one (#41 rule the CheckboxField idiom
- * follows). Controls carry their own aria-labels.
+ * follows). Controls carry their own aria-labels. The control group is
+ * associated with both the label and the helper via aria-labelledby /
+ * aria-describedby (#141), so a screen reader announces the visible
+ * explanation when focus enters the row — not just the bare control.
  */
 export function DrawerRow({
   label,
@@ -243,11 +246,27 @@ export function DrawerRow({
   help: string;
   children: ReactNode;
 }) {
+  // Stable ids for the label/help association (useId survives re-renders
+  // without a global counter).
+  const id = useId();
+  const labelId = `${id}-label`;
+  const helpId = `${id}-help`;
   return (
     <div className="drawer-row">
-      <span className="drawer-row-label">{label}</span>
-      <div className="drawer-row-control">{children}</div>
-      <p className="drawer-help">{help}</p>
+      <span className="drawer-row-label" id={labelId}>
+        {label}
+      </span>
+      <div
+        className="drawer-row-control"
+        role="group"
+        aria-labelledby={labelId}
+        aria-describedby={helpId}
+      >
+        {children}
+      </div>
+      <p className="drawer-help" id={helpId}>
+        {help}
+      </p>
     </div>
   );
 }

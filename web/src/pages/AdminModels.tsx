@@ -533,7 +533,14 @@ export default function AdminModelsPage() {
                     </td>
                     {/* The toggle cell stops propagation: flipping Enabled
                         must never pop the drawer open (row-click rule). */}
-                    <td onClick={(e) => e.stopPropagation()}>
+                    <td
+                      onClick={(e) => {
+                        // Read-only rows (locked, not hub-borrowed) render a
+                        // plain span — nothing to flip, so let the click
+                        // bubble and the row still opens the drawer (#141).
+                        if (!(isLocked(m) && !hubBorrowed(m))) e.stopPropagation();
+                      }}
+                    >
                       {/* #116: the Enabled toggle is the hub admin's "I do not
                           want this model on my hub" switch — it renders on
                           borrowed rows too (durable: the materializer no

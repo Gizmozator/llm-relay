@@ -1363,7 +1363,8 @@ export const api = {
 
   // user model settings (models on the caller's own backends, ticket #36 —
   // same user_backends toggle gate as the backends above; the PATCH refuses
-  // platform fields: name, alias, bench speeds, backend_id, group)
+  // platform fields: name, bench speeds, backend_id, group — alias is a user
+  // field and is accepted, nil = leave alone, "" = clear, #52)
   myModels: () => request<{ models: CatalogModel[] }>('GET', '/api/models/mine'),
   patchMyModel: (id: number, patch: UserModelPatch) =>
     request<CatalogModel>('PATCH', `/api/models/${id}`, { body: patch }),
