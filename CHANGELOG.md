@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- dashboard CSS: long modals scroll instead of clipping, the switch track raises its contrast, code blocks keep their header band on scroll, `prefers-reduced-motion` now suppresses transitions, the mobile viewport uses `dvh`, and modality chips brighten on hover (#141)
+
 - release.yml: an empty dispatch tag now fails with the intended message, uppercase prerelease tags are rejected (ghcr lowercases), a dispatch re-publish moves `:latest` only with the new `force` input, and the unneeded QEMU setup step is gone (#139)
 - `deploy/full-server` pins the container-internal `PORT`/`ADMIN_PORT` so .env listen ports cannot drift from the published mappings; the admin-port comment names the loopback/reverse-proxy options (#139)
 - `deploy/dockge-compose.yml` now honours `IMAGE`, `TZ` and `TRUST_PROXY_HEADERS` from `.env` (no more silent overrides), the example data path moved to `/docker/llm-relay/data`, and the header documents the bootstrap admin as optional (#139)
