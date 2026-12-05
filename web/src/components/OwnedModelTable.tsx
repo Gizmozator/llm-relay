@@ -168,7 +168,15 @@ export function OwnedModelTable({
                         </span>
                       </>
                     )}
-                    {shareTitle && <ShareCell m={m} patch={patch} shareTitle={shareTitle} />}
+                    {/* The Share select is an editable input, so it belongs
+                        to the expanded branch like the pickers below it
+                        (#140): editable-while-collapsed contradicted the
+                        openRows contract above, and picking `allowlist` from
+                        a collapsed row landed a share with an empty allowlist
+                        and no picker in sight to fix it. */}
+                    {openRows.has(m.id) && shareTitle && (
+                      <ShareCell m={m} patch={patch} shareTitle={shareTitle} />
+                    )}
                     {openRows.has(m.id) && m.fed_visibility === 'allowlist' && (
                       <UserAllowlistPicker
                         label="Users"

@@ -86,7 +86,13 @@ export function RawEntryModal({ m, onClose }: { m: CatalogModel; onClose: () => 
             File a report
           </a>
         ) : (
-          <span className="dim raw-entry-note">No issue-tracker address from this server.</span>
+          // The /api/version load is async: while it is in flight href is
+          // null but nothing has been proven yet — the definitive "no
+          // address" note may only render once the load settled without one
+          // (#140; kept a flat condition, not a nested ternary).
+          !version.loading && (
+            <span className="dim raw-entry-note">No issue-tracker address from this server.</span>
+          )
         )}
         <button type="button" className="btn small" onClick={onClose}>
           Close
