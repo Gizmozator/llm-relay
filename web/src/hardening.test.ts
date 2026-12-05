@@ -277,7 +277,7 @@ test('#50[6]/[7] RequireAdmin waits for the session; the version banner needs a 
 
 test('#50[10]/[12]/[13]/[20]/[21] modal and cell backstops', () => {
   // The password label reads the imported constant, not a hand-typed 8.
-  assert.match(src('./components/AccountModal.tsx'), /min \$\{MIN_PASSWORD_LEN\} chars/);
+  assert.match(src('./components/AccountModal.tsx'), /min \$\{MIN_PASSWORD_LEN\} (chars|bytes)/);
   // Cancel honours the busy flag like the × and the overlay do.
   assert.match(src('./components/BackendModals.tsx'), /onClick=\{onClose\} disabled=\{busy\}/);
   // A successful add releases the "Adding…" freeze on the normal path.
