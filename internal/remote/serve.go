@@ -342,8 +342,10 @@ func edgeDropHeader(name string) bool {
 // attribution headers (X-Forwarded-For / X-Real-IP). Those two are dropped
 // here on purpose: the connector can attest only to its OWN direct peer, so
 // a LAN client's self-reported XFF must not cross the tunnel — otherwise the
-// relay (with TRUST_PROXY_HEADERS on) would read the client's forged value
-// (proxy.clientIP takes the first XFF line) and record a spoofed client_ip.
+// relay (with TRUST_PROXY_HEADERS on) would attribute the request from a
+// header the connector never attested — the trust contract is exactly one
+// attested line, and proxy.clientIP reads the rightmost entry of the last
+// line.
 // forward() re-adds exactly one XFF: the socket peer the connector saw.
 func edgeRequestHeaders(h http.Header) fed.Headers {
 	var out fed.Headers
