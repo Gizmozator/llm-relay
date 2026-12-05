@@ -31,6 +31,9 @@ test('#140r the 72-byte password gate guards every writer, not just signup', () 
   // Account change-password path.
   const am = src('./components/AccountModal.tsx');
   assert.match(am, /if \(passwordTooLong\(newPw\)\)/);
+  // Exactly one upper-bound gate: the #141 merge left a dead utf8ByteLen
+  // duplicate behind (review round 1) — a re-add is caught here.
+  assert.doesNotMatch(am, /utf8ByteLen\(newPw\)/);
 });
 
 test('#140r the SSE buffer cap names its real unit and sits outside the doc', () => {
