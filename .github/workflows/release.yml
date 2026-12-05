@@ -8,7 +8,9 @@
 #
 # Prerelease tags (v0.3.9-rc1 style) publish only the versioned image tag and
 # a GitHub *prerelease* — they never move :latest, which every compose
-# manifest pins.
+# manifest pins. A manual (re-)dispatch only moves :latest when the `force`
+# input is checked, so re-publishing an older tag cannot silently roll every
+# manifest back to the older image.
 name: Release image
 
 on:
@@ -22,6 +24,11 @@ on:
         # No default on purpose: a pre-filled old version would silently
         # re-push a stale image over :latest. An empty input fails fast in the
         # Resolve tag step; the shape is validated there too.
+      force:
+        description: "Also move :latest when re-publishing an older tag"
+        required: false
+        type: boolean
+        default: false
 
 # Least privilege: read-only by default; each job below grants only what its
 # steps actually need (the image job never sees contents: write, the release
@@ -37,7 +44,7 @@ jobs:
   image:
     name: Build and push image
     runs-on: ubuntu-latest
-    # A hung QEMU/buildx must not hold a runner for 6 h while later tags queue.
+    # A hung buildx must not hold a runner for 6 h while later tags queue.
     timeout-minutes: 90
     permissions:
       contents: read # checkout of the release tag
@@ -48,20 +55,30 @@ jobs:
     steps:
       - name: Resolve tag
         id: tag
-        # On tag pushes GITHUB_REF_NAME is the tag; on dispatch it is the
-        # branch, so the input wins when present. The value is untrusted text
-        # (dispatch input is free-form; git ref names may even contain
-        # apostrophes), so it travels via env and is only ever referenced as
-        # "$TAG_NAME" — never interpolated into the script body.
+        # On a tag push the tag is GITHUB_REF_NAME; on dispatch GITHUB_REF_NAME
+        # is the branch the workflow ran from, so the input must be used there
+        # and an empty input must fail with the explicit message below — never
+        # fall back to the branch name. The value is untrusted text (dispatch
+        # input is free-form; git ref names may even contain apostrophes), so
+        # it travels via env and is only ever referenced as "$TAG_NAME" — never
+        # interpolated into the script body. The prerelease identifier is
+        # lowercase-only: ghcr requires the lowercase image tag, and admitting
+        # uppercase here would let the GitHub Release (original case) point at
+        # a lowercased image tag that does not exist.
         env:
           TAG: ${{ github.event.inputs.tag }}
+          EVENT: ${{ github.event_name }}
         run: |
-          name="${TAG:-$GITHUB_REF_NAME}"
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            name="$TAG"
+          else
+            name="$GITHUB_REF_NAME"
+          fi
           if [ -z "$name" ]; then
             echo "::error::No tag: workflow_dispatch requires the 'tag' input (or push a v* tag)."
             exit 1
           fi
-          if ! printf '%s' "$name" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+          if ! printf '%s' "$name" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9a-z.-]+)?$'; then
             echo "::error::'$name' is not a valid release tag (expected vMAJOR.MINOR.PATCH, optionally with -prerelease)."
             exit 1
           fi
@@ -76,7 +93,11 @@ jobs:
         with:
           ref: ${{ steps.tag.outputs.name }}
 
-      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+      # No setup-qemu-action on purpose: every Dockerfile stage is
+      # FROM --platform=$BUILDPLATFORM (node web build, Go cross-compile with
+      # CGO off) or FROM scratch, so no target-arch binary is ever executed and
+      # binfmt emulation would only add a third-party image pull (and another
+      # component that can hang the runner) to every release.
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
@@ -89,13 +110,15 @@ jobs:
         id: meta
         # Same tag set as `make docker-release`: :<version> and :latest —
         # except prerelease tags (contain '-'), which publish only :<version>
-        # so :latest keeps pointing at the newest real release. ghcr requires
-        # the FULL image path lowercase (the account is "Gizmozator"
-        # upstream), and the version stamp baked into the binary is the tag
-        # itself (Dockerfile ARG VERSION), matching git-describe output on a
-        # release tag.
+        # so :latest keeps pointing at the newest real release, and except
+        # re-dispatches without `force` (see below). ghcr requires the FULL
+        # image path lowercase (the account is "Gizmozator" upstream), and the
+        # version stamp baked into the binary is the tag itself (Dockerfile
+        # ARG VERSION), matching git-describe output on a release tag.
         env:
           TAG_NAME: ${{ steps.tag.outputs.name }}
+          EVENT: ${{ github.event_name }}
+          FORCE_LATEST: ${{ github.event.inputs.force }}
         run: |
           lower="$(printf '%s' "$TAG_NAME" | tr '[:upper:]' '[:lower:]')"
           repo_lc="$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
@@ -104,8 +127,14 @@ jobs:
             *) prerelease=false ;;
           esac
           tags="ghcr.io/$repo_lc:$lower"
+          # :latest moves on tag pushes (the normal release flow). A manual
+          # re-dispatch moves it only with the explicit `force` input, so
+          # re-publishing an older tag cannot silently roll every compose
+          # manifest back to the older image.
           if [ "$prerelease" = "false" ]; then
-            tags="$tags,ghcr.io/$repo_lc:latest"
+            if [ "$EVENT" != "workflow_dispatch" ] || [ "$FORCE_LATEST" = "true" ]; then
+              tags="$tags,ghcr.io/$repo_lc:latest"
+            fi
           fi
           {
             echo "tags=$tags"

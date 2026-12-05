@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- release.yml: an empty dispatch tag now fails with the intended message, uppercase prerelease tags are rejected (ghcr lowercases), a dispatch re-publish moves `:latest` only with the new `force` input, and the unneeded QEMU setup step is gone (#139)
 - `deploy/full-server` pins the container-internal `PORT`/`ADMIN_PORT` so .env listen ports cannot drift from the published mappings; the admin-port comment names the loopback/reverse-proxy options (#139)
 - `deploy/dockge-compose.yml` now honours `IMAGE`, `TZ` and `TRUST_PROXY_HEADERS` from `.env` (no more silent overrides), the example data path moved to `/docker/llm-relay/data`, and the header documents the bootstrap admin as optional (#139)
 - the runtime image now `EXPOSE`s 8443 (the default machine-channel TLS listener), and the build hard-fails when `go.sum` is missing instead of globing it away (#139)
