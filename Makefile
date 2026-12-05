@@ -24,10 +24,13 @@ GIT_DESC := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev
 # Export so child processes see these. Make variables are NOT exported by
 # default, and `docker compose` is a child process rather than a sub-make:
 # without this, `make docker-up PORT=9100` is silently ignored and the compose
-# default is used instead.
+# default is used instead. VERSION is exported so `make docker-up` stamps the
+# composed image with the same build stamp as `make build` (the compose build
+# block reads it via `args: VERSION:`).
 export PORT
 export ADMIN_PORT
 export IMAGE
+export VERSION
 
 .DEFAULT_GOAL := help
 
@@ -228,7 +231,7 @@ clean: ## remove build artifacts
 # ------------------------------------------------------------------ docker
 
 docker-build: ## build the container image locally for the host arch ($(IMAGE))
-	docker build -t $(IMAGE) --build-arg VERSION=$(GIT_DESC) .
+	docker build -t $(IMAGE) --build-arg VERSION=$(VERSION) .
 
 # Multi-arch release needs a container-driver builder (the default `docker`
 # driver cannot emit a multi-platform manifest). PLATFORMS is the common

@@ -4,6 +4,13 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      # Stamp the composed image with the same build version `make build` /
+      # `make docker-build` use (the Makefile exports VERSION; a bare
+      # `docker compose up --build` without it falls back to the Dockerfile
+      # default "dev"). Without this the composed binary always reports "dev"
+      # to federation peers.
+      args:
+        VERSION: ${VERSION:-dev}
     image: ${IMAGE:-ghcr.io/gizmozator/llm-relay:latest}
     container_name: llm-relay
     restart: unless-stopped

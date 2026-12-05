@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- Every docker build path now stamps `main.version` identically: `make docker-build` honours `VERSION=`, and `make docker-up` passes the stamp through the compose `build.args` (#139)
 - `make css` now fetches base.css over HTTPS only and refuses to install it unless the fetched bytes match a required `BASE_STYLES_SHA256` pin; failed fetches no longer leave the unscrubbed temp copy in the tree (#139)
 - The MCP endpoint rejects JSON-RPC ids that are not string/number, refuses an unsupported `MCP-Protocol-Version` header with 400, and refuses an explicit empty `model` filter; the agent guide substitutes only clean absolute http(s) public URLs (#137)
 

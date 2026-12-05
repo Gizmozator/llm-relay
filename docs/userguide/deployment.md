@@ -16,9 +16,10 @@ development.
 Every binary carries its build version: `make build` stamps it with
 `git describe --tags --always --dirty` (`-ldflags "-X main.version=…"`), and
 `make docker-build` / `make docker-release` pass the same stamp (or the
-release `VERSION=…`) into the image build via `--build-arg VERSION=…` — the
-`.git` dir is not in the Docker build context, so the version cannot be
-derived inside the image. **The image tag and the version the binary reports
+release `VERSION=…`) into the image build via `--build-arg VERSION=…`;
+`make docker-up` passes it through the compose `build.args` (the Makefile
+exports `VERSION`) — the `.git` dir is not in the Docker build context, so
+the version cannot be derived inside the image. **The image tag and the version the binary reports
 are the same string**: `docker-release` tags the image `:<stamp>` and stamps
 the binary with it. An unstamped build falls back to the Go build-info
 module version, then to `dev`. The relay reports this version in the
