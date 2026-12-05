@@ -426,7 +426,10 @@ func TestAdminRenameAtomicOnCollision(t *testing.T) {
 	if strings.Contains(body, "sneaked") {
 		t.Errorf("display_name landed despite the 409: %s", body)
 	}
-	if strings.Contains(body, `"username":"taken","previous_username"`) {
-		t.Errorf("victim renamed despite the 409: %s", body)
+	// The victim must still answer to its own name: the refused rename left
+	// the row alone (the "taken" row is the other account, so match on the
+	// victim's own entry).
+	if !strings.Contains(body, `"username":"victim"`) {
+		t.Errorf("victim no longer present under its old name despite the 409: %s", body)
 	}
 }
