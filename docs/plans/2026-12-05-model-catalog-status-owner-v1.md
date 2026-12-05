@@ -141,3 +141,10 @@ engines are up and whose machine each model runs on.
   rebuild had dropped; bundle rebuilt via `npm run build`, never `make web`),
   complete ocr scan clean (7/7 files, 0 findings). Manual hub-dashboard check
   left to the maintainer.
+- 2026-12-05 — ocr review of #144 (3 rounds) found a poll/PATCH race: a
+  health-poll list fetch racing a field PATCH landed a pre-edit snapshot and
+  silently reverted the row. Fixed by holding confirmed PATCHes and
+  reconciling them over fresh lists (web/src/pendingPatches.ts — only the
+  patched fields re-applied; retired on reflect/delete/expiry; released when
+  a server-side action rewrites the field). Rides v0.4.3 (fix 9d9fa72,
+  release b828b8c). Gate: make ci + make ci-full-race green.
