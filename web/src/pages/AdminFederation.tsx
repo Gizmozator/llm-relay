@@ -149,14 +149,6 @@ export default function AdminFederationPage() {
   // no rows), so the load stays live while the role select drafts "spoke"
   // and the operator adds their first hub before saving the role.
   const conns = useLoad(() => api.hubConnections(), []);
-  useEffect(() => {
-    if (curRole !== 'spoke') return;
-    const t = setInterval(() => {
-      settings.reload();
-      conns.reload();
-    }, 10_000);
-    return () => clearInterval(t);
-  }, [curRole, settings.reload, conns.reload]);
 
   // Peer registry (hub only): the registry itself, plus the catalog + backends
   // that drive the expandable shared-model list (the wire carries only the
@@ -188,6 +180,24 @@ export default function AdminFederationPage() {
     () => (curRole === 'standalone' ? Promise.resolve(null) : api.fedAdminStats(windowToQuery(win))),
     [curRole, win],
   );
+
+  // Live status follows the poll on BOTH federated roles (#140): the gate
+  // used to be `curRole !== 'spoke'`, so a hub never reloaded — the Servers
+  // table's online/last_seen/version_state columns, cur.version_warnings and
+  // the whole ledger stayed frozen at first paint, with no manual refresh
+  // either. The ledger went stale on a spoke too, so peers and stats ride
+  // the same interval (this effect sits below those loaders for that
+  // reason). Standalone has nothing federated to poll.
+  useEffect(() => {
+    if (curRole === 'standalone') return;
+    const t = setInterval(() => {
+      settings.reload();
+      conns.reload();
+      peers.reload();
+      stats.reload();
+    }, 10_000);
+    return () => clearInterval(t);
+  }, [curRole, settings.reload, conns.reload, peers.reload, stats.reload]);
 
   const save = async (e: FormEvent) => {
     e.preventDefault();

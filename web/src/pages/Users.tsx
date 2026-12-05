@@ -482,6 +482,12 @@ function RedLimitCell({
   const latest = useRef<RedLimitMode>(mode);
   const inFlight = useRef(false);
   const seq = useRef(0);
+  // The mode PATCH and the number PATCH write the SAME column, so they must
+  // not race (#140): picking "limit" sends {fed_red_limit: 0}, and a number
+  // blurred while that request is still in flight would otherwise land as a
+  // second, unordered PATCH — last-write-wins could silently discard the
+  // typed limit. The number commit chains on this promise instead.
+  const modeSettled = useRef<Promise<unknown>>(Promise.resolve());
   useEffect(() => {
     latest.current = mode;
     if (!inFlight.current) setVal(mode);
@@ -504,11 +510,14 @@ function RedLimitCell({
               : next === 'limit'
                 ? { fed_red_limit: 0 }
                 : { fed_red_exempt: false };
-          void onPatch(p).then((ok) => {
+          const req = onPatch(p).then((ok) => {
             if (mine !== seq.current) return; // a newer pick owns the select
             inFlight.current = false;
             if (!ok) setVal(latest.current);
           });
+          // onPatch (the page's patch) catches and resolves false, so this
+          // chain never rejects; the number editor waits on it below.
+          modeSettled.current = req;
         }}
       >
         <option value="inherit">inherit</option>
@@ -522,7 +531,11 @@ function RedLimitCell({
           display={user.fed_red_limit !== null && user.fed_red_limit >= 0 ? String(user.fed_red_limit) : '0'}
           max={1e12}
           ariaLabel={`Red limit of ${user.username}`}
-          onCommit={(n) => onPatch({ fed_red_limit: n })}
+          // Chained after the mode PATCH (#140, see modeSettled): the two
+          // writes share a column and must land in the order the admin
+          // made them. EditableNumber's contract accepts the promise:
+          // resolving false reverts the draft.
+          onCommit={(n) => modeSettled.current.then(() => onPatch({ fed_red_limit: n }))}
         />
       )}
     </span>
