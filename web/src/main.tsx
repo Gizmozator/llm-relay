@@ -5,6 +5,7 @@ import App from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { brandName } from './brand';
 import './base.css';
+import './base-overrides.css';
 import './styles.css';
 
 document.title = brandName();

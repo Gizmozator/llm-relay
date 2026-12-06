@@ -97,7 +97,18 @@ hop upstream hung up — an app, a tunnel and a proxy all look the same).
 | build container | `make docker-build` |
 | start / stop local stack | `make docker-up` / `make docker-down` |
 | publish container image | `make docker-release VERSION=vX.Y.Z` (tags `:vX.Y.Z` + `:latest`; a `dev`/`-dirty`/empty stamp is refused unless `FORCE=1`) |
+| refresh the vendored dashboard stylesheet | `make css` (no-op unless upstream changed — see note below) |
 | federation e2e (manual, localhost 18xxx) | `scripts/e2e-federation.sh` |
+
+`make web` starts by running `make css`, which refreshes the vendored
+design-system file `web/src/base.css` from the style host (https-only, pinned by
+sha256). That committed copy is kept **pristine**: this project's own tweaks to
+the design system live in `web/src/base-overrides.css`, imported after it, so a
+rebuild can never lose them (#156). A plain `make css` on an up-to-date tree
+writes nothing; if the fetched file differs from the committed one the target
+refuses and prints the diff instead of overwriting — land a deliberate upstream
+change with `make css CSS_ACCEPT_DIFF=1`. Details:
+`docs/workflows/conventions.md` → Vendored CSS.
 
 `make ci` runs `-race` on the packages whose tests exercise shared state
 from goroutines (fed, admission, proxy, remote, store, ratelimit — fed

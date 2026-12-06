@@ -41,6 +41,35 @@ projection, retry policy, dedupe + ticket filing). Two local habits worth
 repeating here: keep issue bodies in files (never re-sent through context), and
 redirect the output of writes — `tea` echoes whole bodies back.
 
+## Vendored CSS (`web/src/base.css`)
+
+`web/src/base.css` is fetched from the base-styles repo by `make css` (which
+`make web` depends on) and committed. It stays **pristine** — byte-for-byte the
+fetched payload (upstream file + the provenance scrub the target itself applies)
+with **no hand edits** — because a re-fetch overwrites the file and loses
+anything hand-written in it without a trace. #141's `min-height: 100dvh` patch
+sat inside it and was silently dropped by a `make css` rebuild; #156 fixed the
+process, not just the file.
+
+- Local tweaks to the design-system core go in **`web/src/base-overrides.css`**,
+  which `make css` never touches. `main.tsx` imports
+  `base.css → base-overrides.css → styles.css`, so an override beats base.css by
+  source order at the same specificity (keep selectors at base.css's own
+  specificity — never `!important`), while the dashboard's own `styles.css`
+  still overrides both.
+- `make css` on an up-to-date tree is a **no-op**. When the fetched file differs
+  from the committed copy it **refuses** and prints the diff: either a hand edit
+  crept into base.css (move it to `base-overrides.css`), or upstream changed on
+  purpose — then re-run `make css CSS_ACCEPT_DIFF=1`, review the diff, commit.
+- `web/src/vendoredcss156.test.ts` pins all of it: the digest of the pristine
+  vendored file, the override's home and import order, the cascade outcome, that
+  the shipped `web/dist` bundle keeps the `vh` fallback before the `dvh` override,
+  and that the `css` target still compares before it writes (the digest pin alone
+  cannot tell a guard that was deleted from a tree that happens to be clean).
+- Any change under `web/src` (including these stylesheets) needs `web/dist`
+  rebuilt and committed — `make ci`'s `web-fresh` gate diffs the bundle against
+  a fresh `npm run build`.
+
 ## Doc updates
 
 One rule, stated once in `AGENTS.md` §Update rule — behaviour/interface/config/

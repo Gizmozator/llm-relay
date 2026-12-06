@@ -1,0 +1,24 @@
+/* ==========================================================================
+   Local overrides for the vendored base.css (#156)
+
+   web/src/base.css is fetched by `make css` and is kept byte-for-byte pristine
+   (upstream payload + the provenance scrub the target itself applies), so a
+   re-fetch can never carry — or lose — a hand edit. Anything this project needs
+   to change in the design-system core lives HERE instead, in a committed file
+   that `make css` never touches.
+
+   Import order in main.tsx is base.css → this file → styles.css, so these rules
+   override base.css (same selector, later source order) and still lose to the
+   dashboard's own styles.css. Keep selectors at base.css's own specificity so
+   source order alone decides — that is what makes the cascade predictable.
+   ========================================================================== */
+
+body {
+    /* dvh tracks the visible viewport on mobile (vh excludes the URL bar, so
+       full-height layouts overflowed and hid the footer); base.css's
+       min-height: 100vh stays as the fallback for engines without dvh, and
+       this later same-specificity declaration wins where dvh is supported.
+       Moved out of base.css by #156 — it was #141's local patch, and a
+       `make css` re-fetch used to wipe it silently. */
+    min-height: 100dvh;
+}

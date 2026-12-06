@@ -44,7 +44,9 @@ build: ## build the static binary -> $(BIN)
 
 # Shared design system (base-styles repo). web/src/base.css is vendored and
 # committed; refresh with `make css`. The Docker web stage copies it from the
-# build context, so no network access to Gitea is needed there.
+# build context, so no network access to Gitea is needed there. The vendored
+# copy is kept pristine — this project's own tweaks to it live in
+# web/src/base-overrides.css, imported after it (see the css target below, #156).
 BASE_STYLES_TAG ?= v1.0.0
 BASE_STYLES_REPO ?= styles.example.com/base-styles
 BASE_STYLES_URL := https://$(BASE_STYLES_REPO)/raw/tag/$(BASE_STYLES_TAG)
@@ -60,15 +62,30 @@ BASE_STYLES_SHA256 ?=
 # used only by the css scrub gate below, so the real domain is never spelled here.
 BASE_STYLES_HOME := $(word 1,$(subst /, ,$(BASE_STYLES_REPO:gitea.%=%)))
 
+# Set CSS_ACCEPT_DIFF=1 to let `make css` land a deliberate upstream change
+# (the guard below otherwise refuses any difference from the committed copy).
+CSS_ACCEPT_DIFF ?=
+
 # Public-repo rule (AGENTS.md): the upstream header names the bare home domain;
 # re-apply the scrubbed provenance line after every fetch so a refresh never
 # reintroduces it (matches the scrub in 3afb222). Fetch+verify+scrub+validate
 # run on a temp file so a failed gate leaves the committed copy untouched, and
 # every failure path removes the temp files (a leftover .tmp is the UNSCRUBBED
-# upstream copy — it must never sit in the tree). Three gates: the fetched
-# bytes must match BASE_STYLES_SHA256, the scrub must have matched, and the
+# upstream copy — it must never sit in the tree). Four gates: the fetched
+# bytes must match BASE_STYLES_SHA256, the scrub must have matched, the
 # fetched file must not name the bare home host (derived from BASE_STYLES_REPO
-# — the bare form is never spelled in this file).
+# — the bare form is never spelled in this file), and the result must equal the
+# committed copy.
+#
+# The last gate is the #156 rule: web/src/base.css is vendored PRISTINE, so a
+# fetched file that differs from it is a visible event, never a silent
+# overwrite. Hand edits do not live in this file any more — the dashboard's own
+# tweaks to the design-system core belong in web/src/base-overrides.css, which
+# `make css` never touches and which main.tsx imports right after base.css (see
+# docs/workflows/conventions.md → Vendored CSS). So a plain `make css` on an
+# up-to-date tree is a no-op; a difference means either a hand edit crept into
+# the vendored file (move it to base-overrides.css) or upstream really changed
+# (review the printed diff, then re-run with CSS_ACCEPT_DIFF=1 and commit it).
 css: ## Fetch shared base.css from base-styles (requires the BASE_STYLES_SHA256 pin)
 	@[ -n '$(BASE_STYLES_SHA256)' ] || { echo 'css: BASE_STYLES_SHA256 is not set — pin the sha256 of the upstream base.css (in local.mk, or BASE_STYLES_SHA256=<hex> make css)'; exit 1; }
 	@rm -f web/src/base.css.tmp web/src/base.css.new
@@ -77,7 +94,21 @@ css: ## Fetch shared base.css from base-styles (requires the BASE_STYLES_SHA256 
 	sed 's|^   Shared design-system core.*$$|   Shared design-system core, vendored from the base-styles repo.|' web/src/base.css.tmp > web/src/base.css.new
 	@grep -q 'vendored from the base-styles repo' web/src/base.css.new || { rm -f web/src/base.css.tmp web/src/base.css.new; echo 'css: provenance scrub did not match the fetched header — update the sed rule'; exit 1; }
 	@! grep -q '$(BASE_STYLES_HOME)' web/src/base.css.new || { rm -f web/src/base.css.tmp web/src/base.css.new; echo 'css: fetched file still names the home host — scrub missed'; exit 1; }
-	@mv web/src/base.css.new web/src/base.css && rm -f web/src/base.css.tmp
+	@if cmp -s web/src/base.css web/src/base.css.new 2>/dev/null; then \
+		rm -f web/src/base.css.tmp web/src/base.css.new; \
+		echo 'css: web/src/base.css already matches upstream — nothing to write'; \
+	elif [ ! -f web/src/base.css ] || { [ -n '$(CSS_ACCEPT_DIFF)' ] && [ '$(CSS_ACCEPT_DIFF)' != '0' ]; }; then \
+		mv web/src/base.css.new web/src/base.css && rm -f web/src/base.css.tmp; \
+		echo 'css: wrote web/src/base.css — review the diff and commit it (upstream content, not hand edits)'; \
+	else \
+		echo 'css: REFUSING to overwrite web/src/base.css — the fetched file differs from the committed copy.'; \
+		echo '     base.css is vendored pristine (#156): local edits belong in web/src/base-overrides.css,'; \
+		echo '     so this diff is either a hand edit to move out of it, or a deliberate upstream bump.'; \
+		echo '     To land an upstream bump: review the diff, then re-run with CSS_ACCEPT_DIFF=1 and commit.'; \
+		echo '     --- committed (<) vs fetched (>) ---'; \
+		diff -u web/src/base.css web/src/base.css.new | head -60; \
+		rm -f web/src/base.css.tmp web/src/base.css.new; exit 1; \
+	fi
 
 web: css ## build the web dashboard -> web/dist (Docker build does this automatically)
 	cd web && npm ci && npm run build
