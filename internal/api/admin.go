@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"math/rand"
 	"net"
 	"net/http"
@@ -1869,6 +1870,39 @@ func (s *Server) benchStreamRun(ctx context.Context, b *store.Backend, body map[
 	return r, nil
 }
 
+// roundBenchTokPerS turns one measured speed into the number that gets stored:
+// whole tokens/second, rounded to nearest. A benchmark is a single timed run of
+// a live engine — an estimate — and the raw division (75.28718696522287) claims
+// fourteen decimal places the measurement does not have. Those digits also
+// seeded group member weights the editor could not read or save (#160), and they
+// cross the federation wire in the catalog frame, so a spoke published them too.
+//
+// The floor at 1 is NOT cosmetic: 0 looks like a legitimate "very slow" reading
+// and is not. A real measurement is never 0 (both passes refuse a run that
+// produced no tokens), and 0 is the value that means "no speed configured" —
+// so a 0 here would make a measured-slow model indistinguishable from a never
+// measured one, in the speed column, in a group's published speed range, and on
+// the wire to spokes. The slowest honest answer is therefore 1.
+//
+// Group weights are NOT the reason: the weight-seed path already floors a
+// non-positive bench to 1 (see the `weight <= 0` guard in the group PATCH), so
+// a 0 bench could never reach the member editor as a 0 weight.
+//
+// Only the measured path calls this. A bench speed an admin types into the model
+// PATCH is their own configured number and is stored exactly as entered —
+// including a deliberate 0, which legitimately means "no speed" and renders as
+// a dash.
+func roundBenchTokPerS(v float64) float64 {
+	r := math.Round(v)
+	// `!(r >= 1)` rather than `r < 1` so a NaN cannot survive the guard —
+	// unreachable today (both passes refuse a non-positive elapsed time, so the
+	// division is finite), but the comparison costs nothing and is total.
+	if !(r >= 1) {
+		return 1
+	}
+	return r
+}
+
 func (s *Server) AdminBenchmarkModel(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	id, err := pathID(r)
 	if err != nil {
@@ -1945,7 +1979,7 @@ func (s *Server) AdminBenchmarkModel(w http.ResponseWriter, r *http.Request, c *
 		n = 1
 	}
 	tgSecs := tg.lastTok.Sub(tg.firstTok).Seconds()
-	tokPerS := float64(n) / tgSecs
+	tokPerS := roundBenchTokPerS(float64(n) / tgSecs)
 
 	// Prefill pass (PP): ~10k-token filler prompt, one generated token.
 	// Prefill completes before the first token is emitted, so request →
@@ -1986,7 +2020,7 @@ func (s *Server) AdminBenchmarkModel(w http.ResponseWriter, r *http.Request, c *
 			ppErrMsg = "prefill pass streamed no token"
 		} else {
 			ppSecs = first.Sub(pp.start).Seconds()
-			v := float64(pp.prompt) / ppSecs
+			v := roundBenchTokPerS(float64(pp.prompt) / ppSecs)
 			ppTokPerS = &v
 		}
 	}
@@ -2000,7 +2034,7 @@ func (s *Server) AdminBenchmarkModel(w http.ResponseWriter, r *http.Request, c *
 	// model must see the fresh score, not the one from before the run.
 	s.catalogChanged()
 	s.audit(c, "model.benchmark", m.Name,
-		fmt.Sprintf("tg=%.1f tok/s pp=%s", tokPerS, func() string {
+		fmt.Sprintf("tg=%.0f tok/s pp=%s", tokPerS, func() string {
 			if ppTokPerS != nil {
 				return fmt.Sprintf("%.0f tok/s", *ppTokPerS)
 			}

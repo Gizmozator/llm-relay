@@ -37,6 +37,18 @@ the upstream. A **remote backend** is benchmarked through its live channel, exac
 like the probe — the tunnel carries the timed stream, so the numbers measure the
 engine, not a refused `remote://` dial.
 
+**A measured speed is a whole number.** One timed run of a live engine is an
+estimate, so both measured speeds (TG and PP) are stored as **whole tokens/second**
+— the raw division's fourteen decimals (`75.28718696522287`) claim a precision the
+measurement does not have, and they seeded group member weights the editor could not
+read or save (**#161**). A reading slower than half a token per second still stores
+`1`, never `0`: `0` means *no speed measured*, so a `0` would make a measured-slow
+model indistinguishable from a never-measured one — a dash in the speed column, a
+group's published speed range pulled down to `0`, and a `0` published onward to spokes.
+A speed you **type in yourself** (the model drawer's speed cells) is your configured
+number and is stored exactly as entered — rounding applies only to what the relay
+measures.
+
 **Reasoning models are measured too.** A thinking engine streams its reasoning as
 `reasoning_content` deltas before any answer text, and a short benchmark budget can
 be spent entirely on thinking — so a healthy run can stream zero `content` deltas.

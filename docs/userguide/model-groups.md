@@ -5,8 +5,9 @@ model rows on different machines: users request the group name, the relay
 picks a member per request. Admins manage groups on the **Models** page
 (**Groups** panel): create a group, add members with weights, enable it.
 Groups are born **disabled**, and a memberless group cannot be enabled. A
-blank member weight seeds from that machine's last benchmark speed, so faster
-machines take proportionally more sessions.
+blank member weight seeds from that machine's last benchmark speed (a whole
+tokens/second since **#161**), so faster machines take proportionally more
+sessions.
 
 **Routing** is a weighted rendezvous hash of the session id: one conversation
 is pinned to one member so each engine's prompt cache stays warm. Send a
