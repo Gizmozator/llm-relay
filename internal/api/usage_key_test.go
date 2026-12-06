@@ -42,17 +42,21 @@ func seedKeyUsers(t *testing.T, e *testEnv, admin string) keyFixture {
 	f.alicePhone = mk(f.aliceID, "phone")
 	f.bobWork = mk(f.bobID, "work")
 	insertReq(t, e, &store.UsageEvent{TS: "2026-11-20T10:00:00Z", UserID: f.aliceID, KeyID: f.aliceLaptop,
-		Endpoint: "chat", ModelRequ: "m1", Prompt: 10, CostTotal: 5, Status: 200})
+		KeyName: "laptop", Endpoint: "chat", ModelRequ: "m1", Prompt: 10, CostTotal: 5, Status: 200})
 	insertReq(t, e, &store.UsageEvent{TS: "2026-11-21T10:00:00Z", UserID: f.aliceID, KeyID: f.aliceLaptop,
-		Endpoint: "chat", ModelRequ: "m1", Prompt: 7, CostTotal: 3, Status: 200})
+		KeyName: "laptop", Endpoint: "chat", ModelRequ: "m1", Prompt: 7, CostTotal: 3, Status: 200})
 	insertReq(t, e, &store.UsageEvent{TS: "2026-11-22T10:00:00Z", UserID: f.aliceID, KeyID: f.alicePhone,
-		Endpoint: "chat", ModelRequ: "m2", Prompt: 1, CostTotal: 1, Status: 200})
-	// No local key (federation row): visible with no key filter, excluded
-	// the moment a specific key is picked.
+		KeyName: "phone", Endpoint: "chat", ModelRequ: "m2", Prompt: 1, CostTotal: 1, Status: 200})
+	// No local key (federation row): visible with no key filter, excluded the
+	// moment a specific key is picked. It carries the name production puts on the
+	// synthetic key ("federation") so the readers are pinned against the real
+	// shape: a synthetic row must still report no key name and bucket under the
+	// federation marker (proxy.record never snapshots a name for k.ID == 0).
 	insertReq(t, e, &store.UsageEvent{TS: "2026-11-22T11:00:00Z", UserID: f.aliceID, KeyID: 0,
-		FedDirection: "consumed", Endpoint: "chat", ModelRequ: "m1", Prompt: 2, CostTotal: 2, Status: 200})
+		KeyName: "federation", FedDirection: "consumed", Endpoint: "chat", ModelRequ: "m1",
+		Prompt: 2, CostTotal: 2, Status: 200})
 	insertReq(t, e, &store.UsageEvent{TS: "2026-11-22T12:00:00Z", UserID: f.bobID, KeyID: f.bobWork,
-		Endpoint: "chat", ModelRequ: "m1", Prompt: 4, CostTotal: 4, Status: 200})
+		KeyName: "work", Endpoint: "chat", ModelRequ: "m1", Prompt: 4, CostTotal: 4, Status: 200})
 	f.alice = loginAs(t, e, "alice", "pass123456")
 	return f
 }

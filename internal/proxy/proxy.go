@@ -1439,6 +1439,12 @@ func (h *Handler) fedMirrorRow(m *fedMirror, ev *store.UsageEvent) *store.UsageE
 	mir := *ev
 	mir.UserID = host.ID
 	mir.KeyID = 0 // synthetic federation key (usage_log.api_key_id has no FK)
+	// Belt and braces: the mirror has no local key of its own, so it carries no
+	// key name. Handler.record already refuses to snapshot a name for the
+	// synthetic key (k.ID != 0), but this row is built by copying the primary
+	// event — an inherited consumer key name would mislabel the host's credit row
+	// and leak another account's key name onto its ledger (#152).
+	mir.KeyName = ""
 	mir.FedDirection = FedServed
 	mir.FedUser = name
 	p := m.hostPeer
@@ -1494,6 +1500,16 @@ func (h *Handler) record(record bool, start time.Time, u *store.User, k *store.A
 			l := fed.linkID
 			ev.FedLinkID = &l
 		}
+	}
+	// The name snapshot is for a REAL key row only (#152). Federation traffic
+	// authenticates as the synthetic key (store.APIKey{ID: 0, Name:
+	// "federation"}, internal/fed/serve.go), and a name on an api_key_id 0 row
+	// would beat the federation marker in every reader: the admin by-key bucket
+	// would lose its " · <peer>" suffix, the History badge would degrade to plain
+	// text, and the CSV would gain a key name that never existed. Empty means "no
+	// name", which is what migration 0041 and the docs promise for those rows.
+	if k.ID != 0 {
+		ev.KeyName = k.Name
 	}
 	// Console mirror of every error row: the usage table shows these, but a
 	// `docker logs` tail should catch them too — with the fields that tell a

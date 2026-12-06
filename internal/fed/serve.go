@@ -958,7 +958,7 @@ func (m *Manager) meterTransit(fromPeer, targetPeer int64, mt *transitMeter) {
 	costs := pricing.Compute(mdl, tok)
 	base := store.UsageEvent{
 		TS:            time.Now().UTC().Format(time.RFC3339),
-		KeyID:         0, // synthetic federation key (no FK)
+		KeyID:         0, // synthetic federation key (no FK), so no key_name either
 		ClientIP:      "federation:0",
 		Endpoint:      endpoint,
 		ModelID:       mdl.ID,
@@ -1051,7 +1051,7 @@ func (m *Manager) meterTransitLink(fromPeer, linkID int64, mt *transitMeter) {
 	costs := pricing.Compute(mdl, tok)
 	base := store.UsageEvent{
 		TS:            time.Now().UTC().Format(time.RFC3339),
-		KeyID:         0,
+		KeyID:         0, // synthetic federation key (no FK), so no key_name either
 		ClientIP:      "federation:0",
 		Endpoint:      endpoint,
 		ModelID:       mdl.ID,

@@ -442,7 +442,11 @@ var ErrUserHasPeers = errors.New("user still owns federation servers")
 // the write transaction, no TOCTOU). What happens to the rows that point
 // at the user:
 //
-//   - api_keys: deleted with the account (the keys die with their owner);
+//   - api_keys: deleted with the account (the keys die with their owner).
+//     Their NAMES do not go with them: every usage row carries its own
+//     key_name snapshot (0041), so the ledger keeps naming the key that
+//     served (#153) — this delete used to blank the key column across the
+//     account's whole history;
 //   - fed_allowlist: FK ON DELETE CASCADE drops the share entries;
 //   - backends.owner_user_id: cleared — the backend stays, fairness
 //     ownership becomes unowned;
@@ -453,6 +457,10 @@ var ErrUserHasPeers = errors.New("user still owns federation servers")
 //
 // The audit trail keeps the username snapshot of every past act, so a
 // deleted account's history stays attributed (plan 2026-11-25-audit-log-v1).
+//
+// No usage guard here, deliberately: an admin must be able to remove a
+// departed account, and since 0041 nothing in the ledger depends on the key
+// rows surviving.
 func DeleteUser(db *sql.DB, id int64) error {
 	tx, err := db.Begin()
 	if err != nil {
@@ -638,13 +646,9 @@ func RevokeKey(db *sql.DB, id, userID int64) error {
 }
 
 // PurgeKey removes a key row for good. RevokeKey is the normal end of a key's
-// life (the row stays, so its name stays in the ledger); this is the one that
-// actually shrinks the list, and it is allowed only for a key that is already
-// revoked AND that nothing in usage_log names: usage_log has no FK to api_keys
-// and the usage views resolve the key name by LEFT JOIN api_keys, so deleting
-// a row that served would blank its name in billing history — the "(deleted
-// key)" shape of #15 that #148 refused to repeat (#44's by-key usage filter
-// relies on the same rows staying resolvable).
+// life (the row stays, so the key stays listable and filterable); this is the one
+// that actually shrinks the list, and it is allowed only for a key that is
+// already revoked AND that nothing in usage_log names.
 //
 // Both guards sit inside the DELETE, so the verdict and the removal are one
 // statement and nothing can slip between a check and the cut. The revoke
@@ -654,9 +658,20 @@ func RevokeKey(db *sql.DB, id, userID int64) error {
 // have a request in flight whose row will land after this delete. Requiring
 // the revoke first stops any new request from authenticating, which shrinks
 // that to the requests already in flight at revoke time — a window this
-// function cannot close (only the recorder could, by dropping a row whose key
-// is gone, which is the same blanked name in a different place). The docs say
-// this out loud; do not describe the guard as absolute.
+// function cannot close. The docs say this out loud; do not describe the guard
+// as absolute.
+//
+// HISTORY NOTE (#152/#153): these guards used to be the only thing keeping a
+// purge from blanking a key's name in every row it served, because the usage
+// views resolved the name by joining api_keys. Migration 0041 ended that: every
+// usage row now carries its own key_name snapshot, so a late row landing after
+// this delete keeps its name and the account delete (#153) never blanked
+// anything either. The guards are kept UNCHANGED — what they now protect is
+// #44's by-key filter (a purged id is no longer resolvable, so its rows could
+// not be filtered even though they still name the key) and the list's own
+// history. Whether a revoked key that served should become freely deletable is a
+// PRODUCT decision for the owner, not part of this fix; do not quietly drop the
+// NOT EXISTS check here on the strength of 0041.
 //
 // Ownership is in the same WHERE clause as RevokeKey's, so a foreign id and a
 // missing one are the same ErrNotFound. Only after nothing was deleted does the

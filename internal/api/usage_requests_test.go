@@ -339,7 +339,7 @@ func TestUsageRequestsCsvFormulaGuard(t *testing.T) {
 	}
 	plant := `=SUM(1,1)*HYPERLINK("http://evil.example","x")`
 	insertReq(t, e, &store.UsageEvent{TS: "2026-11-20T10:00:00Z", UserID: aliceID, KeyID: key.ID,
-		Endpoint: "chat", ModelRequ: "m1", SessionID: plant,
+		KeyName: "+planted-key", Endpoint: "chat", ModelRequ: "m1", SessionID: plant,
 		Error: "-danger", Prompt: 1, Status: 200})
 
 	resp := e.do(t, "GET", "/api/usage/requests/export?"+histRange, "", loginAs(t, e, "alice", "pass123456"))
@@ -393,6 +393,10 @@ func TestUsageRequestsExportCap(t *testing.T) {
 	aliceID, _, alice := seedTwoUsers(t, e, admin)
 
 	const bulk = store.RequestsExportCap + 1
+	// NOTE: these bulk rows carry a raw key id and no key_name, so their CSV
+	// key_name cell is empty and the JSON feed reads "(deleted key)" (0041). This
+	// test measures the cap and the truncation note only — do NOT reuse these rows
+	// for a key-name assertion; seed a named row via insertReq instead.
 	res, err := e.db.Exec(`INSERT INTO usage_log (ts, user_id, api_key_id, endpoint, model_requested, status_code)
 		WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < ?)
 		SELECT '2026-11-19T10:00:00Z', ?, 11, 'chat', 'bulk', 200 FROM cnt`, bulk, aliceID)

@@ -644,7 +644,47 @@ func TestAdvertiseMaterializeServe(t *testing.T) {
 	if n := countRows(spoke.db, `SELECT COUNT(*) FROM usage_log WHERE fed_direction=''`); n != 0 {
 		t.Errorf("spoke recorded %d unstamped rows, want 0", n)
 	}
-	_ = peer
+
+	// #152: the key-name snapshot belongs to a REAL key row. Both federation
+	// identities here authenticate as the synthetic key (api_key_id 0, Name
+	// "federation"), and a name on such a row would beat the federation marker in
+	// every reader — the admin bucket would lose its " · <peer>" suffix, the
+	// History badge would degrade to plain text and the CSV would gain a key that
+	// never existed. So: every synthetic row lands with key_name NULL, while the
+	// hub's own client row keeps its key's real name.
+	if n := countRows(hub.db, `SELECT COUNT(*) FROM usage_log WHERE api_key_id=1
+		AND fed_direction='consumed' AND key_name='t'`); n != 1 {
+		t.Errorf("hub consumed row on the client key with key_name='t' = %d, want 1", n)
+	}
+	if n := countRows(hub.db, `SELECT COUNT(*) FROM usage_log WHERE api_key_id=0
+		AND key_name IS NOT NULL`); n != 0 {
+		t.Errorf("hub wrote %d synthetic rows carrying a key_name, want 0 — a name on api_key_id 0 "+
+			"beats the federation marker in every reader (#152)", n)
+	}
+	if n := countRows(spoke.db, `SELECT COUNT(*) FROM usage_log WHERE api_key_id=0
+		AND key_name IS NOT NULL`); n != 0 {
+		t.Errorf("spoke wrote %d synthetic rows carrying a key_name, want 0 (its serve identity is the "+
+			"synthetic key, whose Name must never reach the row)", n)
+	}
+	// The admin by-key view keeps the peer suffix on the synthetic half of the
+	// pair: the mirror credits the hosting peer, so it reads "federation ·
+	// spoke-a" — not a bare marker, and not a key name.
+	_, groups, _, err := store.SummarizeUsage(context.Background(), hub.db,
+		&store.UsageFilter{AllUsers: true}, "key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	buckets := map[string]int64{}
+	for _, g := range groups {
+		buckets[g.Key] = g.Requests
+	}
+	if buckets["federation · "+peer.Name] != 1 {
+		t.Errorf("hub by-key buckets = %v, want a 'federation · %s' bucket for the mirrored served row",
+			buckets, peer.Name)
+	}
+	if buckets["t"] != 1 {
+		t.Errorf("hub by-key buckets = %v, want the client key 't' beside it", buckets)
+	}
 }
 
 // A model the hub does not share never materializes on the spoke (404 for a

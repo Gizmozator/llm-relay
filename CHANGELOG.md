@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- usage: every usage row now carries its own copy of the API key's name (`usage_log.key_name`, backfilled on upgrade), so removing a key row can no longer blank the key column in past requests — neither a key purge whose guard lost the race to a request still in flight, nor deleting a user account and all its keys (#152, #153)
 - keys: the Delete button on a key row can no longer show up already armed — Revoke and Delete shared one React key namespace, so a row that came back revoked while a Revoke confirm was pending handed that armed state to Delete, one click from a permanent purge; the confirm keys are now namespaced per action (#148 review)
 - keys: the key purge now refuses a **live** key (`409 key is still active — revoke it first`) — usage is recorded after the response ends, so a live key always has requests in flight whose row would land after the delete and name a key that is gone (#148 review)
 - keys: **My keys** sorts revoked keys below the live ones and hides them behind a **Show revoked (N)** count, and a key that never served can now be deleted for good (`DELETE /api/keys/{id}/purge`) — the delete requires the revoke first and refuses any key the usage log still names (billing history reads the key's name off that row), so a retired key clears out without blanking the names of requests it served; a request still in flight when you delete can still record its row afterwards (#148)

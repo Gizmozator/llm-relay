@@ -12,9 +12,20 @@ import (
 
 // UsageEvent is one row of the usage_log.
 type UsageEvent struct {
-	TS            string
-	UserID        int64
-	KeyID         int64
+	TS     string
+	UserID int64
+	KeyID  int64
+	// KeyName is the key's display name, snapshotted onto the row at record
+	// time (migration 0041, #152/#153) so the ledger's identity does not depend
+	// on the api_keys row surviving: an account delete or a key purge can no
+	// longer blank the name in past rows. Every writer that has a real key in
+	// hand MUST fill it; the federation writers (KeyID 0, the synthetic
+	// federation key) must leave it EMPTY — that is what keeps those rows under
+	// the "federation" marker instead of a borrowed key name. Empty stores as
+	// NULL: "(deleted key)" is reserved for a row with a local key id and no
+	// name, which after 0041 means a row whose key was already gone when it was
+	// written.
+	KeyName       string
 	ClientIP      string
 	SessionID     string
 	Endpoint      string
@@ -127,15 +138,15 @@ func InsertUsage(db *sql.DB, e *UsageEvent) error {
 // bounded shutdown into a hang and stalls every queued event behind the
 // wedged one. With a ctx the writer gives up on one insert and moves on.
 func InsertUsageContext(ctx context.Context, db *sql.DB, e *UsageEvent) error {
-	_, err := db.ExecContext(ctx, `INSERT INTO usage_log(ts, user_id, api_key_id, client_ip, session_id, endpoint,
+	_, err := db.ExecContext(ctx, `INSERT INTO usage_log(ts, user_id, api_key_id, key_name, client_ip, session_id, endpoint,
 			model_id, model_requested, model_upstream,
 			prompt_tokens, completion_tokens, cached_tokens, cache_write_tokens,
 			images,
 			cost_in, cost_out, cost_cache, cost_write, cost_images, cost_total,
 			streamed, usage_estimated, status_code, latency_ms, error,
 			fed_direction, fed_peer_id, fed_user, fed_conn_id, fed_link_id)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		e.TS, e.UserID, e.KeyID, e.ClientIP, nullable(e.SessionID), e.Endpoint,
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		e.TS, e.UserID, e.KeyID, nullable(e.KeyName), e.ClientIP, nullable(e.SessionID), e.Endpoint,
 		e.ModelID, e.ModelRequ, e.ModelUpstream,
 		clampTokens(e.Prompt), clampTokens(e.Completion), clampTokens(e.Cached), clampTokens(e.CacheWrite),
 		clampTokens(e.Images),
@@ -287,11 +298,13 @@ var groupExprs = map[string]string{
 	"user": `COALESCE(us.username, '(deleted user)')`,
 	// A row with no local key (api_key_id 0/NULL — the synthetic federation
 	// key) never had a key to delete: it is federation/spoke traffic and
-	// buckets under the federation marker. Only a row whose local key row is
-	// gone prints "(deleted key)". The federation marker names the hosting
-	// peer ONLY in the admin all-users view (keyGroupExprAdmin); a personal
-	// route must not learn another user's peer name, so it uses the bare
-	// marker (keyGroupExprScoped). SummarizeUsage picks per scope.
+	// buckets under the federation marker. Only a row that names a local key
+	// but carries no name of its own prints "(deleted key)" — after 0041 that
+	// means the key was already gone when the row was recorded. The federation
+	// marker names the hosting peer ONLY in the admin all-users view
+	// (keyGroupExprAdmin); a personal route must not learn another user's peer
+	// name, so it uses the bare marker (keyGroupExprScoped). SummarizeUsage
+	// picks per scope.
 	"key": keyGroupExprAdmin,
 	// Alias-folded (ticket #24): a client that still asks for the plain
 	// name and one that asks for the canonical namespaced name resolve to
@@ -315,20 +328,38 @@ const modelFoldExpr = `COALESCE(CASE WHEN m.alias IS NOT NULL AND u.model_reques
 			THEN m.name ELSE u.model_requested END, '(unknown)')`
 
 // The by-key label has two shapes. Both keep a real key's name and reserve
-// "(deleted key)" for a row whose local key row is gone; they differ only in
-// the federation marker. The admin view names the hosting peer (it is
-// operator data); a personal scope must not, because a transit row's
+// "(deleted key)" for a row that carries a local key id but no name of its own;
+// they differ only in the federation marker. The admin view names the hosting
+// peer (it is operator data); a personal scope must not, because a transit row's
 // fed_peer_id names a peer the caller may not own — the same leak the detail
 // route closes by zeroing fed_peer.
+//
+// The name comes from the row itself (usage_log.key_name, 0041), NOT from a join
+// on api_keys: a purged key's rows keep their name (#152) and so does every row
+// of a deleted account (#153).
+//
+// The federation marker is decided FIRST, before the snapshot: a synthetic row
+// (api_key_id 0/NULL) is federation traffic whatever its name column says, so a
+// stray name can never beat "federation · <peer>". This is also the faithful
+// port of the pre-0041 shape, where the join could not produce a name for key id
+// 0 and the marker therefore already won. Only then does the row's own snapshot
+// win, and "(deleted key)" is the remainder: a local key id with no name.
+//
+// Both forms appear on purpose and must move together: NULLIF decides *whether*
+// the row has a name at all (an empty string counts as none), while the THEN arm
+// returns it raw because the guard already proved it non-empty. Editing one arm
+// and not the other would silently change which label a row gets.
 const (
-	keyGroupExprAdmin = `CASE WHEN k.name IS NOT NULL THEN k.name
-			WHEN u.api_key_id IS NULL OR u.api_key_id = 0
-				THEN COALESCE('federation · ' || p.name, 'federation')
-			ELSE '(deleted key)' END`
-	keyGroupExprScoped = `CASE WHEN k.name IS NOT NULL THEN k.name
-			WHEN u.api_key_id IS NULL OR u.api_key_id = 0
-				THEN 'federation'
-			ELSE '(deleted key)' END`
+	keyNameCol = `NULLIF(u.key_name, '')`
+
+	keyGroupExprAdmin = `CASE WHEN u.api_key_id IS NULL OR u.api_key_id = 0
+			THEN COALESCE('federation · ' || p.name, 'federation')
+		WHEN ` + keyNameCol + ` IS NOT NULL THEN u.key_name
+		ELSE '(deleted key)' END`
+	keyGroupExprScoped = `CASE WHEN u.api_key_id IS NULL OR u.api_key_id = 0
+			THEN 'federation'
+		WHEN ` + keyNameCol + ` IS NOT NULL THEN u.key_name
+		ELSE '(deleted key)' END`
 )
 
 // ValidGroupBy reports whether groupBy is a supported bucket dimension.
@@ -410,7 +441,6 @@ func SummarizeUsage(ctx context.Context, db *sql.DB, f *UsageFilter, groupBy str
 			COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(images),0),
 			COALESCE(SUM(cost_images),0), COALESCE(SUM(cost_total),0)
 		FROM usage_log u
-		LEFT JOIN api_keys k ON k.id = u.api_key_id
 		LEFT JOIN users us ON us.id = u.user_id
 		LEFT JOIN peers p ON p.id = u.fed_peer_id
 		LEFT JOIN models m ON m.id = u.model_id`+where+
@@ -659,12 +689,17 @@ type UsageRow struct {
 	ID       int64  `json:"id"`
 	TS       string `json:"ts"`
 	Username string `json:"username"`
-	KeyName  string `json:"key_name"`
+	// KeyName is the key's name as recorded on the row (usage_log.key_name,
+	// migration 0041): it survives the key row being deleted, so a purged key's
+	// rows and a deleted account's rows still name the key that served them
+	// (#152, #153). Empty means the row carries no name — see KeyLocal.
+	KeyName string `json:"key_name"`
 	// KeyLocal reports whether the row ever referenced a LOCAL api key
 	// (api_key_id non-zero). With an empty KeyName it separates the two
-	// "no key name" cases: true = the key row is gone (a genuinely deleted
-	// key); false = the row never had a local key — it arrived through the
-	// federation and carries the synthetic federation key (api_key_id 0).
+	// "no key name" cases: true = the name was never recorded and the key row
+	// is gone (a genuinely deleted key — a row that predates 0041); false = the
+	// row never had a local key — it arrived through the federation and carries
+	// the synthetic federation key (api_key_id 0).
 	KeyLocal bool `json:"key_local"`
 	// FedPeer names the hosting peer of a federation row (nil for plain
 	// local traffic): the marker label's "where it came from". Personal
@@ -698,7 +733,19 @@ type UsageRow struct {
 // the History view/export read exactly these columns. Callers append their
 // own WHERE / ORDER BY / LIMIT clauses (the joins are named so where()
 // conditions resolve).
-const usageRowSelect = `SELECT u.id, u.ts, COALESCE(us.username,''), COALESCE(k.name,''),
+//
+// The key name is the row's own snapshot (usage_log.key_name, 0041) — there is
+// no join on api_keys here, so a purged key's rows and a deleted account's rows
+// still name the key they were metered under (#152, #153). An empty name plus
+// key_local is what separates "(deleted key)" from the federation marker; see
+// UsageRow.KeyName.
+//
+// A synthetic row (api_key_id 0/NULL) reports no name whatever its column holds,
+// mirroring the by-key bucket (keyGroupExprAdmin): the row list and the rollup
+// must never disagree about whether a row is federation traffic or a named key.
+const usageRowSelect = `SELECT u.id, u.ts, COALESCE(us.username,''),
+		CASE WHEN u.api_key_id IS NULL OR u.api_key_id = 0 THEN ''
+			ELSE COALESCE(u.key_name,'') END,
 		(u.api_key_id IS NOT NULL AND u.api_key_id != 0), p.name,
 		u.client_ip, u.session_id, u.endpoint, u.model_requested, u.model_upstream,
 		u.prompt_tokens, u.completion_tokens, u.cached_tokens, u.cache_write_tokens,
@@ -706,7 +753,6 @@ const usageRowSelect = `SELECT u.id, u.ts, COALESCE(us.username,''), COALESCE(k.
 		u.cost_total, u.streamed, u.usage_estimated, u.status_code, u.latency_ms, u.error
 	FROM usage_log u
 	LEFT JOIN users us ON us.id = u.user_id
-	LEFT JOIN api_keys k ON k.id = u.api_key_id
 	LEFT JOIN peers p ON p.id = u.fed_peer_id`
 
 // scanUsageRow reads one usageRowSelect row into r.

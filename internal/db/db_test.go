@@ -781,3 +781,179 @@ func TestMigrate0038RawEntryColumn(t *testing.T) {
 		t.Fatalf("second Migrate: %v", err)
 	}
 }
+
+// backfill0041 returns the backfill statement exactly as 0041 spells it, taken
+// from the embedded migration file (everything from its UPDATE onward — the
+// UPDATE is the file's last statement). Reading it instead of copying it means
+// the idempotency pin below tests the statement that actually ships: change the
+// migration's WHERE and this test sees it.
+func backfill0041(t *testing.T) string {
+	t.Helper()
+	content, err := migrations.ReadFile("migrations/0041_key_name_snapshot.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := strings.Index(string(content), "UPDATE usage_log")
+	if i < 0 {
+		t.Fatal("0041 carries no backfill UPDATE")
+	}
+	return strings.TrimSpace(string(content)[i:])
+}
+
+// 0041 (#152/#153): usage_log.key_name — the name snapshot the usage views read
+// instead of joining api_keys, so a key purge or an account delete can no longer
+// blank the key column in past rows. The backfill must reproduce EXACTLY what
+// the old join answered (history renders unchanged after the upgrade) and must
+// leave three cases NULL on purpose: a row whose key row is already gone (it
+// keeps rendering "(deleted key)" — there is no name left to recover, and
+// inventing one would be a lie), the synthetic federation rows (api_key_id 0)
+// and a row with no key id at all. The column is nullable TEXT with no default:
+// "no name recorded" must stay distinguishable from a name.
+func TestMigrate0041KeyNamesSurvive(t *testing.T) {
+	d, err := Open(filepath.Join(t.TempDir(), "old41.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	applyUpTo(t, d, "0040_group_price_source.sql")
+	if _, err := d.Exec(`INSERT INTO users(id,username,pass_hash,role,created_at)
+		VALUES(1,'alice','h','user','t'),(2,'bob','h','user','t')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO api_keys(id,user_id,name,key_hash,key_prefix,created_at)
+		VALUES(1,1,'laptop','h1','sk-1','t'),(2,1,'phone','h2','sk-2','t'),(3,2,'work','h3','sk-3','t')`); err != nil {
+		t.Fatal(err)
+	}
+	// One row per case. Key 3 is deleted below, so its row is the pre-upgrade
+	// orphan the backfill must NOT name.
+	if _, err := d.Exec(`INSERT INTO usage_log(ts,endpoint,user_id,api_key_id) VALUES
+		('2026-12-01T10:00:00Z','chat',1,1),
+		('2026-12-01T10:01:00Z','chat',1,1),
+		('2026-12-01T10:02:00Z','chat',1,2),
+		('2026-12-01T10:03:00Z','chat',2,3),
+		('2026-12-01T10:04:00Z','chat',1,0),
+		('2026-12-01T10:05:00Z','chat',1,NULL),
+		('2026-12-01T10:06:00Z','chat',1,99)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`DELETE FROM api_keys WHERE id=3`); err != nil {
+		t.Fatal(err)
+	}
+
+	// The pre-upgrade read path's answer for every row: the join the views used
+	// (COALESCE'd to '' exactly like usageRowSelect did).
+	before := map[int64]string{}
+	rows, err := d.Query(`SELECT u.id, COALESCE(k.name,'') FROM usage_log u
+		LEFT JOIN api_keys k ON k.id = u.api_key_id ORDER BY u.id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var id int64
+		var name string
+		if err := rows.Scan(&id, &name); err != nil {
+			t.Fatal(err)
+		}
+		before[id] = name
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	rows.Close()
+	if len(before) != 7 {
+		t.Fatalf("seeded %d usage rows, want 7", len(before))
+	}
+
+	if err := Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+
+	// Column shape: nullable TEXT, no default (NULL is the honest "no name").
+	var colName, colType string
+	var notNull int
+	var dflt sql.NullString
+	if err := d.QueryRow(`SELECT name, type, "notnull", dflt_value FROM pragma_table_info('usage_log')
+		WHERE name='key_name'`).Scan(&colName, &colType, &notNull, &dflt); err != nil {
+		t.Fatalf("key_name column missing after 0041: %v", err)
+	}
+	if strings.ToLower(colType) != "text" {
+		t.Errorf("key_name type = %q, want TEXT", colType)
+	}
+	if notNull != 0 {
+		t.Error("key_name must be nullable — no-name rows must stay distinguishable from named ones")
+	}
+	if dflt.Valid {
+		t.Errorf("key_name default = %v, want none", dflt)
+	}
+
+	// Every row's snapshot equals what the join used to answer — '' (stored as
+	// NULL) for the rows with no key row to read a name from.
+	got, err := d.Query(`SELECT id, COALESCE(key_name,'') FROM usage_log ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Close()
+	n := 0
+	for got.Next() {
+		var id int64
+		var name string
+		if err := got.Scan(&id, &name); err != nil {
+			t.Fatal(err)
+		}
+		n++
+		if want := before[id]; name != want {
+			t.Errorf("row %d key_name = %q, want %q (the backfill must match the join it replaces)", id, name, want)
+		}
+	}
+	if err := got.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if n != 7 {
+		t.Fatalf("saw %d rows, want 7", n)
+	}
+	// Named explicitly because they are the ones a careless backfill would name:
+	// the two orphans (key 99 never existed, key 3 was deleted before the
+	// upgrade) and the two federation-shaped rows (api_key_id 0 and NULL).
+	if err := d.QueryRow(`SELECT COUNT(*) FROM usage_log WHERE key_name IS NULL`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 4 {
+		t.Errorf("%d rows left unnamed, want 4 (two orphans + federation + no-key-id)", n)
+	}
+	if err := d.QueryRow(`SELECT COUNT(*) FROM usage_log WHERE key_name IS NULL
+		AND api_key_id IN (0, 99)`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Errorf("only %d of the orphan/federation rows stayed unnamed, want 2", n)
+	}
+
+	// Idempotent: re-applying the statement never overwrites a name that is
+	// already on a row, and repairs one that is missing.
+	if _, err := d.Exec(`UPDATE usage_log SET key_name='frozen' WHERE api_key_id=1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE usage_log SET key_name=NULL WHERE api_key_id=2`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(backfill0041(t)); err != nil {
+		t.Fatal(err)
+	}
+	var frozen, repaired string
+	if err := d.QueryRow(`SELECT key_name FROM usage_log WHERE api_key_id=1 LIMIT 1`).Scan(&frozen); err != nil {
+		t.Fatal(err)
+	}
+	if frozen != "frozen" {
+		t.Errorf("re-running the backfill overwrote a recorded name (%q)", frozen)
+	}
+	if err := d.QueryRow(`SELECT key_name FROM usage_log WHERE api_key_id=2`).Scan(&repaired); err != nil {
+		t.Fatal(err)
+	}
+	if repaired != "phone" {
+		t.Errorf("re-running the backfill left a missing name as %q, want phone", repaired)
+	}
+	// Re-running Migrate is a no-op: the ALTER must not fire twice.
+	if err := Migrate(d); err != nil {
+		t.Fatalf("second Migrate: %v", err)
+	}
+}

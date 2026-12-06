@@ -188,6 +188,9 @@ func TestUsageRequestsPageSizeDefaultAndCap(t *testing.T) {
 	d, aliceID, _ := historyDB(t)
 	// Bulk-fill alice to 600 rows (one statement: a recursive CTE; alice
 	// already holds 3 of the 5 seeded rows).
+	// NOTE: these rows carry a raw key id and no key_name, so they read
+	// "(deleted key)" (0041). Fine for paging/cap counts — do NOT reuse them for
+	// a key-name assertion; seed a named row via the helper above instead.
 	_, err := d.Exec(`INSERT INTO usage_log (ts, user_id, api_key_id, endpoint, model_requested, status_code)
 		WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 597)
 		SELECT '2026-11-25T10:00:00Z', ?, 11, 'chat', 'bulk', 200 FROM cnt`, aliceID)

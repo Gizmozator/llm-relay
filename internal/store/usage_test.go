@@ -374,8 +374,9 @@ func TestSummarizeUsageDayLocalMidnight(t *testing.T) {
 	}
 }
 
-// fedSeed creates the four Key-column cases on one user: a real key, a
-// deleted key (row references a key id that has no api_keys row), a
+// fedSeed creates the four Key-column cases on one user: a real key (row
+// carries its name, as every recorder write does since 0041), a deleted key (a
+// key id with no api_keys row and no name on the row — the pre-0041 shape), a
 // spoke-origin consumed row (synthetic federation key, api_key_id 0,
 // hosting peer known) and a federation served row without a local peer.
 // Returns the peer name the consumed row must surface.
@@ -404,10 +405,14 @@ func fedSeed(t *testing.T, d *sql.DB) string {
 			t.Fatal(err)
 		}
 	}
-	seed(&store.UsageEvent{KeyID: key.ID})
-	seed(&store.UsageEvent{KeyID: 4242}) // key row gone: a genuinely deleted key
-	seed(&store.UsageEvent{KeyID: 0, FedDirection: "consumed", FedPeerID: &peer.ID})
-	seed(&store.UsageEvent{KeyID: 0, FedDirection: "served", FedUser: "hub-alice"})
+	seed(&store.UsageEvent{KeyID: key.ID, KeyName: "laptop"})
+	seed(&store.UsageEvent{KeyID: 4242}) // key row gone and no name recorded: a genuinely deleted key
+	// The federation rows carry the name production actually writes on the
+	// synthetic key (proxy.record refuses to snapshot it, k.ID != 0) so the
+	// markers are pinned against the shape a writer bug would produce, not
+	// against an empty fixture that hides it.
+	seed(&store.UsageEvent{KeyID: 0, KeyName: "federation", FedDirection: "consumed", FedPeerID: &peer.ID})
+	seed(&store.UsageEvent{KeyID: 0, KeyName: "federation", FedDirection: "served", FedUser: "hub-alice"})
 	return peer.Name
 }
 

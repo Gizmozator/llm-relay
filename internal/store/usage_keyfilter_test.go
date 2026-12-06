@@ -43,9 +43,16 @@ func TestUsageKeyIDFilter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// nameOf mirrors what a recorder write does: the name comes from the key
+	// row in hand at record time and is then frozen on the usage row (0041).
+	nameOf := func(id int64) string {
+		var n string
+		_ = d.QueryRow(`SELECT name FROM api_keys WHERE id=?`, id).Scan(&n)
+		return n
+	}
 	seed := func(user, key int64, model string, prompt int64) {
 		err := store.InsertUsage(d, &store.UsageEvent{
-			TS: "2026-11-21T12:00:00Z", UserID: user, KeyID: key,
+			TS: "2026-11-21T12:00:00Z", UserID: user, KeyID: key, KeyName: nameOf(key),
 			Endpoint: "chat", ModelRequ: model, Prompt: prompt, CostTotal: prompt, Status: 200,
 		})
 		if err != nil {

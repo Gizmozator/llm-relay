@@ -29,10 +29,16 @@ func keysDB(t *testing.T) *sql.DB {
 	return d
 }
 
+// serveOnce records one usage row the way the recorder does: the key's name is
+// taken from the key row in hand and frozen onto the usage row (0041). A key id
+// with no row (0 = the synthetic federation key) records no name, which is what
+// keeps such rows under the federation marker.
 func serveOnce(t *testing.T, d *sql.DB, user, key int64) {
 	t.Helper()
+	var name string
+	_ = d.QueryRow(`SELECT name FROM api_keys WHERE id=?`, key).Scan(&name)
 	err := store.InsertUsage(d, &store.UsageEvent{
-		TS: "2026-12-01T10:00:00Z", UserID: user, KeyID: key,
+		TS: "2026-12-01T10:00:00Z", UserID: user, KeyID: key, KeyName: name,
 		Endpoint: "chat", ModelRequ: "m1", Prompt: 3, CostTotal: 1, Status: 200,
 	})
 	if err != nil {

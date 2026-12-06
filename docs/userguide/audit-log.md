@@ -13,9 +13,10 @@ and free text) — there is no modify or delete path anywhere, by design.
 User deletion (`DELETE /api/admin/users/{id}`, the Users page **Delete**
 button) removes the account and its API keys for good. What survives is the
 **usage history**: those rows stay (the ledger has no FK to the account, so they
-read back with a dangling owner id and show as an unknown user). The **key names
-do not** — the keys are deleted with their owner, so that account's past requests
-render as `(deleted key)` in History. That is the opposite of the self-service key
-delete, which refuses any key the ledger still names (see
-[API keys](api-keys.md#deleting-a-key-for-good)); account deletion is not held to
-that rule today. Owners of federation servers must hand those off first.
+read back with a dangling owner id and show as an unknown user), and so do the
+**key names** — every usage row carries its own copy of the name it was metered
+under, so deleting an account no longer blanks the key column across its whole
+history (#153). The self-service key delete is held to a stricter rule and refuses
+any key the ledger still names (see [API keys](api-keys.md#deleting-a-key-for-good));
+account deletion is not held to that rule. Owners of federation servers must hand
+those off first.

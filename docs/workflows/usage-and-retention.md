@@ -10,7 +10,20 @@ Handlers `Submit(*store.UsageEvent)` → buffered chan (1024) → single writer 
 - `Close(timeout)` drains; on timeout abandons the queue (logged count) and waits a further bounded grace for the writer to exit its in-flight iteration — the writer checks the abandon signal first (loop top and between the two writes of one event), so at most the write already in flight lands, bounded by `insertTimeout` (10 s), and the grace is derived as 2×`insertTimeout` (#64 — not busy_timeout, the earlier bound was wrong). If even that grace expires (wedged driver) Close logs loudly and returns anyway: guaranteed return over unbounded hang (#39). Shutdown calls `Close(5s)`.
 - Insert failure = logged `usage insert failed`, event lost; request unaffected.
 
-Row content (highlights): ts UTC RFC3339, user/key, client_ip, session_id, endpoint, model id/requested/upstream, token buckets (prompt incl. cached/cache-write, completion), cost micro-units, price snapshot, plus fed stamps `fed_direction`/`fed_peer_id`/`fed_user`/`fed_conn_id` → [federation.md](federation.md). The same table IS the fairness ledger (query, not structure) → [fairness.md](fairness.md). Client `X-Session-Id` is bounded at the proxy boundary before recording (#72): ids ≤128 B are stored verbatim, longer ones collapse to the sessions tracker's stable `h:<sha256>` digest, so oversized headers can never bloat rows.
+Row content (highlights): ts UTC RFC3339, user/key, **the key's display name as a snapshot on the row** (`key_name`, see Key identity below), client_ip, session_id, endpoint, model id/requested/upstream, token buckets (prompt incl. cached/cache-write, completion), cost micro-units, price snapshot, plus fed stamps `fed_direction`/`fed_peer_id`/`fed_user`/`fed_conn_id` → [federation.md](federation.md). The same table IS the fairness ledger (query, not structure) → [fairness.md](fairness.md). Client `X-Session-Id` is bounded at the proxy boundary before recording (#72): ids ≤128 B are stored verbatim, longer ones collapse to the sessions tracker's stable `h:<sha256>` digest, so oversized headers can never bloat rows.
+
+## Key identity (migration 0041, #152/#153)
+
+Every row carries `key_name` — the key's display name **as it was when the row was recorded**. The readers (detail/requests/export rows and the `group_by=key` buckets in `internal/store/usage.go`) read that column and never join `api_keys`, so nothing that removes a key row can rewrite billing history:
+
+- `store.DeleteUser` deletes the account's key rows with no usage guard (#153) — the names survive;
+- `store.PurgeKey` refuses a key the ledger names, but recording is asynchronous, so a request in flight when the key was revoked can still insert its row *after* the purge (#152: measured 268 orphans in 300 races). That row lands carrying its own name.
+
+`key_name` is NULL in exactly two cases, and both keep their old markers: the synthetic federation key (`api_key_id` 0/NULL → `federation` / `federation · <peer>`) and a row written before 0041 whose key row was already gone (→ `(deleted key)`; the backfill cannot invent a name it never had). Two defences keep the federation rows nameless: `proxy.record` only snapshots a name for a real key row (`k.ID != 0` — the federation identity authenticates as `APIKey{ID: 0, Name: "federation"}`), and the hub's fed mirror row clears the name it copied from the primary (the consumer's key name must not ride onto the host's credit row). The readers add the third: a synthetic row is federation traffic whatever its name column says, so the marker wins over any stray name — in the bucket and in the row list alike. The snapshot is not a reference: renaming a key does not rewrite the rows it already billed.
+
+Retention is unaffected — rows age out on `ts`, and nothing on the purge path reads `api_keys`.
+
+**Follow-up seam (owner decision, not part of this fix):** with the name independent of the key row, `PurgeKey`'s `NOT EXISTS (usage_log …)` guard and its revoke precondition are no longer needed to keep history readable — what they now protect is #44's by-key filter (a purged id stops being filterable) and the key list's own history. Whether a served key should become freely deletable is a product call; do not drop the guard on the strength of 0041 alone.
 
 ## Retention
 

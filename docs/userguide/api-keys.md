@@ -29,23 +29,26 @@ empty table.
 
 **Delete** removes the key row itself, and it is offered only on a key that is
 **already revoked** and has **not recorded any usage**. A key that has already
-recorded usage cannot be deleted: usage rows point at a key by id and resolve
-its name from that row, so deleting it would blank its name in every request it
-served — the `(deleted key)` shape the History page would show you instead of a
-key you once had. Keeping the row is also what lets you still filter History by a
-key you no longer use. So a served key has no Delete button; its row says
+recorded usage cannot be deleted: its row is what lets you still **filter**
+History by that key. So a served key has no Delete button; its row says
 **kept for usage history** and the API answers a delete attempt with
 `409 key has usage history — it can be revoked, not deleted`.
+
+The *names* in your history no longer depend on that row: every usage row keeps
+its own copy of the key's name from the moment it was recorded, so a key that
+disappears entirely — deleted here, or removed along with its account — still
+shows under the name it had, never `(deleted key)`. What you lose with the row is
+the filter, not the name.
 
 The server enforces the same order the page does: a **live** key is refused too,
 with `409 key is still active — revoke it first, then delete it`.
 
-**One window this cannot close.** Usage is recorded *after* a response ends, so a
-request still in flight when you delete can record its row afterwards — and that
-row will name a key that is no longer there, showing as `(deleted key)` in
-History. Revoking first is what keeps that window small (nothing new
-authenticates against a revoked key), but a stream already running at revoke time
-can still land its row after the delete.
+**One window the delete cannot close.** Usage is recorded *after* a response ends,
+so a request still in flight when you delete can record its row afterwards. That
+row still names the key it was metered under, but nothing can filter it by that
+key any more (the filter needs the key row). Revoking first is what keeps that
+window small (nothing new authenticates against a revoked key), but a stream
+already running at revoke time can still land its row after the delete.
 
 One more consequence worth knowing:
 
