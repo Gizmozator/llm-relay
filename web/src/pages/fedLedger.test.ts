@@ -53,12 +53,31 @@ test('the Total column reaches the summarized accounts too (#146)', () => {
   const own = [{ user_id: 2, user: 'bob', counts: { p: 2 } }];
   const local: { user_id: number; user: string; counts: { p: number } }[] = [];
   const spend = [
-    { user_id: 1, counts: { p: 99 } }, // has a ledger row: not summarized
-    { user_id: 2, counts: { p: 25 } },
+    { user_id: 1, user: 'alice', counts: { p: 99 } }, // has a ledger row: not summarized
+    { user_id: 2, user: 'bob', counts: { p: 25 } },
   ];
   assert.deepEqual(contextSummaryRows(own, local, [1], spend), [
     { user_id: 2, user: 'bob', own: { p: 2 }, local: null, spend: { p: 25 } },
   ]);
   // An account with no spend figure at all keeps an honest null.
   assert.equal(contextSummaryRows(own, local, [], [])[0].spend, null);
+});
+
+test('a spend-only account still gets a row — its money is never silently dropped (#146)', () => {
+  // The ledger folded nothing for it, it has no Own row and no Local row, yet
+  // it spent money. Rendering only the accounts the OTHER lists know about
+  // loses exactly the figure the reader came to check.
+  assert.deepEqual(contextSummaryRows([], [], [], [{ user_id: 42, user: 'ghost', counts: { p: 500 } }]), [
+    { user_id: 42, user: 'ghost', own: null, local: null, spend: { p: 500 } },
+  ]);
+  // An account with a ledger row is still not summarized, even when only the
+  // spend list mentions it: the table row carries its Total.
+  assert.deepEqual(contextSummaryRows([], [], [7], [{ user_id: 7, user: 'rowed', counts: { p: 1 } }]), []);
+  // Spend merges into a Local-only row without losing either half.
+  assert.deepEqual(
+    contextSummaryRows([], [{ user_id: 8, user: 'carol', counts: { p: 8 } }], [], [
+      { user_id: 8, user: 'carol', counts: { p: 80 } },
+    ]),
+    [{ user_id: 8, user: 'carol', own: null, local: { p: 8 }, spend: { p: 80 } }],
+  );
 });

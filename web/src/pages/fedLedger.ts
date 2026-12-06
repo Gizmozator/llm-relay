@@ -44,7 +44,7 @@ export function contextSummaryRows<C>(
   own: { user_id: number; user: string; counts: C }[],
   local: { user_id: number; user: string; counts: C }[],
   tableUserIds: Iterable<number>,
-  spend: { user_id: number; counts: C }[] = [],
+  spend: { user_id: number; user: string; counts: C }[] = [],
 ): { user_id: number; user: string; own: C | null; local: C | null; spend: C | null }[] {
   const shown = new Set(tableUserIds);
   const byId = new Map<
@@ -63,10 +63,17 @@ export function contextSummaryRows<C>(
   }
   // The Total column (#146) has to reach these rows too: an account the
   // ledger cannot place is exactly the account whose money the reader is
-  // left guessing about.
+  // left guessing about. That includes an account the OTHER lists do not
+  // carry either — spend-only (the ledger folded nothing, Own/Local had
+  // nothing, yet the account clearly paid for something): dropping it would
+  // make the panel's own Total silently absent, the exact gap this fold
+  // exists to close. Accounts with a ledger row are skipped: that row
+  // carries their Total.
   for (const e of spend) {
+    if (shown.has(e.user_id)) continue;
     const row = byId.get(e.user_id);
     if (row) row.spend = e.counts;
+    else byId.set(e.user_id, { user_id: e.user_id, user: e.user, own: null, local: null, spend: e.counts });
   }
   return [...byId.values()];
 }

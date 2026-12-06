@@ -306,7 +306,7 @@ all-time windows).
     `{"role":"hub","since":"…","until":"","users":[{"user_id":4,"user":"alice",
     "served":{…},"consumed":{…}}],"peers":[{"peer_id":3,"peer":"home-server",
     "served":{…},"consumed":{…}}],"local_only":[{"user_id":7,"user":"bob",
-    "counts":{…}}],"own":[{"user_id":4,"user":"alice","counts":{…}}],"local":[{"user_id":4,"user":"alice","counts":{…}}],"spend":[{"user_id":4,"user":"alice","counts":{…}}]}` — user entries are keyed by `user_id`
+    "counts":{…}}],"own":[{"user_id":4,"user":"alice","counts":{…}}],"local":[{"user_id":4,"user":"alice","counts":{…}}],"spend":[{"user_id":4,"user":"alice","counts":{…}}],"spend_truncated":false}` — user entries are keyed by `user_id`
     (deleted users share the `"(deleted user)"` label but stay distinct
     entries); a peer's `served` sums the rows naming it as host, its
     `consumed` is owner-level (every consumed row of the peer's owner —
@@ -356,10 +356,17 @@ all-time windows).
     figure and `GET /api/usage/summary` for the same account cannot drift.
     `consumed + own + local` does NOT have to equal it: what the account
     served others rides in `spend` and in no fairness column.
+    `spend_truncated` (#146) says the store's per-query bucket cap bit — more
+    spending accounts in the window than one pass lists. `spend` is then
+    **empty** (never a partial list: a missing account would read as "spent
+    nothing") and the panel marks the column unavailable. The column is
+    display-only, so this never fails the payload: the ledger, own and local
+    are still exact, and no stats response turns into a 500 over a
+    presentation figure.
   - spoke: `{"role":"spoke","since":"…","until":…,"users":[{"user_id":-1,"user":
     "Federation","served":{…},"consumed":{…}},…],"local_only":[…],"served_by_source":
     [{"fed_user":"hub-alice","counts":{…}}],"consumed":[{"user_id":4,"user":"alice",
-    "counts":{…}}],"own":[{"user_id":4,"user":"alice","counts":{…}}],"local":[{"user_id":4,"user":"alice","counts":{…}}],"spend":[{"user_id":4,"user":"alice","counts":{…}}]}` — the spoke's own fairness ledger (plan
+    "counts":{…}}],"own":[{"user_id":4,"user":"alice","counts":{…}}],"local":[{"user_id":4,"user":"alice","counts":{…}}],"spend":[{"user_id":4,"user":"alice","counts":{…}}],"spend_truncated":false}` — the spoke's own fairness ledger (plan
     2026-11-25-spoke-fairness): per local user, `consumed` is their local
     cross-user spending **plus** their spending on hub-hosted (synthetic
     backend) models — except hub server-owned rows (ticket #47: the frame
@@ -454,7 +461,7 @@ all-time windows).
   `"currency"` (the display currency, EUR default) so the personal **My
   fairness** page needs no admin endpoint: hub → `{"role":"hub",
   "since":…,"until":…,"totals":[one FedUserTotal],"local_only":[caller's entry
-  or empty],"own":[caller's entry or empty],"local":[caller's entry or empty],"spend":[caller's entry or empty],"currency":"EUR"}` — the caller's served (their hosted models serving other
+  or empty],"own":[caller's entry or empty],"local":[caller's entry or empty],"spend":[caller's entry or empty],"spend_truncated":false,"currency":"EUR"}` — the caller's served (their hosted models serving other
   accounts, local and federated alike) and consumed (their spending on others'
   hardware); `local_only` carries their unattributable usage when the ledger
   has no entry for them (the personal "nothing to attribute" signal,
@@ -463,7 +470,7 @@ all-time windows).
   (#56: consumption on the relay's own server-owned backends) — same
   definitions as the admin view's; spoke → `{"role":"spoke",
   "since":…,"until":…,"totals":[one FedUserTotal],"local_only":[…],"consumed":[caller's
-  slice],"own":[caller's entry or empty],"local":[caller's entry or empty],"spend":[caller's entry or empty],"currency":"EUR"}` — the caller's own fairness entry (their owned backends serving others vs
+  slice],"own":[caller's entry or empty],"local":[caller's entry or empty],"spend":[caller's entry or empty],"spend_truncated":false,"currency":"EUR"}` — the caller's own fairness entry (their owned backends serving others vs
   their spending, local and hub-model alike; the box-level Federation row never
   appears in a personal view) plus the raw federated-model slice (served rows to
   the hub belong to the box, not to a session user); standalone → `{"role":"standalone"}`.

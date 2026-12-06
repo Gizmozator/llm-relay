@@ -95,9 +95,12 @@ func usageCost(t *testing.T, d *sql.DB, uid int64, since string) int64 {
 // spendOf is the new Total column for one account.
 func spendOf(t *testing.T, d *sql.DB, uid int64, since, until string) int64 {
 	t.Helper()
-	rows, err := store.FedUserSpend(context.Background(), d, since, until, uid)
+	rows, truncated, err := store.FedUserSpend(context.Background(), d, since, until, uid)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if truncated {
+		t.Fatal("fixture hit the bucket cap: the column came back empty by design")
 	}
 	var sum int64
 	for _, e := range rows {
@@ -237,7 +240,7 @@ func TestSpend146AllUsersAndAnonymous(t *testing.T) {
 	insertFed(t, d, &store.UsageEvent{UserID: 0, ModelID: h.model, CostTotal: 900})
 	insertFed(t, d, &store.UsageEvent{UserID: 4242, ModelID: h.model, CostTotal: 7})
 
-	all, err := store.FedUserSpend(context.Background(), d, since, "", 0)
+	all, _, err := store.FedUserSpend(context.Background(), d, since, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +262,7 @@ func TestSpend146AllUsersAndAnonymous(t *testing.T) {
 	}
 	// Scoped form (the personal endpoint's shape) returns exactly one account:
 	// a leak here is someone else's spend appearing on my fairness page.
-	scoped, err := store.FedUserSpend(context.Background(), d, since, "", h.userB)
+	scoped, _, err := store.FedUserSpend(context.Background(), d, since, "", h.userB)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,11 +301,19 @@ func TestSpend146HonoursUpperBound(t *testing.T) {
 //
 //	spend == consumed + Own + Local + stampedServed
 //
-// stampedServed is the one legitimate exclusion: rows carrying this user's
-// user_id that are the CREDIT side of the double entry (the hub's mirror of
-// traffic his own spoke hardware served). They are not his spend, so they
-// never enter consumed — and the Total column counts them, which is exactly
-// the difference the reader used to have to guess at.
+// stampedServed is the account's rows stamped `served`: the CREDIT side of the
+// double entry (the hub's mirror of traffic his own spoke hardware served).
+// They are not his spend, so they never enter consumed — and the Total column
+// counts them, which is exactly the difference the reader used to have to
+// guess at.
+//
+// THREE things this identity is not, each pinned by its own test below:
+// it is a HUB identity (on a spoke Own overlaps consumed by design —
+// TestReconcile146SpokeOwnOverlapsConsumed); it has two more legitimate
+// leftovers besides stampedServed (the dangling row of #155 and the stamped
+// self-use row — TestReconcile146LeftoverIs*); and it is a STORE-level check,
+// not arithmetic on the panel's columns
+// (TestReconcile146ServedColumnIsNotStampedServed).
 func TestReconcile146LedgerAccountsForSpend(t *testing.T) {
 	h := setupHub146(t)
 	d := h.d
@@ -357,7 +368,7 @@ func TestReconcile146LedgerAccountsForSpend(t *testing.T) {
 // The leftover, named: a row whose model row was hard-deleted is billed in the
 // Total column (Usage bills it) but is invisible to every join-based ledger
 // pass, so the columns no longer add up and the difference is exactly that
-// row. This is a real, separate defect — pinned here so the follow-up ticket's
+// row. This is a real, separate defect — filed as #155, and pinned here so that
 // fix flips this test rather than drifting silently.
 func TestReconcile146LeftoverIsTheDanglingRow(t *testing.T) {
 	h := setupHub146(t)
@@ -415,4 +426,200 @@ func contextMicro(t *testing.T, d *sql.DB, uid int64, since string) (own, local,
 		t.Fatal(err)
 	}
 	return own, local, served
+}
+
+// spokeContextMicro is the same three figures read the way the SPOKE panel
+// reads them (FedOwnUsageSpoke / FedServerOwnedUsageSpoke).
+func spokeContextMicro(t *testing.T, d *sql.DB, uid int64, since string) (own, local, served int64) {
+	t.Helper()
+	ownRows, err := store.FedOwnUsageSpoke(d, since, "", uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ownRows {
+		own += e.Counts.CostMicro
+	}
+	localRows, err := store.FedServerOwnedUsageSpoke(d, since, "", uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range localRows {
+		local += e.Counts.CostMicro
+	}
+	if err := d.QueryRow(`SELECT COALESCE(SUM(cost_total),0) FROM usage_log
+		WHERE user_id=? AND fed_direction='served' AND ts >= ?`, uid, since).Scan(&served); err != nil {
+		t.Fatal(err)
+	}
+	return own, local, served
+}
+
+// The identity is a HUB identity. On a spoke the Own column deliberately
+// overlaps the cross-user local traffic the ledger already books as consumed
+// (fedown.go's hard rule: same rows, shown as context, never double-entered by
+// the column itself), so `consumed + Own` counts those rows twice and the
+// arithmetic does not hold at all. Pinned so the doc's role qualifier has a
+// fixture behind it — and so nobody "fixes" the spoke column into a second
+// copy of the ledger and silently changes what Own means.
+func TestReconcile146SpokeOwnOverlapsConsumed(t *testing.T) {
+	d := migratedDB(t)
+	host := fedUser(t, d, "host")
+	spender := fedUser(t, d, "spender")
+	k, err := store.CreateKey(d, spender, "laptop-key", "hash", "sk-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	be, err := store.CreateBackendWithOwner(d, "gpu", "http://gpu:8080", "", &host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.CreateModel(d, be.ID, "up", "hosted")
+	if err != nil {
+		t.Fatal(err)
+	}
+	since := ago(30 * 24 * time.Hour)
+	// One row: the spender using another local account's hardware. The spoke
+	// ledger books it as his consumed; the spoke Own column lists it too.
+	insertFed(t, d, &store.UsageEvent{UserID: spender, KeyID: k.ID, ModelID: m.ID, CostTotal: 1000})
+
+	spend := spendOf(t, d, spender, since, "")
+	consumed := consumedOf(t, d, spender, since)
+	own, local, served := spokeContextMicro(t, d, spender, since)
+	if consumed == 0 || own == 0 {
+		t.Fatalf("fixture degenerate on a spoke: consumed=%d own=%d", consumed, own)
+	}
+	if spend != 1000 {
+		t.Fatalf("spoke Total = %d, want 1000", spend)
+	}
+	// The overlap is exactly Own: one row, booked once by the ledger and once
+	// by the column. So the hub identity's sum overshoots by that much here.
+	if got := consumed + own + local + served; got != spend+own {
+		t.Errorf("spoke sum = %d, want spend(%d)+own(%d)=%d — Own no longer overlaps what consumed books?",
+			got, spend, own, spend+own)
+	}
+}
+
+// The second legitimate leftover (#146 review): a row stamped `consumed` whose
+// serving backend is owned by the row's own user. The ledger drops it from
+// BOTH sides (fedstats.go's selfUse guard — folding only the consumed half
+// would drive Net negative and could cut an account off /v1 for serving
+// itself), and it matches neither Own nor Local (both want a plain row) nor
+// stampedServed (it is stamped consumed). So it sits in Total and in no ledger
+// column. The live path writes exactly this shape: a spoke→hub request served
+// on hub hardware the requester owns keeps the consumed stamp and leaves
+// fed_peer_id NULL (proxy.go), so this is not a hypothetical row shape.
+func TestReconcile146LeftoverIsStampedSelfUse(t *testing.T) {
+	h := setupHub146(t)
+	d := h.d
+	since := ago(30 * 24 * time.Hour)
+	selfBE, err := store.CreateBackendWithOwner(d, "spender-gpu", "http://spender:8080", "", &h.userB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mSelf, err := store.CreateModel(d, selfBE.ID, "up-self", "spender-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	insertFed(t, d, &store.UsageEvent{UserID: h.userB, KeyID: 0, ModelID: mSelf.ID,
+		FedDirection: "consumed", FedPeerID: nil, CostTotal: 500})
+
+	spend := spendOf(t, d, h.userB, since, "")
+	consumed := consumedOf(t, d, h.userB, since)
+	own, local, served := contextMicro(t, d, h.userB, since)
+	if spend != 500 {
+		t.Fatalf("Total = %d, want 500 (the money is the money)", spend)
+	}
+	if consumed != 0 {
+		t.Errorf("selfUse guard: consumed = %d, want 0 (the row moves neither side of the ledger)", consumed)
+	}
+	if got := spend - (consumed + own + local + served); got != 500 {
+		t.Errorf("leftover = %d, want 500 (a stamped self-use row is Total-only)", got)
+	}
+}
+
+// The identity is a STORE-level check, not arithmetic a reader can do on the
+// panel's columns. The table's Served column is credits derived from OTHER
+// users' rows (pass 3 books the backend owner's served from the spender's
+// plain row), while the identity's stampedServed is only the rows that carry
+// this account's own user_id. Same fixture, two different quantities — so the
+// doc must never invite the reader to add the columns up.
+func TestReconcile146ServedColumnIsNotStampedServed(t *testing.T) {
+	h := setupHub146(t)
+	d := h.d
+	since := ago(30 * 24 * time.Hour)
+	// userB spends on ownerA's backend: pass 3 credits ownerA's Served column
+	// — but that row carries userB's user_id, so ownerA's stamped-served sum
+	// is nothing.
+	insertFed(t, d, &store.UsageEvent{UserID: h.userB, KeyID: h.keyB,
+		ModelID: h.model, CostTotal: 400})
+
+	totals, err := store.FedUserTotals(d, since, "", h.ownerA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var servedCol int64
+	for _, e := range totals {
+		if e.UserID == h.ownerA {
+			servedCol = e.Served.CostMicro
+		}
+	}
+	if servedCol != 400 {
+		t.Fatalf("panel Served column for the backend owner = %d, want 400 (pass 3)", servedCol)
+	}
+	var stamped int64
+	if err := d.QueryRow(`SELECT COALESCE(SUM(cost_total),0) FROM usage_log
+		WHERE user_id=? AND fed_direction='served' AND ts >= ?`, h.ownerA, since).Scan(&stamped); err != nil {
+		t.Fatal(err)
+	}
+	if stamped != 0 {
+		t.Errorf("stampedServed = %d, want 0 — the fixture no longer separates the two quantities", stamped)
+	}
+}
+
+// The Total column must not invent a second label for an account the ledger
+// already names. Every virtual account is a NEGATIVE user id, so a bare
+// users-table lookup calls them all "(deleted user)" while the ledger row
+// beside them says "Peer: <org>" or "Federation - <hub>" — two labels for one
+// account in one table. The column uses the ledger's own helpers instead.
+func TestSpend146VirtualAccountLabels(t *testing.T) {
+	h := setupHub146(t)
+	d := h.d
+	since := ago(30 * 24 * time.Hour)
+	// Peering links need the box to be a hub with a federation name (#46).
+	if err := store.PutFederationSettings(d, store.FederationSettings{
+		Role: store.FedRoleHub, FedName: "relay-a"}); err != nil {
+		t.Fatal(err)
+	}
+	link, _, err := store.CreatePeerLink(d, "partner-org", "https://relay-b.example", "hp-partnertoken", store.PeerDirDialer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := store.CreateHubConnection(d, "alpha-hub", "https://hub.invalid", "fed-tok", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	insertFed(t, d, &store.UsageEvent{UserID: store.PeerLinkVirtualID(link.ID),
+		ModelID: h.model, CostTotal: 400})
+	insertFed(t, d, &store.UsageEvent{UserID: store.FedConnVirtualID(conn.ID),
+		ModelID: h.model, CostTotal: 300})
+	insertFed(t, d, &store.UsageEvent{UserID: store.FedVirtualUserID,
+		ModelID: h.model, CostTotal: 200})
+
+	all, _, err := store.FedUserSpend(context.Background(), d, since, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	label := map[int64]string{}
+	for _, e := range all {
+		label[e.UserID] = e.User
+	}
+	want := map[int64]string{
+		store.PeerLinkVirtualID(link.ID): "Peer: partner-org",
+		store.FedConnVirtualID(conn.ID):  "Federation - alpha-hub",
+		store.FedVirtualUserID:           "Federation",
+	}
+	for id, w := range want {
+		if label[id] != w {
+			t.Errorf("virtual account %d label = %q, want %q (the ledger's own label)", id, label[id], w)
+		}
+	}
 }

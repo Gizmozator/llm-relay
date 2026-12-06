@@ -60,4 +60,36 @@ test('the unattributable-accounts summary carries the total too (#146)', () => {
   assert.match(fp, /\{r\.spend \? fmtMoney\(r\.spend\.cost_micro, currency\) : '—'\}/);
   assert.match(ledger, /for \(const e of spend\) \{/,
     'contextSummaryRows folds the spend figure into the rows it builds');
+  // ...and folds it in for accounts NO other list carries: dropping those was
+  // how a spend-only account's money went missing from the panel entirely.
+  assert.match(ledger, /else byId\.set\(e\.user_id, \{ user_id: e\.user_id, user: e\.user, own: null, local: null, spend: e\.counts \}\)/,
+    'a spend-only entry must create its own summary row');
+});
+
+test('the ledger table and the drawer both read the row\'s own Total figure (#146)', () => {
+  // Source-level pins (the repo has no DOM test runner): the mutations these
+  // kill are the ones that survived the first pass — a Total cell replaced by
+  // a constant '—', and a drawer handed `spend={null}`.
+  assert.match(fp, /const s = spendBy\.get\(u\.user_id\);/,
+    'the row cell must read the account\'s own spend entry');
+  assert.match(fp, /\{fmtMoney\(s\.cost_micro, currency\)\}/,
+    'the Total cell renders that figure — never a constant');
+  assert.match(fp, /<span className="dim"> · \{fmtInt\(s\.requests\)} req<\/span>/,
+    'the Total cell carries its request count beside the money');
+  assert.match(fp, /spend=\{spendBy\.get\(openUser\.user_id\) \?\? null\}/,
+    'the drawer gets the same figure the row shows');
+  // And the drawer really renders it under its own label.
+  assert.match(fp, /values=\{spend \? valuesOf\(spend\) : null\}/);
+});
+
+test('an uncomputable Total column says so instead of reading "spent nothing" (#146)', () => {
+  // All four payloads carry the flag, all three render sites pass it, and the
+  // panel names the reason when it is set — in BOTH states it can render.
+  assert.equal((api.match(/spend_truncated: boolean/g) ?? []).length, 4,
+    'admin hub + spoke and personal hub + spoke all carry spend_truncated');
+  assert.equal((admin.match(/spendTruncated=\{stats\.data\.spend_truncated\}/g) ?? []).length, 2);
+  assert.match(personal, /spendTruncated=\{d\.spend_truncated\}/);
+  assert.equal((fp.match(/\{spendTruncated && <TotalUnavailableNote \/>/g) ?? []).length, 2,
+    'the note renders in the ledger state and in the no-fed-activity state');
+  assert.match(fp, /<b>Total<\/b> is unavailable for this window/);
 });

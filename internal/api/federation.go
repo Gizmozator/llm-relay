@@ -902,7 +902,7 @@ func fedWindow(r *http.Request) (since, until string, err error) {
 //	hub:   {"role":"hub","since":…,"until":…,"users":[FedUserTotal…],
 //	       "peers":[FedPeerTotal…],"local_only":[FedLocalOnlyEntry…],
 //	       "own":[FedOwnUsageEntry…],"local":[FedServerOwnedEntry…],
-//	       "spend":[FedSpendEntry…]}
+//	       "spend":[FedSpendEntry…],"spend_truncated":bool}
 //	       (the fairness ledger: cross-peer flows and hub-local traffic on
 //	       another account's hardware, double-entered as the host's served
 //	       and the spender's consumed; local_only names the accounts whose
@@ -920,11 +920,15 @@ func fedWindow(r *http.Request) (since, until string, err error) {
 //	       (#146): each account's ACTUAL spend in the window, produced by the
 //	       Usage page's own aggregation (store.FedUserSpend → SummarizeUsage),
 //	       so the fairness table ties out with the Usage page without anyone
-//	       opening a second page — Net is a fairness score, this is the money.)
+//	       opening a second page — Net is a fairness score, this is the money.
+//	       spend_truncated says the store's bucket cap bit (more spending
+//	       accounts than the cap): spend is then EMPTY and the panel marks the
+//	       column unavailable — a display-only column never fails the ledger.)
 //	spoke: {"role":"spoke","since":…,"until":…,"users":[FedUserTotal…],
 //	       "local_only":[FedLocalOnlyEntry…],"served_by_source":[FedSourceTotals…],
 //	       "consumed":[FedConsumedEntry…],"own":[FedOwnUsageEntry…],
-//	       "local":[FedServerOwnedEntry…],"spend":[FedSpendEntry…]}
+//	       "local":[FedServerOwnedEntry…],"spend":[FedSpendEntry…],
+//	       "spend_truncated":bool}
 //	       (the spoke's own fairness ledger (plan 2026-11-25-spoke-fairness):
 //	       per local user served/consumed — local cross-user traffic, their
 //	       hub-model spending as consumed, incoming hub traffic credited to
@@ -975,8 +979,10 @@ func (s *Server) AdminFedStats(w http.ResponseWriter, r *http.Request, c *auth.C
 		}
 		// Total column (#146): each account's ACTUAL spend in the window —
 		// the Usage page's own aggregation, so the fairness table is
-		// self-sufficient and Net can never be misread as the money.
-		spend, err := store.FedUserSpend(r.Context(), s.DB, since, until, 0)
+		// self-sufficient and Net can never be misread as the money. The
+		// column is display-only, so the bucket cap degrades it (empty list +
+		// spend_truncated) instead of failing the ledger with a 500.
+		spend, spendTruncated, err := store.FedUserSpend(r.Context(), s.DB, since, until, 0)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
@@ -984,7 +990,7 @@ func (s *Server) AdminFedStats(w http.ResponseWriter, r *http.Request, c *auth.C
 		writeJSON(w, http.StatusOK, map[string]any{
 			"role": role, "since": since, "until": until, "users": users,
 			"peers": peers, "local_only": local, "own": ownUsage, "local": serverLocal,
-			"spend": spend,
+			"spend": spend, "spend_truncated": spendTruncated,
 		})
 	case store.FedRoleSpoke:
 		// The spoke's own fairness ledger (plan 2026-11-25-spoke-fairness):
@@ -1035,7 +1041,8 @@ func (s *Server) AdminFedStats(w http.ResponseWriter, r *http.Request, c *auth.C
 			return
 		}
 		// Total column (#146): the Usage page's own per-account figure.
-		spend, err := store.FedUserSpend(r.Context(), s.DB, since, until, 0)
+		// Display-only, so the bucket cap degrades it rather than 500ing.
+		spend, spendTruncated, err := store.FedUserSpend(r.Context(), s.DB, since, until, 0)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
@@ -1045,6 +1052,7 @@ func (s *Server) AdminFedStats(w http.ResponseWriter, r *http.Request, c *auth.C
 			"users": users, "local_only": local,
 			"served_by_source": served, "consumed": consumed,
 			"own": ownUsage, "local": serverLocal, "spend": spend,
+			"spend_truncated": spendTruncated,
 		})
 	default:
 		writeJSON(w, http.StatusOK, map[string]any{"role": role})
@@ -1063,7 +1071,7 @@ func (s *Server) AdminFedStats(w http.ResponseWriter, r *http.Request, c *auth.C
 // of its numbers is the money:
 //
 //	hub:   {"role":"hub","since":…,"until":…,"totals":[FedUserTotal],"local_only":[…],
-//	       "own":[…],"local":[…],"spend":[FedSpendEntry…]}
+//	       "own":[…],"local":[…],"spend":[FedSpendEntry…],"spend_truncated":bool}
 //	       — the caller's served/consumed entry: what their hosted models
 //	       served to other accounts and what they spent on others'
 //	       hardware, local and federated alike (empty when nothing is
@@ -1075,7 +1083,7 @@ func (s *Server) AdminFedStats(w http.ResponseWriter, r *http.Request, c *auth.C
 //	spoke: {"role":"spoke","since":…,"until":…,"totals":[one FedUserTotal],
 //	       "local_only":[caller's entry or empty],"consumed":[caller's slice],
 //	       "own":[caller's entry or empty],"local":[caller's entry or empty],
-//	       "spend":[caller's entry or empty]} —
+//	       "spend":[caller's entry or empty],"spend_truncated":bool} —
 //	       the caller's own fairness entry (their owned backends serving others
 //	       vs their spending, local cross-user and hub-model alike) plus the
 //	       raw federated-model slice. Served rows to the hub belong to the box,
@@ -1117,7 +1125,8 @@ func (s *Server) FedStats(w http.ResponseWriter, r *http.Request, c *auth.Claims
 		}
 		// Total column (#146): the caller's actual spend — the Usage page's
 		// own figure for them, scoped exactly like the rest of this payload.
-		spend, err := store.FedUserSpend(r.Context(), s.DB, since, until, c.UserID)
+		// Display-only, so the bucket cap degrades it rather than 500ing.
+		spend, spendTruncated, err := store.FedUserSpend(r.Context(), s.DB, since, until, c.UserID)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
@@ -1125,7 +1134,7 @@ func (s *Server) FedStats(w http.ResponseWriter, r *http.Request, c *auth.Claims
 		writeJSON(w, http.StatusOK, map[string]any{
 			"role": role, "since": since, "until": until, "totals": totals,
 			"local_only": local, "own": ownUsage, "local": serverLocal,
-			"spend": spend, "currency": cur,
+			"spend": spend, "spend_truncated": spendTruncated, "currency": cur,
 		})
 	case store.FedRoleSpoke:
 		// The caller's own fairness entry (scoped): their served (owned
@@ -1159,7 +1168,8 @@ func (s *Server) FedStats(w http.ResponseWriter, r *http.Request, c *auth.Claims
 			return
 		}
 		// Total column (#146): the caller's actual spend (Usage page figure).
-		spend, err := store.FedUserSpend(r.Context(), s.DB, since, until, c.UserID)
+		// Display-only, so the bucket cap degrades it rather than 500ing.
+		spend, spendTruncated, err := store.FedUserSpend(r.Context(), s.DB, since, until, c.UserID)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
@@ -1167,7 +1177,8 @@ func (s *Server) FedStats(w http.ResponseWriter, r *http.Request, c *auth.Claims
 		writeJSON(w, http.StatusOK, map[string]any{
 			"role": role, "since": since, "until": until,
 			"totals": totals, "local_only": local, "consumed": consumed,
-			"own": ownUsage, "local": serverLocal, "spend": spend, "currency": cur,
+			"own": ownUsage, "local": serverLocal, "spend": spend,
+			"spend_truncated": spendTruncated, "currency": cur,
 		})
 	default:
 		writeJSON(w, http.StatusOK, map[string]any{"role": role})

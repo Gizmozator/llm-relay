@@ -37,10 +37,23 @@ account's hardware served minus what it consumed, over cross-account traffic
 only — so it is normal for it to be nothing like what the account spent: your
 own usage, usage on the relay's own free capacity, and what your hardware
 served to others all move Total and not Net. Total is the same figure the
-**Usage** page reports for that account in the same window (it is literally
-the Usage aggregation, not a second calculation), so the two pages cannot
-disagree and you no longer have to open a second page to check what a Net of
-−1.97 actually cost.
+**Usage** page reports for that account (it is literally the Usage aggregation,
+not a second calculation), so you no longer have to open a second page to check
+what a Net of −1.97 actually cost. Two honest caveats, both shared with the
+Usage page rather than invented here: the two pages' *windows* are anchored
+differently until #154 lands (the fairness window is a rolling UTC instant, the
+Usage default is local calendar days), so for the same nominal "30 days" the two
+figures can differ by roughly two days of traffic — compare them over a UTC
+month or week preset, where both pages use the same interval; and one request
+that leaves one of your spokes and lands on another spoke of **the same owner**
+writes two rows both credited to you (your consumption plus the host credit the
+hub mirrors), so Total reads double for that request. It is the same pair the
+Usage page bills, so it is a wording caveat about what "spend" counts, not a
+wrong sum.
+
+If the panel says **Total is unavailable for this window**, the account list was
+too large for one pass — the fairness columns are still exact and the amounts are
+on the **Usage** page.
 
 An account with nothing attributable in the window has no
 row there by design, so the page names those accounts ("nothing to attribute —

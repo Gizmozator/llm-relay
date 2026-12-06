@@ -336,6 +336,11 @@ var groupExprs = map[string]string{
 	// with a different bucket expression, which is the point: the panel's
 	// Total column cannot drift from the Usage page because it IS the Usage
 	// page's query (no fourth hand-written predicate — #95/#106).
+	// Buckets come back in `ORDER BY gk` — TEXT order, so these id buckets
+	// sort "10" before "2". Harmless for a column folded by id (the panel
+	// renders the ledger's own order), but a caller that rendered the raw
+	// bucket order would show accounts out of numeric order: sort by the
+	// parsed id, never by the key string.
 	"user_id": `CAST(COALESCE(u.user_id, 0) AS TEXT)`,
 	// A row with no local key (api_key_id 0/NULL — the synthetic federation
 	// key) never had a key to delete: it is federation/spoke traffic and
@@ -442,10 +447,60 @@ func SummarizeUsage(ctx context.Context, db *sql.DB, f *UsageFilter, groupBy str
 	if err := f.scopedErr(); err != nil {
 		return UsageGroup{}, nil, false, err
 	}
-	byUser := groupBy == groupByUser
-	expr, ok := groupExprs[groupBy]
-	if !ok && !byUser {
+	if !ValidGroupBy(groupBy) {
 		return UsageGroup{}, nil, false, fmt.Errorf("bad group_by %q", groupBy)
+	}
+	totals, err := usageTotals(ctx, db, f)
+	if err != nil {
+		return totals, nil, false, err
+	}
+	groups, truncated, err := usageGroups(ctx, db, f, groupBy)
+	if err != nil {
+		return totals, groups, truncated, err
+	}
+	return totals, groups, truncated, nil
+}
+
+// usageTotals is SummarizeUsage's ungrouped aggregate: one pass over the
+// filtered set, no bucket list. Split out of SummarizeUsage (not copied) so a
+// caller that only wants buckets — store.FedUserSpend, which every fairness
+// page polls on a timer — never pays for an aggregate it throws away.
+func usageTotals(ctx context.Context, db *sql.DB, f *UsageFilter) (UsageGroup, error) {
+	// Checked here as well as in SummarizeUsage: a direct caller must not be
+	// able to skip the scope guard and aggregate the whole ledger.
+	if err := f.scopedErr(); err != nil {
+		return UsageGroup{}, err
+	}
+	where, args := f.where()
+	totals := UsageGroup{}
+	err := db.QueryRowContext(ctx, `SELECT `+usageAggs+`
+		FROM usage_log u`+where, args...).
+		Scan(&totals.Requests, &totals.Prompt, &totals.Completion, &totals.Cached, &totals.CacheWrite,
+			&totals.Images, &totals.CostImages, &totals.CostMicro)
+	if err != nil {
+		return totals, err
+	}
+	return totals, nil
+}
+
+// usageGroups is SummarizeUsage's bucketed aggregate: the group_by expression,
+// the cap and the honest `truncated` flag. It repeats the precondition checks
+// so a direct caller cannot bypass them, and returns the same values
+// SummarizeUsage does for them.
+func usageGroups(ctx context.Context, db *sql.DB, f *UsageFilter, groupBy string) ([]UsageGroup, bool, error) {
+	if err := f.scopedErr(); err != nil {
+		return nil, false, err
+	}
+	// group_by=user is not a SQL expression — its labels come from Go (#150) —
+	// so it is routed here rather than rejected by the guard below. Every
+	// caller of the bucketed aggregate (SummarizeUsage, and store.FedUserSpend
+	// through it) therefore sees exactly the dimensions ValidGroupBy admits.
+	if groupBy == groupByUser {
+		return summarizeByUser(ctx, db, f)
+	}
+	expr, ok := groupExprs[groupBy]
+	if !ok {
+		return nil, false, fmt.Errorf("bad group_by %q", groupBy)
 	}
 	// The by-key label names the hosting peer only in the admin all-users
 	// view; a personal scope gets the bare federation marker so it cannot
@@ -473,21 +528,6 @@ func SummarizeUsage(ctx context.Context, db *sql.DB, f *UsageFilter, groupBy str
 		exprArgs = append(exprArgs, fmt.Sprintf("%+d minutes", f.TZOffset))
 	}
 
-	totals := UsageGroup{}
-	err := db.QueryRowContext(ctx, `SELECT `+usageAggs+`
-		FROM usage_log u`+where, args...).
-		Scan(&totals.Requests, &totals.Prompt, &totals.Completion, &totals.Cached, &totals.CacheWrite,
-			&totals.Images, &totals.CostImages, &totals.CostMicro)
-	if err != nil {
-		return totals, nil, false, err
-	}
-
-	if byUser {
-		// The by-user dimension labels in Go (see summarizeByUser).
-		groups, truncated, err := summarizeByUser(ctx, db, f)
-		return totals, groups, truncated, err
-	}
-
 	rows, err := db.QueryContext(ctx, `SELECT `+expr+` AS gk, `+usageAggs+`
 		FROM usage_log u
 		LEFT JOIN users us ON us.id = u.user_id
@@ -495,7 +535,7 @@ func SummarizeUsage(ctx context.Context, db *sql.DB, f *UsageFilter, groupBy str
 		LEFT JOIN models m ON m.id = u.model_id`+where+
 		` GROUP BY gk ORDER BY gk LIMIT ?`, append(append(exprArgs, args...), usageGroupCap+1)...)
 	if err != nil {
-		return totals, nil, false, err
+		return nil, false, err
 	}
 	defer rows.Close()
 	groups := []UsageGroup{}
@@ -510,12 +550,12 @@ func SummarizeUsage(ctx context.Context, db *sql.DB, f *UsageFilter, groupBy str
 		var g UsageGroup
 		if err := rows.Scan(&g.Key, &g.Requests, &g.Prompt, &g.Completion, &g.Cached, &g.CacheWrite,
 			&g.Images, &g.CostImages, &g.CostMicro); err != nil {
-			return totals, groups, truncated, err
+			return groups, truncated, err
 		}
 		g.Label = g.Key
 		groups = append(groups, g)
 	}
-	return totals, groups, truncated, rows.Err()
+	return groups, truncated, rows.Err()
 }
 
 // summarizeByUser is the group_by=user dimension (#150). It groups by the raw

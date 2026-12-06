@@ -354,6 +354,20 @@ function TotalColumnFootnote() {
   );
 }
 
+/** The honest note when Total could not be computed (#146): more accounts spent
+ *  in the window than the store lists in one pass. The column is display-only,
+ *  so the ledger stays and only Total goes quiet — and it says so out loud
+ *  rather than letting an em-dash read as "spent nothing". */
+function TotalUnavailableNote() {
+  return (
+    <p className="dim footnote">
+      <b>Total</b> is unavailable for this window: more accounts spent here than the panel lists in one
+      pass, so every figure in that column would be a guess. The fairness columns are unaffected, and
+      the exact amounts are on the <b>Usage</b> page.
+    </p>
+  );
+}
+
 /** What the Local column means, honest per role (#56). Lives in the drawer's
  *  Local section (#60), beside the figures it explains. The role-dependent
  *  phrase comes from the shared serverOwnedPhrase (#141) — the header tooltip
@@ -405,6 +419,11 @@ export type FairnessPanelProps = {
   own: FedOwnUsageEntry[];
   local: FedLocalUsageEntry[];
   spend: FedSpendEntry[];
+  /** The store could not list every spending account (its bucket cap bit), so
+   *  `spend` is empty by design and Total says so instead of reading "spent
+   *  nothing" (#146). The ledger itself is unaffected: the column is
+   *  display-only and never fails the payload. */
+  spendTruncated: boolean;
   winLabel: string;
   currency: string;
 } & (
@@ -414,7 +433,7 @@ export type FairnessPanelProps = {
     { variant: 'personal'; role: FairnessRole }
 );
 
-export function FairnessPanel({ users, localOnly, own, local, spend, winLabel, currency, variant, role }: FairnessPanelProps) {
+export function FairnessPanel({ users, localOnly, own, local, spend, spendTruncated, winLabel, currency, variant, role }: FairnessPanelProps) {
   // For the box views the variant already is the role; only the personal view
   // carries one of its own (see the prop type).
   const side = variant === 'personal' ? role : variant;
@@ -467,6 +486,7 @@ export function FairnessPanel({ users, localOnly, own, local, spend, winLabel, c
         <>
           <Empty label="Nothing to attribute between accounts in this window." />
           <NoFedActivityNote variant={variant} localOnly={localOnly} hasSummary={summary.length > 0} />
+          {spendTruncated && <TotalUnavailableNote />}
           <OwnLocalSummary rows={summary} currency={currency} />
         </>
       )}
@@ -562,6 +582,7 @@ export function FairnessPanel({ users, localOnly, own, local, spend, winLabel, c
             Click a row — or a name — for the full labeled breakdown: requests, new-input and
             output tokens, and cost for each of total, served, consumed, own, local and net.
           </p>
+          {spendTruncated && <TotalUnavailableNote />}
           {variant === 'spoke' && (
             <p className="dim footnote">
               <b>Federation</b> is a virtual account — the remote side as seen from this box;
