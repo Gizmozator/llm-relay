@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
-import type { FedCounts, FedLocalOnlyEntry, FedLocalUsageEntry, FedOwnUsageEntry, FedUserTotals } from '../api';
+import type { FedCounts, FedLocalOnlyEntry, FedLocalUsageEntry, FedOwnUsageEntry, FedSpendEntry, FedUserTotals } from '../api';
 import { fmtInt, fmtMoney, inNewTokens } from '../format';
 import { totalTokens } from '../metrics';
 import { contextSummaryRows, fedLedgerState, localOnlyLabel } from '../pages/fedLedger';
@@ -99,6 +99,7 @@ function UserBreakdownDrawer({
   user,
   own,
   local,
+  spend,
   currency,
   side,
   winLabel,
@@ -107,6 +108,7 @@ function UserBreakdownDrawer({
   user: FedUserTotals;
   own: FedCounts | null;
   local: FedCounts | null;
+  spend: FedCounts | null;
   currency: string;
   side: FairnessRole;
   winLabel: string;
@@ -117,6 +119,12 @@ function UserBreakdownDrawer({
   return (
     <Drawer title={user.user} target={user.user_id} onClose={onClose}>
       <p className="dim drawer-meta">Fairness ledger · {winLabel}</p>
+      <BreakdownSection
+        title="Total spent"
+        values={spend ? valuesOf(spend) : null}
+        currency={currency}
+        help={<TotalColumnFootnote />}
+      />
       <BreakdownSection title="Served" values={served} currency={currency} />
       <BreakdownSection title="Consumed" values={consumed} currency={currency} />
       <BreakdownSection
@@ -154,7 +162,7 @@ function OwnLocalSummary({
   rows,
   currency,
 }: {
-  rows: { user_id: number; user: string; own: FedCounts | null; local: FedCounts | null }[];
+  rows: { user_id: number; user: string; own: FedCounts | null; local: FedCounts | null; spend: FedCounts | null }[];
   currency: string;
 }) {
   if (rows.length === 0) return null;
@@ -164,6 +172,9 @@ function OwnLocalSummary({
         <thead>
           <tr>
             <th>User</th>
+            <th className="num" title="Everything this account spent in the window — the Usage page's figure (#146)">
+              Total
+            </th>
             <th className="num">Own tokens (incl. cache)</th>
             <th className="num">Own cost</th>
             <th className="num">Local tokens (incl. cache)</th>
@@ -174,6 +185,7 @@ function OwnLocalSummary({
           {rows.map((r) => (
             <tr key={r.user_id}>
               <td>{r.user}</td>
+              <td className="num money">{r.spend ? fmtMoney(r.spend.cost_micro, currency) : '—'}</td>
               <td className="num">{r.own ? fmtInt(totalTokens(r.own)) : '—'}</td>
               <td className="num money">{r.own ? fmtMoney(r.own.cost_micro, currency) : '—'}</td>
               <td className="num">{r.local ? fmtInt(totalTokens(r.local)) : '—'}</td>
@@ -324,6 +336,24 @@ function OwnColumnFootnote({ role }: { role: FairnessRole }) {
   );
 }
 
+/** What the Total column means (#146). Deliberately blunt: the panel's other
+ *  numbers are a fairness double-entry, this one is the money, and the two
+ *  were being read as each other. It is the Usage page's own figure for this
+ *  account (store.FedUserSpend → SummarizeUsage), so the two pages cannot
+ *  disagree — and it is NOT Consumed + Own + Local: served-side rows ride in
+ *  here and in no fairness column. */
+function TotalColumnFootnote() {
+  return (
+    <>
+      <b>Total</b> is everything this account spent in the window — the same
+      figure the Usage page reports. <b>Net</b> beside it is a fairness score
+      (served − consumed over cross-account traffic), not a balance: your own
+      usage, server-owned capacity and what your hardware served to others all
+      move Total and not Net.
+    </>
+  );
+}
+
 /** What the Local column means, honest per role (#56). Lives in the drawer's
  *  Local section (#60), beside the figures it explains. The role-dependent
  *  phrase comes from the shared serverOwnedPhrase (#141) — the header tooltip
@@ -359,10 +389,13 @@ function LocalColumnFootnote({ role }: { role: FairnessRole }) {
  * disjoint from served/consumed (self-use only); on a spoke it deliberately
  * overlaps the cross-user local traffic already inside served/consumed, and
  * the drawer says so honestly. Each entry is ONE compact row (#60 — the #56
- * two-row pair put row 2's numbers under row 1's headers): USER | NET (cost,
- * colored) | SERVED | CONSUMED (cost · req each) | OWN | LOCAL (tokens ·
- * cost each, em-dashes when not attributable — owner decision: always
- * shown). Clicking the row — or the name link, the keyboard/AT trigger like
+ * two-row pair put row 2's numbers under row 1's headers): USER | TOTAL (cost
+ * · req — the account's actual spend, added by #146 so the panel is
+ * self-sufficient: this is the Usage page's own figure, while Net is only a
+ * fairness score) | NET (cost, colored) | SERVED | CONSUMED (cost · req each)
+ * | OWN | LOCAL (tokens · cost each, em-dashes when not attributable — owner
+ * decision: always shown). Clicking the row — or the name link, the
+ * keyboard/AT trigger like
  * the Models/Backends pages — opens the explained breakdown drawer where
  * every figure sits under its own label.
  */
@@ -371,6 +404,7 @@ export type FairnessPanelProps = {
   localOnly: FedLocalOnlyEntry[];
   own: FedOwnUsageEntry[];
   local: FedLocalUsageEntry[];
+  spend: FedSpendEntry[];
   winLabel: string;
   currency: string;
 } & (
@@ -380,22 +414,27 @@ export type FairnessPanelProps = {
     { variant: 'personal'; role: FairnessRole }
 );
 
-export function FairnessPanel({ users, localOnly, own, local, winLabel, currency, variant, role }: FairnessPanelProps) {
+export function FairnessPanel({ users, localOnly, own, local, spend, winLabel, currency, variant, role }: FairnessPanelProps) {
   // For the box views the variant already is the role; only the personal view
   // carries one of its own (see the prop type).
   const side = variant === 'personal' ? role : variant;
   // The Local header tooltip is honest per role (#60 review), mirroring the
   // drawer's LocalColumnFootnote — both quote serverOwnedPhrase (#141).
   const localTitle = `Tokens (cache included) and cost on ${serverOwnedPhrase(side)} — free inside the family, never in Net`;
+  // The Total header names the difference the reader used to have to guess at
+  // (#146): this is the money, Net beside it is a fairness score.
+  const totalTitle = 'Everything this account spent in the window — the Usage page’s own figure. Net is a fairness score (served − consumed), not a balance';
   const state = fedLedgerState(users.length, localOnly.length);
   // Own/Local are keyed by user_id; the Federation virtual account (-1) is
   // not an account and has neither — its cells stay em-dashes.
   const ownBy = new Map(own.map((o) => [o.user_id, o.counts]));
   const localBy = new Map(local.map((l) => [l.user_id, l.counts]));
+  const spendBy = new Map(spend.map((s) => [s.user_id, s.counts]));
   // Own/Local entries whose account has no ledger row — they get the summary
   // table so own-hardware and server-owned usage is visible in EVERY state
-  // (review #29).
-  const summary = contextSummaryRows(own, local, users.map((u) => u.user_id));
+  // (review #29). Their Total rides along (#146): an account the ledger
+  // cannot place is exactly the account whose money needs stating.
+  const summary = contextSummaryRows(own, local, users.map((u) => u.user_id), spend);
   // The drawer is keyed by user_id (the Backends #55 rule): it always renders
   // the LIVE row from the latest props, a row switch re-points the opener
   // ref, and a row that vanishes on refresh closes the drawer instead of
@@ -438,7 +477,13 @@ export function FairnessPanel({ users, localOnly, own, local, winLabel, currency
               <thead>
                 <tr>
                   <th>User</th>
-                  <th className="num" title="Served − consumed, by cost — green gave more than it took, red took more">
+                  <th className="num" title={totalTitle}>
+                    Total
+                  </th>
+                  <th
+                    className="num"
+                    title="Fairness score, not a balance: served − consumed over cross-account traffic. Your own usage, server-owned capacity and served-side rows are in Total, not here"
+                  >
                     Net
                   </th>
                   <th className="num" title="Cost and requests this account’s hardware served to others">
@@ -462,6 +507,7 @@ export function FairnessPanel({ users, localOnly, own, local, winLabel, currency
                 {users.map((u) => {
                   const o = ownBy.get(u.user_id);
                   const l = localBy.get(u.user_id);
+                  const s = spendBy.get(u.user_id);
                   const net = u.served.cost_micro - u.consumed.cost_micro;
                   return (
                     // Whole-row click opens the breakdown drawer; the name
@@ -478,6 +524,16 @@ export function FairnessPanel({ users, localOnly, own, local, winLabel, currency
                         <button type="button" className="model-name-link" title="Open the full breakdown">
                           {u.user}
                         </button>
+                      </td>
+                      <td className="num money">
+                        {s ? (
+                          <>
+                            {fmtMoney(s.cost_micro, currency)}
+                            <span className="dim"> · {fmtInt(s.requests)} req</span>
+                          </>
+                        ) : (
+                          '—'
+                        )}
                       </td>
                       <td className={`num money ${netClass(net)}`}>{fmtMoney(net, currency)}</td>
                       <td className="num money">
@@ -504,7 +560,7 @@ export function FairnessPanel({ users, localOnly, own, local, winLabel, currency
           </div>
           <p className="dim footnote">
             Click a row — or a name — for the full labeled breakdown: requests, new-input and
-            output tokens, and cost for each of served, consumed, own, local and net.
+            output tokens, and cost for each of total, served, consumed, own, local and net.
           </p>
           {variant === 'spoke' && (
             <p className="dim footnote">
@@ -522,6 +578,7 @@ export function FairnessPanel({ users, localOnly, own, local, winLabel, currency
           user={openUser}
           own={ownBy.get(openUser.user_id) ?? null}
           local={localBy.get(openUser.user_id) ?? null}
+          spend={spendBy.get(openUser.user_id) ?? null}
           currency={currency}
           side={side}
           winLabel={winLabel}

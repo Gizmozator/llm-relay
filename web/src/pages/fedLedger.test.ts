@@ -39,12 +39,26 @@ test('Own/Local summary covers exactly the accounts the table does not show (#29
   // into one row carrying both halves) and carol (Local only) need the
   // summary.
   assert.deepEqual(contextSummaryRows(own, local, [1]), [
-    { user_id: 2, user: 'bob', own: { p: 2 }, local: { p: 20 } },
-    { user_id: 3, user: 'carol', own: null, local: { p: 30 } },
+    { user_id: 2, user: 'bob', own: { p: 2 }, local: { p: 20 }, spend: null },
+    { user_id: 3, user: 'carol', own: null, local: { p: 30 }, spend: null },
   ]);
   // Empty ledger (the no-fed-activity state): every account is summarized,
   // so own-hardware and server-owned usage is never silently dropped.
   assert.equal(contextSummaryRows(own, local, []).length, 3);
   // Every account already has a table row: nothing extra to show.
   assert.deepEqual(contextSummaryRows(own, local, [1, 2, 3]), []);
+});
+
+test('the Total column reaches the summarized accounts too (#146)', () => {
+  const own = [{ user_id: 2, user: 'bob', counts: { p: 2 } }];
+  const local: { user_id: number; user: string; counts: { p: number } }[] = [];
+  const spend = [
+    { user_id: 1, counts: { p: 99 } }, // has a ledger row: not summarized
+    { user_id: 2, counts: { p: 25 } },
+  ];
+  assert.deepEqual(contextSummaryRows(own, local, [1], spend), [
+    { user_id: 2, user: 'bob', own: { p: 2 }, local: null, spend: { p: 25 } },
+  ]);
+  // An account with no spend figure at all keeps an honest null.
+  assert.equal(contextSummaryRows(own, local, [], [])[0].spend, null);
 });

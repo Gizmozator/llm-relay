@@ -178,6 +178,13 @@ type UsageFilter struct {
 	From     string // YYYY-MM-DD inclusive, "" = open
 	To       string // YYYY-MM-DD inclusive, "" = open
 	Since    string // RFC3339 UTC inclusive, "" = open (live-window queries)
+	// Until is the RFC3339 UTC EXCLUSIVE upper bound, "" = open. The
+	// federation windows are RFC3339-bounded (their calendar month/week
+	// presets), so a fairness figure that must mean "exactly the window the
+	// ledger used" can ask for it here instead of hand-copying a predicate
+	// (#146 — see store.FedUserSpend). Independent of From/To: a caller that
+	// sets both gets the intersection.
+	Until string
 	// TZOffset shifts day bucketing and the From/To bounds to a viewer's
 	// clock: minutes east of UTC (120 = UTC+2, -60 = UTC-1). 0 — the
 	// default — keeps every query byte-identical to plain UTC, so callers
@@ -203,6 +210,12 @@ func (f *UsageFilter) where() (string, []any) {
 		// ts is stored as UTC RFC3339 text, so lexicographic >= is exact.
 		conds = append(conds, `u.ts >= ?`)
 		args = append(args, f.Since)
+	}
+	if f.Until != "" {
+		// Exclusive upper bound, same lexicographic-exact comparison (ts is
+		// UTC RFC3339 text) — the shape the federation windows hand back.
+		conds = append(conds, `u.ts < ?`)
+		args = append(args, f.Until)
 	}
 	if f.UserID != 0 {
 		conds = append(conds, `u.user_id = ?`)
@@ -312,6 +325,18 @@ var groupExprs = map[string]string{
 	// "user" is deliberately absent: see groupByUser. A plain
 	// COALESCE(us.username, '(deleted user)') here is what made every
 	// federation and peering identity read as a deletion (#150).
+	// Per-account id bucket (#146): the fairness panel needs each account's
+	// actual spend keyed by the SAME id the ledger folds on, and "user"
+	// buckets by the resolved LABEL — which folds same-name accounts into one
+	// bucket and cannot be mapped back to an id. Deliberately UNLABELLED:
+	// store.FedUserSpend parses this key as an id and skips 0, so running the
+	// identity vocabulary (UserLabeler) over it would break the parse and
+	// relabel box-level traffic as an account. CAST to TEXT because a bucket
+	// key is scanned as a string. This is the Usage page's ONE aggregation
+	// with a different bucket expression, which is the point: the panel's
+	// Total column cannot drift from the Usage page because it IS the Usage
+	// page's query (no fourth hand-written predicate — #95/#106).
+	"user_id": `CAST(COALESCE(u.user_id, 0) AS TEXT)`,
 	// A row with no local key (api_key_id 0/NULL — the synthetic federation
 	// key) never had a key to delete: it is federation/spoke traffic and
 	// buckets under the federation marker. Only a row that names a local key

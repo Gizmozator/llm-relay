@@ -78,7 +78,9 @@ and electricity price, get defensible numbers — [models](docs/userguide/models
 **per-image price** for image generation, edits and variations (micro-units per image —
 [upstreams](docs/userguide/upstreams.md#image-generation)) and per-user cost pages. For shared federations that want give-and-take to stay honest, a
 **fairness ledger** tracks what each account serves vs consumes — measured in **cost or
-total tokens**, whichever fits the group — with an optional **red limit** that pauses
+total tokens**, whichever fits the group — beside each account's **actual spend** (the
+Usage page's own figure, so the panel never asks you to guess which number is the money),
+with an optional **red limit** that pauses
 accounts that only take
 ([fairness](docs/userguide/fairness.md)), and a **price-change approval gate** that
 stops a provider from silently repricing a shared model

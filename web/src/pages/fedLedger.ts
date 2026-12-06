@@ -44,18 +44,29 @@ export function contextSummaryRows<C>(
   own: { user_id: number; user: string; counts: C }[],
   local: { user_id: number; user: string; counts: C }[],
   tableUserIds: Iterable<number>,
-): { user_id: number; user: string; own: C | null; local: C | null }[] {
+  spend: { user_id: number; counts: C }[] = [],
+): { user_id: number; user: string; own: C | null; local: C | null; spend: C | null }[] {
   const shown = new Set(tableUserIds);
-  const byId = new Map<number, { user_id: number; user: string; own: C | null; local: C | null }>();
+  const byId = new Map<
+    number,
+    { user_id: number; user: string; own: C | null; local: C | null; spend: C | null }
+  >();
   for (const e of own) {
     if (shown.has(e.user_id)) continue;
-    byId.set(e.user_id, { user_id: e.user_id, user: e.user, own: e.counts, local: null });
+    byId.set(e.user_id, { user_id: e.user_id, user: e.user, own: e.counts, local: null, spend: null });
   }
   for (const e of local) {
     if (shown.has(e.user_id)) continue;
     const row = byId.get(e.user_id);
     if (row) row.local = e.counts;
-    else byId.set(e.user_id, { user_id: e.user_id, user: e.user, own: null, local: e.counts });
+    else byId.set(e.user_id, { user_id: e.user_id, user: e.user, own: null, local: e.counts, spend: null });
+  }
+  // The Total column (#146) has to reach these rows too: an account the
+  // ledger cannot place is exactly the account whose money the reader is
+  // left guessing about.
+  for (const e of spend) {
+    const row = byId.get(e.user_id);
+    if (row) row.spend = e.counts;
   }
   return [...byId.values()];
 }

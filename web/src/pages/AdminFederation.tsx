@@ -1236,6 +1236,7 @@ function Ledger({
           localOnly={stats.data.local_only}
           own={stats.data.own}
           local={stats.data.local}
+          spend={stats.data.spend}
           winLabel={winLabel}
           currency={currency}
           variant="hub"
@@ -1302,6 +1303,7 @@ function Ledger({
           localOnly={stats.data.local_only}
           own={stats.data.own}
           local={stats.data.local}
+          spend={stats.data.spend}
           winLabel={winLabel}
           currency={currency}
           variant="spoke"
