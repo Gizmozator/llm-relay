@@ -7,9 +7,13 @@
 // come from the Usage page's OWN aggregation, not from a hand-copied
 // SUM(cost_total) with its own filter. So this file writes no SQL against
 // usage_log at all — it calls the Usage page's bucketed aggregate
-// (usageGroups with the per-account id bucket, groupExprs["user_id"]) and
+// (usageGroups with the per-account id bucket, groupDims["user_id"]) and
 // reshapes the buckets. If the Usage page's definition of "spend" ever
 // changes, this column changes with it, which is the whole point.
+//
+// The second rule is #150's: naming an id is not this file's job. Labels come
+// from store.UserLabeler, the one vocabulary the Usage pages and the fairness
+// ledger share.
 package store
 
 import (
@@ -35,9 +39,10 @@ type FedSpendEntry struct {
 // account traffic only), this is the money.
 //
 // userID 0 = every account (the admin fairness table); otherwise only that
-// account (the personal view). Rows with no local user (user_id 0/NULL —
-// anonymous or a spoke's incoming served rows) belong to no account and are
-// not listed.
+// account (the personal view). The box's own federation identity (user_id 0 —
+// a spoke's incoming served rows, SpokeFedUserID) is not an account and is not
+// listed; the negative ledger bands (Federation, one per hub connection, one
+// per peering partner org) are, and carry the same label the ledger gives them.
 //
 // The bool says the bucket cap bit (usageGroupCap): the list is then EMPTY,
 // never a partial list, because a silently missing account would read as
@@ -61,20 +66,28 @@ func FedUserSpend(ctx context.Context, db *sql.DB, since, until string, userID i
 	if len(groups) == 0 {
 		return []FedSpendEntry{}, false, nil
 	}
-	// Labels only — never a filter. The ledger's own convention is reused so
-	// the same account reads the same name in every column of the same table.
-	labels, err := spendLabels(ctx, db)
+	// Labels only — never a filter, and never a second vocabulary. The id-space
+	// rules (this box's federation identity, one account per hub connection,
+	// one per peering partner org, "(deleted user)" reserved for a real id
+	// whose row is gone) belong to UserLabeler (#150): the ONE resolver the
+	// Usage pages and the fairness ledger both use, so one row cannot read
+	// "Peer: <org>" in one column and "(deleted user)" in the next. All this
+	// file supplies is the username the labeler asks for on a real account id.
+	usernames, err := userNames(ctx, db)
 	if err != nil {
 		return nil, false, err
 	}
+	labels := NewUserLabeler(db)
 	out := make([]FedSpendEntry, 0, len(groups))
 	for _, g := range groups {
 		id, perr := strconv.ParseInt(g.Key, 10, 64)
 		if perr != nil || id == 0 {
-			// 0 = the anonymous bucket: no account to charge it to.
+			// 0 = the box's own federation identity (SpokeFedUserID): traffic
+			// this box served, not an account's spend. The labeler can name
+			// it, this column must not list it.
 			continue
 		}
-		out = append(out, FedSpendEntry{UserID: id, User: spendLabel(id, labels), Counts: FedCounts{
+		out = append(out, FedSpendEntry{UserID: id, User: labels.Label(id, usernames[id]), Counts: FedCounts{
 			Requests: g.Requests, Prompt: g.Prompt, Completion: g.Completion,
 			Cached: g.Cached, CacheWrite: g.CacheWrite, CostMicro: g.CostMicro,
 		}})
@@ -82,68 +95,12 @@ func FedUserSpend(ctx context.Context, db *sql.DB, since, until string, userID i
 	return out, false, nil
 }
 
-// spendLabels resolves the display name for every account id this column can
-// produce: real users by username, and the virtual accounts the ledger already
-// lists (the Federation account, one per hub connection, one per peering
-// partner org) by the ledger's own label helpers — a peering org must not
-// print "(deleted user)" here while the ledger row beside it says "Peer:
-// <org>". Kept local to this file on purpose: #150 is doing the same fix for
-// the Usage page's labelling, and a fourth copy of the id-space rules is what
-// this avoids, not adds.
-func spendLabels(ctx context.Context, db *sql.DB) (map[int64]string, error) {
-	out, err := userLabels(ctx, db)
-	if err != nil {
-		return nil, err
-	}
-	linkNames, err := PeerLinkNames(db)
-	if err != nil {
-		return nil, err
-	}
-	for linkID, name := range linkNames {
-		out[PeerLinkVirtualID(linkID)] = PeerLinkVirtualUser(spendFallback(name, "link ", linkID))
-	}
-	connNames, err := HubConnectionNames(db)
-	if err != nil {
-		return nil, err
-	}
-	for connID, name := range connNames {
-		out[FedConnVirtualID(connID)] = FedConnVirtualUser(spendFallback(name, "hub ", connID))
-	}
-	return out, nil
-}
-
-// spendLabel names one account. The fallbacks mirror the ledger's (fedIdent):
-// a virtual account whose link/connection row is gone is named by its number,
-// never by a username and never as a deleted user.
-func spendLabel(id int64, labels map[int64]string) string {
-	if l := labels[id]; l != "" {
-		return l
-	}
-	switch {
-	case InPeerLinkBand(id):
-		return PeerLinkVirtualUser(spendFallback("", "link ", -1_000_000_000-id))
-	case id == FedVirtualUserID:
-		return FedVirtualUser
-	case id < 0:
-		return FedConnVirtualUser(spendFallback("", "hub ", -1-id))
-	default:
-		return "(deleted user)"
-	}
-}
-
-// spendFallback is the ledger's "name it by its number when no name was ever
-// reported" form: "link 7" / "hub 3".
-func spendFallback(name, kind string, id int64) string {
-	if name != "" {
-		return name
-	}
-	return kind + strconv.FormatInt(id, 10)
-}
-
-// userLabels maps user id → username for the Total column's label. One small
-// scan of a bounded table; it carries no predicate, so it cannot drift from
-// the spend figure the way a duplicated WHERE clause would.
-func userLabels(ctx context.Context, db *sql.DB) (map[int64]string, error) {
+// userNames maps user id → username: the ONE piece of naming a per-account
+// bucket needs that UserLabeler cannot know on its own (it resolves the
+// non-user identities; a real id's name comes from the caller's join). One
+// small scan of a bounded table; it carries no predicate, so it cannot drift
+// from the spend figure the way a duplicated WHERE clause would.
+func userNames(ctx context.Context, db *sql.DB) (map[int64]string, error) {
 	rows, err := db.QueryContext(ctx, `SELECT id, username FROM users`)
 	if err != nil {
 		return nil, err

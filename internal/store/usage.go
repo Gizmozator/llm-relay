@@ -320,11 +320,32 @@ const usageAggs = `COUNT(*), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(comple
 // router and ValidGroupBy cannot disagree about the dimension's name.
 const groupByUser = "user"
 
-var groupExprs = map[string]string{
-	"day": `substr(u.ts, 1, 10)`,
+// groupDim is one bucket dimension: the expression that names the bucket and
+// the joins that expression needs. Nothing else decides the join set — the
+// WHERE clause of every usage filter only ever references `u.` (its model
+// match is a subquery, not a join), so a bucket that names no alias scans
+// usage_log alone. That is not a micro-optimisation: the fairness panel polls
+// group_by=user_id on a timer (#146) and never needed the peers/models
+// lookups the other dimensions do (#146 OCR round).
+type groupDim struct {
+	expr  string
+	joins string
+}
+
+const (
+	// Each join carries its own leading newline, so a dimension with none still
+	// reads as one clean line (`FROM usage_log u WHERE …`).
+	joinPeers  = "\n\t\tLEFT JOIN peers p ON p.id = u.fed_peer_id"
+	joinModels = "\n\t\tLEFT JOIN models m ON m.id = u.model_id"
+)
+
+var groupDims = map[string]groupDim{
+	"day": {expr: `substr(u.ts, 1, 10)`},
 	// "user" is deliberately absent: see groupByUser. A plain
 	// COALESCE(us.username, '(deleted user)') here is what made every
-	// federation and peering identity read as a deletion (#150).
+	// federation and peering identity read as a deletion (#150) — and it is
+	// also why no dimension needs the users join any more: the identity
+	// vocabulary lives in Go (UserLabeler), not in a joined column.
 	// Per-account id bucket (#146): the fairness panel needs each account's
 	// actual spend keyed by the SAME id the ledger folds on, and "user"
 	// buckets by the resolved LABEL — which folds same-name accounts into one
@@ -341,7 +362,7 @@ var groupExprs = map[string]string{
 	// renders the ledger's own order), but a caller that rendered the raw
 	// bucket order would show accounts out of numeric order: sort by the
 	// parsed id, never by the key string.
-	"user_id": `CAST(COALESCE(u.user_id, 0) AS TEXT)`,
+	"user_id": {expr: `CAST(COALESCE(u.user_id, 0) AS TEXT)`},
 	// A row with no local key (api_key_id 0/NULL — the synthetic federation
 	// key) never had a key to delete: it is federation/spoke traffic and
 	// buckets under the federation marker. Only a row that names a local key
@@ -351,7 +372,7 @@ var groupExprs = map[string]string{
 	// (keyGroupExprAdmin); a personal route must not learn another user's peer
 	// name, so it uses the bare marker (keyGroupExprScoped). SummarizeUsage
 	// picks per scope.
-	"key": keyGroupExprAdmin,
+	"key": {expr: keyGroupExprAdmin, joins: joinPeers},
 	// Alias-folded (ticket #24): a client that still asks for the plain
 	// name and one that asks for the canonical namespaced name resolve to
 	// the SAME model row (model_id), so grouping on the raw
@@ -360,10 +381,10 @@ var groupExprs = map[string]string{
 	// alias — group requests keep the group name (their model_id is the
 	// serving MEMBER, whose alias is not the group name), and rows whose
 	// model row is gone keep the raw name. See modelFoldExpr.
-	"model":    modelFoldExpr,
-	"ip":       `COALESCE(u.client_ip, '(unknown)')`,
-	"endpoint": `u.endpoint`,
-	"session":  `COALESCE(substr(u.session_id, 1, 12), '(none)')`,
+	"model":    {expr: modelFoldExpr, joins: joinModels},
+	"ip":       {expr: `COALESCE(u.client_ip, '(unknown)')`},
+	"endpoint": {expr: `u.endpoint`},
+	"session":  {expr: `COALESCE(substr(u.session_id, 1, 12), '(none)')`},
 }
 
 // modelFoldExpr buckets a usage row by its model's CANONICAL name: when the
@@ -414,7 +435,7 @@ func ValidGroupBy(groupBy string) bool {
 	if groupBy == groupByUser {
 		return true
 	}
-	_, ok := groupExprs[groupBy]
+	_, ok := groupDims[groupBy]
 	return ok
 }
 
@@ -498,10 +519,11 @@ func usageGroups(ctx context.Context, db *sql.DB, f *UsageFilter, groupBy string
 	if groupBy == groupByUser {
 		return summarizeByUser(ctx, db, f)
 	}
-	expr, ok := groupExprs[groupBy]
+	dim, ok := groupDims[groupBy]
 	if !ok {
 		return nil, false, fmt.Errorf("bad group_by %q", groupBy)
 	}
+	expr, joins := dim.expr, dim.joins
 	// The by-key label names the hosting peer only in the admin all-users
 	// view; a personal scope gets the bare federation marker so it cannot
 	// learn another user's peer name (mirrors the detail route zeroing
@@ -529,10 +551,7 @@ func usageGroups(ctx context.Context, db *sql.DB, f *UsageFilter, groupBy string
 	}
 
 	rows, err := db.QueryContext(ctx, `SELECT `+expr+` AS gk, `+usageAggs+`
-		FROM usage_log u
-		LEFT JOIN users us ON us.id = u.user_id
-		LEFT JOIN peers p ON p.id = u.fed_peer_id
-		LEFT JOIN models m ON m.id = u.model_id`+where+
+		FROM usage_log u`+joins+where+
 		` GROUP BY gk ORDER BY gk LIMIT ?`, append(append(exprArgs, args...), usageGroupCap+1)...)
 	if err != nil {
 		return nil, false, err

@@ -24,11 +24,20 @@ import (
 // hub146 is the reported deployment at store level: a backend owned by user A
 // (the hub admin) with a model and a single-member group on it, and user B who
 // has both his own API key on the hub and a peer (spoke) registration.
+//
+// NOTE (#152): every seed here stamps `KeyID: h.keyB` and no `KeyName`, so
+// since usage rows started carrying their own key-name snapshot these rows have
+// a key id with an empty name — the by-key column renders them as
+// "(deleted key)". That is harmless for everything this file pins (the cost and
+// token folds, the ledger passes and the Total column never read the key
+// column), but do NOT reuse these fixtures for a key-name assertion: set
+// KeyName on the event first, the way the proxy fixtures that do check the key
+// column do.
 type hub146 struct {
 	d      *sql.DB
 	ownerA int64 // the hub admin: owns the serving backend
 	userB  int64 // the consumer: own key + owns the spoke
-	keyB   int64 // B's own API key id (direct traffic)
+	keyB   int64 // B's own API key id (direct traffic) — see the NOTE above
 	peerB  int64 // B's spoke registration on the hub
 	model  int64 // plain model on A's backend
 	group  int64 // group whose only member is `model`
