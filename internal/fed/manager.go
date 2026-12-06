@@ -388,27 +388,51 @@ func (m *Manager) Reload() error {
 		m.closePeerLinksAndWait("role changed")
 	}
 
-	// Materialized rows are rebuilt from live catalog frames, so anything
-	// left in the DB at startup or across a role change is stale by
-	// definition — purge it before anything can serve from it. The purge
-	// must succeed BEFORE the new role is committed: committing past a
-	// failed purge marks the transition done while the stale rows are
-	// still there, and nothing ever retries it. roleKnown/roleVal are
-	// Reload-only state (reloadMu), so reading them needs no m.mu.
+	// Materialized rows are reconciled, not purged-then-reinserted (#155).
+	//
+	// A RESTART rebuilds the SAME rows: the catalog frames upsert each
+	// model by (synthetic backend, name) and keep its id, and the
+	// per-backend prune deletes whatever the hub no longer advertises. The
+	// old sweep deleted every synthetic backend + model row at startup and
+	// let the re-push re-INSERT them with fresh autoincrement ids, so every
+	// usage_log.model_id pointing at a materialized row was orphaned on
+	// every restart — on a spoke that is all hub-hosted traffic, and it
+	// silently broke the fairness ledger's reconciliation identity (#146).
+	// So a restart must NOT purge: the rows survive, the usage refs stay
+	// attributed, and the frames still remove what is stale.
+	//
+	// A ROLE CHANGE is the one genuine teardown: the outgoing role's rows
+	// are stale and nothing will re-materialize them (a box that is no
+	// longer a spoke has no dialer whose frames could prune them), so it
+	// still purges. The purge must succeed BEFORE the new role is
+	// committed: committing past a failed purge marks the transition done
+	// while the stale rows are still there, and nothing ever retries it.
+	// roleKnown/roleVal are Reload-only state (reloadMu), so reading them
+	// needs no m.mu.
 	prev := ""
 	if p := m.roleVal.Load(); p != nil {
 		prev = *p
 	}
 	if !m.roleKnown || prev != f.Role {
-		if err := store.PurgeSynthetic(m.db); err != nil {
-			return fmt.Errorf("fed: purge synthetic backends: %w", err)
+		// Purge ONLY on a committed role change, never on the first start
+		// of a process: a restart's rows are rebuilt from the same frames
+		// (#155), so deleting them would orphan their usage refs for no
+		// gain. m.roleKnown is false until the first Reload commits, so
+		// this gate is exactly "the role changed under a running manager".
+		if m.roleKnown && prev != f.Role {
+			if err := store.PurgeSynthetic(m.db); err != nil {
+				return fmt.Errorf("fed: purge synthetic backends: %w", err)
+			}
 		}
 		// The hub notice cache is materialized data too (#51): a box that
 		// is not a spoke has no dialer left whose frames could clear it,
 		// so hub-tagged rows surviving a role change would serve a former
 		// hub's banners forever. Purge whenever the committed role is not
 		// spoke — this also sweeps up rows an older binary left behind
-		// across a role change made while the relay was down.
+		// across a role change made while the relay was down. Unlike the
+		// model rows, the notice cache is a set-sync with no frame to
+		// rebuild it from once the role is gone, so it is swept on every
+		// non-spoke commit, first start included.
 		if f.Role != store.FedRoleSpoke {
 			if err := store.DeleteAllHubNotices(m.db); err != nil {
 				return fmt.Errorf("fed: purge hub notices: %w", err)
