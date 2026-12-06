@@ -167,10 +167,12 @@ you borrowed from a hub or a peering partner shows the pair the *provider's*
 relay declares for its engine: it arrives with the catalog push and refreshes
 whenever the provider re-pushes a changed declaration. There is nothing to
 re-detect on your side (your relay cannot dial a machine that is only reachable
-over the federation channel) and nothing to edit (materialized rows are
-read-only) — the provider's own drawer is where that pair is corrected. A
-borrowed row from a peer that predates this release reads `text`/`text` until
-that peer upgrades. A spoke's model group publishes the union over the members
+over the federation channel) and this pair is not editable on a borrowed row
+even where the row is editable (the hub's own borrowed-row switches are a
+different set — see the Federation guide) — the provider's own drawer is where
+that pair is corrected. A borrowed row from a peer that predates this release
+reads `text`/`text` until that peer upgrades. A spoke's model group publishes
+the union over the members
 it shares, so the pooled name means the same thing on both boxes.
 
 **The output side is advertising, not a wall.** Declared `output_modalities`

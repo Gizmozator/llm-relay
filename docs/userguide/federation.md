@@ -162,13 +162,12 @@ the relays owned by the selected **users** (a spoke may use the model when its
 owner is listed), and `owner only` shares it with the backend owner's relays
 only (see the backend Owner field). On a spoke, `allowlist` and `owner only` are
 effectively local — only `all` is pushed. Borrowed (materialized) rows are the
-exception on a hub — see **Your say on borrowed rows** below; on a spoke a
-borrowed row stays read-only at *off · local only* (a spoke never
-re-advertises a borrowed row and never serves it onward — the stored flag is
-`off` by design there and editing it does nothing). Nothing leaves the box until
-you opt a model in. Quickstart: hub → *My keys →
-Server token* → spoke → *Admin → Federation → spoke + hub URL + token* → spoke
-*Models* → set the models to share to `all`.
+exception on a hub — see **Your say on borrowed rows** below; on a spoke the
+Share switch on a borrowed row is not editable at all (a spoke never
+re-advertises a borrowed row and never serves it onward, so whatever that row
+stores there is inert). Nothing leaves the box until you opt a model in.
+Quickstart: hub → *My keys → Server token* → spoke → *Admin → Federation →
+spoke + hub URL + token* → spoke *Models* → set the models to share to `all`.
 
 ## Your say on borrowed rows (hub, #116)
 
@@ -189,7 +188,10 @@ drawer — and the same Enabled switch and share tag sit in the table row:
 - **Visibility** — public/internal, like any local row (hide a borrowed row
   from the catalog while you expose it through a group name).
 
-Everything else on the row (name, prices, limits) stays owned by the provider.
+Everything else on the row (name, prices, limits, the declared modalities)
+stays owned by the provider. The one field outside these three that is still
+yours is the **alias** — a local nickname of yours that never travels to the
+peer (**#52**, see *One model, one name* above).
 
 **Worked recipe** — spoke *dev-box* shares `llama-70b`; its provider asks you
 to keep it to their own testing while it is beta. On the hub's **Models** page
