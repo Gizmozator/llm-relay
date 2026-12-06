@@ -1,0 +1,72 @@
+-- 0043: one busy window per physical occupation (#165).
+--
+-- usage_log.fed_credit — 1 marks the row as the CREDIT leg of a federation
+-- double entry: the ledger half that says "this account served this request",
+-- written beside a primary leg for the SAME request that this box already has.
+-- The busy/utilization math (store.busyBuckets, which feeds GET /v1/utilization,
+-- the dashboard live view, the MCP check_utilization tool and the busy badge)
+-- counts only legs with fed_credit = 0, so one physical occupation contributes
+-- exactly one [ts − latency_ms, ts] window.
+--
+-- Why a stamp and not a direction filter. Federation double-entry writes TWO
+-- usage_log rows for one peer-hosted request (proxy.fedMirrorRow on a hub,
+-- fed.meterTransit / fed.meterTransitLink for spoke→spoke transit), and the
+-- mirror is a literal copy of the primary event: identical ts, model_id and
+-- latency_ms. busyBuckets summed every row for the model, so a hub reported
+-- exactly 2× the busy time the serving spoke reported for the same instants
+-- (measured live: hub 400% at 2 streams, spoke 200%). The obvious fix — drop
+-- fed_direction = 'served' from the busy query — is WRONG: when this box only
+-- ROUTES and another box serves, or when this box is the spoke that served a
+-- hub request, the served row is the ONLY row this box holds for that request,
+-- and dropping every served row loses a real busy window and under-reports in
+-- the opposite direction. The rule is one window per occupation, not "drop a
+-- direction", so the writer that creates the pair says which leg is the credit
+-- leg. That is explicit and survives a future writer whose shapes do not match
+-- today's; a shape guess in the query would not.
+--
+-- Which writers stamp 1 (each of them writes BOTH legs for one request, so the
+-- primary leg always carries the window):
+--   - proxy.fedMirrorRow: the hub's mirror crediting the hosting peer's owner;
+--   - fed.meterTransit: the served leg of a spoke→spoke transit pair;
+--   - fed.meterTransitLink: the served leg of a spoke→peering-link pair.
+-- Rows that are NOT credit legs, and must keep counting: a spoke's own served
+-- row for a request it served from local engines (fed_peer_id and fed_link_id
+-- are both NULL — the hub has no peers row on this box), a hub's consumed row,
+-- and every plain local row.
+--
+-- The stamp changes NOTHING else about the mirror: ts, model_id and latency_ms
+-- stay byte-identical to the primary leg, because the fairness ledger's
+-- reconciliation depends on that copy (#146). This column is an extra field on
+-- the copy, not a divergence of the shared fields.
+--
+-- Backfill: reconstructs the stamp for rows written before this column existed,
+-- from the shape the three writers produce — a served row naming a local peer
+-- or link is a hub-side credit leg, because a spoke's own served row names
+-- neither (its counterparty is a hub_connection, and fed_conn_id is stamped
+-- instead). It deliberately does NOT try to be cleverer than that (e.g. pairing
+-- rows on ts + model_id + latency_ms): two genuinely concurrent identical
+-- requests would collapse, and a guess that silently drops a busy window is the
+-- failure mode this ticket is about. New rows are stamped by their writer; this
+-- rule is history repair only.
+--
+-- Cost on a large usage_log: SQLite ADD COLUMN with a constant default is a
+-- schema change only — no row rewrite, so the column itself is O(1) whatever the
+-- table holds. The backfill is one full scan of usage_log (no index on the fed
+-- columns) that REWRITES only the federated served rows, a small fraction of
+-- the table, inside the single transaction db.Migrate gives every file — atomic,
+-- so a half-stamped ledger is never visible, and it runs at startup before any
+-- listener accepts traffic, so no request contends for the write lock. Bounded
+-- and idempotent: the WHERE matches only rows still at 0, so re-applying it
+-- changes nothing. usage_log is the only unbounded table and retention caps it
+-- (≤3650 days), so the pass is proportional to retained history.
+--
+-- Rows left at 0 by the backfill are honest, not missed: the busy window is a
+-- short rolling one (5 min for /v1/utilization, ≤ the live view's window), so
+-- old rows never reach the math that reads this column anyway.
+ALTER TABLE usage_log ADD COLUMN fed_credit INTEGER NOT NULL DEFAULT 0;
+
+UPDATE usage_log
+   SET fed_credit = 1
+ WHERE fed_credit = 0
+   AND fed_direction = 'served'
+   AND (fed_peer_id IS NOT NULL OR fed_link_id IS NOT NULL);

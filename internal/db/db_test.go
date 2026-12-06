@@ -957,3 +957,132 @@ func TestMigrate0041KeyNamesSurvive(t *testing.T) {
 		t.Fatalf("second Migrate: %v", err)
 	}
 }
+
+// backfill0043 returns the backfill statement exactly as 0043 spells it, read
+// from the embedded migration file (everything from its UPDATE onward), so the
+// idempotency pin below tests the statement that actually ships.
+func backfill0043(t *testing.T) string {
+	t.Helper()
+	content, err := migrations.ReadFile("migrations/0043_fed_credit.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := strings.Index(string(content), "UPDATE usage_log")
+	if i < 0 {
+		t.Fatal("0043 carries no backfill UPDATE")
+	}
+	return strings.TrimSpace(string(content)[i:])
+}
+
+// 0043 (#165): usage_log.fed_credit — the stamp that says "I am the credit leg
+// of a federation double entry whose primary leg this box already has", so the
+// busy/utilization math counts one window per physical occupation instead of
+// two. The backfill has to reconstruct that stamp for rows written before the
+// column existed, and it must get three things right:
+//
+//   - the hub's credit legs (a served row naming a local peer, or a peering
+//     link) become 1 — those are the rows that were doubling the hub's busy time;
+//   - a spoke's own served row stays 0: it names neither a peer nor a link (its
+//     counterparty is a hub_connection, stamped fed_conn_id), and it is the ONLY
+//     row this box holds for a request it served, so its window must survive;
+//   - plain local rows and consumed legs stay 0 — they are primary legs.
+//
+// The column is INTEGER NOT NULL DEFAULT 0: 0 is "primary leg / not a credit",
+// so every row the backfill does not touch keeps the pre-upgrade behaviour.
+func TestMigrate0043FedCreditStamp(t *testing.T) {
+	d, err := Open(filepath.Join(t.TempDir(), "old43.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	applyUpTo(t, d, "0042_hub_owner_name.sql")
+	// One row per federation shape the writers produce. ts/endpoint are the only
+	// NOT NULL columns beyond the defaults.
+	if _, err := d.Exec(`INSERT INTO usage_log(ts,endpoint,user_id,fed_direction,fed_peer_id,fed_user,fed_conn_id,fed_link_id) VALUES
+		('2026-12-01T10:00:00Z','chat',1,'',NULL,'',NULL,NULL),          -- 1 plain local row
+		('2026-12-01T10:01:00Z','chat',1,'consumed',7,'',NULL,NULL),     -- 2 hub primary leg
+		('2026-12-01T10:01:00Z','chat',2,'served',7,'alice',NULL,NULL),  -- 3 hub credit mirror
+		('2026-12-01T10:02:00Z','chat',3,'served',9,'origin',NULL,NULL), -- 4 transit served leg
+		('2026-12-01T10:03:00Z','chat',-200,'served',NULL,'partner',NULL,4), -- 5 peering served leg
+		('2026-12-01T10:04:00Z','chat',-1,'served',NULL,'hub-user',3,NULL),  -- 6 spoke's own served row
+		('2026-12-01T10:05:00Z','chat',-1,'served',NULL,'hub-user',NULL,NULL) -- 7 pre-#24 spoke row
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+
+	// Column shape: INTEGER NOT NULL DEFAULT 0 — 0 must be the stored default,
+	// not just a Go-side convention, or a raw writer would insert NULL and the
+	// busy filter (fed_credit = 0) would silently drop the row.
+	var name, typ string
+	var notnull, dflt int
+	if err := d.QueryRow(`SELECT name, type, "notnull", dflt_value FROM pragma_table_info('usage_log')
+		WHERE name='fed_credit'`).Scan(&name, &typ, &notnull, &dflt); err != nil {
+		t.Fatalf("fed_credit column missing after 0043: %v", err)
+	}
+	if strings.ToLower(typ) != "integer" {
+		t.Errorf("fed_credit type = %q, want INTEGER", typ)
+	}
+	if notnull != 1 {
+		t.Error("fed_credit must be NOT NULL — a NULL leg would vanish from the busy query")
+	}
+	if dflt != 0 {
+		t.Errorf("fed_credit default = %d, want 0 (primary leg is the default)", dflt)
+	}
+
+	count := func(q string, args ...any) int {
+		t.Helper()
+		var n int
+		if err := d.QueryRow(q, args...).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	// The three credit legs are stamped, and ONLY those.
+	if n := count(`SELECT COUNT(*) FROM usage_log WHERE fed_credit = 1 AND id IN (3,4,5)`); n != 3 {
+		t.Errorf("%d of the three credit legs got the stamp, want 3", n)
+	}
+	if n := count(`SELECT COUNT(*) FROM usage_log WHERE fed_credit = 1 AND id NOT IN (3,4,5)`); n != 0 {
+		t.Errorf("%d rows outside the credit-leg shapes were stamped, want 0", n)
+	}
+	// Named one by one because each is a shape a careless backfill would stamp:
+	// the spoke's own served row (the anti-naive case: no peer, no link, and no
+	// primary leg on this box) and the two primary legs.
+	for _, id := range []int{1, 2, 6, 7} {
+		if n := count(`SELECT COUNT(*) FROM usage_log WHERE id = ? AND fed_credit = 0`, id); n != 1 {
+			t.Errorf("row %d must stay unstamped (it is the leg that carries the busy window), got %d", id, n)
+		}
+	}
+	// A served row naming a hub_connection and nothing else is the shape that
+	// must survive: if this ever reads as a credit leg, a spoke reports 0 % busy
+	// for every federated request it served.
+	if n := count(`SELECT COUNT(*) FROM usage_log WHERE fed_credit = 1 AND fed_peer_id IS NULL
+		AND fed_link_id IS NULL`); n != 0 {
+		t.Errorf("%d served rows with no peer and no link were stamped, want 0", n)
+	}
+
+	// Idempotent: re-running never unstamps a stamped row and never stamps a row
+	// outside the shape, so a repair pass is always safe to repeat.
+	if _, err := d.Exec(`UPDATE usage_log SET fed_credit = 0 WHERE id = 3`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE usage_log SET fed_credit = 1 WHERE id = 6`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(backfill0043(t)); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(`SELECT COUNT(*) FROM usage_log WHERE id = 3 AND fed_credit = 1`); n != 1 {
+		t.Error("re-running the backfill did not restore the stamp on a credit-leg row")
+	}
+	if n := count(`SELECT COUNT(*) FROM usage_log WHERE id = 6 AND fed_credit = 1`); n != 1 {
+		t.Error("re-running the backfill unstamped a row it had never stamped")
+	}
+	// Re-running Migrate is a no-op: the ALTER must not fire twice.
+	if err := Migrate(d); err != nil {
+		t.Fatalf("second Migrate: %v", err)
+	}
+}

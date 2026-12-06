@@ -986,6 +986,10 @@ func (m *Manager) meterTransit(fromPeer, targetPeer int64, mt *transitMeter) {
 	served.FedDirection = proxy.FedServed
 	served.FedPeerID = &targetPeer // uniform: a served row names the HOST it credits
 	served.FedUser = fromU.Username
+	// #165: the consumed leg above is this box's primary leg for the request and
+	// already carries the busy window, so the credit leg is stamped — otherwise
+	// the hub's utilization of a transit model reads 2× the serving spoke's.
+	served.FedCredit = true
 	// #136: these writes run detached from any request ctx, so they carry
 	// their own deadline — a wedged write lock must not park the metering
 	// goroutine (and one of the four pooled conns) forever.
@@ -1079,6 +1083,9 @@ func (m *Manager) meterTransitLink(fromPeer, linkID int64, mt *transitMeter) {
 	l := linkID
 	served.FedLinkID = &l
 	served.FedUser = fromU.Username
+	// #165: same pair, same rule as meterTransit — the consumed leg carries the
+	// busy window, the credit leg is stamped so it does not add a second one.
+	served.FedCredit = true
 	// #136: own deadline for the same reason as meterTransit.
 	ctx, cancel := context.WithTimeout(context.Background(), fedMeterTimeout)
 	defer cancel()

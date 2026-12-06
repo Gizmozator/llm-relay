@@ -1449,6 +1449,13 @@ func (h *Handler) fedMirrorRow(m *fedMirror, ev *store.UsageEvent) *store.UsageE
 	mir.FedUser = name
 	p := m.hostPeer
 	mir.FedPeerID = &p // uniform: a served row names the HOST it credits
+	// #165: this is the CREDIT leg — the primary consumed row above is already
+	// on this box and carries the busy window, so the mirror must not add a
+	// second one. Everything the busy math reads (ts, model_id, latency_ms)
+	// stays byte-identical to the primary on purpose: the ledger's
+	// reconciliation depends on the copy (#146), so the pairing is stamped
+	// rather than smuggled in as a divergence of a shared field.
+	mir.FedCredit = true
 	return &mir
 }
 

@@ -12,6 +12,12 @@ Handlers `Submit(*store.UsageEvent)` → buffered chan (1024) → single writer 
 
 Row content (highlights): ts UTC RFC3339, user/key, **the key's display name as a snapshot on the row** (`key_name`, see Key identity below), client_ip, session_id, endpoint, model id/requested/upstream, token buckets (prompt incl. cached/cache-write, completion), cost micro-units, price snapshot, plus fed stamps `fed_direction`/`fed_peer_id`/`fed_user`/`fed_conn_id` → [federation.md](federation.md). The same table IS the fairness ledger (query, not structure) → [fairness.md](fairness.md). Client `X-Session-Id` is bounded at the proxy boundary before recording (#72): ids ≤128 B are stored verbatim, longer ones collapse to the sessions tracker's stable `h:<sha256>` digest, so oversized headers can never bloat rows.
 
+## Federation credit stamp (migration 0043, #165)
+
+`usage_log.fed_credit` (INTEGER NOT NULL DEFAULT 0) marks a row as the **credit leg** of a federation double entry: the ledger half saying "this account served this request", written beside the primary leg for the same request that this box also holds. The three writers that create a pair stamp their credit leg — `proxy.fedMirrorRow` (hub mirror crediting the hosting peer's owner), `fed.meterTransit` and `fed.meterTransitLink` (the served leg of a transit pair) — and the busy/utilization reconstruction (`store.busyBuckets`) counts only legs with `fed_credit = 0`, so one physical occupation contributes one `[ts − latency_ms, ts]` window instead of two.
+
+What it is **not**: a direction filter. A spoke's own served row (naming neither a peer nor a link — its counterparty is a `hub_connection`, stamped `fed_conn_id`) and a box that only routes are the ONLY row this box holds for that traffic, and they keep counting; that is why the pair is stamped by its writer instead of the query guessing from `fed_direction`. Stamping changes nothing else about the mirror: `ts`, `model_id` and `latency_ms` stay byte-identical to the primary leg, because the fairness ledger's reconciliation is built on that copy (#146). Cost, token and request-count aggregates still see both legs — a credit leg is real ledger spend, only the busy math must not see it twice.
+
 ## Key identity (migration 0041, #152/#153)
 
 Every row carries `key_name` — the key's display name **as it was when the row was recorded**. The readers (detail/requests/export rows and the `group_by=key` buckets in `internal/store/usage.go`) read that column and never join `api_keys`, so nothing that removes a key row can rewrite billing history:

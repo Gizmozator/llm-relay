@@ -68,6 +68,19 @@ type UsageEvent struct {
 	// row a spoke-side federation row belongs to — the per-federation bucket
 	// the fairness ledger groups by. nil on a hub row and on pre-#24 rows.
 	FedConnID *int64
+	// FedCredit (ticket #165, migration 0043) marks this row as the CREDIT leg
+	// of a federation double entry: the ledger half that says "this account
+	// served this request", written beside the primary leg for the SAME request
+	// that this box also holds. The busy/utilization math counts only legs with
+	// FedCredit == false, so one physical occupation contributes one busy
+	// window instead of two — a hub used to read exactly 2× what the serving
+	// spoke read. Set it ONLY on a row whose primary leg is written by the same
+	// writer on this box (proxy.fedMirrorRow, fed.meterTransit,
+	// fed.meterTransitLink); a served row that stands alone on this box — a spoke
+	// serving a hub request, a box that only routes — is not a credit leg and
+	// keeps counting. Stamping changes nothing else: the mirror's ts, model_id
+	// and latency_ms stay byte-identical to the primary (#146 reconciliation).
+	FedCredit bool
 }
 
 // maxRowCostMicro bounds one stored cost column (#40). pricing.mulDiv
@@ -144,8 +157,8 @@ func InsertUsageContext(ctx context.Context, db *sql.DB, e *UsageEvent) error {
 			images,
 			cost_in, cost_out, cost_cache, cost_write, cost_images, cost_total,
 			streamed, usage_estimated, status_code, latency_ms, error,
-			fed_direction, fed_peer_id, fed_user, fed_conn_id, fed_link_id)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			fed_direction, fed_peer_id, fed_user, fed_conn_id, fed_link_id, fed_credit)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		e.TS, e.UserID, e.KeyID, nullable(e.KeyName), e.ClientIP, nullable(e.SessionID), e.Endpoint,
 		e.ModelID, e.ModelRequ, e.ModelUpstream,
 		clampTokens(e.Prompt), clampTokens(e.Completion), clampTokens(e.Cached), clampTokens(e.CacheWrite),
@@ -153,7 +166,7 @@ func InsertUsageContext(ctx context.Context, db *sql.DB, e *UsageEvent) error {
 		clampCost(e.CostIn), clampCost(e.CostOut), clampCost(e.CostCache), clampCost(e.CostWrite),
 		clampCost(e.CostImages), clampCost(e.CostTotal),
 		b2i(e.Streamed), b2i(e.Estimated), e.Status, e.LatencyMS, nullable(e.Error),
-		e.FedDirection, e.FedPeerID, e.FedUser, e.FedConnID, e.FedLinkID)
+		e.FedDirection, e.FedPeerID, e.FedUser, e.FedConnID, e.FedLinkID, b2i(e.FedCredit))
 	return err
 }
 
@@ -837,10 +850,28 @@ func BusyByModelRows(ctx context.Context, db *sql.DB, f *UsageFilter, now time.T
 	return byRow, err
 }
 
+// busyLegCond is the busy reconstruction's one-window-per-occupation filter
+// (#165): skip the credit leg of a federation double entry, whose primary leg
+// already contributed the window. Used ONLY by busyBuckets. FedPerf must NOT
+// apply it: that reconstruction deliberately reads the served leg alone
+// (fed_direction = 'served' AND fed_peer_id > 0) as its one row per request,
+// so the filter would empty its dataset instead of fixing a double count.
+const busyLegCond = "u.fed_credit = 0"
+
 // busyBuckets runs the one window query and folds each row's busy span
 // into minute series twice: keyed by the folded requested name (the
 // dashboard/pool view) and keyed by the serving model row id (the per-row
 // verdict). Shared so both views come from one pass over usage_log.
+//
+// One busy window per physical occupation (#165): the query skips rows stamped
+// fed_credit — the credit leg of a federation double entry, which the hub
+// writes as a literal copy of the primary event (same ts, model_id and
+// latency_ms), so summing both legs counted one remote stream twice and a hub
+// read exactly 2× what the serving spoke read. The filter is the stamp, NOT a
+// fed_direction term: a box that only routes, or a spoke that served the
+// request itself, holds ONLY a served row for that traffic, and dropping every
+// served row would lose a real busy window in the other direction. See
+// migration 0043 for which writers stamp and which must not.
 func busyBuckets(ctx context.Context, db *sql.DB, f *UsageFilter, now time.Time, minutes int) (map[string][]int64, map[int64][]int64, error) {
 	if err := f.scopedErr(); err != nil {
 		return nil, nil, err
@@ -850,6 +881,16 @@ func busyBuckets(ctx context.Context, db *sql.DB, f *UsageFilter, now time.Time,
 	f2 := *f
 	f2.Since = start.Format(time.RFC3339)
 	where, args := f2.where()
+	// Appended here rather than in UsageFilter.where(): that predicate is
+	// shared by every usage aggregate (cost, tokens, request counts), and a
+	// credit leg is real spend — only the busy reconstruction must not see it
+	// twice. where() may answer "" (an unscoped filter), so the join is built
+	// here rather than assumed.
+	if where == "" {
+		where = " WHERE " + busyLegCond
+	} else {
+		where += " AND " + busyLegCond
+	}
 
 	rows, err := db.QueryContext(ctx, `SELECT u.ts, u.latency_ms, `+modelFoldExpr+`, u.model_id
 		FROM usage_log u
