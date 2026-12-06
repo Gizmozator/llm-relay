@@ -1221,9 +1221,25 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 			return
 		}
 	}
-	if in.BenchTokPerS != nil && *in.BenchTokPerS < 0 {
-		writeErr(w, http.StatusBadRequest, "bench_tok_per_s cannot be negative")
-		return
+	if in.BenchTokPerS != nil {
+		v := *in.BenchTokPerS
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			writeErr(w, http.StatusBadRequest, "bench_tok_per_s must be a finite number")
+			return
+		}
+		if v < 0 {
+			writeErr(w, http.StatusBadRequest, "bench_tok_per_s cannot be negative")
+			return
+		}
+		// Same ceiling as a member weight (#163), because this column is what
+		// a blank member weight seeds from: bounding only the weight would
+		// still let an unspellable speed create an unspellable weight one step
+		// later. bench_pp_tok_per_s keeps just the negative guard — it is a
+		// display/range column and never seeds anything.
+		if v > maxMemberWeight {
+			writeErr(w, http.StatusBadRequest, "bench_tok_per_s is out of range (max 1e12)")
+			return
+		}
 	}
 	if in.BenchPPTokPerS != nil && *in.BenchPPTokPerS < 0 {
 		writeErr(w, http.StatusBadRequest, "bench_pp_tok_per_s cannot be negative")
@@ -2295,12 +2311,54 @@ func (s *Server) AdminGetGroup(w http.ResponseWriter, r *http.Request, c *auth.C
 	writeJSON(w, http.StatusOK, s.groupViewOf(r.Context(), g, members, s.groupPublishStates()))
 }
 
+// maxMemberWeight bounds a group member weight — and the bench_tok_per_s a
+// blank weight seeds from. Why a ceiling at all when a float64 carries up to
+// ~1.8e308: because a weight the web editor cannot spell back makes the WHOLE
+// group uneditable. The member editor pre-fills each field with the raw stored
+// weight (a rounded seed would rewrite it on every unrelated edit — #160/#162),
+// and the strict number parser refuses every value at or above 1e21: there the
+// fixed spelling of the digits names a DIFFERENT double, and silently rounding
+// is what #50/#140 forbid. That refusal is correct and stays, so the value has
+// to be bounded where it is created instead — and because the group PATCH
+// replaces the entire member list, ONE such weight blocks every membership
+// edit: adding a member, reordering, changing another row (#163).
+//
+// 1e12 is absurd as a weight but comfortably below that refusal band. A weight
+// is only a relative share of new sessions (HRW scores compare members), and a
+// bench speed is whole tokens/second since #161 — no engine comes near 1e12 of
+// either — so the ceiling never refuses a value an operator could mean, while
+// every stored weight stays inside the band the editor round-trips exactly.
+const maxMemberWeight = 1e12
+
+// memberWeightErr returns the refusal for a weight that must not be stored, or
+// "" when it is usable. It runs on the SUBMITTED weight and again on the SEEDED
+// one, so a bench speed that is itself absurd (a legacy row, a value typed in
+// before this bound existed, a peer's catalog number) cannot smuggle an
+// unspellable weight in through the seed path.
+//
+// Non-finite is refused first and on purpose: encoding/json cannot carry NaN or
+// +Inf, but a Go caller can, and NaN fails every comparison — so it would slip
+// past both the ≤0 seed branch and the ceiling below and land in the row.
+// Zero and negative are NOT refusals: they keep their meaning of "seed this
+// member from the model's benchmark speed".
+func memberWeightErr(modelID int64, weight float64) string {
+	if math.IsNaN(weight) || math.IsInf(weight, 0) {
+		return fmt.Sprintf("member weight for model %d must be a finite number", modelID)
+	}
+	if weight > maxMemberWeight {
+		return fmt.Sprintf("member weight for model %d is out of range (max 1e12); "+
+			"0 or omitted seeds from the model's benchmark speed", modelID)
+	}
+	return ""
+}
+
 // AdminUpdateGroup applies {name?, enabled?, members?, price_model_id?};
 // nil fields stay unchanged. members is a full replacement when present — an
 // empty array clears the group — so it decodes as a pointer to tell omitted
 // from empty; price_model_id (#145) tells absent from null with RawMessage.
 // A member weight of 0/omitted seeds from that model's bench_tok_per_s (the
-// best available proxy for relative capacity), falling back to 1.
+// best available proxy for relative capacity), falling back to 1. Every
+// weight — submitted or seeded — stays within maxMemberWeight (#163).
 func (s *Server) AdminUpdateGroup(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	id, err := pathID(r)
 	if err != nil {
@@ -2378,11 +2436,26 @@ func (s *Server) AdminUpdateGroup(w http.ResponseWriter, r *http.Request, c *aut
 				return
 			}
 			weight := m.Weight
+			// Guard the submitted value: NaN/±Inf (which only a Go caller can
+			// produce) and an explicit weight past the ceiling never reach the
+			// seed branch below (#163).
+			if msg := memberWeightErr(m.ModelID, weight); msg != "" {
+				writeErr(w, http.StatusBadRequest, msg)
+				return
+			}
 			if weight <= 0 {
 				weight = mm.BenchTokPerS
 				if weight <= 0 {
 					weight = 1
 				}
+			}
+			// And guard the effective one: the seed is a stored column this
+			// request did not choose, so an absurd bench speed is refused here
+			// rather than written into the membership as a weight no editor
+			// can save (#163).
+			if msg := memberWeightErr(m.ModelID, weight); msg != "" {
+				writeErr(w, http.StatusBadRequest, msg)
+				return
 			}
 			members = append(members, store.GroupMemberInput{
 				ModelID: m.ModelID, Weight: weight, Position: m.Position,

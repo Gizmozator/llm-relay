@@ -12,7 +12,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { memberPatchMembers, memberWeightError, seedMembers, weightSeed } from './groupMembers.ts';
+import { memberPatchMembers, memberWeightError, seedMembers, weightSeed, WEIGHT_MAX } from './groupMembers.ts';
 
 const src = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
 const LABEL = 'Qwen @ bench';
@@ -101,10 +101,12 @@ test('#162 a small weight the parser used to REFUSE is lossless too', () => {
 test('#162 a weight at or above 1e21 fails loudly instead of drafting a neighbour', () => {
   // Absurd for a tok/s weight, but the rule is lossless-or-loud, never different:
   // the parser keeps its #140 refusal of the ≥1e21 exponent band, so the row
-  // shows an error rather than saving a rounded value.
+  // shows an error rather than saving a rounded value. #163 renamed that error
+  // (see the two pins below): the field was pre-filled, so "must be a positive
+  // number" read as a typo complaint about digits nobody typed.
   for (const w of [1e21, 1.5e21, 1e23]) {
     const draft = seedMembers([{ model_id: 7, weight: w }]);
-    assert.match(memberWeightError(draft[0].weight, LABEL), /must be a positive number/);
+    assert.match(memberWeightError(draft[0].weight, LABEL), /out of range/);
   }
 });
 
@@ -156,6 +158,39 @@ test('#160 a weight that would round is still refused (the #50 guard holds)', ()
   assert.match(memberWeightError('123456789012345678901', LABEL), /must be a positive number/);
   assert.match(memberWeightError('1,000', LABEL), /must be a positive number/);
   assert.match(memberWeightError('100000000000000000000000.0', LABEL), /must be a positive number/);
+});
+
+// #163: the two refusals are different problems and must not share a sentence.
+// The ≥1e21 band is a STORED value the parser cannot name — the operator typed
+// nothing — so it gets the range message, which names the bound and the fix
+// (clear the field). Digits that would round, like every case in the test above,
+// are a typo complaint and keep the old wording.
+test('#163 the out-of-range message is not the not-a-number message', () => {
+  const tooBig = memberWeightError(weightSeed(1e21), LABEL) ?? '';
+  assert.match(tooBig, /out of range/);
+  assert.match(tooBig, /1000000000000/); // states the bound it means
+  assert.match(tooBig, /clear the field/i); // and the way out
+  assert.match(tooBig, /benchmark/);
+  assert.doesNotMatch(tooBig, /must be a positive number/);
+
+  const notANumber = memberWeightError('abc', LABEL) ?? '';
+  assert.match(notANumber, /must be a positive number/);
+  assert.doesNotMatch(notANumber, /out of range/);
+});
+
+test('#163 the range message marks the band the parser cannot name, not size alone', () => {
+  // The ceiling is the API's rule; the editor only names it where the parser has
+  // already refused. Below 1e21 the parser names every double exactly, so #162's
+  // lossless band stays untouched — a huge-but-spellable weight still saves from
+  // the row, and the API is what refuses it, with the same advice this message
+  // gives. Mirroring the bound as a second validator here would break #162 to
+  // catch a case the server already reports clearly.
+  assert.equal(WEIGHT_MAX, 1e12); // mirrors maxMemberWeight in internal/api/admin.go
+  assert.equal(memberWeightError('1000000000000', LABEL), null); // the ceiling itself
+  assert.equal(memberWeightError('5000000000000000', LABEL), null); // 5e15: spellable
+  // At 1e21 the digits stop naming the double, and THAT refusal is what the
+  // range message exists for.
+  assert.match(memberWeightError(weightSeed(1e21), LABEL) ?? '', /out of range/);
 });
 
 test('blank seeds from the benchmark: the weight key is left out of the PATCH', () => {

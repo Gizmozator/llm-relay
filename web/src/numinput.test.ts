@@ -182,6 +182,20 @@ test('#162 did not weaken the refusals around it', () => {
   assert.equal(parseNumInput(`0.${'0'.repeat(320)}1`), null);
 });
 
+// #163: the member-weight ceiling lives in the API and in the member editor, NOT
+// here. Moving it into this parser would refuse honest values in every other
+// numeric field the dashboard shares this parser for, and the ceiling is not what
+// keeps the member editor honest anyway — the round-trip canon is. This parser's
+// only business stays "do these digits name this double": a question of honesty,
+// never of magnitude.
+test('a large value that names a double exactly is still accepted (#163: magnitude is not the parser\'s)', () => {
+  assert.equal(parseNumInput('1000000000000'), 1e12); // the weight ceiling itself
+  assert.equal(parseNumInput('10000000000000'), 1e13); // past it: still a number
+  assert.equal(parseNumInput('5000000000000000'), 5e15); // a legacy stored weight
+  assert.equal(parseNumInput('1234567890123456'), 1234567890123456);
+  assert.equal(parseNumInput('999999999999999'), 999999999999999); // 15 digits, exact
+});
+
 test('fixedNotation is total: an absurd exponent is passed through, not expanded', () => {
   // The helper is exported, and `'0'.repeat(1e9)` throws RangeError. Neither
   // call site can reach it (both pass `String()` of a finite double, |exp| ≤

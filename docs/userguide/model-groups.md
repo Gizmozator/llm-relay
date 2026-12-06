@@ -7,7 +7,14 @@ picks a member per request. Admins manage groups on the **Models** page
 Groups are born **disabled**, and a memberless group cannot be enabled. A
 blank member weight seeds from that machine's last benchmark speed (a whole
 tokens/second since **#161**), so faster machines take proportionally more
-sessions.
+sessions. A weight is only a *relative* share, so the relay refuses one above
+**1e12** (#163): nothing a real machine produces comes near it, and a number that
+large is a misplaced decimal or a script gone wrong. The ceiling is deliberately
+far below the point where a value becomes *unsavable* — at or above 1e21 the
+member editor cannot round-trip it at all, and because saving a group replaces
+its whole member list, one such row would make every edit fail. If a row ever
+reports its weight **out of range**, clear that field: it re-seeds from the
+benchmark.
 
 **Routing** is a weighted rendezvous hash of the session id: one conversation
 is pinned to one member so each engine's prompt cache stays warm. Send a
