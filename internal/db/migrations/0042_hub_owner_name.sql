@@ -1,0 +1,21 @@
+-- 0042: the spoke learns its own hub-side identity (#151).
+--
+-- hub_connections.hub_owner_name — the username the hub this row dials maps
+-- the fed- token to (peers.owner_user_id on the hub). The hub already knows
+-- it and meters the traffic it routes against that account; it now echoes it
+-- back once, in its hello_ack (additive optional field, the #23/#113
+-- pattern), so the spoke can recognise the rows where the hub-side consumer
+-- IS this box's own owner and leave them out of its fairness ledger.
+--
+-- Why a name and not an id: usernames are the only identity that may cross a
+-- federation boundary (ids never do — the two boxes have independent id
+-- spaces), so the match is by hub-side username. Two accounts named
+-- differently are therefore undetectable and fall back to today's behaviour.
+--
+-- NULL = never learned: an old hub never sends the field, and a connection
+-- that has not handshaked since this column landed has no value. NULL is
+-- exactly "behave as today" — the comparison can never match a NULL, so no
+-- existing row changes behaviour at upgrade time. The dialer overwrites it on
+-- every handshake (the last ack is the truth), so a hub that stops echoing
+-- clears it again.
+ALTER TABLE hub_connections ADD COLUMN hub_owner_name TEXT;

@@ -126,6 +126,47 @@ func untilBound(col, until string) (string, []any) {
 	return ` AND ` + col + ` < ?`, []any{until}
 }
 
+// spokeSelfUseWhereU drops from the spoke's fairness folds a served row whose
+// hub-side consumer is the SAME account that owns this spoke's connection
+// (#151) — the owner consuming their own hardware through the hub.
+//
+// Why the spoke needs this: the flow is user → hub → the spoke's own backend.
+// The hub charges its own account for it (that box has the consumer's real
+// identity), while the spoke sees only a served row with no local user and a
+// hub-stamped fed_user. Without the rule the spoke books its owner as a net
+// contributor and the per-connection Federation account as a net consumer for
+// traffic that was one person serving themselves, so the spoke's fairness
+// figures cannot reconcile with the hub's stats for the same traffic. This is
+// the spoke-side mirror of the hub's own self-use rule (the selfUse guard in
+// pass 1 and pass 3's `u.user_id != b.owner_user_id`): self-use is invisible
+// on BOTH sides of the double entry, so neither gross column moves and Net
+// stays 0.
+//
+// The match is by hub-side USERNAME, the only identity allowed to cross a
+// federation boundary (ids never do — each box has its own id space). That is
+// a deliberate limitation: an owner whose hub account and spoke account are
+// named differently is not detected and the row counts exactly as today.
+//
+// Both EXISTS terms are load-bearing:
+//   - the name term never matches a NULL hub_owner_name (an old hub, or a
+//     connection that never handshaked since #151), so those rows keep
+//     today's behaviour byte for byte;
+//   - the owner term pins the row to the shape the hub-owner pass actually
+//     credits. Dropping a row from the incoming pass that the hub-owner pass
+//     never credited (an UNOWNED serving backend) would move one gross column
+//     without its partner and shift the ledger's balance gap — the exact
+//     failure mode this rule exists to avoid.
+//
+// Shared by BOTH folds of the pair (the hub-owner pass and the incoming pass)
+// so they cannot drift; pinned by TestFedUserTotalsSpokeSelfUsePair.
+const spokeSelfUseWhereU = `NOT (u.fed_direction = 'served' AND u.fed_user != ''
+		AND EXISTS (SELECT 1 FROM hub_connections hc
+			WHERE hc.id = u.fed_conn_id
+				AND COALESCE(hc.hub_owner_name,'') != ''
+				AND hc.hub_owner_name = u.fed_user)
+		AND EXISTS (SELECT 1 FROM models m_self JOIN backends b_self ON b_self.id = m_self.backend_id
+			WHERE m_self.id = u.model_id AND b_self.owner_user_id IS NOT NULL))`
+
 // addFedCounts folds one aggregated bucket into another. The rollups
 // accumulate per key so a key seen in several rows (or re-touched across
 // the served/consumed passes) never loses an earlier bucket to
@@ -267,9 +308,13 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 	// local pass does — a materialized row wearing an owner (SetBackendOwner
 	// allows it) is REMOTE capacity, and crediting the local owner with
 	// served for it inflates their Net on capacity the partner provided.
+	// #151: spoke self-use is dropped here too (spokeSelfUseWhereU) — the
+	// hub-side consumer of this served row IS this connection's own owner, so
+	// the credit and the incoming pass's debt vanish together and Net stays 0.
 	ownerWhere := `u.fed_direction != '' AND u.fed_peer_id IS NULL AND b.owner_user_id IS NOT NULL AND u.ts >= ?
 			AND (u.user_id IS NULL OR u.user_id != b.owner_user_id)
-			AND NOT (` + syntheticWhereB + `)`
+			AND NOT (` + syntheticWhereB + `)
+			AND ` + spokeSelfUseWhereU
 	ownerArgs := []any{since}
 	ouClause, ouArgs := untilBound("u.ts", until)
 	ownerWhere += ouClause
@@ -485,8 +530,15 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 	// "my engine served the hub"). Unowned serving backends leave that
 	// side uncredited: the ledger balances exactly when every serving
 	// backend has a fairness owner. Box-level, so a scoped query skips it.
+	//
+	// #151: a served row whose hub-stamped consumer is this connection's own
+	// hub-side owner is self-use and is dropped here AND from the hub-owner
+	// pass above (one shared predicate, spokeSelfUseWhereU), so the owner's
+	// contribution and the federation account's debt for the same traffic
+	// cancel out of the ledger together instead of moving one gross column.
 	if userID == 0 {
-		inWhere := `u.fed_direction = 'served' AND (u.user_id IS NULL OR u.user_id = 0) AND u.ts >= ?`
+		inWhere := `u.fed_direction = 'served' AND (u.user_id IS NULL OR u.user_id = 0) AND u.ts >= ?
+				AND ` + spokeSelfUseWhereU
 		inArgs := []any{since}
 		iuClause, iuArgs := untilBound("u.ts", until)
 		inWhere += iuClause

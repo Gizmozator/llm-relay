@@ -34,6 +34,10 @@ type stubHub struct {
 	// fedName is the hello_ack fed_name the stub answers with (ticket
 	// #23). Atomic so a test can change it between dials under -race.
 	fedName atomic.Pointer[string]
+	// peerOwner is the hello_ack peer_owner the stub echoes (#151). nil =
+	// the field is absent, which is the exact wire shape a pre-#151 hub
+	// sends, so a test that never sets it proves the old-hub direction.
+	peerOwner atomic.Pointer[string]
 }
 
 // trySend delivers without blocking. A full buffer means nobody is
@@ -83,6 +87,9 @@ func newStubHub(t *testing.T) (*stubHub, *httptest.Server) {
 			Name: "stub-hub", Version: "0.0.1"}
 		if p := s.fedName.Load(); p != nil {
 			ackMsg.FedName = *p
+		}
+		if p := s.peerOwner.Load(); p != nil {
+			ackMsg.PeerOwner = *p
 		}
 		ack, _ := fed.Encode(ackMsg)
 		if err := c.Write(ctx, websocket.MessageText, ack); err != nil {

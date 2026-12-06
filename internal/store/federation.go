@@ -250,6 +250,16 @@ func upsertPrimaryConnection(q dbExec, hubURL, token, pin string) error {
 	newName := oldName
 	if oldURL != hubURL {
 		newName = ""
+		// #151: the hub-side owner name follows the same rule as in
+		// UpdateHubConnection — it belongs to the hub that echoed it, so a
+		// re-point drops it and the next handshake re-fills it. Benign in
+		// practice (dialOnce writes the column before the channel is
+		// published, so no served row can be stamped under a stale value),
+		// but both re-point doors must implement the documented rule, not
+		// one of them.
+		if _, err := q.Exec(`UPDATE hub_connections SET hub_owner_name=NULL WHERE id=?`, id); err != nil {
+			return err
+		}
 	}
 	// The legacy single-hub PUT expresses intent to BE connected (create
 	// semantics: insertHubConnection enables), so it re-enables a primary

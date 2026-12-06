@@ -129,6 +129,16 @@ without a name gets the same suggestion the moment the page opens). While set, e
 logged-in user sees a 🌐 name chip beside the role chip in the top bar, so
 everyone knows which federation they are on; leaving hub mode clears it.
 
+A spoke also learns **which hub account its own token is** (#151): the hub
+answers the connect handshake with the username its side maps that `fed-…`
+token to, and the spoke keeps it per connection. Nothing on the page shows it —
+it exists so the spoke can tell your own traffic (your hub account consuming the
+models you host at home) apart from a stranger's and keep it out of its fairness
+figures; see [fairness.md](fairness.md) → *Your own traffic through the hub is
+not fairness*. It is compared by name only, so a hub account named differently
+from your spoke account is not recognised, and a hub that predates this never
+reports one — both cases behave exactly as before.
+
 ## One model, one name
 
 A federated model is addressed by the same string on

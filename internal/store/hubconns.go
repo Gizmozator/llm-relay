@@ -343,6 +343,13 @@ func UpdateHubConnection(db *sql.DB, id int64, p HubConnectionPatch) (*HubConnec
 	hubName := live.HubName
 	if normHubDialURL(hubURL) != normHubDialURL(live.HubURL) {
 		hubName = ""
+		// #151: the hub-side owner name follows the same rule. A stale one
+		// would make the NEW hub's self-use comparison match against an
+		// identity the old hub echoed, silently dropping that hub's real
+		// consumption from the ledger until the next handshake.
+		if _, err := tx.Exec(`UPDATE hub_connections SET hub_owner_name=NULL WHERE id=?`, id); err != nil {
+			return nil, err
+		}
 	}
 	res, err := tx.Exec(`UPDATE hub_connections SET label=?, hub_url=?, hub_pin=?, hub_name=?, enabled=? WHERE id=?`,
 		label, hubURL, pin, hubName, b2i(boolOr(p.Enabled, live.Enabled)), id)
@@ -441,6 +448,41 @@ func SetHubConnectionName(db *sql.DB, id int64, name string) error {
 	}
 	_, err := db.Exec(`UPDATE hub_connections SET hub_name=? WHERE id=?`, name, id)
 	return err
+}
+
+// SetHubConnectionOwnerName persists the hub-side username a hub reported in
+// its hello_ack for THIS connection's token (#151) — the account the hub
+// meters this spoke's traffic against. Empty stores NULL: an old hub sends
+// nothing, and a hub that stops sending it must not leave a stale identity
+// behind (the last handshake is the truth, same rule as hub_name). NULL is
+// the "behave as today" state: the self-use comparison can never match it.
+//
+// It is deliberately NOT part of hubConnCols: it is a comparison input for the
+// fairness folds, not a display field, and keeping it out of the read paths
+// means no API surface starts echoing another box's username by accident.
+func SetHubConnectionOwnerName(db *sql.DB, id int64, name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		_, err := db.Exec(`UPDATE hub_connections SET hub_owner_name=NULL WHERE id=?`, id)
+		return err
+	}
+	if utf8.RuneCountInString(name) > FedNameMaxLen {
+		name = string([]rune(name)[:FedNameMaxLen])
+	}
+	_, err := db.Exec(`UPDATE hub_connections SET hub_owner_name=? WHERE id=?`, name, id)
+	return err
+}
+
+// HubConnectionOwnerName reads back one connection's stored hub-side owner
+// name ("" when unset or never learned). Test/diagnostic read — the fairness
+// folds compare the column inside SQL and never load it.
+func HubConnectionOwnerName(db *sql.DB, id int64) (string, error) {
+	var v sql.NullString
+	err := db.QueryRow(`SELECT hub_owner_name FROM hub_connections WHERE id=?`, id).Scan(&v)
+	if err != nil {
+		return "", err
+	}
+	return v.String, nil
 }
 
 // PrimaryHubConnectionID is the lowest-id connection — the row the legacy

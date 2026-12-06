@@ -83,6 +83,22 @@ Summed over the table, served equals consumed: the ledger
 balances exactly when every serving backend has a fairness owner — server-owned
 backends keep the balance by being free on both sides inside their own family.
 
+**Your own traffic through the hub is not fairness (#151)**: if you host models
+on a spoke and reach them by connecting to the hub (the hub is the address you
+can reach while travelling), the hub already charges your account for that
+traffic. The spoke used to book it a second time — you as a net contributor for
+serving it, the **Federation - <hub>** row as a net consumer for taking it —
+for what was really you serving yourself. Now the hub tells the spoke which of
+its own accounts your server token belongs to, and any traffic it stamped as
+coming from that account is left out of the spoke's ledger on both sides, so
+the spoke's fairness figures match the hub's stats for the same traffic and
+your Net is untouched by it. One limitation to know: the two boxes can only
+compare **usernames** (account ids never leave the box that issued them), so if
+your hub account and your spoke account are named differently, the spoke cannot
+recognise the traffic and it counts as before — make the names match, or accept
+the extra bookkeeping. Nothing changes if your hub has not been updated: the
+spoke simply keeps counting that traffic as it always did.
+
 ## My fairness
 
 **Everyone sees their own fairness**: every user gets a **My fairness** page —

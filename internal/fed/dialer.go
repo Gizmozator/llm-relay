@@ -201,6 +201,19 @@ func (d *dialer) dialOnce() error {
 	if err := store.SetHubConnectionName(d.db, d.connID, hubFedName); err != nil {
 		d.opts.Log.Printf("fed: store hub federation name (conn %d): %v", d.connID, err)
 	}
+	// #151: the hub also echoes the hub-side account its token maps to, so the
+	// fairness folds can tell the owner's own traffic apart from a stranger's
+	// (the hub stamps a served row's fed_user with the CONSUMER's hub-side
+	// name; without this the spoke cannot know that consumer is itself). Same
+	// untrusted-ack discipline: sanitize before it reaches the row, and an ack
+	// without the field (an old hub) clears what a previous handshake stored,
+	// so the spoke falls back to today's behaviour rather than trusting a
+	// stale identity. A failed write only costs the self-use rule; the channel
+	// is healthy, so log and go.
+	hubOwner := SanitizeVersion(ack.PeerOwner)
+	if err := store.SetHubConnectionOwnerName(d.db, d.connID, hubOwner); err != nil {
+		d.opts.Log.Printf("fed: store hub owner name (conn %d): %v", d.connID, err)
+	}
 	// The slug may have moved with the reported name (slugSource prefers it),
 	// so re-derive it and read it back: the materializer namespaces this
 	// connection's rows with it. A failed read FAILS the attempt (ticket

@@ -503,12 +503,22 @@ Federation channel (relay port, `fed-` tokens):
   spoke must send `hello {proto:1,name,version}` within **5 s**, else the
   socket closes `1008 "hello required"`; a foreign `proto` is refused
   with close `1002 "proto mismatch"`. The hub answers
-  `hello_ack {proto:1,name,version,fed_name?}` and records the spoke's version.
+  `hello_ack {proto:1,name,version,fed_name?,peer_owner?}` and records the spoke's version.
   `fed_name` (ticket #23) is the hub's federation name (ticket #22): omitted
   when unset, and never sent by a hub that predates #23 — absence and empty
   mean the same. The spoke persists the last-known name (survives disconnects
   and restarts; an ack without a name clears it) and uses it to label the
   fairness **Federation** row.
+  `peer_owner` (ticket #151) is the hub-side **username** the spoke's `fed-`
+  token maps to (`peers.owner_user_id` — the account the hub meters this
+  connection against): omitted when unset and never sent by a hub that predates
+  #151, so absence and empty mean the same and the spoke stores NULL. The spoke
+  persists it per connection (`hub_connections.hub_owner_name`, migration 0042,
+  overwritten by every handshake) and uses it only to recognise its own owner in
+  a served row's `fed_user` stamp — see `docs/workflows/fairness.md` → *Spoke
+  self-use*. It is never echoed by any read endpoint. Additive and optional in
+  both directions: an old spoke ignores the unknown field, an old hub sends
+  neither field, and no spoke↔hub version pairing is forced.
   A second connect with the same token **replaces** the live channel
   (old socket closed `1008 "replaced"`).
 - Frame envelope: JSON text frames `{"t":<type>,"id"?,"...payload"}`,

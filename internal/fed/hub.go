@@ -426,7 +426,15 @@ func (h *Hub) handshake(ws *websocket.Conn, peer *store.Peer, fedName string) (s
 		return "", errors.New("proto mismatch")
 	}
 	ack, err := Encode(&HelloAck{T: THelloAck, Proto: Protocol,
-		Name: h.name, Version: h.version, FedName: fedName})
+		Name: h.name, Version: h.version, FedName: fedName,
+		// #151: echo the hub-side identity this spoke's token maps to, so the
+		// spoke can recognise its own owner in the fed_user stamp of a served
+		// row and keep that traffic out of its fairness ledger. The peer row
+		// is resolved by token auth before the upgrade and its owner is part
+		// of that lookup (a disabled owner's token is already dead), so this
+		// is a local read of a value the hub already meters against — nothing
+		// the spoke sent is echoed back.
+		PeerOwner: peer.OwnerName})
 	if err != nil {
 		_ = ws.Close(websocket.StatusInternalError, "encode ack")
 		return "", err

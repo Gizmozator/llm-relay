@@ -98,6 +98,22 @@ type HelloAck struct {
 	// predating ticket #23); the spoke persists it verbatim, so an empty
 	// ack name clears a previously stored one.
 	FedName string `json:"fed_name,omitempty"`
+	// PeerOwner (ticket #151) is the hub-side USERNAME this spoke's fed- token
+	// maps to — the account the hub meters this connection's traffic against
+	// (peers.owner_user_id). The spoke cannot derive it: the hub stamps a
+	// served row's fed_user with the CONSUMER's hub-side name, and the spoke
+	// has no idea which hub account its own token belongs to. Having it lets
+	// the spoke see self-use (owner consumes their own spoke hardware through
+	// the hub) and leave those rows out of its fairness ledger, the way the
+	// hub already drops self-use on its own side.
+	//
+	// Additive and optional, the #23/#113 pattern: an old spoke ignores the
+	// unknown field and behaves exactly as today, and an old hub never sends
+	// it so a new spoke stores nothing and behaves exactly as today. No
+	// version pairing is forced in either direction. Absence and empty mean
+	// the same thing — the spoke stores NULL and the self-use comparison can
+	// never match.
+	PeerOwner string `json:"peer_owner,omitempty"`
 }
 
 // CatalogModel is one advertised model: everything the receiving side needs

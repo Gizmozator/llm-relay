@@ -49,6 +49,14 @@ deployment*, not just this repository:
 - A spoke dialing into a hub shares its models' traffic with that hub the same
   way; usernames stay local, the hub stamps its own identity on forwarded
   traffic.
+- Since #151 the hub also tells the spoke **which of its own accounts the
+  spoke's `fed-` token belongs to** (the username behind the token, echoed once
+  in the connect handshake). That is the account of whoever minted the token and
+  handed it over — so a token you give someone else discloses your username on
+  this hub to them, which the token itself already implied. The spoke keeps it
+  per connection for one purpose: recognising your own traffic so it is not
+  double-booked in its fairness ledger. It is never sent back to the hub and
+  never shown on any page or API.
 
 Short version: the software doesn't snoop, the operator could — pick your
 federations like you pick your sysadmins.
