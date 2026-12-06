@@ -66,6 +66,9 @@ func newTestEnv(t *testing.T, upstream http.Handler) *testEnv {
 	mux.Handle("GET /api/models", s.Auth(s.PublicModels))
 	mux.Handle("POST /api/keys", s.Auth(s.CreateKey))
 	mux.Handle("GET /api/keys", s.Auth(s.ListKeys))
+	mux.Handle("DELETE /api/keys/{id}", s.Auth(s.RevokeKey))
+	// #148: the hard delete, wired exactly as main.go wires it (own keys only).
+	mux.Handle("DELETE /api/keys/{id}/purge", s.Auth(s.PurgeKey))
 	mux.Handle("GET /api/usage/summary", s.Auth(s.UsageSummary))
 	mux.Handle("GET /api/usage/detail", s.Auth(s.UsageDetail))
 	mux.Handle("GET /api/usage/requests", s.Auth(s.UsageRequests))

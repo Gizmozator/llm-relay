@@ -336,6 +336,10 @@ func run() error {
 	adminMux.Handle("GET /api/keys", apiSrv.Auth(apiSrv.ListKeys))
 	adminMux.Handle("POST /api/keys", apiSrv.Auth(apiSrv.CreateKey))
 	adminMux.Handle("DELETE /api/keys/{id}", apiSrv.Auth(apiSrv.RevokeKey))
+	// #148: the hard delete of a key row. Its own path because DELETE above is
+	// the soft revoke (published contract, and revoking is what 99 % of
+	// "delete this key" means); the store refuses a key usage_log still names.
+	adminMux.Handle("DELETE /api/keys/{id}/purge", apiSrv.Auth(apiSrv.PurgeKey))
 	adminMux.Handle("GET /api/usage/summary", apiSrv.Auth(apiSrv.UsageSummary))
 	adminMux.Handle("GET /api/usage/detail", apiSrv.Auth(apiSrv.UsageDetail))
 	adminMux.Handle("GET /api/usage/requests", apiSrv.Auth(apiSrv.UsageRequests))

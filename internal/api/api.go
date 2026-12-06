@@ -966,6 +966,36 @@ func (s *Server) RevokeKey(w http.ResponseWriter, r *http.Request, c *auth.Claim
 	}
 }
 
+// PurgeKey is the hard delete: it removes the caller's own key ROW, where
+// DELETE /api/keys/{id} above only revokes. That route is the published
+// contract for "kill this key" and stays as it is, so the removal needs its own
+// path — "purge" is the word that says which of the two a client called
+// (#148). A key that ever served is refused with 409 and the reason (its usage
+// rows would lose the key name — see store.PurgeKey); the page shows the same
+// verdict on the row before the user tries. Like RevokeKey, a foreign or
+// already-gone id is a plain 404 with no existence leak, and like the other key
+// mutations on this surface it writes no audit line: the trail covers account,
+// settings, backend/model and peer changes, not per-key self-service edits
+// (CreateKey and RevokeKey are not audited either — see audit-log.md).
+func (s *Server) PurgeKey(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
+	id, err := pathID(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad id")
+		return
+	}
+	err = store.PurgeKey(s.DB, id, c.UserID)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeErr(w, http.StatusNotFound, "key not found")
+	case errors.Is(err, store.ErrKeyHasUsage):
+		writeErr(w, http.StatusConflict, "key has usage history — it can be revoked, not deleted")
+	case err != nil:
+		writeErr(w, http.StatusInternalServerError, "key delete failed")
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
 // ---------------------------------------------------------------- usage
 
 // maxPage bounds the page parameter so (page-1)*page_size cannot overflow

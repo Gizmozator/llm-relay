@@ -24,6 +24,11 @@ export interface ApiKey {
   created_at: string;
   last_used_at: string | null;
   revoked_at: string | null;
+  /** Server verdict on the hard delete (#148): true when usage rows still name
+   *  this key, which is exactly when the purge endpoint refuses. Not a guess
+   *  from last_used_at — the recorder's key touch is best-effort and a
+   *  retention pass drops usage rows without touching it. */
+  has_usage: boolean;
 }
 
 export interface CreatedKey {
@@ -1366,7 +1371,15 @@ export const api = {
   // api keys (own)
   keys: () => request<{ keys: ApiKey[] }>('GET', '/api/keys'),
   createKey: (name: string) => request<CreatedKey>('POST', '/api/keys', { body: { name } }),
-  deleteKey: (id: number) => request<void>('DELETE', `/api/keys/${id}`),
+  // revokeKey is the SOFT end of a key's life: the row stays (revoked), so the
+  // name stays in the usage history. It used to be called `deleteKey`, which
+  // promised a removal it never performed (#148).
+  revokeKey: (id: number) => request<void>('DELETE', `/api/keys/${id}`),
+  // purgeKey is the real removal, and the server refuses it for any key
+  // usage_log still names (409 + the reason) — that is what keeps a key that
+  // served out of the "(deleted key)" shape of #15. Offer it only on revoked
+  // rows the server marked deletable (ApiKey.has_usage).
+  purgeKey: (id: number) => request<void>('DELETE', `/api/keys/${id}/purge`),
   // admin — one user's keys (#44): the option list for the cascading Key
   // filter on the admin usage/history views. Minimal non-secret row shape
   // (AdminKeyRow) — the prefix is secret material and stays off cross-user

@@ -5,6 +5,7 @@ import { Link } from 'react-router-dom';
 import { api, errMsg } from '../api';
 import { fmtAgo, fmtDateTime } from '../format';
 import { apiBaseUrl } from '../relayurl';
+import { keyDeletable, keyListView } from './keyRows';
 import { useLoad } from '../useLoad';
 import { useToast } from '../components/Toast';
 import {
@@ -69,6 +70,11 @@ export default function KeysPage() {
       return rest;
     });
   };
+  // Revoked keys are hidden by default (#148): this list is the working set,
+  // and a key retired a year ago should not push the live ones off the top.
+  // The toggle below always shows the hidden count, so hiding is never silent
+  // — and the rows are never deleted by it, only folded away.
+  const [showRevoked, setShowRevoked] = useState(false);
   const [shown, setShown] = useState<ShownSecret | null>(null);
   // The shared copy-button state (#141): an explicit "Copy failed" label
   // carries the verdict on the button itself — a missed toast no longer
@@ -78,6 +84,8 @@ export default function KeysPage() {
 
   const effectiveType: CredType = isHub ? credType : 'key';
   const creating = pending.create !== undefined;
+  // Order + visibility for the table (revoked last, hidden unless asked for).
+  const view = keyListView(keys.data ?? [], showRevoked);
   // Flattened from a nested ternary (#141): the in-flight label cannot
   // desync from the idle one.
   const idleLabel = effectiveType === 'peer' ? 'Create server token' : 'Create key';
@@ -112,7 +120,7 @@ export default function KeysPage() {
   const revoke = async (id: number) => {
     if (!begin(`key-${id}`, 'revoke')) return;
     try {
-      await api.deleteKey(id);
+      await api.revokeKey(id);
       // Await the refresh before declaring success (#141, the #41
       // reloadAsync contract): a failed refetch must not read as a clean
       // revoke over a stale table — and its failure is a REFRESH failure,
@@ -124,6 +132,32 @@ export default function KeysPage() {
         toast.push('error', 'Key revoked, but the list could not be refreshed — reload to confirm.');
       }
     } catch (err: unknown) {
+      toast.push('error', errMsg(err));
+    } finally {
+      end(`key-${id}`);
+    }
+  };
+
+  // The hard delete, offered only on a revoked row the server marked deletable
+  // (keyDeletable). The row guard is the SAME tag as revoke's: one key row
+  // holds one action at a time, so a revoke still in flight cannot be raced by
+  // a delete and vice versa (#55 rule, applied to the new action).
+  const purgeKey = async (id: number) => {
+    if (!begin(`key-${id}`, 'delete')) return;
+    try {
+      await api.purgeKey(id);
+      try {
+        await keys.reloadAsync();
+        toast.push('success', 'Key deleted.');
+      } catch {
+        toast.push('error', 'Key deleted, but the list could not be refreshed — reload to confirm.');
+      }
+    } catch (err: unknown) {
+      // The 409 the server answers a key that served with ("key has usage
+      // history — it can be revoked, not deleted") lands here. The row hides
+      // the button for exactly that case, so this is the race path (usage
+      // recorded between the list load and the click), and the reason is
+      // shown rather than a bare failure.
       toast.push('error', errMsg(err));
     } finally {
       end(`key-${id}`);
@@ -232,6 +266,13 @@ export default function KeysPage() {
           <Banner>{keys.error}</Banner>
         ) : !keys.data || keys.data.length === 0 ? (
           <Empty label="No API keys yet. Create one above." />
+        ) : view.allHidden ? (
+          // Every key is revoked and folded away: the table is empty, but
+          // "No API keys yet" would be a lie — say what is hidden instead
+          // (#148: hiding must never read as losing).
+          <Empty
+            label={`No active keys — all ${view.revoked} of your keys are revoked.`}
+          />
         ) : (
           <div className="table-scroll">
             <table>
@@ -246,7 +287,7 @@ export default function KeysPage() {
                 </tr>
               </thead>
               <tbody>
-                {keys.data.map((k) => (
+                {view.rows.map((k) => (
                   <tr key={k.id}>
                     <td>{k.name}</td>
                     <td className="mono">{k.prefix}…</td>
@@ -273,12 +314,47 @@ export default function KeysPage() {
                           onConfirm={() => revoke(k.id)}
                         />
                       )}
+                      {keyDeletable(k) && (
+                        // Same row guard tag as Revoke above: one action per
+                        // row at a time (#55), and the same remount-on-guard-
+                        // change key so an arm made before the guard landed
+                        // cannot survive it.
+                        <ConfirmButton
+                          key={pending[`key-${k.id}`] ?? 'idle'}
+                          label="Delete"
+                          title="Remove this revoked key for good — it cannot be recovered."
+                          disabled={pending[`key-${k.id}`] !== undefined}
+                          onConfirm={() => purgeKey(k.id)}
+                        />
+                      )}
+                      {k.revoked_at && k.has_usage && (
+                        // The row that cannot be deleted says so itself instead
+                        // of leaving a dead control or a silent gap: usage_log
+                        // names this key, so the row stays to keep its name in
+                        // the billing history (#148, the shape of #15).
+                        <span
+                          className="dim"
+                          title="This key has usage history, so its row stays to keep the name in that history. Revoking is the end of its life."
+                        >
+                          kept for usage history
+                        </span>
+                      )}
                     </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
+        )}
+        {view.revoked > 0 && (
+          // Outside the conditional above on purpose: when every key is
+          // revoked the table is empty, and that is exactly when the only way
+          // to see them must still be on screen.
+          <p className="dim">
+            <button className="btn small" onClick={() => setShowRevoked((v) => !v)}>
+              {showRevoked ? `Hide revoked (${view.revoked})` : `Show revoked (${view.revoked})`}
+            </button>
+          </p>
         )}
       </section>
 

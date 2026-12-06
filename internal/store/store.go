@@ -38,6 +38,10 @@ var (
 	// cap (USER_BACKENDS_MAX, CreateBackendWithOwnerCapped). Handlers map it
 	// to 400 with the cap message.
 	ErrCapFull = errors.New("cap reached")
+	// ErrKeyHasUsage marks a hard key delete (PurgeKey) refused because
+	// usage_log still names the key. Handlers map it to 409 with the reason:
+	// the caller's fallback is a revoke, not a retry.
+	ErrKeyHasUsage = errors.New("key has usage history")
 )
 
 // now is the store's clock. A variable (not a func) so tests can freeze or
@@ -498,6 +502,13 @@ type APIKey struct {
 	CreatedAt  string  `json:"created_at"`
 	LastUsedAt *string `json:"last_used_at"`
 	RevokedAt  *string `json:"revoked_at"`
+	// HasUsage answers "can this row be hard-deleted?" (#148) and is filled by
+	// ListKeys ONLY — KeyByID/KeyByHash leave it false, so never read it off
+	// those. It is the same predicate PurgeKey guards on, which is what makes
+	// the page's "cannot delete" state and the server's refusal impossible to
+	// disagree about; last_used_at could not do that job (the key touch is
+	// best-effort, and a retention pass drops usage rows without touching it).
+	HasUsage bool `json:"has_usage"`
 }
 
 func CreateKey(db *sql.DB, userID int64, name, hash, prefix string) (*APIKey, error) {
@@ -542,9 +553,17 @@ func KeyByHash(db *sql.DB, hash string) (*APIKey, *User, error) {
 	return k, u, nil
 }
 
+// ListKeys returns one user's keys, active ones first: revoked rows sort last
+// (#148) so a list that has been in service for months still opens on the keys
+// that work. The order is `revoked_at IS NOT NULL, id` — SQLite evaluates the
+// IS NOT NULL to 0/1, so live keys keep the historical creation order (id) and
+// revoked ones follow in it. Each row carries has_usage, the hard-delete
+// verdict (see APIKey.HasUsage and PurgeKey); the EXISTS rides the
+// idx_usage_key_ts prefix, so it costs one index probe per row.
 func ListKeys(db *sql.DB, userID int64) ([]APIKey, error) {
-	rows, err := db.Query(`SELECT id, user_id, name, key_prefix, created_at, last_used_at, revoked_at
-		FROM api_keys WHERE user_id=? ORDER BY id`, userID)
+	rows, err := db.Query(`SELECT k.id, k.user_id, k.name, k.key_prefix, k.created_at, k.last_used_at, k.revoked_at,
+		EXISTS(SELECT 1 FROM usage_log u WHERE u.api_key_id = k.id)
+		FROM api_keys k WHERE k.user_id=? ORDER BY k.revoked_at IS NOT NULL, k.id`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -552,7 +571,8 @@ func ListKeys(db *sql.DB, userID int64) ([]APIKey, error) {
 	out := []APIKey{}
 	for rows.Next() {
 		var k APIKey
-		if err := rows.Scan(&k.ID, &k.UserID, &k.Name, &k.Prefix, &k.CreatedAt, &k.LastUsedAt, &k.RevokedAt); err != nil {
+		if err := rows.Scan(&k.ID, &k.UserID, &k.Name, &k.Prefix, &k.CreatedAt, &k.LastUsedAt, &k.RevokedAt,
+			&k.HasUsage); err != nil {
 			return nil, err
 		}
 		out = append(out, k)
@@ -563,7 +583,10 @@ func ListKeys(db *sql.DB, userID int64) ([]APIKey, error) {
 // KeyBelongsToUser reports whether the key row exists and is owned by
 // userID. The usage routes use it to reject a foreign key_id filter (#44)
 // before it reaches the ledger query. Revoked keys still count: their usage
-// rows remain readable, so their ids stay filterable.
+// rows remain readable, so their ids stay filterable. A hard-deleted key
+// (PurgeKey) is not filterable any more — and cannot need to be: the purge
+// refuses any key usage_log still names, so every key with filterable
+// usage still has its row (#148).
 func KeyBelongsToUser(db *sql.DB, keyID, userID int64) (bool, error) {
 	var one int
 	err := db.QueryRow(`SELECT 1 FROM api_keys WHERE id=? AND user_id=?`, keyID, userID).Scan(&one)
@@ -607,6 +630,55 @@ func RevokeKey(db *sql.DB, id, userID int64) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// PurgeKey removes a key row for good. RevokeKey is the normal end of a key's
+// life (the row stays, so its name stays in the ledger); this is the one that
+// actually shrinks the list, and it is allowed only while nothing in usage_log
+// still names the key: usage_log has no FK to api_keys and the usage views
+// resolve the key name by LEFT JOIN api_keys, so deleting a row that served
+// would blank its name in billing history — the "(deleted key)" shape of #15
+// that #148 refused to repeat (#44's by-key usage filter relies on the same
+// rows staying resolvable).
+//
+// The DELETE carries the guard itself, so the verdict and the removal are one
+// statement: a usage row committed by anyone before it lands refuses the
+// delete, and nothing can slip between a check and the cut. Ownership is in
+// the same WHERE clause as RevokeKey's, so a foreign id and a missing one are
+// the same ErrNotFound. Only after nothing was deleted does the function read
+// the row back to say WHY — and it checks ownership first, so a foreign key
+// never leaks its usage state to a stranger.
+func PurgeKey(db *sql.DB, id, userID int64) error {
+	res, err := db.Exec(`DELETE FROM api_keys WHERE id=? AND user_id=?
+		AND NOT EXISTS(SELECT 1 FROM usage_log WHERE api_key_id=?)`, id, userID, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	var mine int
+	err = db.QueryRow(`SELECT 1 FROM api_keys WHERE id=? AND user_id=?`, id, userID).Scan(&mine)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	var served bool
+	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM usage_log WHERE api_key_id=?)`, id).Scan(&served); err != nil {
+		return err
+	}
+	if served {
+		return ErrKeyHasUsage
+	}
+	// Ours, no usage, and gone anyway: it was deleted in between. Same answer
+	// as a missing row, because that is what it is now.
+	return ErrNotFound
 }
 
 // TouchKeyContext stamps a key's last-used time under a caller context

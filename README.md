@@ -25,6 +25,9 @@ NAT dial *in*. One static binary and one SQLite file run the whole thing.
 - One `sk-` key per app per user; a **live dashboard** (traffic, per-model utilization, who
   is decoding right now), personal usage pages and full request **History with CSV
   export** → [dashboard](docs/userguide/dashboard.md)
+- **Key lifecycle that stays tidy**: revoke any key at once, delete a retired one that never
+  served, revoked keys sorted last and hidden behind a *show revoked* count →
+  [API keys](docs/userguide/api-keys.md)
 - **Remember-me** sessions with real revocation: a password change or an admin sign-out
   kills every dashboard session of an account → [sessions](docs/userguide/sessions.md)
 - **Chat page**: an ephemeral backend-testing playground in the dashboard — test a box,
