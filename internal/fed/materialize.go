@@ -352,6 +352,12 @@ func (m *materializer) applyModels(backendID int64, models []CatalogModel, slug 
 			// 0 and the badge shows the row offline while the tunnel stays
 			// up (the terom case: 502s behind a live channel).
 			ProviderOnline: cm.Online,
+			// The provider's declared capabilities persist on the row
+			// (#147): absent (a pre-#147 sender) lands the 'text' column
+			// default, so the input gate behaves exactly as it did before
+			// the field existed.
+			InputModalities:  cm.InputModalities,
+			OutputModalities: cm.OutputModalities,
 		}
 		gate, err := store.UpsertFedModelGated(m.db, backendID, in)
 		if err != nil {

@@ -150,6 +150,11 @@ func SpokePublishReport(db *sql.DB) (*PublishReport, error) {
 				// member is — one owned member would bill the hub's
 				// consumer for capacity whose owner earns nothing.
 				ServerOwned: g.serverOwned,
+				// Modality fold (#147): the union over the shareable
+				// members, so the hub's input gate admits what this box's
+				// own gate would — a pool with one image-capable member
+				// publishes image input instead of text.
+				InputModalities: g.inMods, OutputModalities: g.outMods,
 			},
 		})
 		state[g.id] = GroupPublishState{Published: true}
@@ -287,6 +292,17 @@ type spokeShareableGroup struct {
 	// lives on an unowned backend — a single owned member would make the
 	// free claim a lie for the traffic that member serves.
 	serverOwned bool
+	// modality fold (#147): the UNION over the shareable members' declared
+	// pairs, published as the merged entry's declaration. Union (not the
+	// conservative min/AND the numbers use) is deliberate: it is exactly what
+	// this box's own catalog and input gate already say for the group
+	// (store.UnionModalities over eligible members), so the hub's gate and
+	// the spoke's gate agree about what the pooled name accepts. The raw
+	// stored CSVs accumulate in inCSVs/outCSVs and fold once at the end.
+	inCSVs  []string
+	outCSVs []string
+	inMods  []string
+	outMods []string
 }
 
 // spokeShareableGroups lists the spoke's groups that have at least one
@@ -302,7 +318,7 @@ func spokeShareableGroups(q dbExec) ([]spokeShareableGroup, error) {
 		m.price_cache_read, m.price_cache_write, m.context_length, m.bench_tok_per_s,
 		m.concurrency_limit, m.busy_threshold_pct, m.max_tokens_cap, m.max_tokens_default,
 		m.fastpass_mode, m.fastpass_schedule, m.fastpass_limit, m.fastpass_slots,
-		(b.owner_user_id IS NULL)
+		(b.owner_user_id IS NULL), m.input_modalities, m.output_modalities
 		FROM model_groups g
 		JOIN model_group_members gm ON gm.group_id=g.id
 		JOIN models m ON m.id=gm.model_id
@@ -325,9 +341,10 @@ func spokeShareableGroups(q dbExec) ([]spokeShareableGroup, error) {
 		var fpMode, fpSchedule string
 		var fpLimit, fpSlots int64
 		var serverOwned int
+		var inCSV, outCSV string
 		if err := rows.Scan(&id, &name, &priceIn, &priceOut, &cacheRe, &cacheWr,
 			&ctx, &bench, &conc, &busy, &capV, &defV,
-			&fpMode, &fpSchedule, &fpLimit, &fpSlots, &serverOwned); err != nil {
+			&fpMode, &fpSchedule, &fpLimit, &fpSlots, &serverOwned, &inCSV, &outCSV); err != nil {
 			return nil, err
 		}
 		if busy == 0 {
@@ -354,6 +371,7 @@ func spokeShareableGroups(q dbExec) ([]spokeShareableGroup, error) {
 				scheduleOK: true,
 				minLimit:   fpLimit, minSlots: fpSlots,
 				serverOwned: serverOwned != 0,
+				inCSVs:      []string{inCSV}, outCSVs: []string{outCSV},
 			})
 			continue
 		}
@@ -361,6 +379,11 @@ func spokeShareableGroups(q dbExec) ([]spokeShareableGroup, error) {
 		if serverOwned == 0 {
 			e.serverOwned = false // AND-fold: one owned member kills the claim
 		}
+		// Modality fold (#147): union, so a member that gained a modality
+		// widens the pooled name — the same direction the local group view
+		// takes. Collected raw and folded once after the loop.
+		e.inCSVs = append(e.inCSVs, inCSV)
+		e.outCSVs = append(e.outCSVs, outCSV)
 		if priceIn != e.priceIn || priceOut != e.priceOut ||
 			cacheRe != e.priceCacheRe || cacheWr != e.priceCacheWr {
 			e.priceUniform = false
@@ -425,6 +448,10 @@ func spokeShareableGroups(q dbExec) ([]spokeShareableGroup, error) {
 	// no ceiling to contradict.)
 	for i := range out {
 		e := &out[i]
+		// Modality fold (#147): the union over the shareable members becomes
+		// the merged entry's declared pair (empty fold = text, the same floor
+		// the local group view applies).
+		e.inMods, e.outMods = MergeModalities(e.inCSVs), MergeModalities(e.outCSVs)
 		if e.minCap > 0 && e.minDefault > e.minCap {
 			e.minDefault = 0
 		}

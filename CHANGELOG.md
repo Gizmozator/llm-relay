@@ -7,6 +7,7 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- federation: a borrowed model's declared modalities now cross the wire — `input_modalities`/`output_modalities` ride the catalog frame (spoke→hub, hub→spoke and peering share lists), persist on the materialized row and refresh when the provider re-pushes a changed declaration, so a hub no longer answers `400 unsupported_modality` for image traffic the provider would serve; a spoke group publishes the union its own catalog shows, and a frame from a peer that predates this keeps the `text` default (additive wire, no version pairing) (#147)
 - federation: a spoke's model group can publish to the hub with a chosen price — `price_model_id` picks which member's prices label the group's merged catalog entry (lifting the uniform-member-price hold), every group view carries the publish verdict (published / held + fix line — shown in the Models page group drawer and as a row badge, a zero-shareable group now speaks up instead of vanishing), and tunnel-served group traffic bills the spoke's served row at the published price so hub-consumed equals spoke-served (#145)
 
 ## v0.4.3 — 2026-12-05

@@ -288,8 +288,11 @@ serving untouched — the gate is for arrivals from then on.
 routing — and an enabled group is shared with the hubs as **one** entry under
 the group name: the hub materializes a plain model row and never learns the
 members or that a pool stands behind the name. The shared entry carries
-conservative metadata (the smallest member's context). Its four prices are
-published **uniform across the shared members** — or, when the group picked a
+conservative numbers (the smallest member's context) and the **union** of the
+shared members' declared modalities — a pool with one image-capable member
+publishes image input, because that is what this spoke's own gate already
+admits (#147). Its four prices are published **uniform across the shared
+members** — or, when the group picked a
 **hub price** (the member whose prices label the whole pool), from that member
 even when the others disagree: the picker lives in the group's drawer on the
 **Models** page, and the drawer's first row carries the group's **publish

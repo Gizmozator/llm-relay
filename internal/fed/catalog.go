@@ -795,6 +795,13 @@ func catalogModels(rows []store.CatalogShareableModel, healthy func(backendID in
 			// fairness charge for hub-owned models (free within the hub's
 			// family). An old sender never sets it: absent = false = billed.
 			ServerOwned: r.ServerOwned,
+			// The declared capability pair rides the wire (ticket #147): the
+			// receiver persists it so its input gate judges the borrowed row
+			// by the provider's declaration instead of the 'text' column
+			// default. An old sender never sets it: absent = text = the
+			// behaviour of every borrowed row today.
+			InputModalities:  r.InputModalities,
+			OutputModalities: r.OutputModalities,
 		}
 		if healthy != nil && r.BackendID != 0 {
 			// #113: the provider stamps its own probe verdict — the

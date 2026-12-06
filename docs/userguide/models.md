@@ -162,6 +162,17 @@ relay's routing decision). The gate reads the STORED row — the engine's live
 claims are never consulted at request time, so what the drawer shows is exactly
 what the relay means.
 
+**A borrowed federation row carries the provider's declaration (#147).** A model
+you borrowed from a hub or a peering partner shows the pair the *provider's*
+relay declares for its engine: it arrives with the catalog push and refreshes
+whenever the provider re-pushes a changed declaration. There is nothing to
+re-detect on your side (your relay cannot dial a machine that is only reachable
+over the federation channel) and nothing to edit (materialized rows are
+read-only) — the provider's own drawer is where that pair is corrected. A
+borrowed row from a peer that predates this release reads `text`/`text` until
+that peer upgrades. A spoke's model group publishes the union over the members
+it shares, so the pooled name means the same thing on both boxes.
+
 **The output side is advertising, not a wall.** Declared `output_modalities`
 tell clients what to expect; the relay does not verify what the engine returns
 (cheaply verifying generated media is out of scope). `/v1/models` and

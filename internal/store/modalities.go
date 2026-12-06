@@ -316,20 +316,42 @@ func UnionModalities(members []GroupMember, keep func(GroupMember) bool) (in, ou
 		inSet = append(inSet, mem.Model.InputModalities...)
 		outSet = append(outSet, mem.Model.OutputModalities...)
 	}
-	merge := func(vals []string) []string {
-		set := map[string]bool{}
-		for _, v := range vals {
+	return modalitySet(inSet), modalitySet(outSet)
+}
+
+// MergeModalities folds the union over stored CSV lists (ticket #147): the
+// same fold UnionModalities does, one level down — it reads the stored
+// "text,image" form instead of already-parsed model rows, which is what the
+// spoke group publish fold has in hand (it merges SQL columns, not loaded
+// models). Unknown tokens are dropped (the wire and the gate read the closed
+// enum), and an empty fold is the text default.
+func MergeModalities(csvs []string) []string {
+	var vals []string
+	for _, csv := range csvs {
+		known, _ := ParseModalities(csv)
+		vals = append(vals, known...)
+	}
+	return modalitySet(vals)
+}
+
+// modalitySet is the shared tail of both folds: sort + dedupe down to the
+// known enum and apply the text floor, so a fold that says nothing still
+// says "text" out loud. One implementation keeps UnionModalities (the local
+// group view) and MergeModalities (the federation wire) from drifting.
+func modalitySet(vals []string) []string {
+	set := map[string]bool{}
+	for _, v := range vals {
+		if isKnownModality(v) {
 			set[v] = true
 		}
-		if len(set) == 0 {
-			return []string{ModalityText}
-		}
-		out := make([]string, 0, len(set))
-		for v := range set {
-			out = append(out, v)
-		}
-		sort.Strings(out)
-		return out
 	}
-	return merge(inSet), merge(outSet)
+	if len(set) == 0 {
+		return []string{ModalityText}
+	}
+	out := make([]string, 0, len(set))
+	for v := range set {
+		out = append(out, v)
+	}
+	sort.Strings(out)
+	return out
 }

@@ -18,6 +18,7 @@ User-facing description: [`docs/userguide/models.md` → Modalities](../userguid
 | behavioural matrix, direction pins, garbage bounds | `internal/store/modalities_detect_test.go` |
 | the table pin + the "a rule is data, not code" pin + the panic-containment pin | `internal/store/modalities_config_internal_test.go` |
 | probe-level matrix (what an engine's JSON actually detects to) | `internal/proxy/modality_test.go` (`TestProbeDetectsModalities`) |
+| the federation wire (a borrowed row's pair is its PROVIDER's declaration, not a local guess) | `internal/fed/frames.go` (`CatalogModel`) + `internal/store/fedmaterialize.go` (`sanitizeFedModalities`) |
 
 The table is **compiled in** — deliberately. There is no settings key, no
 migration and no UI: a maintainer extends it by PR, with the real engine in
@@ -184,6 +185,23 @@ what the drawer detected, and what it should have been. A fix then follows
 [Adding a new engine's modality shape](#adding-a-new-engine39s-modality-shape)
 below — usually one PATH or KEYWORD entry plus the three tests it names, with the
 reported entry pasted in verbatim as the fixture.
+
+## A federated row's pair is its provider's (#147)
+
+Detection is a LOCAL act: it reads an engine this box can dial. A borrowed
+(materialized) row on a synthetic `peer://`/`hub://` backend has no engine here
+to ask — re-detect is refused for those backends and the borrowed-row PATCH door
+(#116) does not write these columns — so the pair a borrowed row carries is the
+PROVIDER relay's own declaration, arriving on the catalog frame and refreshing
+whenever the provider re-pushes a changed one. That refresh is the only repair
+path the row has, which is why the materializer's UPDATE arms write the pair
+(whereas the admin's `enabled`/`visibility`/`fed_visibility` overrides survive
+every push). A frame from a peer that predates #147 carries nothing, and the
+row keeps the `text` column default — additive wire, no version pairing. The
+wire fields, the sanitizing rule, and what a spoke GROUP publishes (the union
+over its shareable members) are in
+[federation.md](federation.md) → *What a borrowed row declares about
+modalities*.
 
 ## Adding a new engine's modality shape
 

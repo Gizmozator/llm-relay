@@ -594,6 +594,15 @@ type FedModelInput struct {
 	// online for the row is "channel alive AND this flag". nil = the frame
 	// carries no claim (pre-#113 sender) → online (today's behaviour).
 	ProviderOnline *bool
+	// InputModalities / OutputModalities (#147): the provider's declared
+	// capability pair, written onto the materialized row so the local proxy's
+	// input gate judges the borrowed row by what the provider's engine
+	// actually accepts instead of the 'text' column default. Untrusted input:
+	// sanitizeFedModalities filters it to the closed enum before either arm
+	// writes, and a frame that carries nothing (a pre-#147 peer) lands 'text'
+	// — exactly the row a pre-#147 materialization produced.
+	InputModalities  []string
+	OutputModalities []string
 }
 
 // PriceGateOutcome is what one UpsertFedModel call did about #59's price
@@ -813,6 +822,10 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 	if in.ProviderOnline != nil && !*in.ProviderOnline {
 		provOnline = 0
 	}
+	// #147 declared modalities: sanitized like the fast-pass and output-limit
+	// claims above, because a frame is a peer's claim and the columns are what
+	// the local input gate enforces.
+	inMods, outMods := sanitizeFedModalities(in.InputModalities, in.OutputModalities)
 	if err == nil { // existing row: update in place, keep its id
 		newPrice := [4]int64{in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite}
 		if newPrice != curPrice {
@@ -821,7 +834,11 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 			// wait in the pending columns and price_pending disables serving
 			// until the admin accepts (or the provider restores the stored
 			// prices, which auto-clears). Every non-price field still applies
-			// (the provider owns those). #116: the admin-owned trio (enabled,
+			// (the provider owns those) — including the #147 modality pair:
+			// the declaration belongs to the provider's engine, so a re-push
+			// that changes it is the provider correcting its own catalog and
+			// must land (see sanitizeFedModalities for why refreshing is also
+			// the only repair path). #116: the admin-owned trio (enabled,
 			// visibility, fed_visibility) is NOT written here — a re-push must
 			// never resurrect a disabled row or undo a share override. The
 			// audit line is part of this transaction: a gated row with no
@@ -831,14 +848,15 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 				concurrency_limit=?, busy_threshold_pct=?, max_tokens_cap=?, max_tokens_default=?,
 				alias=?, fed_wire_name=?,
 				fastpass_mode=?, fastpass_schedule=?, fastpass_limit=?, fastpass_slots=?,
-				server_owned=?, fed_provider_online=?, price_pending=1,
+				server_owned=?, fed_provider_online=?, input_modalities=?, output_modalities=?,
+				price_pending=1,
 				pending_price_in=?, pending_price_out=?, pending_price_cache_read=?,
 				pending_price_cache_write=? WHERE id=?`,
 				in.Name, in.UpstreamModel,
 				in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit, in.BusyThresholdPct,
 				capV, defV,
 				nullable(wantAlias), wire, fpMode, fpSchedule, fpLimit, fpSlots,
-				b2i(in.ServerOwned), provOnline,
+				b2i(in.ServerOwned), provOnline, inMods, outMods,
 				in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite, rowID); err != nil {
 				return PriceGatePending, err
 			}
@@ -898,12 +916,13 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 				concurrency_limit=?, busy_threshold_pct=?, max_tokens_cap=?, max_tokens_default=?,
 				alias=?, fed_wire_name=?,
 				fastpass_mode=?, fastpass_schedule=?, fastpass_limit=?, fastpass_slots=?,
-				server_owned=?, fed_provider_online=? WHERE id=?`,
+				server_owned=?, fed_provider_online=?, input_modalities=?, output_modalities=?
+				WHERE id=?`,
 				in.Name, in.UpstreamModel,
 				in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit, in.BusyThresholdPct,
 				capV, defV,
 				nullable(wantAlias), wire, fpMode, fpSchedule, fpLimit, fpSlots,
-				b2i(in.ServerOwned), provOnline, rowID); err != nil {
+				b2i(in.ServerOwned), provOnline, inMods, outMods, rowID); err != nil {
 				return PriceGatePending, err
 			}
 			return PriceGatePending, tx.Commit()
@@ -913,13 +932,14 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 			concurrency_limit=?, busy_threshold_pct=?, max_tokens_cap=?, max_tokens_default=?,
 			alias=?, fed_wire_name=?,
 			fastpass_mode=?, fastpass_schedule=?, fastpass_limit=?, fastpass_slots=?,
-			server_owned=?, fed_provider_online=?, price_pending=0, pending_price_in=NULL, pending_price_out=NULL,
+			server_owned=?, fed_provider_online=?, input_modalities=?, output_modalities=?,
+			price_pending=0, pending_price_in=NULL, pending_price_out=NULL,
 			pending_price_cache_read=NULL, pending_price_cache_write=NULL WHERE id=?`,
 			in.Name, in.UpstreamModel, in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite,
 			in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit, in.BusyThresholdPct,
 			capV, defV,
 			nullable(wantAlias), wire, fpMode, fpSchedule, fpLimit, fpSlots,
-			b2i(in.ServerOwned), provOnline, rowID); err != nil {
+			b2i(in.ServerOwned), provOnline, inMods, outMods, rowID); err != nil {
 			return PriceGateNone, err
 		}
 		// #128 rename-after-accept: this arm renames the row when the frame
@@ -970,7 +990,8 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 		return PriceGateNone, err
 	} else if has {
 		if err := insertMaterializedModel(tx, backendID, in, wantAlias, wire,
-			fpMode, fpSchedule, fpLimit, fpSlots, capV, defV, provOnline, false); err != nil {
+			fpMode, fpSchedule, fpLimit, fpSlots, capV, defV, provOnline,
+			inMods, outMods, false); err != nil {
 			return PriceGateNone, err
 		}
 		if err := insertAuditTx(tx, AuditSystem, "model.price_autoaccepted", in.Name,
@@ -992,7 +1013,8 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 	// this transaction: a new borrowed row awaiting acceptance with no trail
 	// is the silent arrival the gate exists to make loud.
 	if err := insertMaterializedModel(tx, backendID, in, wantAlias, wire,
-		fpMode, fpSchedule, fpLimit, fpSlots, capV, defV, provOnline, true); err != nil {
+		fpMode, fpSchedule, fpLimit, fpSlots, capV, defV, provOnline,
+		inMods, outMods, true); err != nil {
 		// No row was created: no gate was set either, so the outcome is
 		// None — a caller must never switch on Birth for a failed upsert
 		// (#124 ocr: Birth+error would log/keep a row that does not exist).
@@ -1011,15 +1033,15 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 
 // insertMaterializedModelCols is the shared column list of the two INSERT
 // arms of UpsertFedModelGated (#128 ocr): the birth gate and the #128
-// auto-accept must land the same 29 columns in the same order — hoisting the
+// auto-accept must land the same 31 columns in the same order — hoisting the
 // list means a future models column cannot silently arrive in one arm only.
 const insertMaterializedModelCols = `INSERT INTO models(backend_id, upstream_model, name, visibility,
 		enabled, price_in, price_out, price_cache_read, price_cache_write, context_length,
 		bench_tok_per_s, concurrency_limit, busy_threshold_pct, max_tokens_cap, max_tokens_default,
 		alias, fed_wire_name, fastpass_mode, fastpass_schedule, fastpass_limit, fastpass_slots, server_owned,
-		fed_provider_online, fed_visibility, price_pending,
+		fed_provider_online, input_modalities, output_modalities, fed_visibility, price_pending,
 		pending_price_in, pending_price_out, pending_price_cache_read, pending_price_cache_write)
-		VALUES(?,?,?,'public',1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'all',`
+		VALUES(?,?,?,'public',1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'all',`
 
 // insertMaterializedModel writes one materialized row on the INSERT side of
 // UpsertFedModelGated, where the frame refers to no existing row. The two
@@ -1031,12 +1053,12 @@ const insertMaterializedModelCols = `INSERT INTO models(backend_id, upstream_mod
 // silently diverge when models grows a column (#128 ocr).
 func insertMaterializedModel(tx *sql.Tx, backendID int64, in FedModelInput,
 	wantAlias, wire string, fpMode, fpSchedule string, fpLimit, fpSlots, capV, defV int64,
-	provOnline int, gated bool) error {
+	provOnline int, inMods, outMods string, gated bool) error {
 	args := []any{backendID, in.UpstreamModel, in.Name, in.PriceIn, in.PriceOut, in.PriceCacheRead,
 		in.PriceCacheWrite, in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit,
 		orDefault(in.BusyThresholdPct, 80), capV, defV,
 		nullable(wantAlias), wire,
-		fpMode, fpSchedule, fpLimit, fpSlots, b2i(in.ServerOwned), provOnline}
+		fpMode, fpSchedule, fpLimit, fpSlots, b2i(in.ServerOwned), provOnline, inMods, outMods}
 	q := insertMaterializedModelCols
 	if gated {
 		q += `1,?,?,?,?)`
@@ -1220,6 +1242,32 @@ func sanitizeFedOutLimits(cap, def int64) (int64, int64) {
 		def = 0
 	}
 	return cap, def
+}
+
+// sanitizeFedModalities turns a frame's declared capability pair (#147) into
+// the stored CSV form before either arm of the upsert writes it. A frame is a
+// peer's claim, so the same rule as every other federated field applies: a
+// value the local PATCH doors would refuse never lands in a column. Per
+// direction: tokens outside the closed enum are dropped (the proxy's input
+// gate and /v1/models read the enum), duplicates collapse, and a direction
+// that ends up empty lands the text default — which is what the column
+// default gave every borrowed row before the field existed, so a pre-#147
+// sender's frame materializes exactly the row it does today.
+func sanitizeFedModalities(in, out []string) (string, string) {
+	return modalityCSV(in), modalityCSV(out)
+}
+
+// modalityCSV canonicalizes one declared list (sorted, deduped, enum-only,
+// text floor) and serializes it for storage. MergeModalities already returns
+// enum-valid tokens, so ModalitiesCSV cannot fail here.
+func modalityCSV(vals []string) string {
+	csv, err := ModalitiesCSV(MergeModalities([]string{strings.Join(vals, ",")}))
+	if err != nil {
+		// Unreachable by construction (MergeModalities emits the enum only),
+		// and the safe answer if that ever stops being true: say "text".
+		return ModalityText
+	}
+	return csv
 }
 
 // sanitizeFedFastpass normalizes a peer frame's fast-pass claim before it
@@ -1762,6 +1810,13 @@ type CatalogShareableModel struct {
 	// traffic). Derived from the backend row, never stored on local rows —
 	// it only persists on materialized rows (models.server_owned).
 	ServerOwned bool `json:"server_owned"`
+	// InputModalities / OutputModalities (ticket #147): the provider's
+	// declared capability pair, read off its own row and published as a
+	// validated list (unknown tokens dropped, empty folded to text). Without
+	// it a borrowed row is text/text at the receiver and the proxy's input
+	// gate refuses traffic the provider would serve.
+	InputModalities  []string `json:"input_modalities"`
+	OutputModalities []string `json:"output_modalities"`
 }
 
 const catalogModelCols = `m.name, m.upstream_model, m.price_in, m.price_out,
@@ -1769,17 +1824,24 @@ const catalogModelCols = `m.name, m.upstream_model, m.price_in, m.price_out,
 	m.concurrency_limit, m.busy_threshold_pct, m.max_tokens_cap, m.max_tokens_default,
 	m.backend_id, COALESCE(o.username,''),
 	m.fastpass_mode, m.fastpass_schedule, m.fastpass_limit, m.fastpass_slots,
-	(b.owner_user_id IS NULL)`
+	(b.owner_user_id IS NULL), m.input_modalities, m.output_modalities`
 
 func scanCatalogModel(row interface{ Scan(...any) error }) (CatalogShareableModel, error) {
 	var c CatalogShareableModel
 	var serverOwned int
+	var inCSV, outCSV string
 	err := row.Scan(&c.Name, &c.UpstreamModel, &c.PriceIn, &c.PriceOut, &c.PriceCacheRead,
 		&c.PriceCacheWrite, &c.ContextLength, &c.BenchTokPerS, &c.ConcurrencyLimit,
 		&c.BusyThresholdPct, &c.MaxTokensCap, &c.MaxTokensDefault, &c.BackendID, &c.Owner,
 		&c.FastpassMode, &c.FastpassSchedule, &c.FastpassLimit, &c.FastpassSlots,
-		&serverOwned)
+		&serverOwned, &inCSV, &outCSV)
 	c.ServerOwned = serverOwned != 0
+	// Canonicalized at the boundary (#147): the wire carries the closed enum,
+	// so a corrupt stored token never leaves the box, and a row that declares
+	// nothing publishes ["text"] — the same statement the column default
+	// makes locally. The receiver re-validates anyway (a frame is untrusted).
+	c.InputModalities = MergeModalities([]string{inCSV})
+	c.OutputModalities = MergeModalities([]string{outCSV})
 	return c, err
 }
 

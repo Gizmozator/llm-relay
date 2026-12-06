@@ -197,6 +197,23 @@ type CatalogModel struct {
 	// stamp is probe-granularity (at most one probe per backend per
 	// minute), so a just-died engine can stay flagged online briefly.
 	Online *bool `json:"online,omitempty"`
+	// InputModalities / OutputModalities (ticket #147) are the provider's
+	// declared capability pair — what its engine accepts as input and emits
+	// as output, over the closed enum text|image|video|audio. A receiving
+	// relay persists them on the borrowed row (models.input_modalities /
+	// output_modalities), and its proxy input gate enforces them: without the
+	// fields every borrowed row read ["text"] and the relay answered
+	// `400 unsupported_modality` for image traffic the provider would happily
+	// serve, with no local repair (re-detect is refused for synthetic
+	// backends and the borrowed-row PATCH cannot write modalities). Optional
+	// and backward-compatible: an old receiver ignores the unknown fields and
+	// the row keeps its 'text' column default, and a frame from an old sender
+	// never sets them — absent = text = today's behaviour, so no hub↔spoke
+	// version pairing is forced. A group's merged entry (ticket #30) carries
+	// the UNION over its shareable members, the same union the spoke's own
+	// catalog and gate show for that name.
+	InputModalities  []string `json:"input_modalities,omitempty"`
+	OutputModalities []string `json:"output_modalities,omitempty"`
 }
 
 // CatalogGroupMember is one group member by MODEL NAME (ids are local to
@@ -206,6 +223,15 @@ type CatalogModel struct {
 // spoke can map the member to its namespaced row (<slug>/<owner>/<model>).
 // Optional and backward-compatible: an old spoke ignores it and maps by the
 // plain name; an ownerless member sends nothing.
+//
+// Neither this nor CatalogGroup carries a modality pair (#147) — deliberately:
+// a group's modalities are a read-time fold over its members on every box
+// (store.UnionModalities), and since #147 every member row crosses the wire
+// with its own pair, so the receiver derives the same union from the rows it
+// actually holds. A group-level declaration would be a second source of truth
+// that can disagree with the members it names (and a spoke's group never
+// arrives as a group frame at all — ticket #30 folds it into one model entry,
+// which does carry the union).
 type CatalogGroupMember struct {
 	ModelName string  `json:"model_name"`
 	Weight    float64 `json:"weight"`

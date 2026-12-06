@@ -567,9 +567,19 @@ Remote-backend channel (relay port, `rb-` tokens, plan
   persists it on the materialized row and zeroes its local fairness
   charge for flagged `hub://` rows, and the hub skips the consume stamp
   on peer traffic for its own server-owned models; absent = not
-  server-owned — an old peer keeps today's billing); a group entry carries
+  server-owned — an old peer keeps today's billing); an optional
+  `input_modalities`/`output_modalities` (ticket #147: the provider's declared
+  capability pair over the closed enum `text|image|video|audio`; the receiver
+  persists it on the borrowed row so its input gate judges the model by what
+  the provider's engine accepts instead of the `text` column default, and a
+  later re-push that changes it refreshes the row — the provider owns the
+  declaration; absent = text, so an old peer's rows land exactly as today and
+  no version pairing is forced; a spoke group's merged entry carries the union
+  over its shareable members); a group entry carries
   `name` plus members
-  as `{model_name,weight}` — **names only, ids never cross the wire**.
+  as `{model_name,weight}` — **names only, ids never cross the wire**. A group
+  frame carries no modality pair (#147): a group's pair is the union over its
+  members, which the receiver folds from the member rows it holds.
 - A spoke pushes its catalog right after `hello_ack` and after every
   debounced (**500 ms**) local change to model sharing/enabled, backend
   enabled or groups. Only `fed_visibility='all'` models are shared from a
@@ -577,8 +587,9 @@ Remote-backend channel (relay port, `rb-` tokens, plan
   spoke does not have, and `owner` resolves against the hub's view of the
   spoke owner — neither means anything at the hub, so the spoke shares
   nobody by name. Ticket #30: an enabled local group rides as **one plain
-  model entry** under the group name (merged conservative metadata, uniform
-  member prices — see *Admin — model groups*); its member rows are never
+  model entry** under the group name (merged conservative numbers and the
+  union of its shareable members' declared modalities, uniform member prices —
+  see *Admin — model groups*); its member rows are never
   sent, and entries the publish validation rejects are held back with a
   logged problem line instead. The hub needs no special case: the entry
   materializes as an ordinary spoke-origin row, and a request for it
