@@ -866,9 +866,21 @@ export interface FedLocalUsageEntry {
   counts: FedCounts;
 }
 
+/** Fairness Total column entry (ticket #146): what one account ACTUALLY
+ *  spent in the window — the Usage page's own figure for that account, not a
+ *  fairness fold. Unlike Consumed it counts every row carrying the account's
+ *  id: self-use, server-owned capacity and the account's own served-side rows
+ *  included. That is the number the panel used to leave the reader to
+ *  reconstruct from a second page. */
+export interface FedSpendEntry {
+  user_id: number;
+  user: string;
+  counts: FedCounts;
+}
+
 export type FedAdminStats =
-  | { role: 'hub'; since: string; until: string; users: FedUserTotals[]; peers: FedPeerTotals[]; local_only: FedLocalOnlyEntry[]; own: FedOwnUsageEntry[]; local: FedLocalUsageEntry[] }
-  | { role: 'spoke'; since: string; until: string; users: FedUserTotals[]; local_only: FedLocalOnlyEntry[]; served_by_source: FedSourceEntry[]; consumed: FedConsumedEntry[]; own: FedOwnUsageEntry[]; local: FedLocalUsageEntry[] }
+  | { role: 'hub'; since: string; until: string; users: FedUserTotals[]; peers: FedPeerTotals[]; local_only: FedLocalOnlyEntry[]; own: FedOwnUsageEntry[]; local: FedLocalUsageEntry[]; spend: FedSpendEntry[]; spend_truncated: boolean }
+  | { role: 'spoke'; since: string; until: string; users: FedUserTotals[]; local_only: FedLocalOnlyEntry[]; served_by_source: FedSourceEntry[]; consumed: FedConsumedEntry[]; own: FedOwnUsageEntry[]; local: FedLocalUsageEntry[]; spend: FedSpendEntry[]; spend_truncated: boolean }
   | { role: 'standalone' };
 
 /** One bucket's latency distribution on the fed performance page (ticket
@@ -946,8 +958,8 @@ export type FedPerfStats =
   | { role: 'spoke' | 'standalone' };
 
 export type FedMyStats =
-  | { role: 'hub'; since: string; until: string; totals: FedUserTotals[]; local_only: FedLocalOnlyEntry[]; own: FedOwnUsageEntry[]; local: FedLocalUsageEntry[]; currency: string }
-  | { role: 'spoke'; since: string; until: string; totals: FedUserTotals[]; local_only: FedLocalOnlyEntry[]; consumed: FedConsumedEntry[]; own: FedOwnUsageEntry[]; local: FedLocalUsageEntry[]; currency: string }
+  | { role: 'hub'; since: string; until: string; totals: FedUserTotals[]; local_only: FedLocalOnlyEntry[]; own: FedOwnUsageEntry[]; local: FedLocalUsageEntry[]; spend: FedSpendEntry[]; spend_truncated: boolean; currency: string }
+  | { role: 'spoke'; since: string; until: string; totals: FedUserTotals[]; local_only: FedLocalOnlyEntry[]; consumed: FedConsumedEntry[]; own: FedOwnUsageEntry[]; local: FedLocalUsageEntry[]; spend: FedSpendEntry[]; spend_truncated: boolean; currency: string }
   | { role: 'standalone' };
 
 /** Per-model federation sharing switch; mirrors the store CHECK: 'off'

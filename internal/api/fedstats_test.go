@@ -199,7 +199,8 @@ func TestFedStatsEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	insertFedRow(t, e, &store.UsageEvent{UserID: aliceID, ModelID: m.ID, Prompt: 4})
+	insertFedRow(t, e, &store.UsageEvent{UserID: aliceID, ModelID: m.ID, Prompt: 4,
+		CostTotal: 7})
 
 	var spoke struct {
 		Role           string `json:"role"`
@@ -221,6 +222,14 @@ func TestFedStatsEndpoints(t *testing.T) {
 		LocalOnly []struct {
 			UserID int64 `json:"user_id"`
 		} `json:"local_only"`
+		// Total column (#146): present on the spoke admin payload too.
+		Spend []struct {
+			UserID int64  `json:"user_id"`
+			User   string `json:"user"`
+			Counts struct {
+				CostMicro int64 `json:"cost_micro"`
+			} `json:"counts"`
+		} `json:"spend"`
 	}
 	if code := getJSON(t, e, "/api/admin/federation/stats", tok, &spoke); code != 200 {
 		t.Fatalf("admin stats spoke = %d", code)
@@ -264,6 +273,20 @@ func TestFedStatsEndpoints(t *testing.T) {
 			t.Errorf("alice is in the ledger and must be dropped from local_only")
 		}
 	}
+	// The Total column (#146) rides the spoke payload too — one entry per
+	// account with usage, carrying the money (cost), not the fairness fold.
+	aliceSpend := 0
+	for _, s := range spoke.Spend {
+		if s.UserID == aliceID {
+			aliceSpend++
+			if s.Counts.CostMicro < 7 {
+				t.Errorf("spoke spend for alice = %+v, want her rows' cost (>=7)", s)
+			}
+		}
+	}
+	if aliceSpend != 1 {
+		t.Errorf("spoke spend = %+v, want exactly one alice entry", spoke.Spend)
+	}
 	// Personal spoke view: the caller's consumed slice plus their own
 	// fairness entry (never the box-level Federation row).
 	var mineSpoke struct {
@@ -278,6 +301,12 @@ func TestFedStatsEndpoints(t *testing.T) {
 			User     string        `json:"user"`
 			Consumed fedCountsJSON `json:"consumed"`
 		} `json:"totals"`
+		Spend []struct {
+			UserID int64 `json:"user_id"`
+			Counts struct {
+				CostMicro int64 `json:"cost_micro"`
+			} `json:"counts"`
+		} `json:"spend"`
 	}
 	if code := getJSON(t, e, "/api/federation/stats", alice, &mineSpoke); code != 200 {
 		t.Fatalf("alice spoke stats = %d", code)
@@ -285,6 +314,12 @@ func TestFedStatsEndpoints(t *testing.T) {
 	if mineSpoke.Role != "spoke" || len(mineSpoke.Consumed) != 1 ||
 		mineSpoke.Consumed[0].User != "alice" {
 		t.Errorf("alice spoke slice = %+v", mineSpoke)
+	}
+	// The Total column is scoped to the caller on the personal endpoint too
+	// (#146): alice never sees another account's figure here.
+	if len(mineSpoke.Spend) != 1 || mineSpoke.Spend[0].UserID != aliceID ||
+		mineSpoke.Spend[0].Counts.CostMicro < 7 {
+		t.Errorf("alice personal spend = %+v, want only her entry", mineSpoke.Spend)
 	}
 	if mineSpoke.Currency == "" {
 		t.Errorf("spoke personal payload must carry the display currency: %+v", mineSpoke)

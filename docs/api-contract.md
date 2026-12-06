@@ -87,7 +87,7 @@ acting user as the actor.
 ### Usage (personal endpoints always scope to the caller — admins included; the `/api/admin/usage/*` variants are unscoped and accept `user_id` & `key_id` filters)
 Proxy requests may carry `X-Session-Id: <string>`; without it the relay derives a stable session id (hash of key+model+first user message) for conversation-shaped endpoints. Session ids appear on usage rows and as a `group_by` value. Ids ≤128 B are stored verbatim; longer values are stored as their stable `h:<sha256>` digest (#72), so an oversized id groups consistently but never lands raw.
 All four usage reads (`summary`, `detail`, `requests`, `requests/export`) share the `key_id=<id>` filter (#44): narrow everything to the requests made with one access token. `key_id` must be a **positive** integer — `0` (the store's no-filter sentinel) and negatives are `400`, never a silently-widening filter. On the **personal** routes the id must be one of the caller's own keys — a foreign or unknown id is `400` (`unknown or foreign key_id`; the filter must not double as a probe for other users' key ids); a store failure behind that check is `500 "internal error"` like every other DB fault, never a 400 carrying driver text. The **admin** routes may name any key and combine `key_id` with `user_id`. Rows that never had a local key (the synthetic federation key, `api_key_id 0`) stay visible with no key filter and are excluded when a specific key is picked.
-- `GET /api/usage/summary?from&to&model=&key_id=&group_by=day|user|key|model|ip|endpoint|session&tz_offset=` (default `group_by=day`; `model` = **alias-folded** match (#24): matches either the canonical name or the alias of the resolved model row, and `group_by=model` folds alias requests into the canonical bucket — one model never splits across its two names; rows whose model row is gone keep their raw name)
+- `GET /api/usage/summary?from&to&model=&key_id=&group_by=day|user|user_id|key|model|ip|endpoint|session&tz_offset=` (default `group_by=day`; `model` = **alias-folded** match (#24): matches either the canonical name or the alias of the resolved model row, and `group_by=model` folds alias requests into the canonical bucket — one model never splits across its two names; rows whose model row is gone keep their raw name; `group_by=user_id` (#146) buckets by the account's **id** (`"0"` = this box's own federation identity — a spoke's served rows, which the Total column does not list as an account) instead of the display name, so deleted users never collapse into one bucket — this is what the fairness panel's Total column reads, so that figure is this endpoint's figure by construction)
   → `{"currency":"EUR","totals":{"requests":0,"prompt_tokens":0,"completion_tokens":0,"cached_tokens":0,"cache_write_tokens":0,"cost_micro":0},"groups":[{"key":"2026-11-20","label":"2026-11-20","requests":0,"prompt_tokens":0,"completion_tokens":0,"cached_tokens":0,"cache_write_tokens":0,"cost_micro":0}],"truncated":false}`
   `truncated` (#49): `true` when the bucket list hit the server cap (10 000 buckets). `group_by=session`/`ip` bucket on client-influenced values (the stored session id — verbatim or `h:<sha256>` digest per #72 — and the client IP), so the materialized set is hard-bounded; the cap cuts after `ORDER BY key`, so hidden buckets can include cost-heavy ones while `totals` stay exact. Day buckets can never exceed the retention bound, so the flag only ever flips on the client-mintable dimensions. **`group_by=user` is the exception (#150)**: its labels are resolved in Go, so the cap counts distinct **user ids** *before* same-label buckets are folded — when it bites, a label bucket can be **partly** materialized (e.g. `(deleted user)` covering the first few of many deleted accounts) and later labels are dropped whole, where the other dimensions only ever drop whole buckets. The promise is the same either way: `truncated: true` says the list is short and `totals` stay exact. The dashboard banners the note when it is set.
   (`key`/`label`: day → date string; user → the account's username, plus the **full** identity vocabulary of `usage_log.user_id` (#150): `(deleted user)` **only** for a real `user_id ≥ 1` whose `users` row is gone, `federation` for this box serving the federation (a spoke's own served rows, `user_id 0`), `Federation` for the remote side unsplit (`-1`), `Federation - <hub>` for one federation through one hub connection, and `Peer: <partner>` for a peering partner org — the fairness ledger's own names, so the Usage and Fairness pages cannot name one row differently. Those labels are display text, not keys (a summary bucket carries no id), so a consumer that must tell an account from an identity reads the row's `user_id` on the detail/requests feeds and never infers origin from the label text; key → the key name **as recorded on the row** (`usage_log.key_name`, #152 — it survives the key row being deleted), or `federation` (`federation · <peer>` when the row names a hosting peer) for rows that never had a local key — the synthetic federation key, `api_key_id 0` — and `(deleted key)` only when the row names a local key but carries no name of its own (a row that predates the snapshot and whose key row is gone); model → model name; ip → client IP; endpoint → endpoint id)
@@ -306,14 +306,18 @@ all-time windows).
     `{"role":"hub","since":"…","until":"","users":[{"user_id":4,"user":"alice",
     "served":{…},"consumed":{…}}],"peers":[{"peer_id":3,"peer":"home-server",
     "served":{…},"consumed":{…}}],"local_only":[{"user_id":7,"user":"bob",
-    "counts":{…}}],"own":[{"user_id":4,"user":"alice","counts":{…}}],"local":[{"user_id":4,"user":"alice","counts":{…}}]}` — user entries are keyed by `user_id`
+    "counts":{…}}],"own":[{"user_id":4,"user":"alice","counts":{…}}],"local":[{"user_id":4,"user":"alice","counts":{…}}],"spend":[{"user_id":4,"user":"alice","counts":{…}}],"spend_truncated":false}` — user entries are keyed by `user_id`
     (deleted users share the `"(deleted user)"` label but stay distinct
     entries); a peer's `served` sums the rows naming it as host, its
     `consumed` is owner-level (every consumed row of the peer's owner —
     an owner with several peers carries the same total under each).
-    Three passes feed the per-user table: (1) cross-peer flows — each wrote
+    Three of the five passes `FedUserTotals` runs feed the per-user table on a
+    hub (passes 4–5 are the spoke's federation passes): (1) cross-peer flows —
+    each wrote
     a `consumed` row on the spender and a `served` row on the hosting peer's
-    owner; (2) **hub-hardware serving credited through a backend owner**
+    owner (both are real rows, each carrying its own `user_id` — which is why
+    the host's `spend` below counts that served row); (2) **hub-hardware
+    serving credited through a backend owner**
     (ticket #12): a federated row served by this relay's own hardware
     (`fed_peer_id` NULL) whose serving model's backend has an
     `owner_user_id` credits that owner with the serving; (3) **local
@@ -347,10 +351,42 @@ all-time windows).
     books, now surfaced instead of invisible. HARD RULE (both columns): they
     never enter `served`, `consumed` or any net, anywhere; fairness stays
     cross-party-only and the red limit keeps gating on the ledger net alone.
+    `spend` (#146) is the **Total** column and the one honest exception to that
+    framing: each account's ACTUAL spend in the window — **every row carrying
+    their `user_id`**, self-use and server-owned capacity included, and the
+    `served` rows pass 1 wrote in that account's own name included as well (the
+    mirror row `proxy.fedMirrorRow` stamps `user_id = host`, so it is a row of
+    the host's own and the reconciliation identity depends on it being counted).
+    What is NOT in it is the served credit the ledger **derives** from another
+    account's row: passes 2 and 3 credit `backends.owner_user_id` from a row
+    whose `user_id` is the spender, so that credit moves `served` and Net and is
+    not money this account spent. Because the filter is exactly `user_id` +
+    window, this figure and `GET /api/usage/summary` for the same account cannot
+    drift — stamped or derived, it is the same set of rows. It is produced by
+    the Usage page's own aggregation (`store.FedUserSpend` → the bucketed half
+    of `SummarizeUsage`, `usageGroups`, `group_by=user_id`, the same
+    `since`/`until`), never by a second hand-written sum. Entries are
+    sorted by `user_id` ascending (the raw buckets arrive in the TEXT order of
+    the cast id), and an account with no entry spent **nothing** — the panel
+    renders that as 0 and reserves an em-dash for `spend_truncated` and for a
+    derived non-account band (the Federation account or a per-connection row,
+    which have no `user_id` bucket to answer with; `user_id` 0 is named the same
+    way but no pass emits it).
+    `consumed + own + local` does NOT have to equal it: the leftovers are rows
+    stamped `served` that carry this account's own id (the mirror credit for
+    traffic its own spoke hardware served) and rows whose model row is gone
+    (#155) — both counted here and in no fairness column.
+    `spend_truncated` (#146) says the store's per-query bucket cap bit — more
+    spending accounts in the window than one pass lists. `spend` is then
+    **empty** (never a partial list: a missing account would read as "spent
+    nothing") and the panel marks the column unavailable. The column is
+    display-only, so this never fails the payload: the ledger, own and local
+    are still exact, and no stats response turns into a 500 over a
+    presentation figure.
   - spoke: `{"role":"spoke","since":"…","until":…,"users":[{"user_id":-1,"user":
     "Federation","served":{…},"consumed":{…}},…],"local_only":[…],"served_by_source":
     [{"fed_user":"hub-alice","counts":{…}}],"consumed":[{"user_id":4,"user":"alice",
-    "counts":{…}}],"own":[{"user_id":4,"user":"alice","counts":{…}}],"local":[{"user_id":4,"user":"alice","counts":{…}}]}` — the spoke's own fairness ledger (plan
+    "counts":{…}}],"own":[{"user_id":4,"user":"alice","counts":{…}}],"local":[{"user_id":4,"user":"alice","counts":{…}}],"spend":[{"user_id":4,"user":"alice","counts":{…}}],"spend_truncated":false}` — the spoke's own fairness ledger (plan
     2026-11-25-spoke-fairness): per local user, `consumed` is their local
     cross-user spending **plus** their spending on hub-hosted (synthetic
     backend) models — except hub server-owned rows (ticket #47: the frame
@@ -445,7 +481,7 @@ all-time windows).
   `"currency"` (the display currency, EUR default) so the personal **My
   fairness** page needs no admin endpoint: hub → `{"role":"hub",
   "since":…,"until":…,"totals":[one FedUserTotal],"local_only":[caller's entry
-  or empty],"own":[caller's entry or empty],"local":[caller's entry or empty],"currency":"EUR"}` — the caller's served (their hosted models serving other
+  or empty],"own":[caller's entry or empty],"local":[caller's entry or empty],"spend":[caller's entry or empty],"spend_truncated":false,"currency":"EUR"}` — the caller's served (their hosted models serving other
   accounts, local and federated alike) and consumed (their spending on others'
   hardware); `local_only` carries their unattributable usage when the ledger
   has no entry for them (the personal "nothing to attribute" signal,
@@ -454,7 +490,7 @@ all-time windows).
   (#56: consumption on the relay's own server-owned backends) — same
   definitions as the admin view's; spoke → `{"role":"spoke",
   "since":…,"until":…,"totals":[one FedUserTotal],"local_only":[…],"consumed":[caller's
-  slice],"own":[caller's entry or empty],"local":[caller's entry or empty],"currency":"EUR"}` — the caller's own fairness entry (their owned backends serving others vs
+  slice],"own":[caller's entry or empty],"local":[caller's entry or empty],"spend":[caller's entry or empty],"spend_truncated":false,"currency":"EUR"}` — the caller's own fairness entry (their owned backends serving others vs
   their spending, local and hub-model alike; the box-level Federation row never
   appears in a personal view) plus the raw federated-model slice (served rows to
   the hub belong to the box, not to a session user); standalone → `{"role":"standalone"}`.

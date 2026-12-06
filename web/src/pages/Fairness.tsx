@@ -66,6 +66,8 @@ export default function FairnessPage() {
             localOnly={d.local_only}
             own={d.own}
             local={d.local}
+            spend={d.spend}
+            spendTruncated={d.spend_truncated}
             winLabel={winLabel}
             currency={currency}
             variant="personal"

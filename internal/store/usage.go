@@ -178,6 +178,13 @@ type UsageFilter struct {
 	From     string // YYYY-MM-DD inclusive, "" = open
 	To       string // YYYY-MM-DD inclusive, "" = open
 	Since    string // RFC3339 UTC inclusive, "" = open (live-window queries)
+	// Until is the RFC3339 UTC EXCLUSIVE upper bound, "" = open. The
+	// federation windows are RFC3339-bounded (their calendar month/week
+	// presets), so a fairness figure that must mean "exactly the window the
+	// ledger used" can ask for it here instead of hand-copying a predicate
+	// (#146 — see store.FedUserSpend). Independent of From/To: a caller that
+	// sets both gets the intersection.
+	Until string
 	// TZOffset shifts day bucketing and the From/To bounds to a viewer's
 	// clock: minutes east of UTC (120 = UTC+2, -60 = UTC-1). 0 — the
 	// default — keeps every query byte-identical to plain UTC, so callers
@@ -203,6 +210,12 @@ func (f *UsageFilter) where() (string, []any) {
 		// ts is stored as UTC RFC3339 text, so lexicographic >= is exact.
 		conds = append(conds, `u.ts >= ?`)
 		args = append(args, f.Since)
+	}
+	if f.Until != "" {
+		// Exclusive upper bound, same lexicographic-exact comparison (ts is
+		// UTC RFC3339 text) — the shape the federation windows hand back.
+		conds = append(conds, `u.ts < ?`)
+		args = append(args, f.Until)
 	}
 	if f.UserID != 0 {
 		conds = append(conds, `u.user_id = ?`)
@@ -307,11 +320,49 @@ const usageAggs = `COUNT(*), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(comple
 // router and ValidGroupBy cannot disagree about the dimension's name.
 const groupByUser = "user"
 
-var groupExprs = map[string]string{
-	"day": `substr(u.ts, 1, 10)`,
+// groupDim is one bucket dimension: the expression that names the bucket and
+// the joins that expression needs. Nothing else decides the join set — the
+// WHERE clause of every usage filter only ever references `u.` (its model
+// match is a subquery, not a join), so a bucket that names no alias scans
+// usage_log alone. That is not a micro-optimisation: the fairness panel polls
+// group_by=user_id on a timer (#146) and never needed the peers/models
+// lookups the other dimensions do (#146 OCR round).
+type groupDim struct {
+	expr  string
+	joins string
+}
+
+const (
+	// Each join carries its own leading newline, so a dimension with none still
+	// reads as one clean line (`FROM usage_log u WHERE …`).
+	joinPeers  = "\n\t\tLEFT JOIN peers p ON p.id = u.fed_peer_id"
+	joinModels = "\n\t\tLEFT JOIN models m ON m.id = u.model_id"
+)
+
+var groupDims = map[string]groupDim{
+	"day": {expr: `substr(u.ts, 1, 10)`},
 	// "user" is deliberately absent: see groupByUser. A plain
 	// COALESCE(us.username, '(deleted user)') here is what made every
-	// federation and peering identity read as a deletion (#150).
+	// federation and peering identity read as a deletion (#150) — and it is
+	// also why no dimension needs the users join any more: the identity
+	// vocabulary lives in Go (UserLabeler), not in a joined column.
+	// Per-account id bucket (#146): the fairness panel needs each account's
+	// actual spend keyed by the SAME id the ledger folds on, and "user"
+	// buckets by the resolved LABEL — which folds same-name accounts into one
+	// bucket and cannot be mapped back to an id. Deliberately UNLABELLED:
+	// store.FedUserSpend parses this key as an id and skips 0, so running the
+	// identity vocabulary (UserLabeler) over it would break the parse and
+	// relabel box-level traffic as an account. CAST to TEXT because a bucket
+	// key is scanned as a string. This is the Usage page's ONE aggregation
+	// with a different bucket expression, which is the point: the panel's
+	// Total column cannot drift from the Usage page because it IS the Usage
+	// page's query (no fourth hand-written predicate — #95/#106).
+	// Buckets come back in `ORDER BY gk` — TEXT order, so these id buckets
+	// sort "10" before "2". Harmless for a column folded by id (the panel
+	// renders the ledger's own order), but a caller that rendered the raw
+	// bucket order would show accounts out of numeric order: sort by the
+	// parsed id, never by the key string.
+	"user_id": {expr: `CAST(COALESCE(u.user_id, 0) AS TEXT)`},
 	// A row with no local key (api_key_id 0/NULL — the synthetic federation
 	// key) never had a key to delete: it is federation/spoke traffic and
 	// buckets under the federation marker. Only a row that names a local key
@@ -319,9 +370,9 @@ var groupExprs = map[string]string{
 	// means the key was already gone when the row was recorded. The federation
 	// marker names the hosting peer ONLY in the admin all-users view
 	// (keyGroupExprAdmin); a personal route must not learn another user's peer
-	// name, so it uses the bare marker (keyGroupExprScoped). SummarizeUsage
-	// picks per scope.
-	"key": keyGroupExprAdmin,
+	// name, so it uses the bare marker (keyGroupExprScoped). groupDimFor
+	// picks the pair per scope.
+	"key": {expr: keyGroupExprAdmin, joins: joinPeers},
 	// Alias-folded (ticket #24): a client that still asks for the plain
 	// name and one that asks for the canonical namespaced name resolve to
 	// the SAME model row (model_id), so grouping on the raw
@@ -330,10 +381,28 @@ var groupExprs = map[string]string{
 	// alias — group requests keep the group name (their model_id is the
 	// serving MEMBER, whose alias is not the group name), and rows whose
 	// model row is gone keep the raw name. See modelFoldExpr.
-	"model":    modelFoldExpr,
-	"ip":       `COALESCE(u.client_ip, '(unknown)')`,
-	"endpoint": `u.endpoint`,
-	"session":  `COALESCE(substr(u.session_id, 1, 12), '(none)')`,
+	"model":    {expr: modelFoldExpr, joins: joinModels},
+	"ip":       {expr: `COALESCE(u.client_ip, '(unknown)')`},
+	"endpoint": {expr: `u.endpoint`},
+	"session":  {expr: `COALESCE(substr(u.session_id, 1, 12), '(none)')`},
+}
+
+// groupDimFor picks the bucket dimension for a scope. The by-key label names
+// the hosting peer only in the admin all-users view — a personal scope must not
+// learn another user's peer name (mirrors the detail route zeroing fed_peer),
+// so it gets the bare marker, and that marker names no table: its join set is
+// empty too. The pair moves through this one function so an expression can
+// never be swapped without its joins (#146 OCR: the scoped by-key view is the
+// hot path and was paying for the peers lookup it could not read).
+func groupDimFor(groupBy string, allUsers bool) (groupDim, bool) {
+	dim, ok := groupDims[groupBy]
+	if !ok {
+		return groupDim{}, false
+	}
+	if groupBy == "key" && !allUsers {
+		return groupDim{expr: keyGroupExprScoped}, true
+	}
+	return dim, true
 }
 
 // modelFoldExpr buckets a usage row by its model's CANONICAL name: when the
@@ -384,7 +453,7 @@ func ValidGroupBy(groupBy string) bool {
 	if groupBy == groupByUser {
 		return true
 	}
-	_, ok := groupExprs[groupBy]
+	_, ok := groupDims[groupBy]
 	return ok
 }
 
@@ -417,18 +486,62 @@ func SummarizeUsage(ctx context.Context, db *sql.DB, f *UsageFilter, groupBy str
 	if err := f.scopedErr(); err != nil {
 		return UsageGroup{}, nil, false, err
 	}
-	byUser := groupBy == groupByUser
-	expr, ok := groupExprs[groupBy]
-	if !ok && !byUser {
+	if !ValidGroupBy(groupBy) {
 		return UsageGroup{}, nil, false, fmt.Errorf("bad group_by %q", groupBy)
 	}
-	// The by-key label names the hosting peer only in the admin all-users
-	// view; a personal scope gets the bare federation marker so it cannot
-	// learn another user's peer name (mirrors the detail route zeroing
-	// fed_peer). See keyGroupExpr{Admin,Scoped}.
-	if groupBy == "key" && !f.AllUsers {
-		expr = keyGroupExprScoped
+	totals, err := usageTotals(ctx, db, f)
+	if err != nil {
+		return totals, nil, false, err
 	}
+	groups, truncated, err := usageGroups(ctx, db, f, groupBy)
+	if err != nil {
+		return totals, groups, truncated, err
+	}
+	return totals, groups, truncated, nil
+}
+
+// usageTotals is SummarizeUsage's ungrouped aggregate: one pass over the
+// filtered set, no bucket list. Split out of SummarizeUsage (not copied) so a
+// caller that only wants buckets — store.FedUserSpend, which every fairness
+// page polls on a timer — never pays for an aggregate it throws away.
+func usageTotals(ctx context.Context, db *sql.DB, f *UsageFilter) (UsageGroup, error) {
+	// Checked here as well as in SummarizeUsage: a direct caller must not be
+	// able to skip the scope guard and aggregate the whole ledger.
+	if err := f.scopedErr(); err != nil {
+		return UsageGroup{}, err
+	}
+	where, args := f.where()
+	totals := UsageGroup{}
+	err := db.QueryRowContext(ctx, `SELECT `+usageAggs+`
+		FROM usage_log u`+where, args...).
+		Scan(&totals.Requests, &totals.Prompt, &totals.Completion, &totals.Cached, &totals.CacheWrite,
+			&totals.Images, &totals.CostImages, &totals.CostMicro)
+	if err != nil {
+		return totals, err
+	}
+	return totals, nil
+}
+
+// usageGroups is SummarizeUsage's bucketed aggregate: the group_by expression,
+// the cap and the honest `truncated` flag. It repeats the precondition checks
+// so a direct caller cannot bypass them, and returns the same values
+// SummarizeUsage does for them.
+func usageGroups(ctx context.Context, db *sql.DB, f *UsageFilter, groupBy string) ([]UsageGroup, bool, error) {
+	if err := f.scopedErr(); err != nil {
+		return nil, false, err
+	}
+	// group_by=user is not a SQL expression — its labels come from Go (#150) —
+	// so it is routed here rather than rejected by the guard below. Every
+	// caller of the bucketed aggregate (SummarizeUsage, and store.FedUserSpend
+	// through it) therefore sees exactly the dimensions ValidGroupBy admits.
+	if groupBy == groupByUser {
+		return summarizeByUser(ctx, db, f)
+	}
+	dim, ok := groupDimFor(groupBy, f.AllUsers)
+	if !ok {
+		return nil, false, fmt.Errorf("bad group_by %q", groupBy)
+	}
+	expr, joins := dim.expr, dim.joins
 	where, args := f.where()
 
 	// Day buckets split at the viewer's local midnight when an offset is
@@ -448,29 +561,11 @@ func SummarizeUsage(ctx context.Context, db *sql.DB, f *UsageFilter, groupBy str
 		exprArgs = append(exprArgs, fmt.Sprintf("%+d minutes", f.TZOffset))
 	}
 
-	totals := UsageGroup{}
-	err := db.QueryRowContext(ctx, `SELECT `+usageAggs+`
-		FROM usage_log u`+where, args...).
-		Scan(&totals.Requests, &totals.Prompt, &totals.Completion, &totals.Cached, &totals.CacheWrite,
-			&totals.Images, &totals.CostImages, &totals.CostMicro)
-	if err != nil {
-		return totals, nil, false, err
-	}
-
-	if byUser {
-		// The by-user dimension labels in Go (see summarizeByUser).
-		groups, truncated, err := summarizeByUser(ctx, db, f)
-		return totals, groups, truncated, err
-	}
-
 	rows, err := db.QueryContext(ctx, `SELECT `+expr+` AS gk, `+usageAggs+`
-		FROM usage_log u
-		LEFT JOIN users us ON us.id = u.user_id
-		LEFT JOIN peers p ON p.id = u.fed_peer_id
-		LEFT JOIN models m ON m.id = u.model_id`+where+
+		FROM usage_log u`+joins+where+
 		` GROUP BY gk ORDER BY gk LIMIT ?`, append(append(exprArgs, args...), usageGroupCap+1)...)
 	if err != nil {
-		return totals, nil, false, err
+		return nil, false, err
 	}
 	defer rows.Close()
 	groups := []UsageGroup{}
@@ -485,12 +580,12 @@ func SummarizeUsage(ctx context.Context, db *sql.DB, f *UsageFilter, groupBy str
 		var g UsageGroup
 		if err := rows.Scan(&g.Key, &g.Requests, &g.Prompt, &g.Completion, &g.Cached, &g.CacheWrite,
 			&g.Images, &g.CostImages, &g.CostMicro); err != nil {
-			return totals, groups, truncated, err
+			return groups, truncated, err
 		}
 		g.Label = g.Key
 		groups = append(groups, g)
 	}
-	return totals, groups, truncated, rows.Err()
+	return groups, truncated, rows.Err()
 }
 
 // summarizeByUser is the group_by=user dimension (#150). It groups by the raw

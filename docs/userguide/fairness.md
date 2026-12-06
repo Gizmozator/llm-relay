@@ -11,12 +11,14 @@ user and per server. Usage through a federated model is metered to the
 consuming user and credited to the serving account: fairness bookkeeping,
 not billing. The ledger tables carry the token usage itself — requests, new
 input tokens, output tokens and cost per user and per server. Each user is
-**one compact row** — Net (cost, green when giving / red when taking), Served
-and Consumed (cost · requests), Own and Local (tokens · cost, dashes when not
-attributable) — and clicking a row opens an **explained side drawer** with the
-full labeled breakdown: requests, new-input, output and cost for each of
-Served, Consumed, Own, Local and Net, every figure under its own label. The
-table stays narrow and the drawer carries the detail.
+**one compact row** — Total (cost · requests), Net (cost, green when giving /
+red when taking), Served and Consumed (cost · requests), Own and Local (tokens
+· cost, dashes when not attributable) — and clicking a row opens an
+**explained side drawer** with the full labeled breakdown: requests, new-input,
+output and cost for each of Total, Served, Consumed, Own, Local and Net, every
+figure under its own label. The table stays narrow and the drawer carries the
+detail.
+
 The ledger counts
 **cross-account** traffic whichever transport it took: using another account's
 hosted model directly on the hub is credited just like traffic arriving through
@@ -28,7 +30,50 @@ server-owned backends (the relay's own capacity, free inside the family, which
 the ledger deliberately never books). Neither column ever changes served,
 consumed or Net (on a spoke Own's cross-user rows are traffic the ledger
 already books), so fairness stays cross-account and the red limit still gates
-on the ledger alone. An account with nothing attributable in the window has no
+on the ledger alone.
+
+**Total is the money; Net is a score.** Net is a fairness balance — what an
+account's hardware served minus what it consumed, over cross-account traffic
+only — so it is normal for it to be nothing like what the account spent. **Total
+counts every row that carries that account's id**, and nothing else. So your own
+usage and your usage on the relay's own free capacity are in it and in no
+fairness column — and so are the served credits this box books in the account's
+own name, the mirror row a hub writes for traffic your own spoke hardware
+served. What is *not* in it is the served credit the ledger **derives** from
+another account's row: the backend owner credited from a row somebody else
+spent. That credit moves Served and Net, and it is not money this account spent.
+Because the rule is simply "rows carrying this id", Total is always the same
+figure the **Usage** page reports for that account (it is literally the Usage
+aggregation, not a second calculation), so you never have to open a second page
+to check what a Net of −1.97 actually cost. Two honest caveats, both shared with the
+Usage page rather than invented here: the two pages' *windows* are anchored
+differently until #154 lands (the fairness window is a rolling UTC instant, the
+Usage default is local calendar days), so for the same nominal "30 days" the two
+figures can differ by roughly two days of traffic — compare them over a UTC
+month or week preset, where both pages use the same interval; and one request
+that leaves one of your spokes and lands on another spoke of **the same owner**
+writes two rows both credited to you (your consumption plus the host credit the
+hub mirrors), so Total reads double for that request. It is the same pair the
+Usage page bills, so it is a wording caveat about what "spend" counts, not a
+wrong sum.
+
+If the panel says **Total is unavailable for this window**, the account list was
+too large for one pass — the fairness columns are still exact and the amounts are
+on the **Usage** page. A **0** in that column is a different statement: nothing in
+the window carries that account's id, so it spent nothing of its own (the usual
+case is a host whose only ledger presence is a served credit the ledger derives
+from another account's row). Only those two states and a row that is not an
+account at all — this box's own federation identity, a hub connection or a
+peering partner org — are ever without a figure, and the drawer says which one you
+are looking at.
+
+The panel can also find accounts that spent money the ledger cannot attribute to
+anyone and that Own/Local do not cover either (federation-stamped rows the fold
+exempts, or rows whose model row has since been deleted — #155). It then says
+"nothing to attribute between accounts" and lists their totals below, rather than
+claiming the window had no usage.
+
+An account with nothing attributable in the window has no
 row there by design, so the page names those accounts ("nothing to attribute —
 their usage is on the Usage page") instead of leaving a blank that reads as
 missing data. The window is a
@@ -104,9 +149,12 @@ spoke simply keeps counting that traffic as it always did.
 **Everyone sees their own fairness**: every user gets a **My fairness** page —
 their own ledger row (what their hosted models and owned backends served to
 other accounts vs what they spent on hardware owned by others, local and
-federated alike) plus their own display-only **Local** figure — what they ran
-on hardware they own. The other users' rows and the Federation account are
-admin-only views.
+federated alike) plus their own display-only **Own** figure (what they ran on
+hardware they own) and **Local** figure (what they ran on the relay's own
+server-owned capacity). Their **Total** — the same spend the Usage page shows
+for them — sits beside Net for the same reason it does on the admin table: the
+fairness score is not the money. The other users' rows and the Federation
+account are admin-only views.
 
 ## The red limit
 
