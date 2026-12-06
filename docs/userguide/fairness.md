@@ -34,15 +34,18 @@ on the ledger alone.
 
 **Total is the money; Net is a score.** Net is a fairness balance — what an
 account's hardware served minus what it consumed, over cross-account traffic
-only — so it is normal for it to be nothing like what the account spent: your
-own usage and usage on the relay's own free capacity move **Total** and no
-fairness column at all. What your hardware **served** to others is the other
-accounts' spend, not yours: it moves Served and Net and never your Total — the
-spend column counts the rows that carry *your* account id, while the host credit
-is booked from the backend's owner. Total is the same figure the
-**Usage** page reports for that account (it is literally the Usage aggregation,
-not a second calculation), so you no longer have to open a second page to check
-what a Net of −1.97 actually cost. Two honest caveats, both shared with the
+only — so it is normal for it to be nothing like what the account spent. **Total
+counts every row that carries that account's id**, and nothing else. So your own
+usage and your usage on the relay's own free capacity are in it and in no
+fairness column — and so are the served credits this box books in the account's
+own name, the mirror row a hub writes for traffic your own spoke hardware
+served. What is *not* in it is the served credit the ledger **derives** from
+another account's row: the backend owner credited from a row somebody else
+spent. That credit moves Served and Net, and it is not money this account spent.
+Because the rule is simply "rows carrying this id", Total is always the same
+figure the **Usage** page reports for that account (it is literally the Usage
+aggregation, not a second calculation), so you never have to open a second page
+to check what a Net of −1.97 actually cost. Two honest caveats, both shared with the
 Usage page rather than invented here: the two pages' *windows* are anchored
 differently until #154 lands (the fairness window is a rolling UTC instant, the
 Usage default is local calendar days), so for the same nominal "30 days" the two
@@ -58,9 +61,10 @@ If the panel says **Total is unavailable for this window**, the account list was
 too large for one pass — the fairness columns are still exact and the amounts are
 on the **Usage** page. A **0** in that column is a different statement: nothing in
 the window carries that account's id, so it spent nothing of its own (the usual
-case is a host whose only ledger presence is what others spent on its hardware).
-Only those two states and a row that is not an account at all — a spoke's own
-federation identity — are ever without a figure, and the drawer says which one you
+case is a host whose only ledger presence is a served credit the ledger derives
+from another account's row). Only those two states and a row that is not an
+account at all — this box's own federation identity, a hub connection or a
+peering partner org — are ever without a figure, and the drawer says which one you
 are looking at.
 
 The panel can also find accounts that spent money the ledger cannot attribute to

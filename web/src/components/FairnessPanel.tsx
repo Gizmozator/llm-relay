@@ -4,6 +4,7 @@ import type { FedCounts, FedLocalOnlyEntry, FedLocalUsageEntry, FedOwnUsageEntry
 import { fmtInt, fmtMoney, inNewTokens } from '../format';
 import { totalTokens } from '../metrics';
 import { contextSummaryRows, fedLedgerState, localOnlyLabel } from '../pages/fedLedger';
+import { userOrigin } from '../pages/usageKey';
 import { Drawer } from './Drawer';
 import { Empty } from './ui';
 
@@ -33,20 +34,38 @@ const usageFigure = `${usagePage}’s own figure`;
 /** The four honest states of one Total figure (#146 OCR round). An em-dash may
  *  only mean the last two: "spent nothing" is a number, and rendering it as a
  *  gap is the ambiguity this column exists to remove.
- *   - `figure`: the store's entry for this account;
- *   - `zero`: no row in the window carries this account's id. A host whose only
- *     ledger presence is what OTHER accounts spent on its hardware genuinely
- *     spent nothing — `FedUserTotals` credits served through
- *     `backends.owner_user_id`, `FedUserSpend` buckets by `usage_log.user_id`;
- *   - `not-account`: the row is this box's own federation identity (user_id 0),
- *     which the store does not list as an account at all;
- *   - `unknown`: the bucket cap bit, so the list is empty by design. */
+ *   - `figure`: the store's entry for this id;
+ *   - `zero`: no row in the window carries this id and it IS an account
+ *     (user_id ≥ 1) — a host that spent nothing of its own;
+ *   - `not-account`: the row is a box-level ledger identity, never an account.
+ *     Two of the negative bands are DERIVED buckets — the Federation account and
+ *     one per hub connection come from the synthetic backend a row rode
+ *     (`fedIdent` in fedstats.go), not from `usage_log.user_id`, so the ledger
+ *     shows them while the spend query has no bucket to answer with, and "0 ·
+ *     spent nothing of its own" beside a non-zero Consumed would be a lie.
+ *     The peering band is NOT like that: `fed/serve.go` stamps the served row's
+ *     own `user_id` with `PeerLinkVirtualID`, so that org really does have a
+ *     spend bucket and renders a `figure` (pinned by the reconciliation test) —
+ *     consistent with Total being every row carrying the id. `user_id 0` is
+ *     listed here for symmetry with the labeler and is defensive only.
+ *   - `unknown`: the bucket cap bit, so the list is empty by design.
+ *
+ *  Reachability, so the next reader does not assume coverage that is not there:
+ *  `figure` and `zero` are what a real account renders (and what the peering band
+ *  renders — its served rows carry the org's id, so it has a bucket); `unknown`
+ *  appears whenever `spend_truncated` is set (all four endpoints can send it);
+ *  `not-account` is reachable for the two DERIVED bands — the spoke's Federation
+ *  account and its per-connection rows. For `user_id 0` it holds
+ *  only in principle — no store pass today emits a ledger row keyed by 0, so
+ *  that half of the branch is defensive, not exercised. */
 type TotalState = 'figure' | 'zero' | 'not-account' | 'unknown';
 
 function totalState(counts: FedCounts | null, truncated: boolean, userId: number): TotalState {
   if (truncated) return 'unknown';
   if (counts) return 'figure';
-  return userId === 0 ? 'not-account' : 'zero';
+  // The band test is the Usage page's own predicate (#150), not a threshold
+  // copied here: the two pages must agree about which ids were never accounts.
+  return userOrigin({ user_id: userId }) === 'identity' ? 'not-account' : 'zero';
 }
 
 /** The zero figure, so a "spent nothing" account shows 0 the way the Usage page
@@ -367,8 +386,21 @@ function NoFedActivityNote({
  * gone (#155) — so they land in neither `users` nor `local_only` while the
  * spend bucket counts them. Claiming "no usage at all" here would have the panel
  * contradict its own Total column.
+ *
+ * Honest per variant (#50 rule, same as NoFedActivityNote): the personal view
+ * shows one user, and "these accounts" addressed at a reader looking at their
+ * own row is the copy that variant stopped having.
  */
-function SpendOnlyNote() {
+function SpendOnlyNote({ variant }: { variant: FairnessVariant }) {
+  if (variant === 'personal') {
+    return (
+      <p className="dim">
+        You spent in this window, but none of that spend is cross-account traffic the ledger can
+        attribute — self-use, server-owned capacity and rows whose model row is gone all sit outside
+        the fairness fold. Your total is below; the detail is on {usagePage}.
+      </p>
+    );
+  }
   return (
     <p className="dim">
       These accounts spent in this window, but none of that spend is cross-account traffic the ledger
@@ -427,25 +459,30 @@ function OwnColumnFootnote({ role }: { role: FairnessRole }) {
 }
 
 /** What the Total column means (#146). Deliberately blunt: the panel's other
- *  numbers are a fairness double-entry, this one is the money, and the two
- *  were being read as each other. It is the Usage page's own figure for this
- *  account (store.FedUserSpend → the bucketed usage aggregate), so the two
- *  pages cannot disagree. What it adds over Consumed is exactly what the ledger
- *  does not book: self-use on the account's own hardware (Own) and consumption
- *  on server-owned capacity (Local). Served-side rows are NOT in it: a served
- *  row's money belongs to the spender whose `user_id` the row carries, while
- *  the host is credited through `backends.owner_user_id` — different columns of
- *  the same row (#146 OCR: an earlier draft of this sentence claimed a served row
- *  moved Total and not Net, which is wrong twice over — Total never sees it, and
- *  `served` is literally one half of Net). */
+ *  numbers are a fairness double-entry, this one is the money, and the two were
+ *  being read as each other. Total is every row carrying this account's id —
+ *  `store.FedUserSpend` filters on nothing else — so it is ALWAYS the Usage
+ *  page's figure, and that identity is the whole ticket. What "every row"
+ *  includes surprises people in both directions, and two earlier drafts of this
+ *  sentence each got one half wrong (#146 OCR):
+ *    - own usage (Own) and server-owned capacity (Local) are here and in no
+ *      fairness column — the ledger never books them;
+ *    - the served credit this box records IN THE ACCOUNT'S OWN NAME is here too
+ *      (the hub's mirror row carries `user_id = host`, `proxy.fedMirrorRow`),
+ *      which is what makes spend == consumed + own + local + stampedServed
+ *      balance — TestReconcile146LedgerAccountsForSpend;
+ *    - what is NOT here is the served credit the ledger DERIVES from another
+ *      account's row (backend ownership: `b.owner_user_id` of a row whose
+ *      `user_id` is the spender). That moves Served and Net only. */
 function TotalColumnFootnote() {
   return (
     <>
-      <b>Total</b> is everything this account spent in the window — {usageFigure}. <b>Net</b> beside
-      it is a fairness score (served − consumed over cross-account traffic), not a balance: what the
-      ledger does not book — your own usage (<b>Own</b>) and server-owned capacity (<b>Local</b>) —
-      is in Total and in no fairness column. What your hardware <b>served</b> to others is their
-      spend, not yours: it moves Served and Net, never your Total.
+      <b>Total</b> is every row that carries this account’s id — what it spent, plus the served
+      credits this box books in its own name — so it is always {usageFigure}. <b>Net</b> beside it is
+      a fairness score (served − consumed over cross-account traffic), not a balance: what the ledger
+      never books — your own usage (<b>Own</b>) and server-owned capacity (<b>Local</b>) — is in Total
+      and in no fairness column, while the served credit the ledger <b>derives</b> from other
+      accounts’ rows is in Net and in no Total.
     </>
   );
 }
@@ -479,25 +516,34 @@ function TotalUnavailableNote() {
 /** The drawer's honest line when the account spent nothing (#146): the store
  *  returned no bucket because no row in the window carries its id — a fact to
  *  state, not a gap to hide behind an em-dash. The usual case is a host whose
- *  only ledger presence is what others spent on its hardware. */
+ *  only ledger presence is a served credit the ledger DERIVES from other
+ *  accounts' rows (backend ownership); a served row written in this account's
+ *  own name would have given it a bucket, so a 0 rules that out. */
 function TotalNothingText() {
   return (
     <>
       <b>Total</b> is 0: nothing in this window carries this account’s id, so it spent nothing of its
-      own. What its hardware <b>served</b> is other accounts spending on it — that money is theirs,
-      and it sits in Served and Net, not here.
+      own and no served credit was booked in its name. Any <b>Served</b> beside it is credit the
+      ledger derives from other accounts’ rows — that money was theirs, and it sits in Served and
+      Net, not here.
     </>
   );
 }
 
 /** The drawer's line for a row that is not an account at all (#146): user_id 0
- *  is this box serving the federation, which the store deliberately does not
- *  list, so "no entry" means "not this column's question". */
+ *  is this box serving the federation and the two DERIVED negative bands are the
+ *  Federation account and one per hub connection (`fedIdent` derives them from
+ *  the synthetic backend a row rode, so no spend bucket can answer for them).
+ *  The peering band is deliberately not listed: its served rows carry the org's
+ *  own `user_id`, so it has a bucket and renders a figure. None of these was ever
+ *  an account, so "no entry" means "not this column's question", not "spent
+ *  nothing". */
 function TotalNotAnAccountText() {
   return (
     <>
-      This row is this box’s own federation identity, not an account, so it has no spend of its own to
-      report. The traffic it moved belongs to the accounts that spent it.
+      This row is a box-level ledger identity — this box’s own federation identity or one of its hub
+      connections — not an account, so it has no spend of its own to report. The traffic it moved
+      belongs to the accounts that spent it.
     </>
   );
 }
@@ -636,7 +682,7 @@ export function FairnessPanel({ users, localOnly, own, local, spend, spendTrunca
       {state === 'spend-only' && (
         <>
           <Empty label="Nothing to attribute between accounts in this window." />
-          <SpendOnlyNote />
+          <SpendOnlyNote variant={variant} />
           <OwnLocalSummary rows={summary} currency={currency} truncated={spendTruncated} />
         </>
       )}
@@ -652,7 +698,7 @@ export function FairnessPanel({ users, localOnly, own, local, spend, spendTrunca
                   </th>
                   <th
                     className="num"
-                    title="Fairness score, not a balance: served − consumed over cross-account traffic. Your own usage and server-owned capacity are in Total, not here; served-side rows ARE here — they are what others spent on this account’s hardware, not this account’s own spend"
+                    title="Fairness score, not a balance: served − consumed over cross-account traffic. Your own usage and server-owned capacity are in Total, not here; part of served is credit derived from other accounts’ rows, so Served is not a figure of this account’s own spending"
                   >
                     Net
                   </th>

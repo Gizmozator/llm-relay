@@ -311,9 +311,13 @@ all-time windows).
     entries); a peer's `served` sums the rows naming it as host, its
     `consumed` is owner-level (every consumed row of the peer's owner —
     an owner with several peers carries the same total under each).
-    Three passes feed the per-user table: (1) cross-peer flows — each wrote
+    Three of the five passes `FedUserTotals` runs feed the per-user table on a
+    hub (passes 4–5 are the spoke's federation passes): (1) cross-peer flows —
+    each wrote
     a `consumed` row on the spender and a `served` row on the hosting peer's
-    owner; (2) **hub-hardware serving credited through a backend owner**
+    owner (both are real rows, each carrying its own `user_id` — which is why
+    the host's `spend` below counts that served row); (2) **hub-hardware
+    serving credited through a backend owner**
     (ticket #12): a federated row served by this relay's own hardware
     (`fed_peer_id` NULL) whose serving model's backend has an
     `owner_user_id` credits that owner with the serving; (3) **local
@@ -348,20 +352,26 @@ all-time windows).
     never enter `served`, `consumed` or any net, anywhere; fairness stays
     cross-party-only and the red limit keeps gating on the ledger net alone.
     `spend` (#146) is the **Total** column and the one honest exception to that
-    framing: each account's ACTUAL spend in the window — every row carrying
-    their `user_id`, self-use and server-owned capacity included. Note the
-    direction: a served row belongs to the **spender** whose `user_id` it
-    carries, not to the host whose hardware answered it (the ledger credits the
-    host through `backends.owner_user_id`, a different column of the same row),
-    so Total is never "what this account's hardware served". It is produced by
+    framing: each account's ACTUAL spend in the window — **every row carrying
+    their `user_id`**, self-use and server-owned capacity included, and the
+    `served` rows pass 1 wrote in that account's own name included as well (the
+    mirror row `proxy.fedMirrorRow` stamps `user_id = host`, so it is a row of
+    the host's own and the reconciliation identity depends on it being counted).
+    What is NOT in it is the served credit the ledger **derives** from another
+    account's row: passes 2 and 3 credit `backends.owner_user_id` from a row
+    whose `user_id` is the spender, so that credit moves `served` and Net and is
+    not money this account spent. Because the filter is exactly `user_id` +
+    window, this figure and `GET /api/usage/summary` for the same account cannot
+    drift — stamped or derived, it is the same set of rows. It is produced by
     the Usage page's own aggregation (`store.FedUserSpend` → the bucketed half
     of `SummarizeUsage`, `usageGroups`, `group_by=user_id`, the same
-    `since`/`until`), never by a second hand-written sum, so this figure and
-    `GET /api/usage/summary` for the same account cannot drift. Entries are
+    `since`/`until`), never by a second hand-written sum. Entries are
     sorted by `user_id` ascending (the raw buckets arrive in the TEXT order of
     the cast id), and an account with no entry spent **nothing** — the panel
     renders that as 0 and reserves an em-dash for `spend_truncated` and for a
-    row that is not an account (`user_id` 0).
+    derived non-account band (the Federation account or a per-connection row,
+    which have no `user_id` bucket to answer with; `user_id` 0 is named the same
+    way but no pass emits it).
     `consumed + own + local` does NOT have to equal it: the leftovers are rows
     stamped `served` that carry this account's own id (the mirror credit for
     traffic its own spoke hardware served) and rows whose model row is gone

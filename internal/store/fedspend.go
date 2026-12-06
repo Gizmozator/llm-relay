@@ -39,9 +39,26 @@ type FedSpendEntry struct {
 // `usage_log.user_id`, whichever transport the traffic took and whichever
 // backend served it. That is exactly what makes it differ from Consumed:
 // Consumed is the fairness fold (cross-account traffic only), this is the
-// money. Note the direction: a served row's money belongs to the SPENDER whose
-// id it carries, not to the host whose hardware answered it — the ledger credits
-// the host through `backends.owner_user_id`, a different column of the same row.
+// money.
+//
+// The filter is exactly `user_id` + window, and that is the whole contract —
+// which is also why the figure equals the Usage page's for that account in
+// EVERY case, the promise #146 exists to keep. Two consequences people keep
+// getting backwards, both worth stating because the panel has to say them:
+//
+//   - A row stamped `served` IS in the host's Total when the row carries the
+//     host's own id. That is the shape `proxy.fedMirrorRow` writes on a hub
+//     (`UserID = host.ID`, `FedDirection = served`): the credit side of the
+//     double entry for traffic the account's own spoke hardware served. The
+//     reconciliation identity `spend == consumed + own + local + stampedServed`
+//     only balances because of this (TestReconcile146LedgerAccountsForSpend).
+//   - The ledger's DERIVED served credit is NOT in Total. Passes 2 and 3 book
+//     `backends.owner_user_id` from a row whose `user_id` is somebody else
+//     (the spender), so that credit is a column derived from another account's
+//     row — it moves Served and Net and is not money this account spent.
+//
+// So Total is "every row with this id", never "what this account spent on
+// others" and never "what this account's hardware served".
 //
 // The scope is STATED, not inferred from a zero: allUsers=true is the admin
 // fairness table (userID must then be 0), a personal call passes allUsers=false

@@ -42,7 +42,7 @@ test('Net is labelled a score, not a balance (#146)', () => {
 test('the drawer explains Total under its own label (#60 rule)', () => {
   assert.match(fp, /<BreakdownSection\s+title="Total spent"/);
   assert.match(fp, /help=\{totalHelp\}/, 'the drawer picks its explanation from the state it is in');
-  assert.match(fp, /<b>Total<\/b> is everything this account spent in the window/);
+  assert.match(fp, /<b>Total<\/b> is every row that carries this account’s id/);
 });
 
 test('every fairness endpoint feeds the column (#146)', () => {
@@ -112,7 +112,7 @@ test('the panel state knows the spend list, not just two (#146 OCR M1)', () => {
   // And the new state renders: an empty ledger over real spend must not claim
   // "no usage at all" — it says nothing is attributable and shows the totals.
   assert.match(fp, /\{state === 'spend-only' && \(/);
-  assert.match(fp, /<SpendOnlyNote \/>/);
+  assert.match(fp, /<SpendOnlyNote variant=\{variant\} \/>/);
   assert.match(fp, /These accounts spent in this window, but none of that spend is cross-account traffic/);
 });
 
@@ -120,7 +120,7 @@ test('an em-dash Total is never "spent nothing" (#146 OCR M2)', () => {
   // Four states, and only the two that are not numbers may render an em-dash.
   assert.match(fp, /type TotalState = 'figure' \| 'zero' \| 'not-account' \| 'unknown';/);
   assert.match(fp, /if \(truncated\) return 'unknown';/);
-  assert.match(fp, /return userId === 0 \? 'not-account' : 'zero';/);
+  assert.match(fp, /return userOrigin\(\{ user_id: userId \}\) === 'identity' \? 'not-account' : 'zero';/);
   assert.match(fp, /const NO_SPEND: FedCounts = \{/, 'a zero spend is a figure, not a gap');
   // The drawer gets the truncation flag, so its em-dash can say why: the panel
   // note sits OUTSIDE the modal and cannot explain anything in there.
@@ -140,13 +140,43 @@ test('an em-dash Total is never "spent nothing" (#146 OCR M2)', () => {
 });
 
 test('the copy stops claiming served rows move Total (#146 OCR M3)', () => {
-  // Both strings used to say a served row is in Total and not in Net. It is in
-  // neither for that account: Total buckets by the SPENDER's user_id, and
-  // `served` is one half of Net by definition.
-  assert.ok(!fp.includes('move Total and not Net'), 'the old footnote claim is gone');
-  assert.ok(!fp.includes('served-side rows are in Total, not here'), 'the old Net tooltip claim is gone');
-  assert.match(fp, /What your hardware <b>served<\/b> to others is their\s*\n?\s*spend, not yours: it moves Served and Net, never your Total/);
-  assert.match(fp, /served-side rows ARE here — they are what others spent on this account’s hardware/);
+  // Both drafts got the served side wrong, in opposite directions. Draft 1
+  // claimed a served row moves the host's Total and not its Net; draft 2
+  // claimed every served row belongs to the spender and NEVER to a Total. The
+  // truth is the filter: Total is every row carrying this account's id, which
+  // includes the served rows the hub mirrors in that account's own name and
+  // excludes the credit the ledger derives from someone else's row.
+  const flat = fp.replace(/\s+/g, ' ');
+  const lower = flat.toLowerCase();
+  for (const bad of [
+    'move total and not net',
+    'served-side rows are in total, not here',
+    'served-side rows are not in it',
+    // Shape negatives, not just the two drafts' exact wording: any sentence
+    // that puts served traffic outside the host's Total, or gives it wholly to
+    // the other side, says the false thing regardless of how it is phrased.
+    // A paraphrase that only swapped "never" for "not" used to slip through.
+    'not your total',
+    'never your total',
+    'their spend, not yours',
+    'never the host',
+    'not the host',
+    'the spender’s money',
+    'belongs to the spender',
+  ]) {
+    assert.ok(!lower.includes(bad), `the false served-row claim is gone (${bad})`);
+  }
+  // Positive pins chosen so ONLY the corrected claim can satisfy them: the
+  // rule itself, the mirror credit it includes, and the derived credit it
+  // excludes. A paraphrase of either wrong draft drops one of the three.
+  assert.match(flat, /<b>Total<\/b> is every row that carries this account’s id — what it spent, plus the served credits this box books in its own name/,
+    'Total is stated as the row filter it is, mirror credit included');
+  assert.match(flat, /so it is always \{usageFigure\}/,
+    'and that is exactly why the Usage page figure always matches');
+  assert.match(flat, /the served credit the ledger <b>derives<\/b> from other accounts’ rows is in Net and in no Total/,
+    'the derived credit is named as the thing Total leaves out');
+  assert.match(flat, /part of served is credit derived from other accounts’ rows, so Served is not a figure of this account’s own spending/,
+    'the Net header says the same thing');
 });
 
 test('the Usage-page claim is one shared wording (#146 OCR L6)', () => {
@@ -171,4 +201,35 @@ test('the "shown below" notes promise only what the rows carry (#146 OCR L7)', (
 test('a call site cannot forget the spend list (#146 OCR L5)', () => {
   assert.ok(!ledger.includes('counts: C }[] = []'), 'spend has no default: forgetting it is a compile error');
   assert.match(ledger, /spend: \{ user_id: number; user: string; counts: C \}\[\],/);
+});
+
+// ---------------------------------------------------------------------------
+// Final review: the fourth state had to learn who it is talking to, and
+// "not an account" had to stop meaning only user_id 0.
+// ---------------------------------------------------------------------------
+
+test('the spend-only note speaks to the variant it renders (#146 final L1)', () => {
+  // The personal view shows ONE user; "These accounts spent…" is the copy that
+  // variant stopped having (#50 removed the last one of these).
+  assert.match(fp, /function SpendOnlyNote\(\{ variant \}: \{ variant: FairnessVariant \}\)/);
+  assert.match(fp, /if \(variant === 'personal'\) \{\s*return \(\s*<p className="dim">\s*You spent in this window/);
+  assert.match(fp, /<SpendOnlyNote variant=\{variant\} \/>/);
+  assert.match(fp, /These accounts spent in this window/, 'the multi-account copy is still there');
+});
+
+test('"not an account" is the whole identity band, not just user_id 0 (#146 final L2)', () => {
+  // The ledger's box-level buckets (Federation, per hub connection, peering
+  // partner) are derived from the synthetic backend a row rode, so one can be
+  // on the table with no spend bucket. Rendering that as "0 · spent nothing of
+  // its own" beside a non-zero Consumed is the em-dash lie again, in digits.
+  assert.match(fp, /return userOrigin\(\{ user_id: userId \}\) === 'identity' \? 'not-account' : 'zero';/,
+    'the band test is the Usage page\'s own predicate (#150), not a copied threshold');
+  assert.ok(!fp.includes("userId === 0 ? 'not-account' : 'zero'"),
+    'no re-hardcoded single-id check');
+  assert.match(fp, /import \{ userOrigin \} from '\.\.\/pages\/usageKey';/);
+  // The drawer line covers every band, not just user_id 0.
+  assert.match(fp.replace(/\s+/g, ' '), /This row is a box-level ledger identity — this box’s own federation identity or one of its hub connections/);
+  // And the reachability note says which states are exercised, so the next
+  // reader does not pin behaviour that cannot happen.
+  assert.match(fp, /only in principle — no store pass today emits a ledger row keyed by 0/);
 });
