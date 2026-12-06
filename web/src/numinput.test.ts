@@ -74,8 +74,11 @@ test('trailing fractional zeros are not significant digits (#50 ocr)', () => {
   // A double carries these exactly, so the 15-digit rule must not count them.
   assert.equal(parseNumInput('1.0000000000000000'), 1);
   assert.equal(parseNumInput('1234.0000000000000'), 1234);
-  // Still rejects what a double cannot hold exactly.
-  assert.equal(parseNumInput('1.2345678901234567'), null);
+  // Still rejects what a double cannot hold exactly. (#160 changed the pin
+  // that used to sit here: '1.2345678901234567' is NOT such a value — it is
+  // the shortest round-tripping form of a double, so the round-trip allowance
+  // accepts it now. '1.23456789012345678' is 18 digits and really does round.)
+  assert.equal(parseNumInput('1.23456789012345678'), null);
 });
 
 test('only zeros AFTER the separator are stripped — integer zeros stay significant (#140)', () => {
@@ -91,4 +94,51 @@ test('only zeros AFTER the separator are stripped — integer zeros stay signifi
   // Exactly-representable integer + fractional zeros still commit.
   assert.equal(parseNumInput('100000.0'), 100000);
   assert.equal(parseNumInput('0000000000000000000123'), 123); // leading zeros never significant
+});
+
+// #160: the group member editor seeds a bench weight from String(stored),
+// whose shortest round-tripping form can be 16–17 significant digits. The
+// 15-digit cap exists to stop SILENT ROUNDING, so a string that converts back
+// to the same value must be accepted and anything that would change value must
+// still be refused. Without this seam the two rules contradicted each other:
+// the editor pre-filled a weight its own validator rejected.
+test('a >15-digit input that round-trips exactly is accepted (#160)', () => {
+  // The maintainer's real stored value: 16 significant digits, exact.
+  assert.equal(parseNumInput('75.28718696522287'), 75.28718696522287);
+  assert.equal(String(parseNumInput('75.28718696522287')), '75.28718696522287');
+  // 17 significant digits is still a legal shortest form of a double.
+  assert.equal(parseNumInput('137.45678901234567'), 137.45678901234567);
+  assert.equal(parseNumInput('0.30000000000000004'), 0.30000000000000004);
+  // A 16-digit integer below 2^53 is exact too.
+  assert.equal(parseNumInput('1234567890123456'), 1234567890123456);
+  // Padding that carries no value does not break the round-trip: leading
+  // integer zeros, trailing fractional zeros and a bare trailing separator are
+  // exactly what String() drops.
+  assert.equal(parseNumInput('075.28718696522287'), 75.28718696522287);
+  assert.equal(parseNumInput('75.2871869652228700'), 75.28718696522287);
+  assert.equal(parseNumInput('1234567890123456.'), 1234567890123456);
+  // The EU comma form is the SAME double, so it gets the same verdict: the
+  // canon is built with a dot because String() only ever emits a dot.
+  assert.equal(parseNumInput('75,28718696522287'), 75.28718696522287);
+});
+
+test('a >15-digit input that would round is still refused (#50 kept)', () => {
+  // One digit off the exact value: the nearest double is ...87, so the field
+  // would commit a number other than the digits on screen.
+  assert.equal(parseNumInput('75.287186965222874'), null);
+  assert.equal(parseNumInput('1.23456789012345678'), null);
+  assert.equal(parseNumInput('12345678901234567'), null); // rounds to ...568
+  assert.equal(parseNumInput('9999999999999999'), null); // rounds to 1e16
+  // The #50 case verbatim: a pasted 21-digit id must not "save" as a
+  // different 21-digit id.
+  assert.equal(parseNumInput('123456789012345678901'), null);
+  // Thousands-separator ambiguity is checked BEFORE the round-trip rule.
+  assert.equal(parseNumInput('1,000'), null);
+  // #140: String(1e23) is "1e+23", which no dot-only canon can match, so the
+  // exponent-shaped inputs stay rejected.
+  assert.equal(parseNumInput('100000000000000000000000.0'), null);
+  assert.equal(parseNumInput('100000000000000000000000'), null);
+  // Underflow and Infinity guards sit BEFORE the allowance and are untouched.
+  assert.equal(parseNumInput(`0.${'0'.repeat(320)}1`), null);
+  assert.equal(parseNumInput('9'.repeat(400)), null);
 });

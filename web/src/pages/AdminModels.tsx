@@ -21,7 +21,9 @@ import type {
 } from '../api';
 import { fmtDateTime, microToPerM } from '../format';
 import { groupPatchToast } from '../groupPatch';
-import { parseNumInput, parsePriceFields, posNumInput } from '../numinput';
+import { parsePriceFields, posNumInput } from '../numinput';
+import { memberPatchMembers, memberWeightError, seedMembers } from '../groupMembers';
+import type { MemberDraft } from '../groupMembers';
 import { useLoad } from '../useLoad';
 import { usePriceGate } from '../pricegate';
 import { useToast } from '../components/Toast';
@@ -2262,24 +2264,8 @@ const memberHealthTags = (m: {
     .filter(Boolean)
     .join(', ');
 
-// Seed the member-editor draft with the RAW stored weight, not the
-// display-rounded fmtWeight: the PATCH is a full replace, so seeding a
-// rounded value would silently rewrite a bench-seeded weight (e.g.
-// 137.4567 → 137.46) on every unrelated edit. String() is the shortest
-// round-tripping form, so an untouched field re-sends the stored value
-// verbatim — except in exponent notation (below 1e-6 or ≥ 1e21), which
-// the strict parser rejects, so those fall back to fixed notation.
-// A weight ≤0 should never be stored (the API seeds it from the
-// benchmark at write time); the blank branch is defensive for hand-written
-// rows — it drafts such a member as "auto" instead of a literal 0 the
-// validator would reject.
-const weightSeed = (w: number) =>
-  /[eE]/.test(String(w))
-    ? w.toLocaleString('en-US', { useGrouping: false, maximumFractionDigits: 20 })
-    : String(w);
-
-const seedMembers = (g: ModelGroup) =>
-  g.members.map((m) => ({ model_id: m.model_id, weight: m.weight > 0 ? weightSeed(m.weight) : '' }));
+// The seed / validate / PATCH-payload trio lives in groupMembers.ts (pure, so
+// `node --test` can pin the seam between the three steps — see #160).
 
 function GroupCreateModal({
   onClose,
@@ -2376,9 +2362,7 @@ function GroupMembersModal({
   // Lazy initializer: seedMembers builds the whole draft array; evaluating
   // it on every render (plain argument) allocates work React discards
   // after the first mount.
-  const [members, setMembers] = useState<{ model_id: number; weight: string }[]>(
-    () => seedMembers(group),
-  );
+  const [members, setMembers] = useState<MemberDraft[]>(() => seedMembers(group.members));
   // Re-seed rules (the PATCH is a full replace, so a draft seeded from a
   // stale copy could commit members that no longer exist):
   //  - a DIFFERENT group id always reseeds (the editor moved to another
@@ -2395,11 +2379,11 @@ function GroupMembersModal({
       seededId.current = group.id;
       touched.current = false;
     }
-    if (!touched.current) setMembers(seedMembers(group));
+    if (!touched.current) setMembers(seedMembers(group.members));
   }, [group]);
   // Every draft mutation goes through here so the re-seed above knows the
   // operator is mid-edit.
-  const mutate = (next: { model_id: number; weight: string }[]) => {
+  const mutate = (next: MemberDraft[]) => {
     touched.current = true;
     setMembers(next);
   };
@@ -2469,20 +2453,13 @@ function GroupMembersModal({
   const emptyDanger = members.length === 0 && group.members.length > 0;
 
   const save = async () => {
-    // Weight validation: blank means "seed from the benchmark" (field is
-    // omitted); anything else must be a positive number, parsed with the
-    // SAME strict rule as every numeric editor (no hex/exponent/thousands
-    // surprises — Number() would read "0x10" as 16). A typed negative or
-    // unparseable value must not silently collapse into the seed.
+    // Weight validation lives in groupMembers.ts (memberWeightError) so the
+    // seed → validate → payload seam is pinned by a node test: what the seed
+    // writes, this must accept (#160).
     for (const m of members) {
-      const w = m.weight.trim();
-      if (w === '') continue;
-      const n = parseNumInput(w);
-      if (n === null || n <= 0) {
-        setError(
-          `Weight for ${label(m.model_id)} must be a positive number (digits, one . or , ` +
-            `separator) — leave it blank to seed from the model's benchmark speed.`,
-        );
+      const err = memberWeightError(m.weight, label(m.model_id));
+      if (err) {
+        setError(err);
         return;
       }
     }
@@ -2495,15 +2472,7 @@ function GroupMembersModal({
     // One PATCH path for every group write: onPatch (patchGroup) owns the
     // toast and the reloads — groups always, models because membership
     // re-applies visibility. It never throws; false = already surfaced.
-    const ok = await onPatch({
-      members: members.map((m, i) => ({
-        model_id: m.model_id,
-        // Parsed with the strict rule (a comma decimal would be NaN via
-        // bare Number()); validation above guarantees non-null.
-        ...(m.weight.trim() === '' ? {} : { weight: parseNumInput(m.weight.trim()) as number }),
-        position: i,
-      })),
-    });
+    const ok = await onPatch({ members: memberPatchMembers(members) });
     if (ok) {
       onSaved();
       return;

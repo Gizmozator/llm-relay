@@ -20,8 +20,10 @@ const MIN_NORMAL = 2 ** -1022;
  * as ambiguous (comma + exactly three digits could be a thousands
  * separator) instead of silently becoming 1000 or 1 — type 1000 for one
  * thousand. Values a double cannot carry exactly are rejected too: more
- * than 15 significant digits (a pasted long id would commit as a rounded
- * neighbour) and a non-zero decimal that underflows to 0 (a price would
+ * than 15 significant digits UNLESS the digits round-trip exactly (a pasted
+ * long id would commit as a rounded neighbour, while a weight seeded from
+ * String(stored) is legitimately 16–17 digits long — see roundTripsExactly,
+ * #50 + #160), and a non-zero decimal that underflows to 0 (a price would
  * silently become free) (#50). Returns null when the input does not match.
  */
 export function parseNumInput(raw: string): number | null {
@@ -54,8 +56,45 @@ export function parseNumInput(raw: string): number | null {
   // and must still commit, #50 ocr).
   const [intPart, fracPart = ''] = s.split(/[.,]/);
   const sig = intPart.replace(/^0+/, '') + fracPart.replace(/0+$/, '');
-  if (sig.length > 15) return null;
+  if (sig.length > 15 && !roundTripsExactly(intPart, fracPart, n)) return null;
   return n;
+}
+
+/**
+ * Whether `n` is exactly the decimal the input carried, so a run of MORE THAN
+ * 15 significant digits may still be committed without rounding. The 15-digit
+ * cap above exists to stop silent rounding, not to cap length, and the group
+ * member editor seeds weights from `String(stored)` — the shortest form that
+ * round-trips a double, which can be 16 or 17 digits ("75.28718696522287").
+ * Such a string converts back to the same digits and is honest; a pasted
+ * 21-digit id converts to a rounded neighbour ("123456789012345680000") and
+ * stays rejected (#50 intent, #160 fix).
+ *
+ * The test is a string comparison on purpose: `Number(String(n)) === n` holds
+ * for every finite double and would prove nothing. It drops what `String()`
+ * drops — leading integer zeros, trailing fractional zeros, a bare trailing
+ * separator — since none of them change the value.
+ *
+ * Comma separator: normalised to a dot (the canon below always joins with
+ * "."). `String()` only ever emits ".", and the parser already computes the
+ * value from the dot form, so a comma is a keyboard convenience (#50), not a
+ * second number: accepting "75.28718696522287" while refusing "75,28718696522287"
+ * would re-create the #160 block for an EU keyboard and guard nothing, because
+ * both parse to the identical double. "1,000" is still rejected earlier, as the
+ * ambiguous thousands separator it is.
+ *
+ * A value whose `String()` form uses an exponent can never equal this dot-only
+ * canon, so those inputs stay rejected at both ends: |n| ≥ 1e21 (e.g. #140's
+ * "100000000000000000000000.0", which is 1e23) and |n| < 1e-6. The small end
+ * means a bench-seeded weight below ~1e-6 whose fixed form carries more than 15
+ * counted digits (e.g. 3.333333333333333e-7) is still refused here — the #160
+ * symptom survives in that band, which is a weights-only concern and tracked
+ * separately from this parser change.
+ */
+function roundTripsExactly(intPart: string, fracPart: string, n: number): boolean {
+  const int = intPart.replace(/^0+/, '') || '0';
+  const frac = fracPart.replace(/0+$/, '');
+  return String(n) === int + (frac ? '.' + frac : '');
 }
 
 /** Strict number that must be > 0 (price-calculator inputs: power, speed,
