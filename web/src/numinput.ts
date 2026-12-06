@@ -83,18 +83,59 @@ export function parseNumInput(raw: string): number | null {
  * both parse to the identical double. "1,000" is still rejected earlier, as the
  * ambiguous thousands separator it is.
  *
- * A value whose `String()` form uses an exponent can never equal this dot-only
- * canon, so those inputs stay rejected at both ends: |n| ≥ 1e21 (e.g. #140's
- * "100000000000000000000000.0", which is 1e23) and |n| < 1e-6. The small end
- * means a bench-seeded weight below ~1e-6 whose fixed form carries more than 15
- * counted digits (e.g. 3.333333333333333e-7) is still refused here — the #160
- * symptom survives in that band, which is a weights-only concern and tracked
- * separately from this parser change.
+ * A value whose `String()` form uses an exponent can never equal that dot-only
+ * canon, and two bands reach it. BELOW 1e-6 the member editor has no choice: it
+ * must spell the weight out in fixed notation (the parser admits no exponent),
+ * so the canon also accepts the fixed spelling of an exponent-form `String()` —
+ * the same digits with the point moved, not re-rounded, so `Number()` returns
+ * the identical double ("0.0000003333333333333333" is 3.333333333333333e-7 and
+ * commits exactly, #162). AT OR ABOVE 1e21 the refusal stands (#140): there the
+ * fixed spelling is a round number whose double is a distant neighbour — "1e+23"
+ * is 99999999999999991611392 — so a huge weight fails loudly instead of
+ * committing a rounded neighbour of its own digits.
  */
 function roundTripsExactly(intPart: string, fracPart: string, n: number): boolean {
   const int = intPart.replace(/^0+/, '') || '0';
   const frac = fracPart.replace(/0+$/, '');
-  return String(n) === int + (frac ? '.' + frac : '');
+  const dot = int + (frac ? '.' + frac : '');
+  const canon = String(n);
+  if (canon === dot) return true;
+  // #162: only for a NEGATIVE exponent, so the ≥ 1e21 refusal above is untouched.
+  return canon.includes('e-') && fixedNotation(canon) === dot;
+}
+
+/**
+ * Rewrite a number string in fixed notation WITHOUT rounding: "5.61607e-9" →
+ * "0.00000000561607", "1e+21" → "1000000000000000000000". The decimal point is
+ * moved inside the digit string instead of re-formatting the value, so the
+ * result carries the same digits and `Number()` returns the identical double —
+ * unlike `toLocaleString`/`toFixed`, which round at the digit limit and turned a
+ * stored 5.616070000003655e-9 into 5.61607e-9 (#162). A string with no exponent
+ * is returned unchanged; a leading sign is preserved (the strict parser is
+ * unsigned, so a negative never commits regardless).
+ */
+export function fixedNotation(s: string): string {
+  const m = /^(-)?(\d+)(?:\.(\d+))?e([+-]\d+)$/i.exec(s.trim());
+  if (!m) return s;
+  const [, sign = '', intDigits, fracDigits = '', exponent] = m;
+  const digits = intDigits + fracDigits;
+  const shift = Number(exponent) - fracDigits.length; // how far the point moves
+  // Total, not only for what the two call sites pass: this is exported, and
+  // `'0'.repeat(1e9)` throws RangeError. A finite double's shortest `String()`
+  // form never needs more than ~340 places, so past this bound the input is not
+  // a double's name at all — return it unchanged so the caller's comparison
+  // simply fails to match (refuse loudly, never build a gigabyte string).
+  if (shift > 400 || shift < -400) return s;
+  let out: string;
+  if (shift >= 0) {
+    out = digits + '0'.repeat(shift);
+  } else if (-shift >= digits.length) {
+    out = '0.' + '0'.repeat(-shift - digits.length) + digits;
+  } else {
+    const cut = digits.length + shift;
+    out = digits.slice(0, cut) + '.' + digits.slice(cut);
+  }
+  return sign + out;
 }
 
 /** Strict number that must be > 0 (price-calculator inputs: power, speed,

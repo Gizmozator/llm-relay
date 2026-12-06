@@ -9,7 +9,7 @@
 // into a field, the validator has to accept and the payload has to carry
 // unchanged. When they disagreed (#160) a bench-seeded weight made EVERY
 // membership edit unsavable, because the group PATCH replaces the whole list.
-import { parseNumInput } from './numinput.ts';
+import { fixedNotation, parseNumInput } from './numinput.ts';
 import type { GroupMemberInput } from './api.ts';
 
 /** One row of the draft: the weight is the raw field text ("" = "auto", i.e.
@@ -32,7 +32,16 @@ export interface StoredMember {
  * 137.4567 → 137.46) on every unrelated edit. String() is the shortest
  * round-tripping form, so an untouched field re-sends the stored value
  * verbatim — except in exponent notation (below 1e-6 or ≥ 1e21), which
- * the strict parser rejects, so those fall back to fixed notation.
+ * the strict parser rejects, so those are spelled out in fixed notation.
+ *
+ * The spelling-out must not round (#162). `toLocaleString(…, {maximumFraction-
+ * Digits: 20})` did: 5.616070000003655e-9 seeded "0.00000000561607", which
+ * parses back to a DIFFERENT weight, so opening the editor to add one member
+ * rewrote another member's weight — the exact silent rewrite this seed exists
+ * to prevent. fixedNotation moves the point in String()'s own digits instead,
+ * so the seed is lossless: every weight in [MIN_NORMAL, 1e21) re-sends the
+ * stored double verbatim. At or above 1e21 the parser still refuses the seed
+ * (#140), which is loud — an error on the row — and never a different number.
  * A weight ≤0 should never be stored (the API seeds it from the benchmark at
  * write time); the blank branch is defensive for hand-written rows — it
  * drafts such a member as "auto" instead of a literal 0 the validator would
@@ -40,9 +49,7 @@ export interface StoredMember {
  * the parser must accept an exact round-trip rather than cap the digits).
  */
 export const weightSeed = (w: number) =>
-  /[eE]/.test(String(w))
-    ? w.toLocaleString('en-US', { useGrouping: false, maximumFractionDigits: 20 })
-    : String(w);
+  /[eE]/.test(String(w)) ? fixedNotation(String(w)) : String(w);
 
 /** Build the whole draft from the stored members (see weightSeed). */
 export const seedMembers = (members: readonly StoredMember[]): MemberDraft[] =>

@@ -30,6 +30,25 @@ function roundTrip(weight: number): number | undefined {
   return memberPatchMembers(draft)[0].weight;
 }
 
+/** Smallest normal double — below it the parser refuses (#141), by design. */
+const MIN_NORMAL = 2 ** -1022;
+
+/** mulberry32: a fixed-seed PRNG, so the property tests below are reproducible. */
+function prng(seed: number): () => number {
+  let a = seed;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** A random double with a full 53-bit mantissa at binary exponent `e`, so the
+ *  shortest form really is 16–17 digits — the values that break a rounding seed. */
+const randDouble = (rand: () => number, e: number) =>
+  (Math.floor(rand() * 2 ** 32) * 2 ** 21 + Math.floor(rand() * 2 ** 21)) * 2 ** e;
+
 test('#160 a 16-digit bench-seeded weight survives seed → validate → PATCH', () => {
   const w = 75.28718696522287; // the stored value from the bug report
   assert.equal(sigDigits(String(w)), 16); // sanity: it really is past the old cap
@@ -54,6 +73,80 @@ test('#160 the seed is the raw weight, never the display-rounded one', () => {
   // exponent, so "1e-7" would be an un-savable seed.
   assert.equal(weightSeed(0.0000001), '0.0000001');
   assert.ok(Object.is(roundTrip(0.0000001), 0.0000001));
+});
+
+// #162: the exponent fallback used toLocaleString(…, {maximumFractionDigits: 20}),
+// which ROUNDS — so a stored weight whose shortest form is an exponent seeded as
+// a different number, and saving rewrote it (the silent rewrite #160 exists to
+// prevent, surviving below 1e-6). The seed now moves the decimal point inside
+// String()'s own digits instead, so it is lossless.
+test('#162 the two weights the reviewer measured round-trip exactly', () => {
+  assert.equal(weightSeed(5.616070000003655e-9), '0.000000005616070000003655');
+  assert.notEqual(weightSeed(5.616070000003655e-9), '0.00000000561607'); // the rounded draft
+  assert.ok(Object.is(roundTrip(5.616070000003655e-9), 5.616070000003655e-9));
+
+  assert.equal(weightSeed(1.8939999989432935e-12), '0.0000000000018939999989432935');
+  assert.notEqual(weightSeed(1.8939999989432935e-12), '0.000000000001894');
+  assert.ok(Object.is(roundTrip(1.8939999989432935e-12), 1.8939999989432935e-12));
+});
+
+test('#162 a small weight the parser used to REFUSE is lossless too', () => {
+  // The other half of the band: #160 left these refused, because the fixed form
+  // carries >15 counted digits and String() is an exponent, so the dot-only
+  // canon could never match.
+  assert.equal(weightSeed(3.333333333333333e-7), '0.0000003333333333333333');
+  assert.ok(Object.is(roundTrip(3.333333333333333e-7), 3.333333333333333e-7));
+});
+
+test('#162 a weight at or above 1e21 fails loudly instead of drafting a neighbour', () => {
+  // Absurd for a tok/s weight, but the rule is lossless-or-loud, never different:
+  // the parser keeps its #140 refusal of the ≥1e21 exponent band, so the row
+  // shows an error rather than saving a rounded value.
+  for (const w of [1e21, 1.5e21, 1e23]) {
+    const draft = seedMembers([{ model_id: 7, weight: w }]);
+    assert.match(memberWeightError(draft[0].weight, LABEL), /must be a positive number/);
+  }
+});
+
+test('#162 the realistic band [1e-6, 1e21) seeds exactly as it did before', () => {
+  // This band had zero failures and must not regress: no exponent, so the seed
+  // is still String(w) byte for byte.
+  const rand = prng(4242);
+  let n = 0;
+  for (let i = 0; i < 20000; i++) {
+    const w = randDouble(rand, Math.floor(rand() * 90) - 73);
+    if (!(w >= 1e-6 && w < 1e21)) continue;
+    n++;
+    assert.equal(weightSeed(w), String(w), 'no re-formatting where nothing was broken');
+    assert.ok(Object.is(roundTrip(w), w), String(w));
+  }
+  assert.ok(n > 15000, `expected a broad sample, got ${n}`);
+});
+
+test('#162 property: over [5e-324, 1e21) the seed is lossless or loud — never different', () => {
+  // Deterministic PRNG on purpose: a property test that cannot be re-run exactly
+  // is worse than none. The claim is the ticket's: parse(weightSeed(w)) === w, or
+  // an explicit refusal — never a third number.
+  const rand = prng(20261206);
+  let lossless = 0;
+  let refused = 0;
+  for (let i = 0; i < 20000; i++) {
+    const w = randDouble(rand, -1074 + Math.floor(rand() * 1091)); // subnormal → ~1e21
+    if (!(w > 0) || !(w < 1e21)) continue;
+    const draft = seedMembers([{ model_id: 7, weight: w }]);
+    const err = memberWeightError(draft[0].weight, LABEL);
+    // The ONLY band that still refuses is the subnormal one, and that is the
+    // parser's standing #141 MIN_NORMAL rule, not a seed failure.
+    assert.equal(err === null, w >= MIN_NORMAL, `${String(w)} → ${draft[0].weight}: ${err}`);
+    if (err === null) {
+      lossless++;
+      assert.ok(Object.is(memberPatchMembers(draft)[0].weight, w), `${String(w)} was rewritten`);
+    } else {
+      refused++;
+    }
+  }
+  assert.ok(lossless > 15000, `expected a broad lossless sample, got ${lossless}`);
+  assert.ok(refused > 0, 'the sample should cover the subnormal band too');
 });
 
 test('#160 a weight that would round is still refused (the #50 guard holds)', () => {

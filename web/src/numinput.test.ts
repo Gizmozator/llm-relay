@@ -4,7 +4,7 @@
 // parser here means silent mispricing (scan finding B91).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseNumInput, parsePriceFields, posNumInput } from './numinput.ts';
+import { fixedNotation, parseNumInput, parsePriceFields, posNumInput } from './numinput.ts';
 
 test('parseNumInput accepts plain decimals, EU comma and the .5 / 5. shorthands', () => {
   assert.equal(parseNumInput('12'), 12);
@@ -141,4 +141,57 @@ test('a >15-digit input that would round is still refused (#50 kept)', () => {
   // Underflow and Infinity guards sit BEFORE the allowance and are untouched.
   assert.equal(parseNumInput(`0.${'0'.repeat(320)}1`), null);
   assert.equal(parseNumInput('9'.repeat(400)), null);
+});
+
+// #162: below 1e-6 the member editor has to spell the weight out in fixed
+// notation (this parser admits no exponent), and the fixed form of a small double
+// carries >15 counted digits — so the dot-only canon refused every weight the
+// seed had to expand, and the seed worked around that by rounding. The canon now
+// also matches the fixed spelling of an exponent-form String(): same digits, the
+// point moved rather than re-rounded, so Number() returns the identical double.
+test('the fixed spelling of an exponent-form double is accepted (#162)', () => {
+  assert.equal(parseNumInput('0.000000005616070000003655'), 5.616070000003655e-9);
+  assert.equal(parseNumInput('0.0000000000018939999989432935'), 1.8939999989432935e-12);
+  assert.equal(parseNumInput('0.0000003333333333333333'), 3.333333333333333e-7); // #160 refused this
+  // Padding still carries no value: dropping the leading integer zero or adding a
+  // trailing fractional zero is the same double and so the same verdict.
+  assert.equal(parseNumInput('.000000005616070000003655'), 5.616070000003655e-9);
+  assert.equal(parseNumInput('0.0000000056160700000036550'), 5.616070000003655e-9);
+  // The EU comma is the same double and keeps the same verdict (#160 rule).
+  assert.equal(parseNumInput('0,000000005616070000003655'), 5.616070000003655e-9);
+});
+
+test('#162 did not weaken the refusals around it', () => {
+  // Exponent TEXT is still not input: "1e-9" is what a spreadsheet pastes, and the
+  // seed never emits it.
+  assert.equal(parseNumInput('1e-9'), null);
+  assert.equal(parseNumInput('1e3'), null);
+  // Small AND not the shortest form of a double: the committed double would
+  // differ from the digits on screen, so #50 still applies at the small end.
+  assert.equal(parseNumInput('0.000000001234567890123456789'), null);
+  assert.equal(parseNumInput('0.0000000056160700000036550000000000001'), null);
+  assert.equal(parseNumInput('0.00000033333333333333334'), null); // one digit off the exact value
+  // The ≥ 1e21 end keeps its #140 refusal: the fixed spelling of "1e+23" is a
+  // round number whose double is 99999999999999991611392.
+  assert.equal(parseNumInput('1000000000000000000000'), null); // 1e21
+  assert.equal(parseNumInput('1500000000000000000000'), null); // 1.5e21
+  assert.equal(parseNumInput('100000000000000000000000'), null); // 1e23
+  // The subnormal rule (#141) sits before the canon and is untouched, in either
+  // notation.
+  assert.equal(parseNumInput('0.' + '0'.repeat(307) + '1234567890123456'), null);
+  assert.equal(parseNumInput(`0.${'0'.repeat(320)}1`), null);
+});
+
+test('fixedNotation is total: an absurd exponent is passed through, not expanded', () => {
+  // The helper is exported, and `'0'.repeat(1e9)` throws RangeError. Neither
+  // call site can reach it (both pass `String()` of a finite double, |exp| ≤
+  // 324), so this pins the guard rather than a live path: a name that is not a
+  // double's is returned unchanged, so the caller's comparison fails and the
+  // input is refused — never a gigabyte string and never a throw.
+  assert.equal(fixedNotation('1e+1000000000'), '1e+1000000000');
+  assert.equal(fixedNotation('1e-1000000000'), '1e-1000000000');
+  // The bound is generous, so real doubles still expand: 5e-324 is the smallest
+  // positive double and needs ~324 places.
+  assert.equal(fixedNotation('5e-324'), '0.' + '0'.repeat(323) + '5');
+  assert.equal(Number(fixedNotation('5.616070000003655e-9')), 5.616070000003655e-9);
 });
