@@ -970,9 +970,12 @@ func (s *Server) RevokeKey(w http.ResponseWriter, r *http.Request, c *auth.Claim
 // DELETE /api/keys/{id} above only revokes. That route is the published
 // contract for "kill this key" and stays as it is, so the removal needs its own
 // path — "purge" is the word that says which of the two a client called
-// (#148). A key that ever served is refused with 409 and the reason (its usage
-// rows would lose the key name — see store.PurgeKey); the page shows the same
-// verdict on the row before the user tries. Like RevokeKey, a foreign or
+// (#148). Two refusals, both 409 and both with the reason: a key that ever
+// served cannot be deleted at all (its usage rows would lose the key name —
+// see store.PurgeKey), and a live one must be revoked first, which is the order
+// the page already enforces and the order that keeps an in-flight request from
+// billing to a row that is already gone. The list carries has_usage so the page
+// shows the verdict before the user tries. Like RevokeKey, a foreign or
 // already-gone id is a plain 404 with no existence leak, and like the other key
 // mutations on this surface it writes no audit line: the trail covers account,
 // settings, backend/model and peer changes, not per-key self-service edits
@@ -989,6 +992,8 @@ func (s *Server) PurgeKey(w http.ResponseWriter, r *http.Request, c *auth.Claims
 		writeErr(w, http.StatusNotFound, "key not found")
 	case errors.Is(err, store.ErrKeyHasUsage):
 		writeErr(w, http.StatusConflict, "key has usage history — it can be revoked, not deleted")
+	case errors.Is(err, store.ErrKeyNotRevoked):
+		writeErr(w, http.StatusConflict, "key is still active — revoke it first, then delete it")
 	case err != nil:
 		writeErr(w, http.StatusInternalServerError, "key delete failed")
 	default:

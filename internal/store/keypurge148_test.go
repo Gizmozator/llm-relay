@@ -1,10 +1,11 @@
 // Store-level tests for the My keys list (#148): revoked keys sort last, every
 // row carries the hard-delete verdict (has_usage), and PurgeKey removes a key
-// row only while usage_log no longer names it — the guard that keeps a key that
-// served from blanking its own name in the billing history.
+// row only once it is revoked AND usage_log no longer names it — the guard that
+// keeps a key that served from blanking its own name in the billing history.
 package store_test
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -146,18 +147,69 @@ func TestPurgeKeyDeletesUnused(t *testing.T) {
 	if err := store.PurgeKey(d, retired.ID, alice.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("double purge = %v, want ErrNotFound", err)
 	}
-	// A live key that never served is the caller's to remove too — the page
-	// only offers the button on revoked rows, the store does not add a rule
-	// the ticket did not ask for.
-	if err := store.PurgeKey(d, live.ID, alice.ID); err != nil {
-		t.Fatalf("purge live unused: %v", err)
+	// The live key is untouched by all of the above: the purge only ever cuts a
+	// row the owner has already revoked (see TestPurgeKeyRefusesLiveKey for the
+	// refusal itself).
+	if err := store.PurgeKey(d, live.ID, alice.ID); !errors.Is(err, store.ErrKeyNotRevoked) {
+		t.Fatalf("purge live key = %v, want ErrKeyNotRevoked", err)
 	}
 	keys, err = store.ListKeys(d, alice.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(keys) != 1 || keys[0].Name != "live" {
+		t.Fatalf("after refused purge = %+v, want only live", keys)
+	}
+}
+
+// A live key is never purgeable, even when it never served. The guard is not
+// tidiness: the proxy authenticates at request start and the recorder inserts
+// the usage row when the response ends, so a live key always has requests in
+// flight that a delete cannot see — and their rows would land after it.
+// Revoking first is what stops new requests from authenticating, so the purge
+// only ever follows a key that can no longer gain a row except from a stream
+// already running.
+func TestPurgeKeyRefusesLiveKey(t *testing.T) {
+	d := keysDB(t)
+	alice, err := store.CreateUser(d, "alice", "", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	live, err := store.CreateKey(d, alice.ID, "laptop", "h-lap", "sk-lap")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.PurgeKey(d, live.ID, alice.ID); !errors.Is(err, store.ErrKeyNotRevoked) {
+		t.Fatalf("purge live unused key = %v, want ErrKeyNotRevoked", err)
+	}
+	// Refused means untouched: the key is still live and still authenticates.
+	if _, _, err := store.KeyByHash(d, "h-lap"); err != nil {
+		t.Fatalf("refused purge broke the live key: %v", err)
+	}
+	if err := store.RevokeKey(d, live.ID, alice.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PurgeKey(d, live.ID, alice.ID); err != nil {
+		t.Fatalf("purge after revoke: %v", err)
+	}
+	keys, err := store.ListKeys(d, alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(keys) != 0 {
 		t.Fatalf("after purge = %+v, want empty", keys)
+	}
+
+	// A live key that ALSO served is told the permanent reason, not the one
+	// revoking would fix: usage outranks the revoke precondition.
+	served, err := store.CreateKey(d, alice.ID, "phone", "h-ph", "sk-ph")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveOnce(t, d, alice.ID, served.ID)
+	if err := store.PurgeKey(d, served.ID, alice.ID); !errors.Is(err, store.ErrKeyHasUsage) {
+		t.Fatalf("purge live served key = %v, want ErrKeyHasUsage", err)
 	}
 }
 
@@ -203,6 +255,42 @@ func TestPurgeKeyRefusesKeyThatServed(t *testing.T) {
 	}
 }
 
+// The outcome the guard exists for, measured where the user would see it. Usage
+// is recorded asynchronously (auth at request start, insert at response end), so
+// a row can always land after a delete attempt. Refusing to purge a live key is
+// what makes that harmless: the late row still finds its key's name. The
+// residual window is a revoke + purge that both land while a stream is still
+// running — narrower, and documented rather than closed (api-keys.md).
+func TestPurgeKeyLateUsageRowKeepsItsName(t *testing.T) {
+	d := keysDB(t)
+	alice, err := store.CreateUser(d, "alice", "", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, err := store.CreateKey(d, alice.ID, "laptop", "h-lap", "sk-lap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The request is in flight (it authenticated while the key was live); the
+	// delete attempt lands first and loses.
+	if err := store.PurgeKey(d, k.ID, alice.ID); !errors.Is(err, store.ErrKeyNotRevoked) {
+		t.Fatalf("purge live key = %v, want ErrKeyNotRevoked", err)
+	}
+	serveOnce(t, d, alice.ID, k.ID)
+
+	_, groups, _, err := store.SummarizeUsage(context.Background(), d,
+		&store.UsageFilter{UserID: alice.ID}, "key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(groups) != 1 {
+		t.Fatalf("key buckets = %v, want exactly one", groups)
+	}
+	if groups[0].Label != "laptop" {
+		t.Fatalf("late usage row renders as %q, want the key's own name", groups[0].Label)
+	}
+}
+
 func TestPurgeKeyForeignAndUnknown(t *testing.T) {
 	d := keysDB(t)
 	alice, err := store.CreateUser(d, "alice", "", "hash", "user")
@@ -222,6 +310,15 @@ func TestPurgeKeyForeignAndUnknown(t *testing.T) {
 		t.Fatal(err)
 	}
 	serveOnce(t, d, alice.ID, served.ID)
+	// Revoked and unused: the exact shape bob's own purge WOULD delete, so the
+	// only thing standing between him and alice's row is the ownership clause.
+	retired, err := store.CreateKey(d, alice.ID, "retired", "h-ret", "sk-ret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RevokeKey(d, retired.ID, alice.ID); err != nil {
+		t.Fatal(err)
+	}
 
 	// A foreign id is a not-found, never a "has usage": bob must not learn
 	// anything about alice's rows, not even whether they served.
@@ -231,10 +328,13 @@ func TestPurgeKeyForeignAndUnknown(t *testing.T) {
 	if err := store.PurgeKey(d, clean.ID, bob.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("foreign clean key = %v, want ErrNotFound", err)
 	}
+	if err := store.PurgeKey(d, retired.ID, bob.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("foreign revoked-unused key = %v, want ErrNotFound", err)
+	}
 	if err := store.PurgeKey(d, 9999, alice.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("unknown id = %v, want ErrNotFound", err)
 	}
-	for _, id := range []int64{clean.ID, served.ID} {
+	for _, id := range []int64{clean.ID, served.ID, retired.ID} {
 		if _, err := store.KeyByID(d, id); err != nil {
 			t.Fatalf("alice's key %d was touched by a foreign purge: %v", id, err)
 		}
@@ -255,6 +355,9 @@ func TestPurgeKeyIgnoresFederationUsage(t *testing.T) {
 		t.Fatal(err)
 	}
 	serveOnce(t, d, alice.ID, 0)
+	if err := store.RevokeKey(d, k.ID, alice.ID); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.PurgeKey(d, k.ID, alice.ID); err != nil {
 		t.Fatalf("purge with only federation usage: %v", err)
 	}

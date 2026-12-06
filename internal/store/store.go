@@ -42,6 +42,10 @@ var (
 	// usage_log still names the key. Handlers map it to 409 with the reason:
 	// the caller's fallback is a revoke, not a retry.
 	ErrKeyHasUsage = errors.New("key has usage history")
+	// ErrKeyNotRevoked marks a hard key delete (PurgeKey) refused because the
+	// key is still live. Handlers map it to 409 with the order of operations:
+	// revoke first, then delete. See PurgeKey for why the order matters.
+	ErrKeyNotRevoked = errors.New("key is still active")
 )
 
 // now is the store's clock. A variable (not a func) so tests can freeze or
@@ -502,12 +506,13 @@ type APIKey struct {
 	CreatedAt  string  `json:"created_at"`
 	LastUsedAt *string `json:"last_used_at"`
 	RevokedAt  *string `json:"revoked_at"`
-	// HasUsage answers "can this row be hard-deleted?" (#148) and is filled by
-	// ListKeys ONLY — KeyByID/KeyByHash leave it false, so never read it off
-	// those. It is the same predicate PurgeKey guards on, which is what makes
-	// the page's "cannot delete" state and the server's refusal impossible to
-	// disagree about; last_used_at could not do that job (the key touch is
-	// best-effort, and a retention pass drops usage rows without touching it).
+	// HasUsage is the usage half of "can this row be hard-deleted?" (#148 — the
+	// other half is that the key is already revoked) and is filled by ListKeys
+	// ONLY — KeyByID/KeyByHash leave it false, so never read it off those. It is
+	// the same predicate PurgeKey guards on, which is what makes the page's
+	// "cannot delete" state and the server's refusal impossible to disagree
+	// about; last_used_at could not do that job (the key touch is best-effort,
+	// and a retention pass drops usage rows without touching it).
 	HasUsage bool `json:"has_usage"`
 }
 
@@ -634,22 +639,31 @@ func RevokeKey(db *sql.DB, id, userID int64) error {
 
 // PurgeKey removes a key row for good. RevokeKey is the normal end of a key's
 // life (the row stays, so its name stays in the ledger); this is the one that
-// actually shrinks the list, and it is allowed only while nothing in usage_log
-// still names the key: usage_log has no FK to api_keys and the usage views
-// resolve the key name by LEFT JOIN api_keys, so deleting a row that served
-// would blank its name in billing history — the "(deleted key)" shape of #15
-// that #148 refused to repeat (#44's by-key usage filter relies on the same
-// rows staying resolvable).
+// actually shrinks the list, and it is allowed only for a key that is already
+// revoked AND that nothing in usage_log names: usage_log has no FK to api_keys
+// and the usage views resolve the key name by LEFT JOIN api_keys, so deleting
+// a row that served would blank its name in billing history — the "(deleted
+// key)" shape of #15 that #148 refused to repeat (#44's by-key usage filter
+// relies on the same rows staying resolvable).
 //
-// The DELETE carries the guard itself, so the verdict and the removal are one
-// statement: a usage row committed by anyone before it lands refuses the
-// delete, and nothing can slip between a check and the cut. Ownership is in
-// the same WHERE clause as RevokeKey's, so a foreign id and a missing one are
-// the same ErrNotFound. Only after nothing was deleted does the function read
-// the row back to say WHY — and it checks ownership first, so a foreign key
-// never leaks its usage state to a stranger.
+// Both guards sit inside the DELETE, so the verdict and the removal are one
+// statement and nothing can slip between a check and the cut. The revoke
+// precondition is not ceremony: usage is recorded asynchronously (the proxy
+// authenticates a request when it starts and never re-checks the key, and the
+// recorder inserts the row when the response ends), so a LIVE key can always
+// have a request in flight whose row will land after this delete. Requiring
+// the revoke first stops any new request from authenticating, which shrinks
+// that to the requests already in flight at revoke time — a window this
+// function cannot close (only the recorder could, by dropping a row whose key
+// is gone, which is the same blanked name in a different place). The docs say
+// this out loud; do not describe the guard as absolute.
+//
+// Ownership is in the same WHERE clause as RevokeKey's, so a foreign id and a
+// missing one are the same ErrNotFound. Only after nothing was deleted does the
+// function read the row back to say WHY — and it checks ownership first, so a
+// foreign key never leaks its state to a stranger.
 func PurgeKey(db *sql.DB, id, userID int64) error {
-	res, err := db.Exec(`DELETE FROM api_keys WHERE id=? AND user_id=?
+	res, err := db.Exec(`DELETE FROM api_keys WHERE id=? AND user_id=? AND revoked_at IS NOT NULL
 		AND NOT EXISTS(SELECT 1 FROM usage_log WHERE api_key_id=?)`, id, userID, id)
 	if err != nil {
 		return err
@@ -661,8 +675,8 @@ func PurgeKey(db *sql.DB, id, userID int64) error {
 	if n > 0 {
 		return nil
 	}
-	var mine int
-	err = db.QueryRow(`SELECT 1 FROM api_keys WHERE id=? AND user_id=?`, id, userID).Scan(&mine)
+	var revokedAt sql.NullString
+	err = db.QueryRow(`SELECT revoked_at FROM api_keys WHERE id=? AND user_id=?`, id, userID).Scan(&revokedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -673,11 +687,17 @@ func PurgeKey(db *sql.DB, id, userID int64) error {
 	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM usage_log WHERE api_key_id=?)`, id).Scan(&served); err != nil {
 		return err
 	}
+	// The usage refusal wins over the live-key one: it is the reason revoking
+	// will not fix, so a live key that also served is told the permanent truth
+	// instead of an order of operations that still ends in a 409.
 	if served {
 		return ErrKeyHasUsage
 	}
-	// Ours, no usage, and gone anyway: it was deleted in between. Same answer
-	// as a missing row, because that is what it is now.
+	if !revokedAt.Valid {
+		return ErrKeyNotRevoked
+	}
+	// Ours, revoked, no usage, and gone anyway: it was deleted in between. Same
+	// answer as a missing row, because that is what it is now.
 	return ErrNotFound
 }
 
