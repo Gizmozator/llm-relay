@@ -35,8 +35,11 @@ on the ledger alone.
 **Total is the money; Net is a score.** Net is a fairness balance — what an
 account's hardware served minus what it consumed, over cross-account traffic
 only — so it is normal for it to be nothing like what the account spent: your
-own usage, usage on the relay's own free capacity, and what your hardware
-served to others all move Total and not Net. Total is the same figure the
+own usage and usage on the relay's own free capacity move **Total** and no
+fairness column at all. What your hardware **served** to others is the other
+accounts' spend, not yours: it moves Served and Net and never your Total — the
+spend column counts the rows that carry *your* account id, while the host credit
+is booked from the backend's owner. Total is the same figure the
 **Usage** page reports for that account (it is literally the Usage aggregation,
 not a second calculation), so you no longer have to open a second page to check
 what a Net of −1.97 actually cost. Two honest caveats, both shared with the
@@ -53,7 +56,18 @@ wrong sum.
 
 If the panel says **Total is unavailable for this window**, the account list was
 too large for one pass — the fairness columns are still exact and the amounts are
-on the **Usage** page.
+on the **Usage** page. A **0** in that column is a different statement: nothing in
+the window carries that account's id, so it spent nothing of its own (the usual
+case is a host whose only ledger presence is what others spent on its hardware).
+Only those two states and a row that is not an account at all — a spoke's own
+federation identity — are ever without a figure, and the drawer says which one you
+are looking at.
+
+The panel can also find accounts that spent money the ledger cannot attribute to
+anyone and that Own/Local do not cover either (federation-stamped rows the fold
+exempts, or rows whose model row has since been deleted — #155). It then says
+"nothing to attribute between accounts" and lists their totals below, rather than
+claiming the window had no usage.
 
 An account with nothing attributable in the window has no
 row there by design, so the page names those accounts ("nothing to attribute —

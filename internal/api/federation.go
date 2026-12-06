@@ -982,7 +982,7 @@ func (s *Server) AdminFedStats(w http.ResponseWriter, r *http.Request, c *auth.C
 		// self-sufficient and Net can never be misread as the money. The
 		// column is display-only, so the bucket cap degrades it (empty list +
 		// spend_truncated) instead of failing the ledger with a 500.
-		spend, spendTruncated, err := store.FedUserSpend(r.Context(), s.DB, since, until, 0)
+		spend, spendTruncated, err := store.FedUserSpend(r.Context(), s.DB, since, until, 0, true)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
@@ -1042,7 +1042,7 @@ func (s *Server) AdminFedStats(w http.ResponseWriter, r *http.Request, c *auth.C
 		}
 		// Total column (#146): the Usage page's own per-account figure.
 		// Display-only, so the bucket cap degrades it rather than 500ing.
-		spend, spendTruncated, err := store.FedUserSpend(r.Context(), s.DB, since, until, 0)
+		spend, spendTruncated, err := store.FedUserSpend(r.Context(), s.DB, since, until, 0, true)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
@@ -1126,7 +1126,7 @@ func (s *Server) FedStats(w http.ResponseWriter, r *http.Request, c *auth.Claims
 		// Total column (#146): the caller's actual spend — the Usage page's
 		// own figure for them, scoped exactly like the rest of this payload.
 		// Display-only, so the bucket cap degrades it rather than 500ing.
-		spend, spendTruncated, err := store.FedUserSpend(r.Context(), s.DB, since, until, c.UserID)
+		spend, spendTruncated, err := store.FedUserSpend(r.Context(), s.DB, since, until, c.UserID, false)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
@@ -1169,7 +1169,7 @@ func (s *Server) FedStats(w http.ResponseWriter, r *http.Request, c *auth.Claims
 		}
 		// Total column (#146): the caller's actual spend (Usage page figure).
 		// Display-only, so the bucket cap degrades it rather than 500ing.
-		spend, spendTruncated, err := store.FedUserSpend(r.Context(), s.DB, since, until, c.UserID)
+		spend, spendTruncated, err := store.FedUserSpend(r.Context(), s.DB, since, until, c.UserID, false)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return

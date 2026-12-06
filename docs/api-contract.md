@@ -349,14 +349,23 @@ all-time windows).
     cross-party-only and the red limit keeps gating on the ledger net alone.
     `spend` (#146) is the **Total** column and the one honest exception to that
     framing: each account's ACTUAL spend in the window — every row carrying
-    their `user_id`, self-use and server-owned capacity included, their
-    served-side rows included. It is produced by the Usage page's own
-    aggregation (`store.FedUserSpend` → the bucketed half of `SummarizeUsage`,
-    `usageGroups`, `group_by=user_id`, the same `since`/`until`), never by a
-    second hand-written sum, so this figure and `GET /api/usage/summary` for
-    the same account cannot drift.
-    `consumed + own + local` does NOT have to equal it: what the account
-    served others rides in `spend` and in no fairness column.
+    their `user_id`, self-use and server-owned capacity included. Note the
+    direction: a served row belongs to the **spender** whose `user_id` it
+    carries, not to the host whose hardware answered it (the ledger credits the
+    host through `backends.owner_user_id`, a different column of the same row),
+    so Total is never "what this account's hardware served". It is produced by
+    the Usage page's own aggregation (`store.FedUserSpend` → the bucketed half
+    of `SummarizeUsage`, `usageGroups`, `group_by=user_id`, the same
+    `since`/`until`), never by a second hand-written sum, so this figure and
+    `GET /api/usage/summary` for the same account cannot drift. Entries are
+    sorted by `user_id` ascending (the raw buckets arrive in the TEXT order of
+    the cast id), and an account with no entry spent **nothing** — the panel
+    renders that as 0 and reserves an em-dash for `spend_truncated` and for a
+    row that is not an account (`user_id` 0).
+    `consumed + own + local` does NOT have to equal it: the leftovers are rows
+    stamped `served` that carry this account's own id (the mirror credit for
+    traffic its own spoke hardware served) and rows whose model row is gone
+    (#155) — both counted here and in no fairness column.
     `spend_truncated` (#146) says the store's per-query bucket cap bit — more
     spending accounts in the window than one pass lists. `spend` is then
     **empty** (never a partial list: a missing account would read as "spent

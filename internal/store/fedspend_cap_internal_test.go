@@ -40,7 +40,7 @@ func TestFedUserSpendBucketCap(t *testing.T) {
 	}
 
 	// Past the cap: truncated=true, an EMPTY list, and no error.
-	rows, truncated, err := FedUserSpend(context.Background(), d, "", "", 0)
+	rows, truncated, err := FedUserSpend(context.Background(), d, "", "", 0, true)
 	if err != nil {
 		t.Fatalf("the cap must not fail the endpoint (it is a display-only column): %v", err)
 	}
@@ -52,7 +52,7 @@ func TestFedUserSpendBucketCap(t *testing.T) {
 	}
 
 	// Under the cap (one account): honest truncated=false and the figure is there.
-	one, truncated2, err := FedUserSpend(context.Background(), d, "", "", 2)
+	one, truncated2, err := FedUserSpend(context.Background(), d, "", "", 2, false)
 	if err != nil {
 		t.Fatal(err)
 	}

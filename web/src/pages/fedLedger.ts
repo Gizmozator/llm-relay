@@ -7,19 +7,30 @@
 // absent from it by design. The UI must say "nothing to attribute between
 // accounts — their usage is on the Usage page" rather than show a blank that
 // reads as a bug, and must keep that state apart from "no data at all".
+//
+// The Total column (#146) added a THIRD list the panel must know about: an
+// account can have spend the ledger books nowhere and that Own/Local do not
+// cover either (federation-stamped rows the fold exempts, rows whose model
+// row is gone — #155). A state function that only sees two lists computes that
+// row and then discards it while claiming there is no usage at all.
 
-/** The three honest states of the hub fairness panel. */
-export type FedLedgerState = 'rows' | 'no-fed-activity' | 'no-usage';
+/** The four honest states of the hub fairness panel. */
+export type FedLedgerState = 'rows' | 'no-fed-activity' | 'spend-only' | 'no-usage';
 
 /**
- * Decide the fairness panel's state from the two lists the hub stats
- * payload carries: ledger rows (accounts with cross-account traffic) and
- * unattributable accounts (usage on their own or ownerless backends only).
- * Ledger rows win: a user with both is already in the table.
+ * Decide the fairness panel's state from the three lists the hub stats
+ * payload carries: ledger rows (accounts with cross-account traffic),
+ * unattributable accounts (usage on their own or ownerless backends only),
+ * and the accounts with actual spend in the window (#146). Ledger rows win: a
+ * user with both is already in the table. Spend last: it never invents a
+ * "nothing at all" out of accounts that demonstrably paid for something, and
+ * it never replaces the richer local-only explanation, whose summary rows
+ * already carry the spend figure.
  */
-export function fedLedgerState(ledgerRows: number, localOnly: number): FedLedgerState {
+export function fedLedgerState(ledgerRows: number, localOnly: number, spendRows: number): FedLedgerState {
   if (ledgerRows > 0) return 'rows';
   if (localOnly > 0) return 'no-fed-activity';
+  if (spendRows > 0) return 'spend-only';
   return 'no-usage';
 }
 
@@ -29,22 +40,31 @@ export function localOnlyLabel(r: { user: string; counts: { requests: number } }
 }
 
 /**
- * The Own/Local entries for accounts the fairness table does NOT show — the
- * local-only accounts (ticket #29 review): their own-hardware and
- * server-owned usage must still get figures in every panel state, so the
- * panel renders these as a summary table below the ledger, or in place of
- * it when the ledger is empty (the no-fed-activity state). Entries whose
- * account is already a table row are dropped — that row carries their Own
- * and Local cells. One row per account across BOTH lists (a local-only
- * account may appear in either or both), first-seen order kept (both lists
- * arrive sorted by username). (#56: this replaced localSummaryRows, which
- * merged only the old single "Local" list.)
+ * The summary rows for accounts the fairness table does NOT show — built from
+ * THREE context lists (#56, plus the Total column's list from #146):
+ *
+ *  - `own`: what each account consumed on hardware it owns itself;
+ *  - `local`: what it consumed on server-owned capacity;
+ *  - `spend`: what it actually spent in the window (the Usage page's figure).
+ *
+ * Every account in any of the three that is not already a table row gets ONE
+ * row here, with `null` in the columns that do not carry it — so own-hardware,
+ * server-owned and actual-spend figures all appear in every panel state, in
+ * place of the ledger when the ledger is empty. Entries whose account IS a
+ * table row are dropped: that row carries their Own, Local and Total cells.
+ * First-seen order is kept (own, then local, then spend); `own` and `local`
+ * arrive sorted by username and `spend` sorted by account id (#146), so the
+ * block is grouped by list, not globally sorted. (#56: this replaced
+ * localSummaryRows, which merged only the old single "Local" list.)
+ *
+ * `spend` has no default on purpose (#146 OCR): a call site that forgets it
+ * must fail to compile, not silently drop the whole Total column.
  */
 export function contextSummaryRows<C>(
   own: { user_id: number; user: string; counts: C }[],
   local: { user_id: number; user: string; counts: C }[],
   tableUserIds: Iterable<number>,
-  spend: { user_id: number; user: string; counts: C }[] = [],
+  spend: { user_id: number; user: string; counts: C }[],
 ): { user_id: number; user: string; own: C | null; local: C | null; spend: C | null }[] {
   const shown = new Set(tableUserIds);
   const byId = new Map<

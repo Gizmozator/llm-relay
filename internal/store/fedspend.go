@@ -19,6 +19,8 @@ package store
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"sort"
 	"strconv"
 )
 
@@ -33,16 +35,25 @@ type FedSpendEntry struct {
 }
 
 // FedUserSpend is the fairness panel's Total column: what each account
-// actually spent in [since, until) — served-side rows included, whichever
-// transport the traffic took, whichever backend served it. That is exactly
-// what makes it differ from Consumed: Consumed is the fairness fold (cross-
-// account traffic only), this is the money.
+// actually spent in [since, until) — every row carrying that account's
+// `usage_log.user_id`, whichever transport the traffic took and whichever
+// backend served it. That is exactly what makes it differ from Consumed:
+// Consumed is the fairness fold (cross-account traffic only), this is the
+// money. Note the direction: a served row's money belongs to the SPENDER whose
+// id it carries, not to the host whose hardware answered it — the ledger credits
+// the host through `backends.owner_user_id`, a different column of the same row.
 //
-// userID 0 = every account (the admin fairness table); otherwise only that
-// account (the personal view). The box's own federation identity (user_id 0 —
-// a spoke's incoming served rows, SpokeFedUserID) is not an account and is not
-// listed; the negative ledger bands (Federation, one per hub connection, one
-// per peering partner org) are, and carry the same label the ledger gives them.
+// The scope is STATED, not inferred from a zero: allUsers=true is the admin
+// fairness table (userID must then be 0), a personal call passes allUsers=false
+// with the caller's own id. Any other combination is a call-site bug and errors
+// — reading `userID == 0` as "everyone" is the silent widening
+// adminUserIDFilter refuses at the API boundary, and users.id is AUTOINCREMENT
+// ≥ 1, so a zero can never be a real personal scope (#146 OCR).
+//
+// The box's own federation identity (user_id 0 — a spoke's incoming served
+// rows, SpokeFedUserID) is not an account and is not listed; the negative
+// ledger bands (Federation, one per hub connection, one per peering partner
+// org) are, and carry the same label the ledger gives them.
 //
 // The bool says the bucket cap bit (usageGroupCap): the list is then EMPTY,
 // never a partial list, because a silently missing account would read as
@@ -51,8 +62,16 @@ type FedSpendEntry struct {
 // instead of failing the whole stats payload: a hub with more spending
 // accounts than the cap must keep its ledger, exactly like the Usage page,
 // which reports the same truncation as a flag with exact totals.
-func FedUserSpend(ctx context.Context, db *sql.DB, since, until string, userID int64) ([]FedSpendEntry, bool, error) {
-	f := &UsageFilter{Since: since, Until: until, UserID: userID, AllUsers: userID == 0}
+//
+// Entries come back sorted by account id, ascending: the buckets arrive in the
+// SQL TEXT order of the cast id ("1", "10", "2", negatives first), and a caller
+// that renders them in that order shows accounts out of numeric order. Sorting
+// here keeps the contract self-contained — every caller gets the same order.
+func FedUserSpend(ctx context.Context, db *sql.DB, since, until string, userID int64, allUsers bool) ([]FedSpendEntry, bool, error) {
+	if allUsers != (userID == 0) {
+		return nil, false, fmt.Errorf("fedspend: scope must be stated: allUsers=%v with userID=%d", allUsers, userID)
+	}
+	f := &UsageFilter{Since: since, Until: until, UserID: userID, AllUsers: allUsers}
 	// The buckets only, never the ungrouped totals: the stats endpoints poll
 	// this on a timer and the aggregate would be thrown away — same query,
 	// one pass instead of two (no duplicated SQL, #95/#106).
@@ -92,6 +111,7 @@ func FedUserSpend(ctx context.Context, db *sql.DB, since, until string, userID i
 			Cached: g.Cached, CacheWrite: g.CacheWrite, CostMicro: g.CostMicro,
 		}})
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UserID < out[j].UserID })
 	return out, false, nil
 }
 

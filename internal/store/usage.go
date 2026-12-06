@@ -370,8 +370,8 @@ var groupDims = map[string]groupDim{
 	// means the key was already gone when the row was recorded. The federation
 	// marker names the hosting peer ONLY in the admin all-users view
 	// (keyGroupExprAdmin); a personal route must not learn another user's peer
-	// name, so it uses the bare marker (keyGroupExprScoped). SummarizeUsage
-	// picks per scope.
+	// name, so it uses the bare marker (keyGroupExprScoped). groupDimFor
+	// picks the pair per scope.
 	"key": {expr: keyGroupExprAdmin, joins: joinPeers},
 	// Alias-folded (ticket #24): a client that still asks for the plain
 	// name and one that asks for the canonical namespaced name resolve to
@@ -385,6 +385,24 @@ var groupDims = map[string]groupDim{
 	"ip":       {expr: `COALESCE(u.client_ip, '(unknown)')`},
 	"endpoint": {expr: `u.endpoint`},
 	"session":  {expr: `COALESCE(substr(u.session_id, 1, 12), '(none)')`},
+}
+
+// groupDimFor picks the bucket dimension for a scope. The by-key label names
+// the hosting peer only in the admin all-users view — a personal scope must not
+// learn another user's peer name (mirrors the detail route zeroing fed_peer),
+// so it gets the bare marker, and that marker names no table: its join set is
+// empty too. The pair moves through this one function so an expression can
+// never be swapped without its joins (#146 OCR: the scoped by-key view is the
+// hot path and was paying for the peers lookup it could not read).
+func groupDimFor(groupBy string, allUsers bool) (groupDim, bool) {
+	dim, ok := groupDims[groupBy]
+	if !ok {
+		return groupDim{}, false
+	}
+	if groupBy == "key" && !allUsers {
+		return groupDim{expr: keyGroupExprScoped}, true
+	}
+	return dim, true
 }
 
 // modelFoldExpr buckets a usage row by its model's CANONICAL name: when the
@@ -519,18 +537,11 @@ func usageGroups(ctx context.Context, db *sql.DB, f *UsageFilter, groupBy string
 	if groupBy == groupByUser {
 		return summarizeByUser(ctx, db, f)
 	}
-	dim, ok := groupDims[groupBy]
+	dim, ok := groupDimFor(groupBy, f.AllUsers)
 	if !ok {
 		return nil, false, fmt.Errorf("bad group_by %q", groupBy)
 	}
 	expr, joins := dim.expr, dim.joins
-	// The by-key label names the hosting peer only in the admin all-users
-	// view; a personal scope gets the bare federation marker so it cannot
-	// learn another user's peer name (mirrors the detail route zeroing
-	// fed_peer). See keyGroupExpr{Admin,Scoped}.
-	if groupBy == "key" && !f.AllUsers {
-		expr = keyGroupExprScoped
-	}
 	where, args := f.where()
 
 	// Day buckets split at the viewer's local midnight when an offset is

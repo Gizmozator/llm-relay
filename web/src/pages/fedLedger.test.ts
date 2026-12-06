@@ -7,19 +7,28 @@ import assert from 'node:assert/strict';
 import { contextSummaryRows, fedLedgerState, localOnlyLabel } from './fedLedger.ts';
 
 test('ledger rows win: the table renders whatever else is around', () => {
-  assert.equal(fedLedgerState(3, 0), 'rows');
+  assert.equal(fedLedgerState(3, 0, 0), 'rows');
   // A user with both fed and local usage is in the table; local-only
   // accounts become a footnote, not a different state.
-  assert.equal(fedLedgerState(1, 2), 'rows');
+  assert.equal(fedLedgerState(1, 2, 5), 'rows');
 });
 
 test('no federation rows but local usage: explain, do not blank (the #13 case)', () => {
-  assert.equal(fedLedgerState(0, 1), 'no-fed-activity');
-  assert.equal(fedLedgerState(0, 5), 'no-fed-activity');
+  assert.equal(fedLedgerState(0, 1, 0), 'no-fed-activity');
+  assert.equal(fedLedgerState(0, 5, 5), 'no-fed-activity');
 });
 
-test('no federation rows and no local usage: there is simply no data', () => {
-  assert.equal(fedLedgerState(0, 0), 'no-usage');
+test('no ledger rows, no local-only accounts, but real spend: say so (#146)', () => {
+  // The state the two-list function could not express: an account whose window
+  // rows are federation-stamped yet exempt from the fold lands in neither list,
+  // while the Total column counts them. With two arguments this was 'no-usage'
+  // — the panel rendering "no usage at all" over an account that paid.
+  assert.equal(fedLedgerState(0, 0, 1), 'spend-only');
+  assert.equal(fedLedgerState(0, 0, 9), 'spend-only');
+});
+
+test('no ledger rows, no local-only accounts, no spend: there is simply no data', () => {
+  assert.equal(fedLedgerState(0, 0, 0), 'no-usage');
 });
 
 test('local-only label carries the account and its request count', () => {
@@ -38,15 +47,15 @@ test('Own/Local summary covers exactly the accounts the table does not show (#29
   // A ledger row exists for alice: only bob (present in BOTH lists — merged
   // into one row carrying both halves) and carol (Local only) need the
   // summary.
-  assert.deepEqual(contextSummaryRows(own, local, [1]), [
+  assert.deepEqual(contextSummaryRows(own, local, [1], []), [
     { user_id: 2, user: 'bob', own: { p: 2 }, local: { p: 20 }, spend: null },
     { user_id: 3, user: 'carol', own: null, local: { p: 30 }, spend: null },
   ]);
   // Empty ledger (the no-fed-activity state): every account is summarized,
   // so own-hardware and server-owned usage is never silently dropped.
-  assert.equal(contextSummaryRows(own, local, []).length, 3);
+  assert.equal(contextSummaryRows(own, local, [], []).length, 3);
   // Every account already has a table row: nothing extra to show.
-  assert.deepEqual(contextSummaryRows(own, local, [1, 2, 3]), []);
+  assert.deepEqual(contextSummaryRows(own, local, [1, 2, 3], []), []);
 });
 
 test('the Total column reaches the summarized accounts too (#146)', () => {

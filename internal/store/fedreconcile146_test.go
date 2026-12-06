@@ -15,6 +15,7 @@ package store_test
 import (
 	"context"
 	"database/sql"
+	"strconv"
 	"testing"
 	"time"
 
@@ -104,7 +105,7 @@ func usageCost(t *testing.T, d *sql.DB, uid int64, since string) int64 {
 // spendOf is the new Total column for one account.
 func spendOf(t *testing.T, d *sql.DB, uid int64, since, until string) int64 {
 	t.Helper()
-	rows, truncated, err := store.FedUserSpend(context.Background(), d, since, until, uid)
+	rows, truncated, err := store.FedUserSpend(context.Background(), d, since, until, uid, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +250,7 @@ func TestSpend146AllUsersAndAnonymous(t *testing.T) {
 	insertFed(t, d, &store.UsageEvent{UserID: 0, ModelID: h.model, CostTotal: 900})
 	insertFed(t, d, &store.UsageEvent{UserID: 4242, ModelID: h.model, CostTotal: 7})
 
-	all, _, err := store.FedUserSpend(context.Background(), d, since, "", 0)
+	all, _, err := store.FedUserSpend(context.Background(), d, since, "", 0, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +272,7 @@ func TestSpend146AllUsersAndAnonymous(t *testing.T) {
 	}
 	// Scoped form (the personal endpoint's shape) returns exactly one account:
 	// a leak here is someone else's spend appearing on my fairness page.
-	scoped, _, err := store.FedUserSpend(context.Background(), d, since, "", h.userB)
+	scoped, _, err := store.FedUserSpend(context.Background(), d, since, "", h.userB, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -613,7 +614,7 @@ func TestSpend146VirtualAccountLabels(t *testing.T) {
 	insertFed(t, d, &store.UsageEvent{UserID: store.FedVirtualUserID,
 		ModelID: h.model, CostTotal: 200})
 
-	all, _, err := store.FedUserSpend(context.Background(), d, since, "", 0)
+	all, _, err := store.FedUserSpend(context.Background(), d, since, "", 0, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -630,5 +631,76 @@ func TestSpend146VirtualAccountLabels(t *testing.T) {
 		if label[id] != w {
 			t.Errorf("virtual account %d label = %q, want %q (the ledger's own label)", id, label[id], w)
 		}
+	}
+}
+
+// The scope must be STATED (#146 OCR). `userID == 0` used to mean "every
+// account", so a personal call site whose session id had gone to zero answered
+// with EVERY account's spend instead of failing — the silent widening
+// adminUserIDFilter refuses at the API boundary. users.id is AUTOINCREMENT ≥ 1,
+// so a zero can only ever be a bug.
+func TestFedUserSpendScopeMustBeStated(t *testing.T) {
+	h := setupHub146(t)
+	d := h.d
+	insertFed(t, d, &store.UsageEvent{UserID: h.userB, KeyID: h.keyB,
+		ModelID: h.model, CostTotal: 100})
+
+	all, _, err := store.FedUserSpend(context.Background(), d, "", "", 0, true)
+	if err != nil || len(all) == 0 {
+		t.Fatalf("admin scope: %d rows, err %v, want the ledger's accounts", len(all), err)
+	}
+	one, _, err := store.FedUserSpend(context.Background(), d, "", "", h.userB, false)
+	if err != nil || len(one) != 1 || one[0].UserID != h.userB {
+		t.Fatalf("personal scope: %+v, err %v, want exactly the caller", one, err)
+	}
+	// The widening itself: a zero personal scope must error and return nothing,
+	// never every account's spend.
+	rows, _, err := store.FedUserSpend(context.Background(), d, "", "", 0, false)
+	if err == nil {
+		t.Errorf("zero personal scope returned %d rows and no error (the silent widening)", len(rows))
+	}
+	if len(rows) != 0 {
+		t.Errorf("zero personal scope returned %d rows, want none alongside the error", len(rows))
+	}
+	// The contradiction is refused for the same reason: the two halves of the
+	// scope must agree, or a caller can ask for one account and get the box.
+	if got, _, err := store.FedUserSpend(context.Background(), d, "", "", h.userB, true); err == nil {
+		t.Errorf("allUsers=true with userID=%d returned %d rows and no error", h.userB, len(got))
+	}
+}
+
+// The buckets come back in the SQL TEXT order of the cast id ("1", "10", "11",
+// "2", …), and the panel renders the list in the order it arrives. The store
+// sorts by the parsed id so no caller has to remember to (#146 OCR).
+func TestFedUserSpendSortedByAccountID(t *testing.T) {
+	d := migratedDB(t)
+	// Eleven accounts: 1..11, so the text order (1,10,11,2,…) and the numeric
+	// order (1,2,…,10,11) genuinely disagree.
+	for i := 0; i < 11; i++ {
+		u := fedUser(t, d, "spender-"+strconv.Itoa(i))
+		insertFed(t, d, &store.UsageEvent{UserID: u, ModelID: 1, CostTotal: int64(10 + i)})
+	}
+	rows, truncated, err := store.FedUserSpend(context.Background(), d, "", "", 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if truncated {
+		t.Fatal("fixture hit the bucket cap")
+	}
+	if len(rows) != 11 {
+		t.Fatalf("rows = %d, want 11", len(rows))
+	}
+	for i := 1; i < len(rows); i++ {
+		if rows[i-1].UserID >= rows[i].UserID {
+			t.Errorf("entries not sorted by id: %d before %d at %d (the SQL text order leaked out)",
+				rows[i-1].UserID, rows[i].UserID, i)
+		}
+	}
+	if rows[0].UserID != 1 || rows[1].UserID != 2 || rows[9].UserID != 10 {
+		got := make([]int64, 0, len(rows))
+		for _, e := range rows {
+			got = append(got, e.UserID)
+		}
+		t.Errorf("order = %v, want 1,2,…,10,11", got)
 	}
 }

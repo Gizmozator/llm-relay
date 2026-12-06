@@ -32,20 +32,31 @@ var joinLines = []struct{ line, alias string }{
 }
 
 func TestGroupDimJoinSetMatchesExpr(t *testing.T) {
-	for name, dim := range groupDims {
-		for _, jl := range joinLines {
-			present := strings.Contains(dim.joins, jl.line)
-			named := strings.Contains(dim.expr, jl.alias)
-			if present != named {
-				t.Errorf("dimension %q: join %q present=%v but the bucket expression names %q=%v "+
-					"(the join set must be exactly what the expression reads)",
-					name, jl.line, present, jl.alias, named)
+	// Both scopes: the scoped by-key label is a different expression with
+	// different needs, and it is the one a personal Usage view runs (#146 OCR:
+	// it was paying for the peers lookup it could not read).
+	for _, allUsers := range []bool{true, false} {
+		for name := range groupDims {
+			dim, ok := groupDimFor(name, allUsers)
+			if !ok {
+				t.Errorf("groupDimFor(%q, allUsers=%v) rejected a dimension the map admits", name, allUsers)
+				continue
+			}
+			for _, jl := range joinLines {
+				present := strings.Contains(dim.joins, jl.line)
+				named := strings.Contains(dim.expr, jl.alias)
+				if present != named {
+					t.Errorf("dimension %q (allUsers=%v): join %q present=%v but the bucket expression names %q=%v "+
+						"(the join set must be exactly what the expression reads)",
+						name, allUsers, jl.line, present, jl.alias, named)
+				}
 			}
 		}
 	}
-	// The specific shape the change is about, stated as facts rather than as a
-	// rule over the map: the polled dimension is join-free, and the two that
-	// decorate their label keep exactly the one join they read.
+	// The specific shapes the change is about, stated as facts rather than as a
+	// rule over the map: the polled dimension is join-free, the two that
+	// decorate their label keep exactly the one join they read, and the scoped
+	// by-key label — which names no peer — keeps none.
 	if g := groupDims["user_id"]; g.joins != "" {
 		t.Errorf("user_id joins = %q, want none (the fairness panel polls this)", g.joins)
 	}
@@ -54,6 +65,9 @@ func TestGroupDimJoinSetMatchesExpr(t *testing.T) {
 	}
 	if g := groupDims["model"]; g.joins != joinModels {
 		t.Errorf("model joins = %q, want the models join (the alias fold reads it)", g.joins)
+	}
+	if g, _ := groupDimFor("key", false); g.joins != "" || g.expr != keyGroupExprScoped {
+		t.Errorf("scoped key dim = %+v, want the scoped marker with no joins (a personal view names no peer)", g)
 	}
 }
 
