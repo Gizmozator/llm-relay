@@ -260,10 +260,7 @@ func TestSpokePublishSetContextMerge(t *testing.T) {
 	// Stated member FIRST (the order that hid the bug): the unset member's
 	// 0 must not overwrite it.
 	newGroup(t, d, "ctxpool", stated.ID, unset.ID)
-	models, _, err := store.SpokePublishSet(d)
-	if err != nil {
-		t.Fatal(err)
-	}
+	models, _ := publishSet(t, d)
 	if len(models) != 1 || models[0].Name != "ctxpool" || models[0].ContextLength != 8192 {
 		t.Fatalf("merged = %+v, want ctxpool with context 8192 (unset must not win)", models)
 	}
@@ -273,10 +270,7 @@ func TestSpokePublishSetContextMerge(t *testing.T) {
 	if err := store.UpdateModelMeta(d, unset.ID, &ctx2, nil, nil, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	models, _, err = store.SpokePublishSet(d)
-	if err != nil {
-		t.Fatal(err)
-	}
+	models, _ = publishSet(t, d)
 	if models[0].ContextLength != 4096 {
 		t.Fatalf("merged context = %d, want 4096 (min of stated values)", models[0].ContextLength)
 	}
@@ -284,10 +278,7 @@ func TestSpokePublishSetContextMerge(t *testing.T) {
 	// All members unset: 0 stays 0.
 	c1, c2 := mk("ctx-zero-a"), mk("ctx-zero-b")
 	newGroup(t, d, "ctxzeropool", c1.ID, c2.ID)
-	models, _, err = store.SpokePublishSet(d)
-	if err != nil {
-		t.Fatal(err)
-	}
+	models, _ = publishSet(t, d)
 	for _, m := range models {
 		if m.Name == "ctxzeropool" && m.ContextLength != 0 {
 			t.Errorf("all-unset merged context = %d, want 0", m.ContextLength)

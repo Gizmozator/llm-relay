@@ -118,10 +118,7 @@ func TestSpokePublishFastpassFold(t *testing.T) {
 	patch(q, store.ModelPatch{ConcurrencyLimit: fn(4), FastpassMode: fp("allowlist"), FastpassUserIDs: fids(1)})
 	newGroup(t, d, "g-mixed-mode", p.ID, q.ID)
 
-	models, _, err := store.SpokePublishSet(d)
-	if err != nil {
-		t.Fatal(err)
-	}
+	models, _ := publishSet(t, d)
 	byName := map[string]store.CatalogShareableModel{}
 	for _, cm := range models {
 		byName[cm.Name] = cm

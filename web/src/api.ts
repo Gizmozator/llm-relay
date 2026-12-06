@@ -435,6 +435,18 @@ export interface GroupRanges {
   bench_pp_tok_per_s: MemberRange;
 }
 
+/** One group's spoke publish verdict (#145), computed server-side from the
+ *  same report the catalog push and the Federation page read. Present on
+ *  group views on a spoke only; absent on hub/standalone, on groups the
+ *  report does not cover (disabled, all members down) and on a failed
+ *  report — unknown never renders as a verdict. */
+export interface GroupPublishState {
+  published: boolean;
+  /** The actionable hold reason (mixed prices, nothing shared, …); empty
+   *  when published. */
+  problem?: string;
+}
+
 export interface ModelGroup {
   id: number;
   name: string;
@@ -442,6 +454,15 @@ export interface ModelGroup {
   /** Provider-pool flag (ticket #31): members stay public — listed on
    *  /v1/models beside the pool name, each billed at its own price. */
   expose_members: boolean;
+  /** Materialized from a hub frame (#30): the hub owns this group's members
+   *  and price, so spoke-local publish controls (hub price) do not apply. */
+  federated: boolean;
+  /** Federation publish price source (#145): the member whose prices the
+   *  group publishes to the hub even when members disagree. null/absent =
+   *  the uniform-member-price rule governs. */
+  price_model_id?: number | null;
+  /** Spoke publish verdict (#145); absent off-spoke or when unknown. */
+  publish?: GroupPublishState;
   member_count: number;
   members: GroupMember[];
   ranges: GroupRanges;
@@ -458,12 +479,16 @@ export interface GroupMemberInput {
 
 /** Body of PATCH /api/admin/groups/{id}: every field is optional (partial
  *  merge; `members` replaces the whole member list). Exported so callers
- *  and the api method share one shape (same convention as ModelPatch). */
+ *  and the api method share one shape (same convention as ModelPatch).
+ *  `price_model_id` is tri-state (#145): omit the key to leave it, send
+ *  null to clear it (the uniform-price rule governs again), send a member
+ *  id to make that member the hub price source. */
 export type GroupPatch = Partial<{
   name: string;
   enabled: boolean;
   expose_members: boolean;
   members: GroupMemberInput[];
+  price_model_id: number | null;
 }>;
 
 /** Model as exposed to all users on GET /api/models (no internal wiring). */

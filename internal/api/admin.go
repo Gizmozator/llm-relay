@@ -2083,6 +2083,14 @@ type groupView struct {
 	store.Group
 	Members []groupMemberView `json:"members"`
 	Ranges  store.GroupRanges `json:"ranges"`
+	// Publish is the group's spoke publish verdict (#145), present only on
+	// a spoke where the publish report computed: published, or held with
+	// the actionable line — the same string the Federation page shows.
+	// Absent on hub/standalone, on groups the report does not cover
+	// (disabled, or all members down), and on a failed report: unknown
+	// never renders as a verdict — the client shows no badge, not a wrong
+	// one (the same unknown-≠-empty discipline as the Federation page).
+	Publish *store.GroupPublishState `json:"publish,omitempty"`
 }
 
 // groupRangesFor computes a group's price/speed ranges over its HEALTHY
@@ -2122,9 +2130,13 @@ func (s *Server) groupRangesFor(ctx context.Context, members []store.GroupMember
 	})
 }
 
-func (s *Server) groupViewOf(ctx context.Context, g *store.Group, members []store.GroupMember) groupView {
+func (s *Server) groupViewOf(ctx context.Context, g *store.Group, members []store.GroupMember,
+	publish map[int64]store.GroupPublishState) groupView {
 	v := groupView{Group: *g, Members: make([]groupMemberView, 0, len(members)),
 		Ranges: s.groupRangesFor(ctx, members)}
+	if st, ok := publish[g.ID]; ok {
+		v.Publish = &st
+	}
 	for _, m := range members {
 		mv := groupMemberView{ModelID: m.ModelID, Weight: m.Weight, Position: m.Position}
 		if m.Model != nil {
@@ -2143,6 +2155,23 @@ func (s *Server) groupViewOf(ctx context.Context, g *store.Group, members []stor
 	return v
 }
 
+// groupPublishStates returns the per-group publish verdicts for the group
+// views (#145, decision 6): the SAME report the catalog push and the
+// Federation page read, so no two surfaces disagree about a group. nil on
+// hub/standalone (groups do not publish there) and on a failed report —
+// unknown never renders as a verdict.
+func (s *Server) groupPublishStates() map[int64]store.GroupPublishState {
+	if s.fedRoleFromSettings() != store.FedRoleSpoke {
+		return nil
+	}
+	rep, err := store.SpokePublishReport(s.DB)
+	if err != nil {
+		log.Printf("api: spoke publish report read failed: %v (group publish state omitted)", err)
+		return nil
+	}
+	return rep.Groups
+}
+
 // writeGroupErr maps store group errors to the uniform taxonomy:
 // ErrInvalid→400, ErrExists/ErrConflict→409, ErrNotFound→404, everything
 // else 500 with fallback. Client-facing strings are fixed — raw store
@@ -2157,6 +2186,8 @@ func writeGroupErr(w http.ResponseWriter, err error, fallback string) {
 		writeErr(w, http.StatusConflict, "cannot enable a group with no eligible members")
 	case errors.Is(err, store.ErrSpokeFedMember):
 		writeErr(w, http.StatusConflict, "federated models cannot be group members on a spoke")
+	case errors.Is(err, store.ErrPriceSourceNotMember):
+		writeErr(w, http.StatusConflict, "price source must be a group member")
 	case errors.Is(err, store.ErrConflict):
 		writeErr(w, http.StatusConflict, "model already belongs to a group")
 	case errors.Is(err, store.ErrNotFound):
@@ -2172,6 +2203,9 @@ func (s *Server) AdminListGroups(w http.ResponseWriter, r *http.Request, c *auth
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	// One report for the whole list (#145): every row carries the verdict
+	// the catalog push and the Federation page show.
+	publish := s.groupPublishStates()
 	out := make([]groupView, 0, len(groups))
 	for i := range groups {
 		g, members, err := store.GetGroup(s.DB, groups[i].ID)
@@ -2185,7 +2219,7 @@ func (s *Server) AdminListGroups(w http.ResponseWriter, r *http.Request, c *auth
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		out = append(out, s.groupViewOf(r.Context(), g, members))
+		out = append(out, s.groupViewOf(r.Context(), g, members, publish))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"groups": out})
 }
@@ -2208,7 +2242,9 @@ func (s *Server) AdminCreateGroup(w http.ResponseWriter, r *http.Request, c *aut
 	// that can only return empty).
 	s.audit(c, "group.create", g.Name, "")
 	s.catalogChanged()
-	writeJSON(w, http.StatusCreated, s.groupViewOf(r.Context(), g, nil))
+	// nil publish states: a born group is disabled and empty — provably
+	// outside the publish report (no eligible members), no verdict to carry.
+	writeJSON(w, http.StatusCreated, s.groupViewOf(r.Context(), g, nil, nil))
 }
 
 func (s *Server) AdminGetGroup(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
@@ -2222,14 +2258,15 @@ func (s *Server) AdminGetGroup(w http.ResponseWriter, r *http.Request, c *auth.C
 		writeGroupErr(w, err, "internal error")
 		return
 	}
-	writeJSON(w, http.StatusOK, s.groupViewOf(r.Context(), g, members))
+	writeJSON(w, http.StatusOK, s.groupViewOf(r.Context(), g, members, s.groupPublishStates()))
 }
 
-// AdminUpdateGroup applies {name?, enabled?, members?}; nil fields stay
-// unchanged. members is a full replacement when present — an empty array
-// clears the group — so it decodes as a pointer to tell omitted from empty.
-// A member weight of 0/omitted seeds from that model's bench_tok_per_s
-// (the best available proxy for relative capacity), falling back to 1.
+// AdminUpdateGroup applies {name?, enabled?, members?, price_model_id?};
+// nil fields stay unchanged. members is a full replacement when present — an
+// empty array clears the group — so it decodes as a pointer to tell omitted
+// from empty; price_model_id (#145) tells absent from null with RawMessage.
+// A member weight of 0/omitted seeds from that model's bench_tok_per_s (the
+// best available proxy for relative capacity), falling back to 1.
 func (s *Server) AdminUpdateGroup(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	id, err := pathID(r)
 	if err != nil {
@@ -2245,6 +2282,13 @@ func (s *Server) AdminUpdateGroup(w http.ResponseWriter, r *http.Request, c *aut
 			Weight   float64 `json:"weight"`
 			Position int     `json:"position"`
 		} `json:"members"`
+		// PriceModelID is tri-state (#145): absent = unchanged, null =
+		// clear (the uniform-price rule governs the publish again), a
+		// model id = that member sets the hub price. RawMessage is the
+		// only shape that tells absent from null — *int64 maps both to
+		// nil (Members' pointer exists for the same omitted/empty
+		// distinction).
+		PriceModelID json.RawMessage `json:"price_model_id"`
 	}
 	if err := decode(r, &in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
@@ -2332,6 +2376,25 @@ func (s *Server) AdminUpdateGroup(w http.ResponseWriter, r *http.Request, c *aut
 	if in.ExposeMembers != nil {
 		opts = append(opts, store.WithExposeMembers(*in.ExposeMembers))
 	}
+	// Price source (#145): tri-state decode. The store validates the
+	// source against the FINAL membership — this call's replacement list
+	// when present — so a combined members+source call refuses a source
+	// outside the new list (409 via writeGroupErr).
+	priceAudit := ""
+	if len(in.PriceModelID) > 0 {
+		if strings.TrimSpace(string(in.PriceModelID)) == "null" {
+			opts = append(opts, store.WithPriceSource(nil))
+			priceAudit = "cleared"
+		} else {
+			var mid int64
+			if err := json.Unmarshal(in.PriceModelID, &mid); err != nil || mid <= 0 {
+				writeErr(w, http.StatusBadRequest, "price_model_id must be a model id or null")
+				return
+			}
+			opts = append(opts, store.WithPriceSource(&mid))
+			priceAudit = fmt.Sprintf("%d", mid)
+		}
+	}
 	if _, err := store.UpdateGroup(s.DB, id, in.Name, in.Enabled, members, opts...); err != nil {
 		writeGroupErr(w, err, "group update failed")
 		return
@@ -2349,6 +2412,9 @@ func (s *Server) AdminUpdateGroup(w http.ResponseWriter, r *http.Request, c *aut
 	if in.Members != nil {
 		changed = append(changed, fmt.Sprintf("members=%d", len(members)))
 	}
+	if priceAudit != "" {
+		changed = append(changed, "price_model_id="+priceAudit)
+	}
 	s.audit(c, "group.update", fmt.Sprintf("#%d", id), strings.Join(changed, " "))
 	// The write is durable from here on: announce it before the read-back,
 	// so a read-back failure cannot swallow the catalog change (peers must
@@ -2363,7 +2429,7 @@ func (s *Server) AdminUpdateGroup(w http.ResponseWriter, r *http.Request, c *aut
 		writeGroupErr(w, err, "group updated; read-back failed")
 		return
 	}
-	writeJSON(w, http.StatusOK, s.groupViewOf(r.Context(), g, members2))
+	writeJSON(w, http.StatusOK, s.groupViewOf(r.Context(), g, members2, s.groupPublishStates()))
 }
 
 func (s *Server) AdminDeleteGroup(w http.ResponseWriter, r *http.Request, c *auth.Claims) {

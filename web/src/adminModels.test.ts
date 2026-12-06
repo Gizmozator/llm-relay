@@ -203,6 +203,39 @@ test('#53 groups get the drawer treatment', () => {
   assert.match(gt, /if \(g\.enabled \|\| g\.members\.length > 0\) e\.stopPropagation\(\)/);
 });
 
+test('#145 group publish verdict + hub-price picker pins', () => {
+  const am = src('./pages/AdminModels.tsx');
+  const gd = am.slice(am.indexOf('function GroupDrawer'), am.indexOf('---------- price calculator'));
+  // The publish verdict row renders ONLY from the server-carried state
+  // (unknown never renders as a verdict): honest badge classes, and the
+  // hold reason as visible copy, not tooltip-only.
+  assert.ok(gd.includes('{g.publish && ('), 'publish verdict row missing');
+  assert.match(gd, /className="badge ok"/);
+  assert.match(gd, /className="badge err"/);
+  assert.match(gd, /<p className="drawer-help">\{g\.publish\.problem\}<\/p>/);
+  // The hub-price picker is spoke-only AND local-groups-only (a federated
+  // group's price is the hub's — the picker would silently no-op), and it is
+  // tri-state: the empty option clears (null → the uniform-member rule
+  // governs), one option per member, committed through the page's single
+  // patchGroup path (onPatch).
+  assert.match(gd, /\{fedRole === 'spoke' && !g\.federated && \(/);
+  assert.match(gd, /label="Hub price"/);
+  assert.match(gd, /value=\{g\.price_model_id \?\? ''\}/);
+  assert.match(gd, /price_model_id: e\.target\.value === '' \? null : Number\(e\.target\.value\)/);
+  assert.ok(gd.includes('Uniform member prices (default)'), 'uniform-rule option missing');
+  // The member list marks the price source inline (picker + list = one story).
+  assert.match(gd, /isPrice && ' · hub price'/);
+  // The group table carries the HELD verdict (the actionable one) with the
+  // problem as tooltip; published needs no badge — absence reads as fine.
+  const gt = am.slice(am.indexOf('<h3>Model groups</h3>'), am.indexOf('function ModelDrawer'));
+  assert.match(gt, /g\.publish && !g\.publish\.published/);
+  assert.match(gt, /publish held/);
+  // api.ts carries the tri-state patch field and the verdict type.
+  const api = src('./api.ts');
+  assert.match(api, /price_model_id: number \| null;/);
+  assert.match(api, /export interface GroupPublishState/);
+});
+
 test('#53 final owner round: read-only visibility + share indicators on each model row', () => {
   const am = src('./pages/AdminModels.tsx');
   const table = am.slice(

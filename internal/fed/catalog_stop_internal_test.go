@@ -53,7 +53,7 @@ func TestCatalogCtlStopCancelsArms(t *testing.T) {
 
 // catalogCtl.stop() must also WAIT OUT a pushAll that already passed the
 // stopped check (the R7 residual noticesCtl.stop closes): such a push is
-// still doing hubPushData/SpokePublishSet reads or a Send when stop
+// still doing hubPushData/SpokePublishReport reads or a Send when stop
 // returns, and main closes the sql.DB the moment Close returns. pushAll
 // holds pushMu for its whole run, so stop acquires it — when stop returns,
 // the in-flight push's own failure handling has already run.

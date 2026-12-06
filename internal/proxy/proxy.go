@@ -1156,7 +1156,9 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 
 	var costs pricing.Costs
 	if status == http.StatusOK {
-		costs = pricing.Compute(model, tok)
+		// The served row of a tunneled group bills at the group's published
+		// price (#145) — see servedBillingModel for the full rule.
+		costs = pricing.Compute(servedBillingModel(h, model, tgt, fs), tok)
 		pricing.ApplyMultiplier(&costs, user.PriceMultiplier)
 	}
 	h.record(meter, start, user, key, r, endpoint, session, model, peek.Model,

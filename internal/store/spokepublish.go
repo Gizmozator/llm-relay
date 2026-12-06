@@ -1,6 +1,6 @@
 // Spoke publish set (ticket #30): the exact list a spoke sends its hubs,
-// built in one place so the catalog push and the Federation page can never
-// disagree about what is shared.
+// built in one place so the catalog push, the Federation page and the
+// admin group views can never disagree about what is shared.
 //
 // Two rules shape it:
 //
@@ -11,13 +11,14 @@
 //     merged conservative metadata: context = min over the shareable
 //     members (a request that fits the merged number fits every member),
 //     bench/concurrency/threshold likewise conservative (min; 0 means
-//     "unset/default" and never wins over a stated value), and the price —
-//     which must be UNIFORM across the merged members, because one
-//     catalog entry carries one price and billing the hub's consumer at a
-//     price no member actually has would be a lie. A group whose shareable
-//     members carry different prices is NOT published, with an actionable
-//     problem line instead (checked here, at the federation boundary —
-//     spoke-local groups may mix prices freely).
+//     "unset/default" and never wins over a stated value), and the price:
+//     either UNIFORM across the merged members, or the price of the member
+//     the group picked as its hub price source (#145) — always a real
+//     member price, because billing the hub's consumer at a price no
+//     member actually has would be a lie. A group whose shareable members
+//     carry different prices AND has no price source picks is NOT
+//     published, with an actionable problem line instead (checked here, at
+//     the federation boundary — spoke-local groups may mix prices freely).
 //
 //   - Names must be unique in the shareable set. models.name is only
 //     UNIQUE(backend_id, name), so two rows on different backends may
@@ -42,18 +43,47 @@ import (
 
 // spokePublishEntry is one candidate entry with the provenance the
 // duplicate-name problem line needs (models get the "create a group"
-// advice, anything else gets a rename instruction).
+// advice, anything else gets a rename instruction) and, for merged group
+// entries, the group id so the duplicate-name pass can flip that group's
+// report state to held (#145).
 type spokePublishEntry struct {
 	model     CatalogShareableModel
 	groupName string // non-empty = merged group entry
+	groupID   int64  // non-zero for merged group entries
 }
 
-// SpokePublishSet builds the spoke's outbound catalog: plain shareable
+// GroupPublishState is one group's verdict in the publish report (#145):
+// published (its merged entry is in Models) or held, with Problem carrying
+// the actionable line — the same string the Problems list shows, so the
+// catalog page and the Federation page can never tell different stories
+// about the same group.
+type GroupPublishState struct {
+	Published bool   `json:"published"`
+	Problem   string `json:"problem,omitempty"`
+}
+
+// PublishReport is the full verdict of the spoke publish validation, read
+// in ONE snapshot (#136): the entries that go out (Models), one actionable
+// line per exclusion (Problems), and the per-group verdicts (Groups, keyed
+// by group id). The catalog push, the Federation page and the admin group
+// views all read this one report, so they can never disagree.
+type PublishReport struct {
+	Models   []CatalogShareableModel
+	Problems []string
+	// Groups covers every enabled local group with at least one eligible
+	// member (enabled model, enabled local backend, non-synthetic):
+	// published, or held with its line. A group with no eligible member
+	// (empty, or all members down) is ABSENT — a transient serving state,
+	// not a hold (the lifecycle rule keeps that silence).
+	Groups map[int64]GroupPublishState
+}
+
+// SpokePublishReport builds the spoke's outbound catalog: plain shareable
 // models plus one merged entry per shareable local group, minus everything
-// the publish validation rejects. problems carries one actionable line per
+// the publish validation rejects. Problems carries one actionable line per
 // exclusion (empty when the set is clean); it is a notice list, not an
 // error — a non-nil err is the only failure.
-func SpokePublishSet(db *sql.DB) (models []CatalogShareableModel, problems []string, err error) {
+func SpokePublishReport(db *sql.DB) (*PublishReport, error) {
 	// #136: both halves are read in ONE tx (deferred Rollback — this is a
 	// read-only snapshot). As two autocommit reads, a group-membership commit
 	// landing between them makes the set match neither the pre- nor the
@@ -63,12 +93,12 @@ func SpokePublishSet(db *sql.DB) (models []CatalogShareableModel, problems []str
 	// advertised set must be one snapshot — advertised ⇔ resolvable.
 	tx, err := db.Begin()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer tx.Rollback()
 	plain, err := ListSpokeShareable(tx)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	entries := make([]spokePublishEntry, 0, len(plain))
 	for _, m := range plain {
@@ -77,20 +107,39 @@ func SpokePublishSet(db *sql.DB) (models []CatalogShareableModel, problems []str
 
 	groups, err := spokeShareableGroups(tx)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
+	sources, err := groupPriceSources(tx)
+	if err != nil {
+		return nil, err
+	}
+	folded := make(map[int64]bool, len(groups))
+	var problems []string
+	state := make(map[int64]GroupPublishState, len(groups))
 	for _, g := range groups {
-		if !g.priceUniform {
-			problems = append(problems, fmt.Sprintf(
-				"Group %s members have different prices — align them to share", g.name))
+		folded[g.id] = true
+		priceIn, priceOut, cacheRe, cacheWr := g.priceIn, g.priceOut, g.priceCacheRe, g.priceCacheWr
+		if src, ok := sources[g.id]; ok {
+			// #145: the group picked a hub price — the entry carries that
+			// member's price and the uniformity requirement lifts. The
+			// source need not be shareable and need not be enabled: the
+			// price is the operator's label (decision 7), always a real
+			// member price; membership is what the source query enforces.
+			priceIn, priceOut, cacheRe, cacheWr = src.in, src.out, src.cacheRead, src.cacheWrite
+		} else if !g.priceUniform {
+			line := fmt.Sprintf(
+				"Group %s members have different prices — align them or pick one member as the hub price", g.name)
+			problems = append(problems, line)
+			state[g.id] = GroupPublishState{Problem: line}
 			continue
 		}
 		entries = append(entries, spokePublishEntry{
 			groupName: g.name,
+			groupID:   g.id,
 			model: CatalogShareableModel{
 				Name: g.name, UpstreamModel: g.name,
-				PriceIn: g.priceIn, PriceOut: g.priceOut,
-				PriceCacheRead: g.priceCacheRe, PriceCacheWrite: g.priceCacheWr,
+				PriceIn: priceIn, PriceOut: priceOut,
+				PriceCacheRead: cacheRe, PriceCacheWrite: cacheWr,
 				ContextLength: g.minContext, BenchTokPerS: g.minBench,
 				ConcurrencyLimit: g.minConc, BusyThresholdPct: g.minBusy,
 				MaxTokensCap: g.minCap, MaxTokensDefault: g.minDefault,
@@ -103,6 +152,29 @@ func SpokePublishSet(db *sql.DB) (models []CatalogShareableModel, problems []str
 				ServerOwned: g.serverOwned,
 			},
 		})
+		state[g.id] = GroupPublishState{Published: true}
+	}
+
+	// #145: the silent wall made visible — an enabled group whose eligible
+	// members are none of them Share=all used to vanish from the frame
+	// without a word. It gets an actionable line here (and a held state in
+	// the report), so the operator sees exactly why the group is missing.
+	// Members that are merely DOWN never reach this query (they are not
+	// eligible) and the group stays silent — a transient serving state,
+	// not a misconfiguration.
+	unshared, err := spokeUnsharedGroups(tx)
+	if err != nil {
+		return nil, err
+	}
+	for _, ug := range unshared {
+		if folded[ug.id] {
+			continue // publishes from its shareable members — the unshared
+			// ones simply do not join the merged entry
+		}
+		line := fmt.Sprintf(
+			"Group %s has no member set to Share=all — share a member to publish the group", ug.name)
+		problems = append(problems, line)
+		state[ug.id] = GroupPublishState{Problem: line}
 	}
 
 	// Duplicate names cannot be shared: the federation addresses rows by
@@ -126,8 +198,17 @@ func SpokePublishSet(db *sql.DB) (models []CatalogShareableModel, problems []str
 		}
 		for name, n := range dupCount {
 			if dupGroup[name] {
-				problems = append(problems, fmt.Sprintf(
-					"%d shared entries share the name %s — rename so each shared name is unique", n, name))
+				line := fmt.Sprintf(
+					"%d shared entries share the name %s — rename so each shared name is unique", n, name)
+				problems = append(problems, line)
+				// #145: a GROUP entry dropped for a duplicate name is
+				// held, not published — flip its report state to the
+				// same line (a plain model's drop carries no group state).
+				for _, e := range entries {
+					if e.groupID != 0 && e.model.Name == name {
+						state[e.groupID] = GroupPublishState{Problem: line}
+					}
+				}
 			} else {
 				problems = append(problems, fmt.Sprintf(
 					"%d models share the name %s — create a model group to share them as one", n, name))
@@ -148,14 +229,16 @@ func SpokePublishSet(db *sql.DB) (models []CatalogShareableModel, problems []str
 		out = append(out, e.model)
 	}
 	sort.Strings(problems)
-	return out, problems, nil
+	return &PublishReport{Models: out, Problems: problems, Groups: state}, nil
 }
 
 // spokeShareableGroup is one enabled local group flattened over its
 // SHAREABLE eligible members (fed_visibility='all', model and backend
 // enabled, local backend): exactly the members a hub request may reach,
-// so exactly the set the merged entry must describe.
+// so exactly the set the merged entry must describe. id is the group's
+// row id — the publish report keys its per-group verdicts by it (#145).
 type spokeShareableGroup struct {
+	id           int64
 	name         string
 	priceUniform bool
 	priceIn      int64
@@ -208,10 +291,12 @@ type spokeShareableGroup struct {
 
 // spokeShareableGroups lists the spoke's groups that have at least one
 // shareable eligible member, merged per group. A group with no shareable
-// member is simply absent (nothing was opted in — not a problem line); a
-// group whose members are all disabled drops out with them (the same
-// "advertised ⇔ resolvable" rule ListPublicCatalog applies locally). Takes
-// dbExec so SpokePublishSet can read it on its snapshot tx (#136).
+// member is absent here — spokeUnsharedGroups tells the caller whether
+// that absence is the opt-in wall (#145's problem line) or members that
+// are merely down (silence, by design). A group whose members are all
+// disabled drops out with them (the same "advertised ⇔ resolvable" rule
+// ListPublicCatalog applies locally). Takes dbExec so SpokePublishReport
+// can read it on its snapshot tx (#136).
 func spokeShareableGroups(q dbExec) ([]spokeShareableGroup, error) {
 	rows, err := q.Query(`SELECT g.id, g.name, m.price_in, m.price_out,
 		m.price_cache_read, m.price_cache_write, m.context_length, m.bench_tok_per_s,
@@ -259,7 +344,7 @@ func spokeShareableGroups(q dbExec) ([]spokeShareableGroup, error) {
 			g = len(out)
 			index[id] = g
 			out = append(out, spokeShareableGroup{
-				name: name, priceUniform: true,
+				id: id, name: name, priceUniform: true,
 				priceIn: priceIn, priceOut: priceOut,
 				priceCacheRe: cacheRe, priceCacheWr: cacheWr,
 				minContext: ctx, minBench: bench,
@@ -356,6 +441,82 @@ func spokeShareableGroups(q dbExec) ([]spokeShareableGroup, error) {
 		}
 	}
 	return out, rows.Err()
+}
+
+// groupPriceSources returns each enabled local group's hub-price source
+// price (#145), keyed by group id. The membership join is the liveness
+// check: a source that is no longer a member of its group has no row, and
+// the group falls back to the uniform-price rule (UpdateGroup NULLs a
+// dropped source in-tx and the FK clears a deleted model's row, so this
+// join is belt-and-braces). The source's OWN state is deliberately not
+// filtered: the price is the operator's label (decision 7) — a real member
+// price even while its member is down or unshared.
+func groupPriceSources(q dbExec) (map[int64]spokeSourcePrice, error) {
+	rows, err := q.Query(`SELECT g.id, m.price_in, m.price_out,
+		m.price_cache_read, m.price_cache_write
+		FROM model_groups g
+		JOIN model_group_members gm ON gm.group_id=g.id AND gm.model_id=g.price_model_id
+		JOIN models m ON m.id=gm.model_id
+		WHERE g.enabled=1 AND g.federated=0 AND g.price_model_id IS NOT NULL`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]spokeSourcePrice{}
+	for rows.Next() {
+		var p spokeSourcePrice
+		var id int64
+		if err := rows.Scan(&id, &p.in, &p.out, &p.cacheRead, &p.cacheWrite); err != nil {
+			return nil, err
+		}
+		out[id] = p
+	}
+	return out, rows.Err()
+}
+
+// spokeSourcePrice is a group's hub-price source member's price quadruple
+// (micro-units), as groupPriceSources reads it (#145).
+type spokeSourcePrice struct{ in, out, cacheRead, cacheWrite int64 }
+
+// spokeUnsharedGroups lists the enabled local groups that have at least
+// one eligible member (enabled model, enabled local backend, non-
+// synthetic) NOT set to Share=all (#145's silent wall). The caller pairs
+// this with the fold result: a group here that ALSO folded publishes from
+// its shareable members (no line); a group here that did NOT fold gets the
+// actionable "no member set to Share=all" line. A group whose members are
+// all down has no eligible members and stays absent — silence, by design
+// (the lifecycle rule: a group that cannot serve is not advertised, and
+// its state is transient, not a misconfiguration). fed_visibility is NOT
+// NULL (0011), so the <> 'all' test is null-safe.
+func spokeUnsharedGroups(q dbExec) ([]spokeUnsharedGroup, error) {
+	rows, err := q.Query(`SELECT DISTINCT g.id, g.name
+		FROM model_groups g
+		JOIN model_group_members gm ON gm.group_id=g.id
+		JOIN models m ON m.id=gm.model_id
+		JOIN backends b ON b.id=m.backend_id
+		WHERE g.enabled=1 AND g.federated=0 AND m.enabled=1 AND b.enabled=1
+			AND NOT (` + syntheticWhereB + `) AND m.fed_visibility <> 'all'
+		ORDER BY g.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []spokeUnsharedGroup
+	for rows.Next() {
+		var g spokeUnsharedGroup
+		if err := rows.Scan(&g.id, &g.name); err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+// spokeUnsharedGroup is one enabled local group with at least one eligible
+// member that is not Share=all (see spokeUnsharedGroups).
+type spokeUnsharedGroup struct {
+	id   int64
+	name string
 }
 
 // representableMode is the fast-pass fold's honesty filter: only "owner"

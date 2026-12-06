@@ -38,6 +38,17 @@ can be audited. On a hub the members may be local models, borrowed federated
 models, or both — a pool over two spokes is the point; a spoke may only pool
 its own machines.
 
+On a **spoke**, an enabled group is also shared to the hub as one entry under
+the group name (the hub never learns a group stands behind it). Its published
+prices are uniform across the shared members by default; to publish a pool
+whose members carry **different prices**, pick a **hub price** — one member's
+prices label the whole pool on the hub (group drawer → **Hub price**). The
+same drawer carries the group's **publish state** (*published*, or *held*
+with the fix line), and the group table badges a held group; traffic the hub
+tunnels back is billed on the spoke at that same published price, so what the
+hub charged and what the spoke served stay equal. See
+[federation.md](federation.md).
+
 The agent endpoints (`GET /v1/utilization`, MCP `check_utilization`) mirror
 this split: non-admin keys get the advertised catalog — group rows (negative
 `id`) plus public standalones; admin keys get the physical per-machine rows

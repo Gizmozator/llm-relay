@@ -42,7 +42,7 @@ type dialer struct {
 	// hub_pin on write, so this is nil in practice.
 	pinErr error
 	// wg tracks the post-connect catalog push goroutines: stop() must not
-	// return while one is still inside SpokePublishSet or a bounded Send
+	// return while one is still inside SpokePublishReport or a bounded Send
 	// (ocr #48-low8) — Manager.Close's teardown guarantee is that no DB
 	// access outlives it, and a push that escaped would race the sql.DB
 	// close (and arm a retry timer into a dead manager).

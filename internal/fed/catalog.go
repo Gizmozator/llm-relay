@@ -51,7 +51,7 @@ type catalogCtl struct {
 	sendBudget time.Duration
 	// stopped is set by stop() (Manager.Close): the debounce/retry loop must
 	// not fire after shutdown — a late pushAll reads the DB (hubPushData /
-	// SpokePublishSet) against a store main closes right after Close
+	// SpokePublishReport) against a store main closes right after Close
 	// returns, and rearmAfterFailure would re-arm the loop past shutdown
 	// (#51 review: the same guard noticesCtl got). Guarded by mu.
 	stopped bool
@@ -74,7 +74,7 @@ func newCatalogCtl(mgr *Manager) *catalogCtl {
 // stop cancels any pending debounce/retry arm and refuses every later one
 // (changedAfter, fire and pushAll all respect it). Manager.Close calls it:
 // a timer armed just before Close must not fire afterwards — its pushAll
-// would read the DB (hubPushData / SpokePublishSet) against the store main
+// would read the DB (hubPushData / SpokePublishReport) against the store main
 // closes right after Close returns, and a failed push would re-arm the loop
 // for the remaining life of the process. Same contract as noticesCtl.stop.
 func (cc *catalogCtl) stop() {
@@ -88,7 +88,7 @@ func (cc *catalogCtl) stop() {
 	cc.mu.Unlock()
 	// Wait out a push that already passed the stopped check (the R7 residual
 	// noticesCtl.stop closes): it may still be inside hubPushData /
-	// SpokePublishSet / a Send, and main closes the sql.DB the moment Close
+	// SpokePublishReport / a Send, and main closes the sql.DB the moment Close
 	// returns. pushAll holds pushMu for its whole run and only takes cc.mu
 	// briefly, so acquiring it here waits for exactly that push. Bounded:
 	// Close runs stop() BEFORE hub.CloseAllAndWait, so nothing kills a Conn
@@ -683,15 +683,15 @@ func (cc *catalogCtl) pushSpokeLocked() bool {
 	if len(conns) == 0 {
 		return true
 	}
-	models, problems, err := store.SpokePublishSet(cc.db)
+	report, err := store.SpokePublishReport(cc.db)
 	if err != nil {
 		cc.mgr.opts.Log.Printf("fed: spoke shareable list: %v", err)
 		return false
 	}
-	for _, p := range problems {
+	for _, p := range report.Problems {
 		cc.mgr.opts.Log.Printf("fed: spoke publish held back: %s", p)
 	}
-	frame := cc.spokeFrame(models)
+	frame := cc.spokeFrame(report.Models)
 	ok := true
 	for _, connID := range conns {
 		if err := cc.sendSpokeCatalog(connID, frame); err != nil {
@@ -709,19 +709,20 @@ func (cc *catalogCtl) pushSpokeLocked() bool {
 // row, so nothing borrowed from any hub is ever re-advertised to another.
 // Ticket #30: enabled local groups ride as ONE merged entry each (the hub
 // never sees that a group stands behind the name), and entries the publish
-// validation rejects (duplicate shared names, mixed-price groups) are held
-// back with an actionable problem line — logged here, surfaced to the
-// operator on the Federation page. It reports whether the push delivered.
+// validation rejects (duplicate shared names, mixed-price groups, groups
+// with no Share=all member) are held back with an actionable problem line
+// — logged here, surfaced to the operator on the Federation page. It
+// reports whether the push delivered.
 func (cc *catalogCtl) pushSpokeConn(connID int64) bool {
-	models, problems, err := store.SpokePublishSet(cc.db)
+	report, err := store.SpokePublishReport(cc.db)
 	if err != nil {
 		cc.mgr.opts.Log.Printf("fed: spoke shareable list: %v", err)
 		return false
 	}
-	for _, p := range problems {
+	for _, p := range report.Problems {
 		cc.mgr.opts.Log.Printf("fed: spoke publish (conn %d) held back: %s", connID, p)
 	}
-	if err := cc.sendSpokeCatalog(connID, cc.spokeFrame(models)); err != nil {
+	if err := cc.sendSpokeCatalog(connID, cc.spokeFrame(report.Models)); err != nil {
 		cc.mgr.opts.Log.Printf("fed: spoke catalog push (conn %d): %v", connID, err)
 		return false
 	}

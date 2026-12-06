@@ -814,3 +814,135 @@ func TestGroupResolveDBErrorIs500(t *testing.T) {
 		t.Errorf("status = %d, want 500 (DB failure is not 'model not found')", resp.StatusCode)
 	}
 }
+
+// #145: tunneled group traffic bills the spoke's served row at the group's
+// PUBLISHED price — the hub-price source's — not the serving member's: the
+// hub charges its consumers from the merged entry, and the served row is
+// the mirror of that charge. Three legs pin the rule:
+//  1. fed-served with the source's engine down → the walk fails over to
+//     the server, yet the row bills the SOURCE's (published) price;
+//  2. local control → the same group bills the serving member (the
+//     override is served-only);
+//  3. fed-served with the source unshared → still the source's price: the
+//     published price is the source's regardless of its share state (the
+//     publish fold does not filter the source), so the override reads it
+//     fresh instead of from the share-filtered member list.
+func TestFedServedGroupBillingAtPublishedPrice(t *testing.T) {
+	gh := newGroupHarness(t)
+	mSrc, srcUp := gh.addMember(t, "node-src", "m-src")
+	mSrv, _ := gh.addMember(t, "node-srv", "m-srv")
+	// Distinguishable prices (per Mtok): source 0.30/0.60, server
+	// 0.10/0.20. The mock engine reports prompt 5 / completion 2, so the
+	// source bills (2, 1) and the server (1, 0) — no overlap to confuse
+	// the assertions.
+	if _, err := store.UpdateModel(gh.db, mSrc.ID, nil, nil,
+		[4]*int64{ptr(300000), ptr(600000), ptr(0), ptr(0)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateModel(gh.db, mSrv.ID, nil, nil,
+		[4]*int64{ptr(100000), ptr(200000), ptr(0), ptr(0)}); err != nil {
+		t.Fatal(err)
+	}
+	// The tunnel serve gate only admits explicitly shared members.
+	for _, m := range []*store.Model{mSrc, mSrv} {
+		if err := store.SetModelFedVisibility(gh.db, m.ID, store.FedVisAll, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gh.makeGroup(t, "pool", []store.GroupMemberInput{{ModelID: mSrc.ID}, {ModelID: mSrv.ID}})
+	g, err := store.GroupByName(gh.db, "pool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateGroup(gh.db, g.ID, nil, nil, nil, store.WithPriceSource(&mSrc.ID)); err != nil {
+		t.Fatal(err)
+	}
+	// The source's engine goes down: every walk fails over to mSrv, so the
+	// row's member attribution is the server throughout — only the money
+	// distinguishes the legs.
+	srcUp.Close()
+
+	fedServed := func() {
+		t.Helper()
+		fs := &proxy.FedServe{
+			User:         &store.User{ID: 0, Username: "federation", PriceMultiplier: 1},
+			Key:          &store.APIKey{ID: 0, Name: "federation"},
+			LocalOnly:    true,
+			FedDirection: proxy.FedServed,
+			FedUser:      "hub-consumer",
+		}
+		req, _ := http.NewRequest(http.MethodPost, "/v1/chat/completions",
+			strings.NewReader(`{"model":"pool","messages":[{"role":"user","content":"hello"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		req = req.WithContext(proxy.WithFedServe(context.Background(), fs))
+		// In-process, exactly like fed.Manager.runServed: the fed identity
+		// rides the request CONTEXT, which does not survive a real HTTP hop
+		// — a networked client would arrive keyless and be refused.
+		rec := httptest.NewRecorder()
+		gh.ph.Mux().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("fed-served status = %d, want 200 (%s)", rec.Code, rec.Body.String())
+		}
+		if who := stamp(rec.Body.String()); who != "node-srv" {
+			t.Fatalf("fed-served by %q, want node-srv (the source's engine is down)", who)
+		}
+	}
+
+	fedServed() // leg 1: the published price on a served row
+	if st, b := gh.chat(t, "pool", "ctrl-local"); st != 200 || stamp(b) != "node-srv" {
+		t.Fatalf("local control: status=%d served=%q, want 200/node-srv (%s)", st, stamp(b), b)
+	} // leg 2: local traffic keeps billing the serving member
+	if err := store.SetModelFedVisibility(gh.db, mSrc.ID, store.FedVisOff, nil); err != nil {
+		t.Fatal(err)
+	}
+	fedServed() // leg 3: the unshared source still labels the price
+
+	type usageRow struct {
+		modelID int64
+		costIn  int64
+		costOut int64
+		fedDir  string
+	}
+	var rows []usageRow
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		rs, err := gh.db.Query(`SELECT model_id, cost_in, cost_out, fed_direction FROM usage_log ORDER BY id`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows = nil
+		for rs.Next() {
+			var r usageRow
+			if err := rs.Scan(&r.modelID, &r.costIn, &r.costOut, &r.fedDir); err != nil {
+				rs.Close()
+				t.Fatal(err)
+			}
+			rows = append(rows, r)
+		}
+		rs.Close()
+		if len(rows) >= 3 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("usage rows = %d, want 3", len(rows))
+	}
+	// Leg 1: fed-served bills the PUBLISHED (source) price; the member
+	// attribution stays the server that answered.
+	if rows[0].fedDir != "served" || rows[0].modelID != mSrv.ID ||
+		rows[0].costIn != 2 || rows[0].costOut != 1 {
+		t.Errorf("fed-served row = %+v, want served/mSrv/(2,1) — the source's published price", rows[0])
+	}
+	// Leg 2: local traffic bills the serving member, unchanged.
+	if rows[1].fedDir != "" || rows[1].modelID != mSrv.ID ||
+		rows[1].costIn != 1 || rows[1].costOut != 0 {
+		t.Errorf("local control row = %+v, want plain/mSrv/(1,0) — the serving member's own price", rows[1])
+	}
+	// Leg 3: the unshared source still labels the published price — the
+	// override reads it fresh, not from the share-filtered member list.
+	if rows[2].fedDir != "served" || rows[2].modelID != mSrv.ID ||
+		rows[2].costIn != 2 || rows[2].costOut != 1 {
+		t.Errorf("fed-served row (source unshared) = %+v, want served/mSrv/(2,1)", rows[2])
+	}
+}

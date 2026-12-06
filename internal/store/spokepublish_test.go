@@ -69,6 +69,18 @@ func hasStr(ss []string, want string) bool {
 	return false
 }
 
+// publishSet is the tests' narrow view of the publish report: the entries
+// that go out and the hold lines. Tests that care about the per-group
+// verdict (#145) call store.SpokePublishReport directly.
+func publishSet(t *testing.T, d *sql.DB) ([]store.CatalogShareableModel, []string) {
+	t.Helper()
+	rep, err := store.SpokePublishReport(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rep.Models, rep.Problems
+}
+
 func TestSpokePublishSetPlainAndMerged(t *testing.T) {
 	d := migratedDB(t)
 	b1, err := store.CreateBackend(d, "node-a", "http://127.0.0.1:1", "")
@@ -103,13 +115,14 @@ func TestSpokePublishSetPlainAndMerged(t *testing.T) {
 	if err := store.UpdateModelMeta(d, p2.ID, ptr(int64(8192)), ptr(int64(8)), ptr(int64(90)), ptr(60.0), nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	newGroup(t, d, "pool", p1.ID, p2.ID)
+	poolID := newGroup(t, d, "pool", p1.ID, p2.ID)
 
-	// A group whose members share nothing: absent, and NOT a problem line
-	// (nothing was opted in).
+	// A group whose members share nothing: the #145 silent wall — absent
+	// from the frame AND an actionable problem line (it used to vanish
+	// without a word).
 	q1 := mk(b1.ID, "quiet-a")
 	q2 := mk(b2.ID, "quiet-b")
-	newGroup(t, d, "quiet", q1.ID, q2.ID)
+	quietID := newGroup(t, d, "quiet", q1.ID, q2.ID)
 
 	// A member left unshared: the group still publishes from its 'all'
 	// members only — the merged numbers must ignore the unshared member
@@ -122,19 +135,31 @@ func TestSpokePublishSetPlainAndMerged(t *testing.T) {
 	if err := store.UpdateModelMeta(d, m2.ID, ptr(int64(1024)), nil, nil, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	newGroup(t, d, "half", m1.ID)
+	halfID := newGroup(t, d, "half", m1.ID)
 
-	models, problems, err := store.SpokePublishSet(d)
+	rep, err := store.SpokePublishReport(d)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(problems) != 0 {
-		t.Fatalf("problems = %v, want none", problems)
-	}
+	models, problems := rep.Models, rep.Problems
 	got := names(models)
 	want := []string{"half", "pool", "solo"} // sorted; members not named
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("published = %v, want %v", got, want)
+	}
+	// #145: the quiet group is the visible hold now — exactly its line,
+	// and a held state in the report carrying the same string.
+	if len(problems) != 1 || !hasStr(problems, "Group quiet has no member set to Share=all") {
+		t.Fatalf("problems = %v, want exactly the quiet group's Share=all line", problems)
+	}
+	if st := rep.Groups[quietID]; st.Published || st.Problem == "" {
+		t.Errorf("quiet verdict = %+v, want held with the line above", st)
+	}
+	if st := rep.Groups[poolID]; !st.Published {
+		t.Errorf("pool verdict = %+v, want published", st)
+	}
+	if st := rep.Groups[halfID]; !st.Published {
+		t.Errorf("half verdict = %+v, want published", st)
 	}
 	var pool store.CatalogShareableModel
 	for _, m := range models {
@@ -192,10 +217,7 @@ func TestSpokePublishSetDuplicateNames(t *testing.T) {
 	}
 	fedAll(t, d, solo.ID)
 
-	models, problems, err := store.SpokePublishSet(d)
-	if err != nil {
-		t.Fatal(err)
-	}
+	models, problems := publishSet(t, d)
 	if strings.Join(names(models), ",") != "solo" {
 		t.Fatalf("published = %v, want only solo (both gamma rows held back)", names(models))
 	}
@@ -206,15 +228,91 @@ func TestSpokePublishSetDuplicateNames(t *testing.T) {
 	// The advice works: grouping the two rows publishes ONE entry and the
 	// problem clears.
 	newGroup(t, d, "gamma-pool", x1.ID, x2.ID)
-	models, problems, err = store.SpokePublishSet(d)
-	if err != nil {
-		t.Fatal(err)
-	}
+	models, problems = publishSet(t, d)
 	if len(problems) != 0 {
 		t.Fatalf("problems after grouping = %v, want none", problems)
 	}
 	if strings.Join(names(models), ",") != "gamma-pool,solo" {
 		t.Fatalf("published after grouping = %v, want gamma-pool,solo", names(models))
+	}
+}
+
+// #145: when a group's merged entry is dropped for a duplicate name, the
+// group's own report state flips to held with the rename line — the verdict
+// the group views show must match the entries that actually went out. The
+// reachable shape: an internal Share=all model named X (the group-name gate
+// blocks only PUBLIC model names) plus a group named X.
+func TestSpokePublishSetDuplicateNameGroupState(t *testing.T) {
+	d := migratedDB(t)
+	b1, err := store.CreateBackend(d, "node-a", "http://127.0.0.1:1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := store.CreateBackend(d, "node-b", "http://127.0.0.1:2", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mk := func(bid int64, name string) *store.Model {
+		m, err := store.CreateModel(d, bid, name+"-up", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	// The plain model is born FIRST (a public same-name model would collide
+	// with the group either direction), then goes internal — which frees the
+	// name for the group while the model keeps sharing with the federation.
+	plain := mk(b1.ID, "X")
+	if _, err := store.UpdateModelVisibility(d, plain.ID, "internal"); err != nil {
+		t.Fatal(err)
+	}
+	fedAll(t, d, plain.ID)
+
+	// A publishable group of the same name: uniform-price shareable members.
+	p1 := mk(b1.ID, "x-a")
+	p2 := mk(b2.ID, "x-b")
+	fedAll(t, d, p1.ID)
+	fedAll(t, d, p2.ID)
+	setPrices(t, d, p1.ID, 100, 200, 10, 20)
+	setPrices(t, d, p2.ID, 100, 200, 10, 20)
+	gid := newGroup(t, d, "X", p1.ID, p2.ID)
+
+	rep, err := store.SpokePublishReport(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasStr(names(rep.Models), "X") {
+		t.Errorf("published = %v, want the duplicate name dropped entirely", names(rep.Models))
+	}
+	if rep.Groups[gid].Published {
+		t.Errorf("group state = published, want held — its entry was dropped")
+	}
+	if !strings.Contains(rep.Groups[gid].Problem, "rename so each shared name is unique") {
+		t.Errorf("group problem = %q, want the rename line", rep.Groups[gid].Problem)
+	}
+	if !hasStr(rep.Problems, "2 shared entries share the name X — rename so each shared name is unique") {
+		t.Errorf("problems = %v, want the shared-entries rename line", rep.Problems)
+	}
+
+	// Fixing the collision republishes the group: the verdict flips back to
+	// published with no problem — the same fix-the-line-and-it-republishes
+	// contract as every other hold.
+	if _, err := store.UpdateModel(d, plain.ID, ptr("X-plain"), nil, [4]*int64{}); err != nil {
+		t.Fatal(err)
+	}
+	rep, err = store.SpokePublishReport(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Groups[gid].Published {
+		t.Errorf("after rename: group state = %+v, want published", rep.Groups[gid])
+	}
+	if !hasStr(names(rep.Models), "X") {
+		t.Errorf("after rename: published = %v, want the group entry back", names(rep.Models))
+	}
+	if len(rep.Problems) != 0 {
+		t.Errorf("after rename: problems = %v, want none", rep.Problems)
 	}
 }
 
@@ -240,28 +338,83 @@ func TestSpokePublishSetMixedPrices(t *testing.T) {
 	fedAll(t, d, m2.ID)
 	setPrices(t, d, m1.ID, 1, 2, 0, 0)
 	setPrices(t, d, m2.ID, 3, 2, 0, 0) // price_in differs
-	newGroup(t, d, "mixpool", m1.ID, m2.ID)
+	gid := newGroup(t, d, "mixpool", m1.ID, m2.ID)
 
-	models, problems, err := store.SpokePublishSet(d)
+	rep, err := store.SpokePublishReport(d)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(models) != 0 {
-		t.Fatalf("published = %v, want nothing (mixed-price group held back, members not individually shareable)", names(models))
+	if len(rep.Models) != 0 {
+		t.Fatalf("published = %v, want nothing (mixed-price group held back, members not individually shareable)", names(rep.Models))
 	}
-	if !hasStr(problems, "Group mixpool members have different prices — align them to share") {
-		t.Fatalf("problems = %v, want the align-prices advice", problems)
+	if !hasStr(rep.Problems, "Group mixpool members have different prices — align them or pick one member as the hub price") {
+		t.Fatalf("problems = %v, want the hold line (#145 rewording)", rep.Problems)
+	}
+	if st := rep.Groups[gid]; st.Published || st.Problem == "" {
+		t.Errorf("mixpool verdict = %+v, want held with the line above", st)
 	}
 
-	// Aligning prices publishes it (no restart, no re-push needed — the
-	// next read/push re-checks).
+	// #145: picking a hub price member lifts the hold — the entry carries
+	// THAT member's price, mixed members and all.
+	if _, err := store.UpdateGroup(d, gid, nil, nil, nil, store.WithPriceSource(&m2.ID)); err != nil {
+		t.Fatal(err)
+	}
+	rep, err = store.SpokePublishReport(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Problems) != 0 {
+		t.Fatalf("problems with a price source = %v, want none", rep.Problems)
+	}
+	var mix store.CatalogShareableModel
+	for _, m := range rep.Models {
+		if m.Name == "mixpool" {
+			mix = m
+		}
+	}
+	if mix.PriceIn != 3 || mix.PriceOut != 2 {
+		t.Errorf("published prices = %d/%d, want 3/2 (the source member's price)", mix.PriceIn, mix.PriceOut)
+	}
+	if st := rep.Groups[gid]; !st.Published {
+		t.Errorf("mixpool verdict with a source = %+v, want published", st)
+	}
+
+	// The entry rides the SOURCE member's price: editing that member's
+	// price changes what publishes (the hub sees it through its existing
+	// change gate — no new machinery on the spoke side).
+	setPrices(t, d, m2.ID, 7, 2, 0, 0)
+	rep, err = store.SpokePublishReport(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range rep.Models {
+		if m.Name == "mixpool" && m.PriceIn != 7 {
+			t.Errorf("published price_in = %d, want 7 (the source member's new price)", m.PriceIn)
+		}
+	}
+
+	// Clearing the source falls back to the uniformity rule — the mixed
+	// prices hold again, with the line.
+	if _, err := store.UpdateGroup(d, gid, nil, nil, nil, store.WithPriceSource(nil)); err != nil {
+		t.Fatal(err)
+	}
+	rep, err = store.SpokePublishReport(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Models) != 0 || !hasStr(rep.Problems, "align them or pick one member as the hub price") {
+		t.Fatalf("after clearing the source: %v / %v, want held with the hold line", names(rep.Models), rep.Problems)
+	}
+
+	// Aligning prices publishes it (no source needed — the next read/push
+	// re-checks).
 	setPrices(t, d, m2.ID, 1, 2, 0, 0)
-	models, problems, err = store.SpokePublishSet(d)
+	rep, err = store.SpokePublishReport(d)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(problems) != 0 || strings.Join(names(models), ",") != "mixpool" {
-		t.Fatalf("after aligning: %v / %v, want mixpool / no problems", names(models), problems)
+	if len(rep.Problems) != 0 || strings.Join(names(rep.Models), ",") != "mixpool" {
+		t.Fatalf("after aligning: %v / %v, want mixpool / no problems", names(rep.Models), rep.Problems)
 	}
 }
 
@@ -291,10 +444,7 @@ func TestSpokePublishSetBenchMerge(t *testing.T) {
 	if err := store.UpdateModelMeta(d, b.ID, nil, nil, nil, ptr(50.0), nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	models, _, err := store.SpokePublishSet(d)
-	if err != nil {
-		t.Fatal(err)
-	}
+	models, _ := publishSet(t, d)
 	if len(models) != 1 || models[0].Name != "benchpool" || models[0].BenchTokPerS != 50 {
 		t.Fatalf("merged = %+v, want benchpool with bench 50 (unset member must not win)", models)
 	}
@@ -303,10 +453,7 @@ func TestSpokePublishSetBenchMerge(t *testing.T) {
 	if err := store.UpdateModelMeta(d, a.ID, nil, nil, nil, ptr(30.0), nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	models, _, err = store.SpokePublishSet(d)
-	if err != nil {
-		t.Fatal(err)
-	}
+	models, _ = publishSet(t, d)
 	if models[0].BenchTokPerS != 30 {
 		t.Fatalf("merged bench = %v, want 30 (min of stated values)", models[0].BenchTokPerS)
 	}
@@ -315,10 +462,7 @@ func TestSpokePublishSetBenchMerge(t *testing.T) {
 	c := mk("zero-a")
 	e := mk("zero-b")
 	newGroup(t, d, "zeropool", c.ID, e.ID)
-	models, _, err = store.SpokePublishSet(d)
-	if err != nil {
-		t.Fatal(err)
-	}
+	models, _ = publishSet(t, d)
 	for _, m := range models {
 		if m.Name == "zeropool" && m.BenchTokPerS != 0 {
 			t.Errorf("all-unset merged bench = %v, want 0", m.BenchTokPerS)
@@ -339,10 +483,7 @@ func TestSpokePublishSetLifecycle(t *testing.T) {
 	fedAll(t, d, m1.ID)
 	newGroup(t, d, "lifepool", m1.ID)
 
-	models, _, err := store.SpokePublishSet(d)
-	if err != nil {
-		t.Fatal(err)
-	}
+	models, _ := publishSet(t, d)
 	if strings.Join(names(models), ",") != "lifepool" {
 		t.Fatalf("published = %v, want lifepool", names(models))
 	}
@@ -353,10 +494,7 @@ func TestSpokePublishSetLifecycle(t *testing.T) {
 	if _, err := store.UpdateModel(d, m1.ID, nil, ptr(false), [4]*int64{}); err != nil {
 		t.Fatal(err)
 	}
-	models, problems, err := store.SpokePublishSet(d)
-	if err != nil {
-		t.Fatal(err)
-	}
+	models, problems := publishSet(t, d)
 	if len(models) != 0 || len(problems) != 0 {
 		t.Fatalf("all-down: %v / %v, want nothing published, no problem line", names(models), problems)
 	}
@@ -383,10 +521,7 @@ func TestSpokePublishSetLifecycle(t *testing.T) {
 	if _, err := store.UpdateGroup(d, gid, nil, ptr(false), nil); err != nil {
 		t.Fatal(err)
 	}
-	models, _, err = store.SpokePublishSet(d)
-	if err != nil {
-		t.Fatal(err)
-	}
+	models, _ = publishSet(t, d)
 	if strings.Join(names(models), ",") != "life-a" {
 		t.Fatalf("group disabled: %v, want the member individually again", names(models))
 	}
@@ -423,10 +558,7 @@ func TestSpokePublishSetIgnoresSyntheticMembers(t *testing.T) {
 	}
 	newGroup(t, d, "mixpool", local.ID, borrowed.ID)
 
-	models, problems, err := store.SpokePublishSet(d)
-	if err != nil {
-		t.Fatal(err)
-	}
+	models, problems := publishSet(t, d)
 	if len(problems) != 0 {
 		t.Fatalf("problems = %v, want none", problems)
 	}
@@ -437,5 +569,115 @@ func TestSpokePublishSetIgnoresSyntheticMembers(t *testing.T) {
 		if m.Name == "mixpool" && m.ContextLength != 8192 {
 			t.Errorf("merged context = %d, want 8192 (the synthetic member's 1024 must not count)", m.ContextLength)
 		}
+	}
+}
+
+// TestSpokePublishSetPriceSourceUnshared checks decision 7 of the #145
+// plan: the hub-price source may be ANY member — shareability governs who
+// may SERVE, the price is the operator's label. A group whose only
+// Share=all member prices differently from its unshared source publishes
+// at the SOURCE price.
+func TestSpokePublishSetPriceSourceUnshared(t *testing.T) {
+	d := migratedDB(t)
+	b, err := store.CreateBackend(d, "eng", "http://127.0.0.1:1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := store.CreateModel(d, b.ID, "up-src", "src-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := store.CreateModel(d, b.ID, "up-srv", "srv-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// src stays at the default fed_visibility (off — not shareable); srv
+	// is the shareable server.
+	fedAll(t, d, srv.ID)
+	setPrices(t, d, src.ID, 5, 5, 0, 0)
+	setPrices(t, d, srv.ID, 9, 9, 0, 0)
+	gid := newGroup(t, d, "labelpool", src.ID, srv.ID)
+
+	// No source: the group publishes at the shareable member's own price.
+	rep, err := store.SpokePublishReport(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Models) != 1 || rep.Models[0].Name != "labelpool" ||
+		rep.Models[0].PriceIn != 9 || rep.Models[0].PriceOut != 9 {
+		t.Fatalf("published = %+v, want labelpool at 9/9 (the shareable member's price)", rep.Models)
+	}
+
+	// Source = the unshared member: the label wins — the entry carries the
+	// unshared member's price, and the group stays published.
+	if _, err := store.UpdateGroup(d, gid, nil, nil, nil, store.WithPriceSource(&src.ID)); err != nil {
+		t.Fatal(err)
+	}
+	rep, err = store.SpokePublishReport(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Models) != 1 || rep.Models[0].PriceIn != 5 || rep.Models[0].PriceOut != 5 {
+		t.Fatalf("published = %+v, want labelpool at 5/5 (the unshared source's price)", rep.Models)
+	}
+	if len(rep.Problems) != 0 {
+		t.Fatalf("problems = %v, want none", rep.Problems)
+	}
+	if st := rep.Groups[gid]; !st.Published {
+		t.Errorf("labelpool verdict = %+v, want published", st)
+	}
+}
+
+// TestSpokePublishSetPriceSourceDeleted checks the fallback chain: the FK
+// (ON DELETE SET NULL) clears the source when the member's model row is
+// deleted, publish falls back to the uniformity rule — and with mixed
+// survivors the hold becomes visible again with the line.
+func TestSpokePublishSetPriceSourceDeleted(t *testing.T) {
+	d := migratedDB(t)
+	b, err := store.CreateBackend(d, "eng", "http://127.0.0.1:1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mk := func(name string, in int64) *store.Model {
+		m, err := store.CreateModel(d, b.ID, name+"-up", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fedAll(t, d, m.ID)
+		setPrices(t, d, m.ID, in, 2, 0, 0)
+		return m
+	}
+	m1 := mk("del-a", 1)
+	m2 := mk("del-b", 3) // the source
+	m3 := mk("del-c", 5)
+	gid := newGroup(t, d, "delpool", m1.ID, m2.ID, m3.ID)
+
+	// Source set: the mixed members publish at the source's price.
+	if _, err := store.UpdateGroup(d, gid, nil, nil, nil, store.WithPriceSource(&m2.ID)); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := store.SpokePublishReport(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Models) != 1 || rep.Models[0].PriceIn != 3 || len(rep.Problems) != 0 {
+		t.Fatalf("with source: %v / %v, want delpool at 3 and no problems", names(rep.Models), rep.Problems)
+	}
+
+	// Deleting the source model's row NULLs the column — publish falls
+	// back to the uniformity rule: the survivors (1 and 5) are mixed, so
+	// the group is held with the line again.
+	if err := store.DeleteModel(d, m2.ID); err != nil {
+		t.Fatal(err)
+	}
+	rep, err = store.SpokePublishReport(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Models) != 0 || !hasStr(rep.Problems, "align them or pick one member as the hub price") {
+		t.Fatalf("after source deletion: %v / %v, want held with the hold line", names(rep.Models), rep.Problems)
+	}
+	if st := rep.Groups[gid]; st.Published || st.Problem == "" {
+		t.Errorf("delpool verdict = %+v, want held", st)
 	}
 }

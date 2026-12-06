@@ -156,7 +156,7 @@ func TestSpokeGroupPublishValidation(t *testing.T) {
 	}
 	spoke.mgr.CatalogChanged()
 	pollLog(t, spoke, hub)("mixed-price problem logged", func() bool {
-		return spoke.logs.has("Group gamma-pool members have different prices — align them to share") &&
+		return spoke.logs.has("Group gamma-pool members have different prices — align them or pick one member as the hub price") &&
 			hubHasAlias(hub, peer.ID, "gamma-pool") == 0
 	})
 

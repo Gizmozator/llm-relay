@@ -46,10 +46,7 @@ func TestSpokePublishFoldOutLimits(t *testing.T) {
 	}
 	newGroup(t, d, "pool", p1.ID, p2.ID)
 
-	models, problems, err := store.SpokePublishSet(d)
-	if err != nil {
-		t.Fatal(err)
-	}
+	models, problems := publishSet(t, d)
 	if len(problems) != 0 {
 		t.Fatalf("problems = %v", problems)
 	}
@@ -96,10 +93,7 @@ func TestSpokePublishFoldOutLimits(t *testing.T) {
 	}
 	newGroup(t, d, "cross", x1.ID, x2.ID)
 
-	models, _, err = store.SpokePublishSet(d)
-	if err != nil {
-		t.Fatal(err)
-	}
+	models, _ = publishSet(t, d)
 	for _, m := range models {
 		if m.Name == "bare" && (m.MaxTokensCap != 0 || m.MaxTokensDefault != 0) {
 			t.Errorf("bare group merged meta = %d/%d, want 0/0", m.MaxTokensCap, m.MaxTokensDefault)
@@ -135,10 +129,7 @@ func TestFedMaterializeOutLimitsRoundTrip(t *testing.T) {
 		ptr(int64(8192)), ptr(int64(1024))); err != nil {
 		t.Fatal(err)
 	}
-	shared, _, err := store.SpokePublishSet(d)
-	if err != nil {
-		t.Fatal(err)
-	}
+	shared, _ := publishSet(t, d)
 	var entry store.CatalogShareableModel
 	for _, c := range shared {
 		if c.Name == "alpha" {

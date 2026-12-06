@@ -7,6 +7,8 @@ to `vX.X.X — YYYY-MM-DD` and a fresh empty Unreleased block starts above it.
 
 ## Unreleased
 
+- federation: a spoke's model group can publish to the hub with a chosen price — `price_model_id` picks which member's prices label the group's merged catalog entry (lifting the uniform-member-price hold), every group view carries the publish verdict (published / held + fix line — shown in the Models page group drawer and as a row badge, a zero-shareable group now speaks up instead of vanishing), and tunnel-served group traffic bills the spoke's served row at the published price so hub-consumed equals spoke-served (#145)
+
 ## v0.4.3 — 2026-12-05
 
 - dashboard: editing a model no longer gets silently reverted when the health poll's list fetch races the field PATCH — confirmed edits are held and re-applied over the fresh list (only the patched fields; health stamps and untouched fields still flow from the server), retired once the server reflects it or it ages out, and released when a server-side action (re-detect, price accept, group membership) rewrites the field (#144 review)

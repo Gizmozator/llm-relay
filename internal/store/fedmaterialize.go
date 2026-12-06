@@ -1790,7 +1790,7 @@ func scanCatalogModel(row interface{ Scan(...any) error }) (CatalogShareableMode
 // mis-set switch, not a hidden share.
 //
 // Ticket #30: members of an ENABLED local group are not listed — the group
-// publishes them as one merged entry (SpokePublishSet), and sharing them
+// publishes them as one merged entry (SpokePublishReport), and sharing them
 // individually too would leak the members a group exists to hide. A
 // disabled group publishes nothing, so its members stay shareable by their
 // own fed_visibility; members of a FEDERATED (hub-origin) group are the

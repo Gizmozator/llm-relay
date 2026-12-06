@@ -19,7 +19,14 @@ type groupResp struct {
 	Name        string `json:"name"`
 	Enabled     bool   `json:"enabled"`
 	MemberCount int    `json:"member_count"`
-	Members     []struct {
+	// PriceModelID / Publish mirror the #145 fields: the hub-price source
+	// and (spoke role only) the publish verdict.
+	PriceModelID *int64 `json:"price_model_id"`
+	Publish      *struct {
+		Published bool   `json:"published"`
+		Problem   string `json:"problem"`
+	} `json:"publish"`
+	Members []struct {
 		ModelID     int64   `json:"model_id"`
 		Weight      float64 `json:"weight"`
 		Position    int     `json:"position"`
@@ -393,5 +400,99 @@ func TestPublicModelsShowsGroups(t *testing.T) {
 		if m.Name == "qwen3-coder" || m.Name == "qwen-a" {
 			t.Errorf("disabled group or its member still listed: %+v", out.Models)
 		}
+	}
+}
+
+// Price source (#145): the group PATCH accepts price_model_id tri-state —
+// absent leaves it, null clears it, a member id sets it — and the store's
+// membership validation answers 409 with the fixed string for a source
+// outside the group. On a standalone instance no view carries a verdict.
+func TestAdminGroupPriceSource(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	tok := login(t, e)
+	m1 := newCatalogModel(t, e, "node-a", "ps-a")
+	m2 := newCatalogModel(t, e, "node-b", "ps-b")
+	outside := newCatalogModel(t, e, "node-c", "ps-out")
+
+	resp := e.do(t, "POST", "/api/admin/groups", `{"name":"pspool"}`, tok)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create group = %d, want 201", resp.StatusCode)
+	}
+	var g groupResp
+	json.NewDecoder(resp.Body).Decode(&g)
+	resp.Body.Close()
+	if g.PriceModelID != nil {
+		t.Errorf("fresh group price source = %d, want none", *g.PriceModelID)
+	}
+
+	// Set with a members replacement: the store validates against the
+	// FINAL list, so the source must be in the new members.
+	resp = e.do(t, "PATCH", pathf("/api/admin/groups/%d", g.ID),
+		fmt.Sprintf(`{"members":[{"model_id":%d,"position":0},{"model_id":%d,"position":1}],"price_model_id":%d}`,
+			m1.ID, m2.ID, m2.ID), tok)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("members+source PATCH = %d, want 200", resp.StatusCode)
+	}
+	json.NewDecoder(resp.Body).Decode(&g)
+	resp.Body.Close()
+	if g.PriceModelID == nil || *g.PriceModelID != m2.ID {
+		t.Fatalf("after members+source PATCH: price source = %v, want %d", g.PriceModelID, m2.ID)
+	}
+
+	// A source outside the new member list: refused as a whole (409 + the
+	// fixed string) and the stored source is untouched.
+	resp = e.do(t, "PATCH", pathf("/api/admin/groups/%d", g.ID),
+		fmt.Sprintf(`{"members":[{"model_id":%d,"position":0}],"price_model_id":%d}`, m1.ID, outside.ID), tok)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("non-member source PATCH = %d, want 409", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(body), "price source must be a group member") {
+		t.Fatalf("refusal body = %q, want the fixed member string", body)
+	}
+	_, g = getGroup(t, e, tok, g.ID)
+	if g.PriceModelID == nil || *g.PriceModelID != m2.ID {
+		t.Errorf("after refused PATCH: price source = %v, want %d untouched", g.PriceModelID, m2.ID)
+	}
+
+	// Garbage and non-positive ids: 400 before any write.
+	for _, bad := range []string{`"abc"`, `0`, `-3`, `1.5`} {
+		resp = e.do(t, "PATCH", pathf("/api/admin/groups/%d", g.ID),
+			`{"price_model_id":`+bad+`}`, tok)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("price_model_id=%s: status = %d, want 400", bad, resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
+
+	// null clears: the uniform-price rule governs again.
+	resp = e.do(t, "PATCH", pathf("/api/admin/groups/%d", g.ID), `{"price_model_id":null}`, tok)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("clear PATCH = %d, want 200", resp.StatusCode)
+	}
+	json.NewDecoder(resp.Body).Decode(&g)
+	resp.Body.Close()
+	if g.PriceModelID != nil {
+		t.Errorf("after clear: price source = %d, want none", *g.PriceModelID)
+	}
+
+	// Absent leaves it untouched (set m1, then an unrelated PATCH).
+	resp = e.do(t, "PATCH", pathf("/api/admin/groups/%d", g.ID),
+		fmt.Sprintf(`{"price_model_id":%d}`, m1.ID), tok)
+	resp.Body.Close()
+	resp = e.do(t, "PATCH", pathf("/api/admin/groups/%d", g.ID), `{"expose_members":true}`, tok)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("unrelated PATCH = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+	_, g = getGroup(t, e, tok, g.ID)
+	if g.PriceModelID == nil || *g.PriceModelID != m1.ID {
+		t.Errorf("after unrelated PATCH: price source = %v, want %d untouched", g.PriceModelID, m1.ID)
+	}
+
+	// Standalone: no publish verdict on any view.
+	if g.Publish != nil {
+		t.Errorf("standalone group carries publish verdict %+v, want none", g.Publish)
 	}
 }

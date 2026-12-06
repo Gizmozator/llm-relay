@@ -811,6 +811,14 @@ export default function AdminModelsPage() {
                             {g.name}
                           </button>
                           {!g.enabled && <span className="tag">disabled</span>}
+                          {/* #145: the held verdict is the actionable one —
+                              it rides the row with the problem as tooltip;
+                              the drawer carries the full verdict either way. */}
+                          {g.publish && !g.publish.published && (
+                            <span className="tag warn" title={g.publish.problem}>
+                              publish held
+                            </span>
+                          )}
                         </td>
                         <td>
                           {g.members.length === 0 ? (
@@ -920,6 +928,7 @@ export default function AdminModelsPage() {
         <GroupDrawer
           g={drawerGroup}
           synthetic={syntheticBackendNames}
+          fedRole={fedRole.data?.role}
           onPatch={(p) => patchGroup(drawerGroup, p)}
           onEditMembers={() => setEditGroupId(drawerGroup.id)}
           onDelete={removeGroup}
@@ -1863,10 +1872,16 @@ function ModelDrawer({
  * (409s — e.g. enabling an empty group — toast and revert via the groups
  * reload). Members are listed read-only with weight and position; the
  * full-weight member editor stays the existing modal (one draft, one PATCH).
+ *
+ * #145 adds two read-side pieces: the Publish row (the group's verdict in
+ * the shared catalog — rendered only when the server computed one, i.e. on
+ * a spoke) and the Hub price picker (spoke-only: it chooses which member's
+ * prices the group publishes to the hub).
  */
 function GroupDrawer({
   g,
   synthetic,
+  fedRole,
   onPatch,
   onEditMembers,
   onDelete,
@@ -1876,6 +1891,9 @@ function GroupDrawer({
   /** Backend names belonging to federation (synthetic) backends: member
    *  locations read “peer: <name>” instead of “@ <name>”. */
   synthetic: Set<string>;
+  /** This instance's federation role (#145): the hub-price picker shows on
+   *  a spoke only — groups publish from spokes, nowhere else. */
+  fedRole?: string;
   onPatch: (p: GroupPatch) => Promise<boolean>;
   onEditMembers: () => void;
   onDelete: (g: ModelGroup) => void;
@@ -1883,6 +1901,26 @@ function GroupDrawer({
 }) {
   return (
     <Drawer title={`Group — ${g.name}`} target={g.id} onClose={onClose}>
+      {g.publish && (
+        <DrawerRow
+          label="Publish"
+          help="This group's verdict in the federation's shared catalog — the same report the catalog push and the Federation page read, so no two surfaces disagree. Absent means unknown (disabled group, all members down, or a failed report), never a verdict."
+        >
+          {g.publish.published ? (
+            <span className="badge ok" title="The group publishes to the hub as one entry">
+              published
+            </span>
+          ) : (
+            <span className="badge err" title={g.publish.problem}>
+              held
+            </span>
+          )}
+          {!g.publish.published && g.publish.problem && (
+            <p className="drawer-help">{g.publish.problem}</p>
+          )}
+        </DrawerRow>
+      )}
+
       <DrawerRow
         label="Public name"
         help="The group owns this public name: it must not collide with a public model or another group."
@@ -1918,6 +1956,34 @@ function GroupDrawer({
         />
       </DrawerRow>
 
+      {/* Spoke-only, and local groups only: a federated group's price is the
+          hub's (the publish fold ignores it), so the picker would silently
+          no-op on a borrowed row. */}
+      {fedRole === 'spoke' && !g.federated && (
+        <DrawerRow
+          label="Hub price"
+          help="Which member sets the price the group publishes to the hub (#145): pick one and the shared entry carries that member's prices even when members disagree — the spoke's served rows bill the same published price, so the family books balance. The default (uniform) publishes the group only when every shareable member agrees on one price."
+        >
+          <select
+            className="input input-inline"
+            value={g.price_model_id ?? ''}
+            aria-label={`Hub price source of group ${g.name}`}
+            onChange={(e) =>
+              void onPatch({
+                price_model_id: e.target.value === '' ? null : Number(e.target.value),
+              })
+            }
+          >
+            <option value="">Uniform member prices (default)</option>
+            {g.members.map((mem) => (
+              <option key={mem.model_id} value={mem.model_id}>
+                {mem.model_name} @ {mem.backend_name}
+              </option>
+            ))}
+          </select>
+        </DrawerRow>
+      )}
+
       <DrawerRow
         label={`Members (${g.members.length})`}
         help="Sessions spread across members by weight and stay pinned to one; position breaks ties. Weights and order are edited in the member editor."
@@ -1931,13 +1997,17 @@ function GroupDrawer({
               const loc = synthetic.has(mem.backend_name)
                 ? `peer: ${mem.backend_name}`
                 : `@ ${mem.backend_name}`;
+              // #145: the hub-price source is marked inline so the picker
+              // above and the member list read as one story.
+              const isPrice = g.price_model_id === mem.model_id;
               return (
                 <span
                   className="tag"
                   key={mem.model_id}
-                  title={`${mem.model_name} ${loc} · weight ${fmtWeight(mem.weight)} · position ${mem.position}`}
+                  title={`${mem.model_name} ${loc} · weight ${fmtWeight(mem.weight)} · position ${mem.position}${isPrice ? ' · hub price source' : ''}`}
                 >
                   {mem.model_name} {loc} · w {fmtWeight(mem.weight)} · pos {mem.position}
+                  {isPrice && ' · hub price'}
                   {tags && ` (${tags})`}
                 </span>
               );

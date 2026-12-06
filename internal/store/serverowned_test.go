@@ -155,10 +155,7 @@ func TestSpokePublishGroupServerOwnedFold(t *testing.T) {
 
 	// All-unowned pool → the merged entry is server-owned.
 	newGroup(t, d, "free-pool", mA.ID, mB.ID)
-	set, _, err := store.SpokePublishSet(d)
-	if err != nil {
-		t.Fatal(err)
-	}
+	set, _ := publishSet(t, d)
 	if len(set) != 1 || set[0].Name != "free-pool" {
 		t.Fatalf("publish set = %+v, want the single merged free-pool entry", set)
 	}
@@ -182,10 +179,7 @@ func TestSpokePublishGroupServerOwnedFold(t *testing.T) {
 		fedAll(t, d, id)
 	}
 	newGroup(t, d, "mixed-pool", mD.ID, mC.ID)
-	set, _, err = store.SpokePublishSet(d)
-	if err != nil {
-		t.Fatal(err)
-	}
+	set, _ = publishSet(t, d)
 	var mixed *store.CatalogShareableModel
 	for i := range set {
 		if set[i].Name == "mixed-pool" {

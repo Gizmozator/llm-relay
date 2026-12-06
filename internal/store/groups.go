@@ -29,12 +29,21 @@ var ErrNoEligibleMember = fmt.Errorf("%w: no eligible group member", ErrConflict
 // Wraps ErrConflict like ErrNoEligibleMember; handlers map it to 409.
 var ErrSpokeFedMember = fmt.Errorf("%w: federated models cannot be group members on a spoke", ErrConflict)
 
+// ErrPriceSourceNotMember marks a group hub-price source (#145) that is not
+// a member of that group: the merged entry carries the SOURCE member's
+// price, so a source outside the group would publish a price no member of
+// this group has. Wraps ErrConflict like ErrNoEligibleMember; handlers map
+// it to 409.
+var ErrPriceSourceNotMember = fmt.Errorf("%w: price source is not a group member", ErrConflict)
+
 // GroupOption is an optional UpdateGroup input. Variadic so every existing
 // call site keeps its signature.
 type GroupOption func(*groupOpts)
 
 type groupOpts struct {
-	expose *bool
+	expose     *bool
+	priceSet   bool
+	priceModel *int64
 }
 
 // WithExposeMembers sets the expose_members flag (ticket #31, provider
@@ -45,6 +54,17 @@ func WithExposeMembers(v bool) GroupOption {
 	return func(o *groupOpts) { o.expose = &v }
 }
 
+// WithPriceSource sets the group's federation publish price source (#145):
+// the member whose price the merged catalog entry carries when the spoke
+// publishes the group, lifting the #30 uniform-price requirement. A nil
+// modelID clears the source (the uniformity rule governs again). Validated
+// against the FINAL membership in the same tx: the source must be a member
+// of this group, and a membership replacement that drops the source NULLs
+// it (the FK fires on model-row deletion only, never on leaving).
+func WithPriceSource(modelID *int64) GroupOption {
+	return func(o *groupOpts) { o.priceSet = true; o.priceModel = modelID }
+}
+
 // ---------------------------------------------------------------- groups
 
 type Group struct {
@@ -52,7 +72,16 @@ type Group struct {
 	Name          string `json:"name"`
 	Enabled       bool   `json:"enabled"`
 	ExposeMembers bool   `json:"expose_members"`
-	MemberCount   int    `json:"member_count"`
+	// Federated marks a group materialized from a hub frame (#30): its
+	// members and price are the hub's, so the spoke's publish fold ignores
+	// it — the group views surface the flag so the UI can hide controls
+	// that would silently no-op on a borrowed group.
+	Federated bool `json:"federated"`
+	// PriceModelID is the federation publish price source (#145): the member
+	// whose price the merged catalog entry carries. nil = not set — the
+	// uniform-price rule governs the publish.
+	PriceModelID *int64 `json:"price_model_id"`
+	MemberCount  int    `json:"member_count"`
 }
 
 // GroupMember is one member row joined with its model and backend, so callers
@@ -73,17 +102,23 @@ type GroupMemberInput struct {
 	Position int
 }
 
-const groupCols = `g.id, g.name, g.enabled, g.expose_members,
+const groupCols = `g.id, g.name, g.enabled, g.expose_members, g.federated, g.price_model_id,
 	(SELECT COUNT(*) FROM model_group_members gm WHERE gm.group_id = g.id)`
 
 func scanGroup(row interface{ Scan(...any) error }) (*Group, error) {
 	g := &Group{}
-	var en, expose int
-	if err := row.Scan(&g.ID, &g.Name, &en, &expose, &g.MemberCount); err != nil {
+	var en, expose, fed int
+	var price sql.NullInt64
+	if err := row.Scan(&g.ID, &g.Name, &en, &expose, &fed, &price, &g.MemberCount); err != nil {
 		return nil, err
 	}
 	g.Enabled = en != 0
 	g.ExposeMembers = expose != 0
+	g.Federated = fed != 0
+	if price.Valid {
+		v := price.Int64
+		g.PriceModelID = &v
+	}
 	return g, nil
 }
 
@@ -292,6 +327,23 @@ func ListGroups(db *sql.DB) ([]Group, error) {
 		out = append(out, *g)
 	}
 	return out, rows.Err()
+}
+
+// GroupPriceSourceModel returns the group's hub-price source model (#145)
+// with its CURRENT prices, or (nil, nil) when the group carries no source or
+// the source is no longer a member. The membership check mirrors the publish
+// fold's groupPriceSources join (belt-and-braces against a dangling source):
+// the served row must never bill a price the group no longer publishes.
+func GroupPriceSourceModel(db *sql.DB, groupID int64) (*Model, error) {
+	m, err := scanModel(db.QueryRow(`SELECT `+modelCols+` FROM models m
+		JOIN backends b ON b.id=m.backend_id
+		WHERE m.id = (SELECT price_model_id FROM model_groups WHERE id=?)
+		  AND EXISTS (SELECT 1 FROM model_group_members gm
+		              WHERE gm.group_id=? AND gm.model_id=m.id)`, groupID, groupID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return m, err
 }
 
 // groupMembers returns the group's members ordered by position, then model id.
@@ -612,6 +664,40 @@ func UpdateGroup(db *sql.DB, id int64, name *string, enabled *bool, members []Gr
 		}
 		if _, err := tx.Exec(`UPDATE models SET visibility=?
 			WHERE id IN (SELECT model_id FROM model_group_members WHERE group_id=?)`, vis, id); err != nil {
+			return nil, err
+		}
+	}
+	// Price source (#145): the member whose price the merged federation
+	// entry carries. An explicit set validates against the FINAL membership
+	// (this call's replacement list when present, else the stored rows — the
+	// members block above already wrote it): a source that is not a member
+	// is refused. A membership replacement WITHOUT an explicit source NULLs
+	// a source that just left the group — the FK fires on model-row deletion
+	// only, so without this the row would keep a dangling pointer and the
+	// publish would fall back on an id no longer in the group.
+	if o.priceSet {
+		if o.priceModel == nil {
+			if _, err := tx.Exec(`UPDATE model_groups SET price_model_id=NULL WHERE id=?`, id); err != nil {
+				return nil, err
+			}
+		} else {
+			var n int
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM model_group_members WHERE group_id=? AND model_id=?`,
+				id, *o.priceModel).Scan(&n); err != nil {
+				return nil, err
+			}
+			if n == 0 {
+				return nil, ErrPriceSourceNotMember
+			}
+			if _, err := tx.Exec(`UPDATE model_groups SET price_model_id=? WHERE id=?`, *o.priceModel, id); err != nil {
+				return nil, err
+			}
+		}
+	} else if members != nil {
+		if _, err := tx.Exec(`UPDATE model_groups SET price_model_id=NULL
+			WHERE id=? AND price_model_id IS NOT NULL
+				AND price_model_id NOT IN (SELECT model_id FROM model_group_members WHERE group_id=?)`,
+			id, id); err != nil {
 			return nil, err
 		}
 	}

@@ -1,0 +1,22 @@
+-- 0040: group publish price source (#145).
+--
+-- model_groups.price_model_id — the member whose price the group's merged
+-- federation entry carries when a spoke publishes the group to its hub.
+-- NULL = not set: the #30 uniform-price rule governs (all shareable
+-- members must be priced identically, or the group is held with a problem
+-- line). Set: the uniformity requirement lifts and the entry bills at this
+-- member's price; the spoke's served rows for tunneled group traffic bill
+-- the same price so family books stay balanced (the published price is
+-- always a real member price — the #30 honesty rationale survives).
+--
+-- Lifecycle: ON DELETE SET NULL — deleting the member's model row clears
+-- the source and publish falls back to the uniformity rule (a resulting
+-- hold is visible as a problem line). Membership REMOVAL (the model row
+-- lives, but leaves the group) cannot ride the FK: store.UpdateGroup NULLs
+-- a source that the same call's membership replacement drops.
+--
+-- Admin-only surface: the column rides store.Group (group views carry it);
+-- it never crosses the wire — the merged catalog entry carries only the
+-- resolved price (#30 transparency: no group flag, and no group identity,
+-- ever crosses).
+ALTER TABLE model_groups ADD COLUMN price_model_id INTEGER REFERENCES models(id) ON DELETE SET NULL;

@@ -119,22 +119,122 @@ func TestSpokeGroupCRUDAndPublishView(t *testing.T) {
 		t.Fatalf("after delete publish_names = %q, want coder-a,coder-b", names)
 	}
 
-	// Unknown ≠ empty: when the publish-set query itself fails, BOTH fields
-	// are omitted from the payload — the client must render "unavailable",
-	// never a clean empty set. Break the query by dropping a table it reads.
+	// Unknown ≠ empty: when the publish-report query itself fails, BOTH
+	// fields are omitted from the payload — the client must render
+	// "unavailable", never a clean empty set. Break the query by dropping
+	// a table it reads.
 	if _, err := e.db.Exec(`DROP TABLE model_group_members`); err != nil {
 		t.Fatal(err)
 	}
 	spoke = fedSpokeView(t, e, tok)
 	if _, ok := spoke["publish_names"]; ok {
-		t.Fatalf("publish_names present on a failed publish-set query, want omitted: %v", spoke)
+		t.Fatalf("publish_names present on a failed publish-report query, want omitted: %v", spoke)
 	}
 	if _, ok := spoke["publish_problems"]; ok {
-		t.Fatalf("publish_problems present on a failed publish-set query, want omitted: %v", spoke)
+		t.Fatalf("publish_problems present on a failed publish-report query, want omitted: %v", spoke)
 	}
 	// The rest of the settings payload still answers (no 500): the spoke
 	// object is there, just without the publish view.
 	if _, ok := spoke["connected"]; !ok {
 		t.Fatalf("spoke object lost its channel state: %v", spoke)
+	}
+}
+
+// The group views carry the publish verdict on a spoke (#145, decision 6):
+// the SAME report the catalog push and the Federation page read, so no
+// surface disagrees about a group. Published and held groups say so (held
+// with the actionable line); a disabled group carries no verdict; the list
+// view matches the single view; a hub role carries none at all.
+func TestAdminGroupPublishState(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+	tok := login(t, e)
+	if err := store.PutFederationSettings(e.db, store.FederationSettings{
+		Role: store.FedRoleSpoke, HubURL: "https://relay.example.fi", HubToken: "fed-test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	shared1 := newCatalogModel(t, e, "node-a", "pub-a")
+	shared2 := newCatalogModel(t, e, "node-b", "pub-b")
+	private := newCatalogModel(t, e, "node-c", "priv-a")
+	off1 := newCatalogModel(t, e, "node-d", "off-a")
+	for _, m := range []*store.Model{shared1, shared2, off1} {
+		if err := store.SetModelFedVisibility(e.db, m.ID, store.FedVisAll, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkGroup := func(name string, enable bool, memberIDs ...int64) int64 {
+		t.Helper()
+		resp := e.do(t, "POST", "/api/admin/groups", `{"name":"`+name+`"}`, tok)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("create group %s = %d, want 201", name, resp.StatusCode)
+		}
+		var g groupResp
+		json.NewDecoder(resp.Body).Decode(&g)
+		resp.Body.Close()
+		inputs := make([]store.GroupMemberInput, 0, len(memberIDs))
+		for i, id := range memberIDs {
+			inputs = append(inputs, store.GroupMemberInput{ModelID: id, Position: i})
+		}
+		var en *bool
+		if enable {
+			en = ptrTrue()
+		}
+		if _, err := store.UpdateGroup(e.db, g.ID, nil, en, inputs); err != nil {
+			t.Fatal(err)
+		}
+		return g.ID
+	}
+
+	pubID := mkGroup("pubpool", true, shared1.ID, shared2.ID)
+	privID := mkGroup("privpool", true, private.ID)
+	offID := mkGroup("offpool", false, off1.ID)
+
+	_, g := getGroup(t, e, tok, pubID)
+	if g.Publish == nil || !g.Publish.Published {
+		t.Fatalf("pubpool publish = %+v, want published", g.Publish)
+	}
+	_, g = getGroup(t, e, tok, privID)
+	if g.Publish == nil || g.Publish.Published ||
+		!strings.Contains(g.Publish.Problem, "has no member set to Share=all") {
+		t.Fatalf("privpool publish = %+v, want held with the Share=all line", g.Publish)
+	}
+	// Disabled: outside the report — no verdict (the enabled flag already
+	// says why nothing publishes).
+	_, g = getGroup(t, e, tok, offID)
+	if g.Publish != nil {
+		t.Errorf("disabled group carries publish verdict %+v, want none", g.Publish)
+	}
+
+	// The list view carries the same verdicts (one report, every row).
+	resp := e.do(t, "GET", "/api/admin/groups", "", tok)
+	var list struct {
+		Groups []groupResp `json:"groups"`
+	}
+	json.NewDecoder(resp.Body).Decode(&list)
+	resp.Body.Close()
+	byName := map[string]groupResp{}
+	for _, gr := range list.Groups {
+		byName[gr.Name] = gr
+	}
+	if p := byName["pubpool"].Publish; p == nil || !p.Published {
+		t.Errorf("list pubpool publish = %+v, want published", p)
+	}
+	if p := byName["privpool"].Publish; p == nil || p.Published {
+		t.Errorf("list privpool publish = %+v, want held", p)
+	}
+	if p := byName["offpool"].Publish; p != nil {
+		t.Errorf("list offpool publish = %+v, want no verdict (disabled)", p)
+	}
+
+	// Hub role: groups do not publish there — no verdict at all.
+	if err := store.PutFederationSettings(e.db, store.FederationSettings{
+		Role: store.FedRoleHub, FedName: "test-federation",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, g = getGroup(t, e, tok, pubID)
+	if g.Publish != nil {
+		t.Errorf("hub role carries publish verdict %+v, want none", g.Publish)
 	}
 }

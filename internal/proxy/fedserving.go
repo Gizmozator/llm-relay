@@ -391,3 +391,60 @@ func fedShareVisible(db *sql.DB, mem store.GroupMember, fs *FedServe) (bool, err
 	}
 	return ok, nil
 }
+
+// servedBillingModel returns the price row a SERVED usage line bills under.
+//
+// Tunneled group traffic bills at the group's PUBLISHED price (#145): when
+// the group carries a hub-price source, the merged catalog entry carries
+// that source member's prices and the hub charges its consumers from them —
+// so the spoke's served row mirrors the same four wire fields instead of
+// whatever member happened to answer. Without a source the publish gate
+// holds mixed prices (a group only publishes on uniform member prices), so
+// the served member's row already IS the published price and there is
+// nothing to override.
+//
+// Scope is deliberately narrow: only the served direction (a spoke's
+// fed_direction='served' row — the mirror of what the hub charged), only
+// groups, only with a source. Local traffic, plain models, hub consumed
+// rows and peering keep billing the resolved member's own row.
+//
+// The source is read fresh through store.GroupPriceSourceModel — the same
+// membership-checked lookup shape the publish fold applies, so the served
+// row can never bill a price the group no longer publishes (a source that
+// left the membership falls back to the served member, exactly as the fold
+// falls back to the uniform rule). The source's own share state is not the
+// filter here: the publish fold deliberately does not filter it, so an
+// unshared source still labels the entry the hub charges from.
+//
+// Only the four wire fields are overridden: the published price is the
+// source's, everything else — identity and PriceImage — stays the served
+// member's. Image prices never cross the federation wire for any model
+// (CatalogShareableModel carries no such field), so the override mirrors
+// exactly the four fields the hub can charge and leaves that pre-existing
+// gap untouched rather than widening it.
+func servedBillingModel(h *Handler, served *store.Model, tgt *store.Target, fs *FedServe) *store.Model {
+	if fs == nil || fs.FedDirection != FedServed || tgt == nil || tgt.Group == nil ||
+		tgt.Kind != store.TargetGroup || tgt.Group.PriceModelID == nil {
+		return served
+	}
+	src, err := store.GroupPriceSourceModel(h.DB, tgt.Group.ID)
+	if err != nil {
+		log.Printf("fed billing: price source lookup for group %d failed: %v (served row bills the served member)",
+			tgt.Group.ID, err)
+		return served
+	}
+	if src == nil {
+		// The source was cleared, its row deleted (the FK SET NULLs), or a
+		// membership replacement dropped it (UpdateGroup NULLs it in-tx) —
+		// either way after this request's target resolved, so the snapshot
+		// still carries the old id. Bill as before, out loud — silently
+		// dropping the override would misprice the row with no trace.
+		log.Printf("fed billing: price source %d of group %d no longer resolves (served row bills the served member)",
+			*tgt.Group.PriceModelID, tgt.Group.ID)
+		return served
+	}
+	bill := *served // everything stays the served member's...
+	bill.PriceIn, bill.PriceOut = src.PriceIn, src.PriceOut
+	bill.PriceCacheRead, bill.PriceCacheWrite = src.PriceCacheRead, src.PriceCacheWrite
+	return &bill
+}

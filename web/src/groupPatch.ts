@@ -7,6 +7,13 @@ import type { GroupPatch } from './api';
 export function groupPatchToast(groupName: string, p: GroupPatch): string {
   if (p.name !== undefined) return `Group renamed to “${p.name}”.`;
   if (p.members !== undefined) return `Group “${groupName}” members updated.`;
+  if (p.price_model_id !== undefined) {
+    // #145: null clears the hub-price source (the uniform-member-price
+    // rule governs the publish again); an id names the new source.
+    return p.price_model_id === null
+      ? `Group “${groupName}” hub price cleared.`
+      : `Group “${groupName}” hub price set by member #${p.price_model_id}.`;
+  }
   if (p.expose_members !== undefined) {
     return `Group “${groupName}” members ${p.expose_members ? 'exposed (public)' : 'hidden (internal)'}.`;
   }

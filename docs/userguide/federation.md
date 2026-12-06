@@ -288,15 +288,22 @@ serving untouched — the gate is for arrivals from then on.
 routing — and an enabled group is shared with the hubs as **one** entry under
 the group name: the hub materializes a plain model row and never learns the
 members or that a pool stands behind the name. The shared entry carries
-conservative metadata (the smallest member's context, and prices must be
-uniform across the shared members). The spoke's **Federation** page shows the
-exact published set and flags everything the publish validation holds back —
-two shared models sharing one name (*create a model group to share them as
-one*) or a group whose members carry different prices (*align them to share*)
-— fix the line and the next push publishes it automatically. A hub request for
-the group name tunnels the name home, where the group picks one local member
-per session (the `X-Session-Id` affinity survives the hop); per-member usage
-stays on the spoke.
+conservative metadata (the smallest member's context). Its four prices are
+published **uniform across the shared members** — or, when the group picked a
+**hub price** (the member whose prices label the whole pool), from that member
+even when the others disagree: the picker lives in the group's drawer on the
+**Models** page, and the drawer's first row carries the group's **publish
+state** — *published*, or *held* with the fix line — the same verdict the
+group rows are badged with and the **Federation** page's problem list carries.
+Holds: two shared models sharing one name (*create a model group to share them
+as one*), a group whose members carry different prices without a hub price
+(*align them or pick one member as the hub price*), and a group with no member
+set to **Share=all** (*share a member to publish the group*) — fix the line
+and the next push publishes it automatically. A hub request for the group name
+tunnels the name home, where the group picks one local member per session (the
+`X-Session-Id` affinity survives the hop); the spoke bills that traffic on its
+served ledger at the **published** price, so what the hub charged and what the
+spoke served stay equal.
 
 ## Security
 
