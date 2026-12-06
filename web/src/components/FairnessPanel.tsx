@@ -5,6 +5,8 @@ import { fmtInt, fmtMoney, inNewTokens } from '../format';
 import { totalTokens } from '../metrics';
 import { contextSummaryRows, fedLedgerState, localOnlyLabel } from '../pages/fedLedger';
 import { userOrigin } from '../pages/usageKey';
+import { ANCHOR_NOTE, utcWindowLabel } from '../windowlabel';
+import type { ResolvedWindow } from '../windowlabel';
 import { Drawer } from './Drawer';
 import { Empty } from './ui';
 
@@ -606,7 +608,10 @@ export type FairnessPanelProps = {
    *  nothing" (#146). The ledger itself is unaffected: the column is
    *  display-only and never fails the payload. */
   spendTruncated: boolean;
-  winLabel: string;
+  /** The interval this payload bounds, as the SERVER resolved it (#154):
+   *  UTC-anchored instants from the stats payload, never a window the UI
+   *  recomputed from its own `days=` select. */
+  win: ResolvedWindow;
   currency: string;
 } & (
   | /** the box's own view: the variant IS the role, nothing to lie about */
@@ -615,7 +620,12 @@ export type FairnessPanelProps = {
     { variant: 'personal'; role: FairnessRole }
 );
 
-export function FairnessPanel({ users, localOnly, own, local, spend, spendTruncated, winLabel, currency, variant, role }: FairnessPanelProps) {
+export function FairnessPanel({ users, localOnly, own, local, spend, spendTruncated, win, currency, variant, role }: FairnessPanelProps) {
+  // The heading names the interval the server actually summed over, in UTC —
+  // not the preset the select is sitting on (#154). A refetch that failed
+  // keeps the previous payload on screen, and this label follows the payload,
+  // so the figures and the window they bound can never disagree.
+  const winLabel = utcWindowLabel(win);
   // For the box views the variant already is the role; only the personal view
   // carries one of its own (see the prop type).
   const side = variant === 'personal' ? role : variant;
@@ -659,14 +669,19 @@ export function FairnessPanel({ users, localOnly, own, local, spend, spendTrunca
   }, [openId, users]);
   return (
     <section className="panel">
-      <h3>
+      <h3 title={ANCHOR_NOTE}>
         {variant === 'personal'
-          ? `Your fairness — served vs consumed (${winLabel})`
-          : `Fairness — served vs consumed per user (${winLabel})`}
+          ? `Your fairness — served vs consumed · ${winLabel}`
+          : `Fairness — served vs consumed per user · ${winLabel}`}
       </h3>
       <p className="dim">
         <VariantIntro variant={variant} role={side} />
       </p>
+      {/* Why this window is not the Usage page's (#154): the two pages used to
+          say "last 30 days" and bound different instants. The ledger's UTC
+          anchor is a decision, not an accident, so the panel says so once,
+          beside the interval it applies to. */}
+      <p className="dim footnote">{ANCHOR_NOTE}</p>
       {/* The four ledger states as mutually exclusive && branches (#141) —
           fedLedgerState returns exactly one of them, so no nested ternary chain
           is needed to pick between them. */}

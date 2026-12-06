@@ -245,15 +245,16 @@ func (f *UsageFilter) where() (string, []any) {
 		args = append(args, f.dayBound(f.From, 0))
 	}
 	if f.To != "" {
-		if f.TZOffset == 0 {
-			conds = append(conds, `u.ts < datetime(?, '+1 day')`)
-			args = append(args, f.To+"T00:00:00Z")
-		} else {
-			// The To-day's local end (= To+1 local midnight) as a UTC
-			// instant, computed in Go; the bound stays exclusive.
-			conds = append(conds, `u.ts < ?`)
-			args = append(args, f.dayBound(f.To, 1))
-		}
+		// The To-day's local end (= To+1 local midnight) as a UTC instant,
+		// computed in Go; the bound stays exclusive. One implementation for
+		// both offsets — the same dayBound the response echoes through
+		// ResolvedBounds, so the interval a panel labels is provably the
+		// interval this query summed (#154). ts is UTC RFC3339 text, so the
+		// lexicographic comparison is exact; the older SQL `datetime(?, '+1
+		// day')` form produced the same instant for every stored ts and is
+		// gone rather than kept as a second copy of the rule.
+		conds = append(conds, `u.ts < ?`)
+		args = append(args, f.dayBound(f.To, 1))
 	}
 	if len(conds) == 0 {
 		return "", args
@@ -268,14 +269,37 @@ func (f *UsageFilter) where() (string, []any) {
 // falls back to that plain bound (the API validates the format before the
 // store sees it; this keeps where() total and the fallback conservative).
 func (f *UsageFilter) dayBound(date string, days int) string {
-	if f.TZOffset == 0 {
-		return date + "T00:00:00Z"
-	}
 	t, err := time.Parse("2006-01-02", date)
 	if err != nil {
 		return date + "T00:00:00Z"
 	}
 	return t.UTC().AddDate(0, 0, days).Add(-time.Duration(f.TZOffset) * time.Minute).Format(time.RFC3339)
+}
+
+// ResolvedBounds returns the concrete UTC RFC3339 interval the filter's day
+// bounds compile to in the query predicate: [since, until) with `until`
+// EXCLUSIVE and "" when the upper bound is open. where() builds its day
+// predicates from these same values, so a response that echoes them states
+// the interval its numbers were actually summed over — the caller never has
+// to re-derive a window from the dates it sent, which is how the Usage and
+// Federation pages drifted apart while both said "last 30 days" (#154).
+//
+// A filter that also carries the RFC3339 Since/Until bounds (the federation
+// windows) gets their intersection, exactly as where() ANDs them.
+func (f *UsageFilter) ResolvedBounds() (since, until string) {
+	if f.From != "" {
+		since = f.dayBound(f.From, 0)
+	}
+	if f.To != "" {
+		until = f.dayBound(f.To, 1)
+	}
+	if f.Since != "" && (since == "" || f.Since > since) {
+		since = f.Since
+	}
+	if f.Until != "" && (until == "" || f.Until < until) {
+		until = f.Until
+	}
+	return since, until
 }
 
 func join(parts []string, sep string) string {

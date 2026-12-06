@@ -72,6 +72,22 @@ export interface UsageSummary {
    *  after lexicographic key order, the table re-sorts by cost). Totals
    *  stay exact. Optional: servers predating the field omit it. */
   truncated?: boolean;
+  /** The anchor this payload's window was resolved on (#154): 'local' — the
+   *  viewer's calendar days at `tz_offset`. The fairness ledger answers 'utc'
+   *  (an accounting artifact must not read differently per viewer), which is
+   *  why the two pages can bound different instants under one label. */
+  anchor: 'local';
+  /** The UTC instant this summary actually summed from (inclusive), and the
+   *  exclusive upper bound it summed to ("" = open) — resolved server-side from
+   *  from/to/tz_offset, so the UI prints the truth instead of recomputing a
+   *  window it cannot see (#154). */
+  since: string;
+  until: string;
+  /** The local calendar dates those instants came from, inclusive, and the
+   *  offset in minutes east of UTC they were read at. */
+  from: string;
+  to: string;
+  tz_offset: number;
 }
 
 export type GroupBy = 'day' | 'user' | 'key' | 'model' | 'ip' | 'endpoint' | 'session';
@@ -879,8 +895,8 @@ export interface FedSpendEntry {
 }
 
 export type FedAdminStats =
-  | { role: 'hub'; since: string; until: string; users: FedUserTotals[]; peers: FedPeerTotals[]; local_only: FedLocalOnlyEntry[]; own: FedOwnUsageEntry[]; local: FedLocalUsageEntry[]; spend: FedSpendEntry[]; spend_truncated: boolean }
-  | { role: 'spoke'; since: string; until: string; users: FedUserTotals[]; local_only: FedLocalOnlyEntry[]; served_by_source: FedSourceEntry[]; consumed: FedConsumedEntry[]; own: FedOwnUsageEntry[]; local: FedLocalUsageEntry[]; spend: FedSpendEntry[]; spend_truncated: boolean }
+  | { role: 'hub'; anchor: 'utc'; since: string; until: string; users: FedUserTotals[]; peers: FedPeerTotals[]; local_only: FedLocalOnlyEntry[]; own: FedOwnUsageEntry[]; local: FedLocalUsageEntry[]; spend: FedSpendEntry[]; spend_truncated: boolean }
+  | { role: 'spoke'; anchor: 'utc'; since: string; until: string; users: FedUserTotals[]; local_only: FedLocalOnlyEntry[]; served_by_source: FedSourceEntry[]; consumed: FedConsumedEntry[]; own: FedOwnUsageEntry[]; local: FedLocalUsageEntry[]; spend: FedSpendEntry[]; spend_truncated: boolean }
   | { role: 'standalone' };
 
 /** One bucket's latency distribution on the fed performance page (ticket
@@ -958,8 +974,8 @@ export type FedPerfStats =
   | { role: 'spoke' | 'standalone' };
 
 export type FedMyStats =
-  | { role: 'hub'; since: string; until: string; totals: FedUserTotals[]; local_only: FedLocalOnlyEntry[]; own: FedOwnUsageEntry[]; local: FedLocalUsageEntry[]; spend: FedSpendEntry[]; spend_truncated: boolean; currency: string }
-  | { role: 'spoke'; since: string; until: string; totals: FedUserTotals[]; local_only: FedLocalOnlyEntry[]; consumed: FedConsumedEntry[]; own: FedOwnUsageEntry[]; local: FedLocalUsageEntry[]; spend: FedSpendEntry[]; spend_truncated: boolean; currency: string }
+  | { role: 'hub'; anchor: 'utc'; since: string; until: string; totals: FedUserTotals[]; local_only: FedLocalOnlyEntry[]; own: FedOwnUsageEntry[]; local: FedLocalUsageEntry[]; spend: FedSpendEntry[]; spend_truncated: boolean; currency: string }
+  | { role: 'spoke'; anchor: 'utc'; since: string; until: string; totals: FedUserTotals[]; local_only: FedLocalOnlyEntry[]; consumed: FedConsumedEntry[]; own: FedOwnUsageEntry[]; local: FedLocalUsageEntry[]; spend: FedSpendEntry[]; spend_truncated: boolean; currency: string }
   | { role: 'standalone' };
 
 /** Per-model federation sharing switch; mirrors the store CHECK: 'off'

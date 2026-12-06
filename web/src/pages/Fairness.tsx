@@ -3,12 +3,12 @@ import { api } from '../api';
 import { useLoad } from '../useLoad';
 import { FairnessPanel } from '../components/FairnessPanel';
 import { fmtInt, fmtMoney, inNewTokens } from '../format';
+import { utcWindowLabel } from '../windowlabel';
 import {
   Banner,
   Empty,
   Loading,
   StatsWindowSelect,
-  windowLabel,
   windowToQuery,
 } from '../components/ui';
 import type { StatsWindow } from '../components/ui';
@@ -31,7 +31,12 @@ export default function FairnessPage() {
   const stats = useLoad(() => api.fedMyStats(windowToQuery(win)), [win]);
   const d = stats.data;
   const currency = d && d.role !== 'standalone' ? d.currency : '';
-  const winLabel = windowLabel(win);
+  // The window the figures on screen were summed over, straight off the
+  // payload (#154) — not the preset the select is sitting on. A failed
+  // refetch keeps the previous payload visible, and this label follows that
+  // payload, so the interval named is always the one the numbers came from.
+  const resolved = d && d.role !== 'standalone' ? { since: d.since, until: d.until } : null;
+  const winLabel = resolved ? utcWindowLabel(resolved) : '';
 
   return (
     <div className="page">
@@ -68,14 +73,14 @@ export default function FairnessPage() {
             local={d.local}
             spend={d.spend}
             spendTruncated={d.spend_truncated}
-            winLabel={winLabel}
+            win={{ since: d.since, until: d.until }}
             currency={currency}
             variant="personal"
             role={d.role}
           />
           {d.role === 'spoke' && (
             <section className="panel">
-              <h3>Your spending on federated models ({winLabel})</h3>
+              <h3>Your spending on federated models · {winLabel}</h3>
               {d.consumed.length === 0 ? (
                 <Empty label="You spent nothing on federated models in this window." />
               ) : (

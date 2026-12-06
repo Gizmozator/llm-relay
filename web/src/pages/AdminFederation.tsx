@@ -31,10 +31,10 @@ import {
   Modal,
   StatsWindowSelect,
   Toggle,
-  windowLabel,
   windowToQuery,
 } from '../components/ui';
 import type { StatsWindow } from '../components/ui';
+import { utcWindowLabel } from '../windowlabel';
 
 /**
  * Federation (admin) — the one page for the whole feature. It used to be two
@@ -1015,7 +1015,7 @@ export default function AdminFederationPage() {
           {/* ---- Section 3: Ledger — hub and spoke (standalone has none) ----
               (the fairness red limit card moved up beside the role card in
               #56; it is no longer a standalone section here.) */}
-          {curRole !== 'standalone' && <Ledger stats={stats} win={win} currency={currency} />}
+          {curRole !== 'standalone' && <Ledger stats={stats} currency={currency} />}
         </>
       )}
 
@@ -1216,18 +1216,29 @@ function catalogPlaceholder(
  */
 function Ledger({
   stats,
-  win,
   currency,
 }: {
   stats: LoadState<FedAdminStats | null>;
-  win: StatsWindow;
   currency: string;
 }) {
-  const winLabel = windowLabel(win);
   if (stats.loading && !stats.data) return <Loading />;
   if (!stats.data) {
     return <Banner>{stats.error ?? 'Could not load the federation ledger.'}</Banner>;
   }
+  // Every panel below names the interval the SERVER resolved (#154) — the
+  // UTC-anchored since/until of the payload it is rendering, never a window
+  // rebuilt from the select. A failed refetch keeps the previous payload on
+  // screen, and this follows the payload, so label and figures cannot disagree.
+  // (Standalone has no ledger and no window, so it answers before this.)
+  if (stats.data.role === 'standalone') {
+    return (
+      <section className="panel">
+        <Empty label="This instance is standalone — no federation ledger." />
+      </section>
+    );
+  }
+  const resolved = { since: stats.data.since, until: stats.data.until };
+  const winLabel = utcWindowLabel(resolved);
   if (stats.data.role === 'hub') {
     return (
       <>
@@ -1238,7 +1249,7 @@ function Ledger({
           local={stats.data.local}
           spend={stats.data.spend}
           spendTruncated={stats.data.spend_truncated}
-          winLabel={winLabel}
+          win={resolved}
           currency={currency}
           variant="hub"
         />
@@ -1306,7 +1317,7 @@ function Ledger({
           local={stats.data.local}
           spend={stats.data.spend}
           spendTruncated={stats.data.spend_truncated}
-          winLabel={winLabel}
+          win={resolved}
           currency={currency}
           variant="spoke"
         />
@@ -1343,11 +1354,9 @@ function Ledger({
       </>
     );
   }
-  return (
-    <section className="panel">
-      <Empty label="This instance is standalone — no federation ledger." />
-    </section>
-  );
+  // Unreachable: the union is hub | spoke | standalone and all three are
+  // answered above. An empty panel beats a lie about the window.
+  return null;
 }
 
 /** One served/consumed rollup table, shared by the spoke ledger panels (both

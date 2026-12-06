@@ -32,6 +32,20 @@ server serves no usable address (#133).
 The **Usage** pages show per-user cost and token totals (the aggregate rollups),
 respecting the usage retention window ([retention.md](retention.md)).
 
+Under the filter bar the page states the interval its figures bound — e.g.
+`Window: 7 Nov – 6 Dec 2026 · your local days (UTC+2)` — taken from the server's
+own resolved bounds, not from the dates you typed. Those are **your local
+calendar days**: the day buckets split at your midnight, not UTC's. The
+**Fairness** page next door is bounded in UTC instead (a rolling `now − 30×24h`,
+or the UTC calendar week/month you picked), because that ledger is reconciled
+across boxes and must not read differently depending on who is looking — so the
+same "last 30 days" label can cover different requests on the two pages, and
+each one now says which interval it used (#154). To compare a figure across the
+two pages **exactly**, set Usage's date range to the interval the fairness panel
+prints and leave its offset at 0 — sharing a preset name is not enough, because
+Usage anchors that month on your local midnight, so a UTC+2 viewer's November
+starts two hours before the UTC one.
+
 ![llm-relay usage — per-user cost, tokens and cost-by-day](../screenshots/usage.png)
 
 The **History** page (admins: **All history**) lists every individual

@@ -47,10 +47,15 @@ figure the **Usage** page reports for that account (it is literally the Usage
 aggregation, not a second calculation), so you never have to open a second page
 to check what a Net of −1.97 actually cost. Two honest caveats, both shared with the
 Usage page rather than invented here: the two pages' *windows* are anchored
-differently until #154 lands (the fairness window is a rolling UTC instant, the
-Usage default is local calendar days), so for the same nominal "30 days" the two
-figures can differ by roughly two days of traffic — compare them over a UTC
-month or week preset, where both pages use the same interval; and one request
+differently **on purpose** — the fairness window is a rolling UTC instant, the
+Usage default is local calendar days — so for the same nominal "30 days" the two
+figures can differ by roughly two days of traffic. Every panel now prints the
+exact interval it is bounding and its anchor (the fairness panel ends in
+`(UTC)`, the Usage page says `your local days (UTC+2)`), so you can always tell
+which interval a number came from; compare the pages over a UTC month or week
+preset, where both use the same interval. The ledger stays UTC-anchored because
+it is reconciled across boxes and read for audit — it must not change depending
+on who is looking (#154). And one request
 that leaves one of your spokes and lands on another spoke of **the same owner**
 writes two rows both credited to you (your consumption plus the host credit the
 hub mirrors), so Total reads double for that request. It is the same pair the

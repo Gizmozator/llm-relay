@@ -1013,6 +1013,25 @@ func (s *Server) PurgeKey(w http.ResponseWriter, r *http.Request, c *auth.Claims
 // the int64 OFFSET (page_size is clamped to 500 in the store).
 const maxPage = 10_000_000
 
+// The two window anchors this API serves, echoed as the "anchor" field of
+// every windowed payload (#154). They are DIFFERENT on purpose and the value
+// tells a reader which one a panel is showing:
+//
+//	anchorUTC   — the fairness ledger: rolling now−N×24h / UTC calendar week /
+//	              month, bounded in UTC. It is an accounting artifact reconciled
+//	              across boxes, so anchoring it to a viewer's clock would make
+//	              one ledger read differently per viewer (worse for audit and
+//	              for hub↔spoke reconciliation than a UTC-stable window).
+//	anchorLocal — the Usage page: N local calendar days on the viewer's
+//	              tz_offset, the friendlier personal view.
+//
+// Same "last 30 days" label, different instants. Unifying them is an open
+// owner decision; until then every panel states its own anchor.
+const (
+	anchorUTC   = "utc"
+	anchorLocal = "local"
+)
+
 func usageFilter(r *http.Request, scopeUserID int64) (*store.UsageFilter, error) {
 	// scopeUserID == 0 is the admin all-users view (see usageScope): say so
 	// explicitly, the store refuses a silent zero scope.
@@ -1183,12 +1202,28 @@ func (s *Server) UsageSummary(w http.ResponseWriter, r *http.Request, c *auth.Cl
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	// The interval this payload actually bounds (#154). The Usage page is
+	// anchored on the VIEWER's local calendar days: from/to are their dates,
+	// since/until the UTC instants those dates compile to at tz_offset
+	// (until exclusive). The fairness ledger next door is UTC-anchored on
+	// purpose — an accounting artifact must not read differently depending on
+	// who is looking — so the two pages can bound different instants under one
+	// "last 30 days" label. The payload therefore says which anchor it used
+	// and hands back the resolved bounds, instead of the UI re-deriving a
+	// window it cannot see (the duplicated-predicate drift #95/#106 ban).
+	since, until := f.ResolvedBounds()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"currency": currency, "totals": totals, "groups": groups,
 		// scan2 #74: the bucket list is capped (client-mintable dimensions
 		// like session/ip can otherwise grow without bound); totals stay
 		// exact. Additive field — clients that predate it ignore it.
 		"truncated": truncated,
+		"anchor":    anchorLocal,
+		"since":     since,
+		"until":     until,
+		"from":      f.From,
+		"to":        f.To,
+		"tz_offset": f.TZOffset,
 	})
 }
 

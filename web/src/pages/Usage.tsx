@@ -8,6 +8,7 @@ import type { Metric } from '../metrics';
 import { useLoad } from '../useLoad';
 import { clampPage, pageCount } from '../pagination';
 import { dateRangeBanner, dateRangeProblem } from '../dateRange';
+import { ANCHOR_NOTE, localDayWindowLabel } from '../windowlabel';
 import {
   keyAfterUserChange,
   keyDropdownDisabled,
@@ -343,6 +344,23 @@ export default function UsagePage({ admin }: { admin: boolean }) {
               cards update in place when the poll lands. */}
           {daySummary.error && (
             <Banner>Refresh failed — showing the last loaded summary. {daySummary.error}</Banner>
+          )}
+          {/* The interval these figures actually bound, straight off the
+              payload (#154). The Usage page is anchored on the viewer's local
+              calendar days; the fairness ledger is UTC-anchored by design, so
+              the two pages can show different totals under one
+              "last 30 days" label. Saying the window and the anchor here is
+              what stops that being a mystery. */}
+          {daySummary.data && (
+            <p className="dim footnote">
+              <b>Window:</b>{' '}
+              {localDayWindowLabel(
+                daySummary.data.from,
+                daySummary.data.to,
+                daySummary.data.tz_offset,
+              )}{' '}
+              — {ANCHOR_NOTE}
+            </p>
           )}
           <div className="cards">
             <Card label="Requests" value={fmtInt(totals?.requests ?? 0)} />

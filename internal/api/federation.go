@@ -865,6 +865,13 @@ func (s *Server) AdminDeleteHubConnection(w http.ResponseWriter, r *http.Request
 // Precedence: all > week > month > days. ts is UTC RFC3339 text, so the
 // lexicographic bounds are exact; the response echoes both so the caller
 // can label the window it got.
+//
+// Every bound here is UTC-anchored, and that is deliberate (anchor "utc",
+// #154): the ledger is reconciled across boxes and read for audit, so it
+// must not move with the viewer's clock. The Usage page anchors the same
+// "last 30 days" on the viewer's local days (anchor "local") — see
+// usageFilter. The two windows are NOT the same interval; each payload
+// states its own anchor and resolved bounds so no reader has to guess.
 func fedWindow(r *http.Request) (since, until string, err error) {
 	if r.URL.Query().Get("all") == "1" {
 		// All-time: the retained ledger (usage retention purges old rows,
@@ -899,7 +906,7 @@ func fedWindow(r *http.Request) (since, until string, err error) {
 // AdminFedStats serves GET /api/admin/federation/stats?days=N|month=YYYY-MM
 // — the fairness ledger, role-dependent:
 //
-//	hub:   {"role":"hub","since":…,"until":…,"users":[FedUserTotal…],
+//	hub:   {"role":"hub","anchor":"utc","since":…,"until":…,"users":[FedUserTotal…],
 //	       "peers":[FedPeerTotal…],"local_only":[FedLocalOnlyEntry…],
 //	       "own":[FedOwnUsageEntry…],"local":[FedServerOwnedEntry…],
 //	       "spend":[FedSpendEntry…],"spend_truncated":bool}
@@ -924,7 +931,7 @@ func fedWindow(r *http.Request) (since, until string, err error) {
 //	       spend_truncated says the store's bucket cap bit (more spending
 //	       accounts than the cap): spend is then EMPTY and the panel marks the
 //	       column unavailable — a display-only column never fails the ledger.)
-//	spoke: {"role":"spoke","since":…,"until":…,"users":[FedUserTotal…],
+//	spoke: {"role":"spoke","anchor":"utc","since":…,"until":…,"users":[FedUserTotal…],
 //	       "local_only":[FedLocalOnlyEntry…],"served_by_source":[FedSourceTotals…],
 //	       "consumed":[FedConsumedEntry…],"own":[FedOwnUsageEntry…],
 //	       "local":[FedServerOwnedEntry…],"spend":[FedSpendEntry…],
@@ -988,7 +995,7 @@ func (s *Server) AdminFedStats(w http.ResponseWriter, r *http.Request, c *auth.C
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"role": role, "since": since, "until": until, "users": users,
+			"role": role, "anchor": anchorUTC, "since": since, "until": until, "users": users,
 			"peers": peers, "local_only": local, "own": ownUsage, "local": serverLocal,
 			"spend": spend, "spend_truncated": spendTruncated,
 		})
@@ -1048,7 +1055,7 @@ func (s *Server) AdminFedStats(w http.ResponseWriter, r *http.Request, c *auth.C
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"role": role, "since": since, "until": until,
+			"role": role, "anchor": anchorUTC, "since": since, "until": until,
 			"users": users, "local_only": local,
 			"served_by_source": served, "consumed": consumed,
 			"own": ownUsage, "local": serverLocal, "spend": spend,
@@ -1070,7 +1077,7 @@ func (s *Server) AdminFedStats(w http.ResponseWriter, r *http.Request, c *auth.C
 // figure for them, so the fairness page never asks the reader to guess which
 // of its numbers is the money:
 //
-//	hub:   {"role":"hub","since":…,"until":…,"totals":[FedUserTotal],"local_only":[…],
+//	hub:   {"role":"hub","anchor":"utc","since":…,"until":…,"totals":[FedUserTotal],"local_only":[…],
 //	       "own":[…],"local":[…],"spend":[FedSpendEntry…],"spend_truncated":bool}
 //	       — the caller's served/consumed entry: what their hosted models
 //	       served to other accounts and what they spent on others'
@@ -1080,7 +1087,7 @@ func (s *Server) AdminFedStats(w http.ResponseWriter, r *http.Request, c *auth.C
 //	       distinguishable from "no data at all"). own carries their
 //	       self-use on hardware they own; local what they spent on the
 //	       relay's own server-owned backends.
-//	spoke: {"role":"spoke","since":…,"until":…,"totals":[one FedUserTotal],
+//	spoke: {"role":"spoke","anchor":"utc","since":…,"until":…,"totals":[one FedUserTotal],
 //	       "local_only":[caller's entry or empty],"consumed":[caller's slice],
 //	       "own":[caller's entry or empty],"local":[caller's entry or empty],
 //	       "spend":[caller's entry or empty],"spend_truncated":bool} —
@@ -1132,7 +1139,7 @@ func (s *Server) FedStats(w http.ResponseWriter, r *http.Request, c *auth.Claims
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"role": role, "since": since, "until": until, "totals": totals,
+			"role": role, "anchor": anchorUTC, "since": since, "until": until, "totals": totals,
 			"local_only": local, "own": ownUsage, "local": serverLocal,
 			"spend": spend, "spend_truncated": spendTruncated, "currency": cur,
 		})
@@ -1175,7 +1182,7 @@ func (s *Server) FedStats(w http.ResponseWriter, r *http.Request, c *auth.Claims
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"role": role, "since": since, "until": until,
+			"role": role, "anchor": anchorUTC, "since": since, "until": until,
 			"totals": totals, "local_only": local, "consumed": consumed,
 			"own": ownUsage, "local": serverLocal, "spend": spend,
 			"spend_truncated": spendTruncated, "currency": cur,
