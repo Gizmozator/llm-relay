@@ -38,3 +38,23 @@ export function keyListView(keys: ApiKey[], showRevoked: boolean): KeyListView {
 export function keyDeletable(k: ApiKey): boolean {
   return k.revoked_at !== null && !k.has_usage;
 }
+
+/** React `key` for one cell action's ConfirmButton, namespaced by the action.
+ *
+ *  The key exists so the button remounts when the row guard lands: an arm made
+ *  before the guard arrived must not survive it (disabled clears the button, not
+ *  the arm). Being unique is only half the job — the keys must also be disjoint
+ *  **between actions**. Revoke and Delete share one cell and exactly one of them
+ *  renders, so a live→revoked transition hands React `[Revoke, -, -]` and asks
+ *  for `[-, Delete, -]`: matching those children by key, an identical key plus
+ *  an identical component type makes React reuse the old fiber instead of
+ *  mounting a new one, and the reused fiber keeps its armed state. An armed
+ *  Revoke would surface as an armed **Delete** — one click from a permanent
+ *  purge, bounded only by ConfirmButton's own auto-disarm window (#148 review).
+ *  Prefixing with the action makes the two key sets disjoint, so that
+ *  transition always remounts. Disjointness only has to hold among siblings of
+ *  one cell (React scopes keys to the array), so the same action prefix may
+ *  legitimately appear in the servers table too. */
+export function confirmKey(action: 'revoke' | 'delete', guard: string | undefined): string {
+  return `${action}-${guard ?? 'idle'}`;
+}

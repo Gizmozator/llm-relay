@@ -5,9 +5,9 @@ import { Link } from 'react-router-dom';
 import { api, errMsg } from '../api';
 import { fmtAgo, fmtDateTime } from '../format';
 import { apiBaseUrl } from '../relayurl';
-import { keyDeletable, keyListView } from './keyRows';
+import { confirmKey, keyDeletable, keyListView } from './keyRows';
 import { useLoad } from '../useLoad';
-import { useToast } from '../components/Toast';
+import { useToast, staleRefresh } from '../components/Toast';
 import {
   Banner,
   ConfirmButton,
@@ -124,12 +124,13 @@ export default function KeysPage() {
       // Await the refresh before declaring success (#141, the #41
       // reloadAsync contract): a failed refetch must not read as a clean
       // revoke over a stale table — and its failure is a REFRESH failure,
-      // not a failed mutation.
+      // not a failed mutation, so it goes to the shared stale-refresh
+      // helper (the error is logged, the wording is the one sentence).
       try {
         await keys.reloadAsync();
         toast.push('success', 'Key revoked.');
-      } catch {
-        toast.push('error', 'Key revoked, but the list could not be refreshed — reload to confirm.');
+      } catch (e: unknown) {
+        staleRefresh(toast, 'Key revoked', e);
       }
     } catch (err: unknown) {
       toast.push('error', errMsg(err));
@@ -146,11 +147,15 @@ export default function KeysPage() {
     if (!begin(`key-${id}`, 'delete')) return;
     try {
       await api.purgeKey(id);
+      // Same contract as revoke: the delete landed, so a failed re-read is a
+      // stale table, not a failed delete — and the shared helper keeps the
+      // real error (401 vs timeout vs 500) in the console instead of
+      // discarding it in a bare catch.
       try {
         await keys.reloadAsync();
         toast.push('success', 'Key deleted.');
-      } catch {
-        toast.push('error', 'Key deleted, but the list could not be refreshed — reload to confirm.');
+      } catch (e: unknown) {
+        staleRefresh(toast, 'Key deleted', e);
       }
     } catch (err: unknown) {
       // The 409 the server answers a key that served with ("key has usage
@@ -183,12 +188,13 @@ export default function KeysPage() {
     if (!begin(`peer-${id}`, 'delete')) return;
     try {
       await api.deleteMyPeer(id);
-      // Awaited refresh before plain success, same contract as revoke (#141).
+      // Awaited refresh before plain success, same contract as revoke (#141),
+      // and the same shared helper for its failure.
       try {
         await peers.reloadAsync();
         toast.push('success', 'Server removed.');
-      } catch {
-        toast.push('error', 'Server removed, but the list could not be refreshed — reload to confirm.');
+      } catch (e: unknown) {
+        staleRefresh(toast, 'Server removed', e);
       }
     } catch (err: unknown) {
       toast.push('error', errMsg(err));
@@ -306,9 +312,12 @@ export default function KeysPage() {
                       {!k.revoked_at && (
                         // key: remount on guard-state change clears a stale
                         // arm — an armed Revoke that went disabled mid-arm
-                        // must not come back armed when the guard lifts.
+                        // must not come back armed when the guard lifts. The
+                        // action prefix keeps this key namespace disjoint from
+                        // Delete's below, so a live→revoked transition cannot
+                        // hand its armed fiber to the Delete button (#148).
                         <ConfirmButton
-                          key={pending[`key-${k.id}`] ?? 'idle'}
+                          key={confirmKey('revoke', pending[`key-${k.id}`])}
                           label="Revoke"
                           disabled={pending[`key-${k.id}`] !== undefined}
                           onConfirm={() => revoke(k.id)}
@@ -318,9 +327,12 @@ export default function KeysPage() {
                         // Same row guard tag as Revoke above: one action per
                         // row at a time (#55), and the same remount-on-guard-
                         // change key so an arm made before the guard landed
-                        // cannot survive it.
+                        // cannot survive it. The `delete-` prefix is what makes
+                        // that key disjoint from Revoke's: without it both
+                        // buttons read 'idle' and React reuses the Revoke fiber
+                        // across the live→revoked swap, armed state included.
                         <ConfirmButton
-                          key={pending[`key-${k.id}`] ?? 'idle'}
+                          key={confirmKey('delete', pending[`key-${k.id}`])}
                           label="Delete"
                           title="Remove this revoked key for good — it cannot be recovered."
                           disabled={pending[`key-${k.id}`] !== undefined}
@@ -406,7 +418,11 @@ export default function KeysPage() {
                             ConfirmButton remounts on guard change (key):
                             an arm made before the guard landed must not
                             survive it (scan2 ocr round — disabled clears
-                            the button, not the arm). */}
+                            the button, not the arm). Namespaced like the
+                            key rows' buttons so no ConfirmButton in this
+                            file keys off the bare guard value: only this
+                            cell has one ConfirmButton today, and the next
+                            one must not be able to inherit its arm. */}
                         <button
                           className="btn small"
                           disabled={pending[`peer-${p.id}`] !== undefined}
@@ -419,7 +435,7 @@ export default function KeysPage() {
                               : 'Rotate token'}
                         </button>
                         <ConfirmButton
-                          key={pending[`peer-${p.id}`] ?? 'idle'}
+                          key={confirmKey('delete', pending[`peer-${p.id}`])}
                           label="Delete"
                           disabled={pending[`peer-${p.id}`] !== undefined}
                           onConfirm={() => deletePeer(p.id)}

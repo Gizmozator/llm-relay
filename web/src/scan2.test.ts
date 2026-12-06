@@ -44,9 +44,14 @@ test('#55 Keys guards are row-level and create shares the ref pattern', () => {
   // block the row while breaking the in-flight button label.
   assert.match(keys, /type PendingAction = 'create' \| 'revoke' \| 'rotate' \| 'delete'/);
   // An arm made before the row guard landed must not survive it: the
-  // ConfirmButtons remount on guard-state change (ocr round).
-  assert.match(keys, /key=\{pending\[`peer-\$\{p\.id\}`\] \?\? 'idle'\}/);
-  assert.match(keys, /key=\{pending\[`key-\$\{k\.id\}`\] \?\? 'idle'\}/);
+  // ConfirmButtons remount on guard-state change (ocr round). The keys are
+  // namespaced per action (#148 review) — a shared namespace let React reuse
+  // the armed Revoke fiber as the Delete button on a live→revoked transition,
+  // so the remount only works if the two actions cannot produce the same key.
+  assert.match(keys, /key=\{confirmKey\('delete', pending\[`peer-\$\{p\.id\}`\]\)\}/);
+  assert.match(keys, /key=\{confirmKey\('revoke', pending\[`key-\$\{k\.id\}`\]\)\}/);
+  assert.match(keys, /key=\{confirmKey\('delete', pending\[`key-\$\{k\.id\}`\]\)\}/);
+  assert.doesNotMatch(keys, /key=\{pending\[/, 'no ConfirmButton keys off the bare guard value');
 });
 
 test('the shown-once secret modal on Keys cannot be dismissed by accident', () => {
