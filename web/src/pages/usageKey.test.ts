@@ -10,6 +10,7 @@ import {
   keyFilterAfterOptions,
   keyFilterValue,
   keyOrigin,
+  userOrigin,
 } from './usageKey.ts';
 
 const row = (over: { key_name?: string; key_local?: boolean; username?: string }) => ({
@@ -93,4 +94,21 @@ test('clearing the user resets the key pick even from no prior user', () => {
 
 test('empty key stays empty across user changes', () => {
   assert.equal(keyAfterUserChange(8, 7, ''), '');
+});
+
+// --- User cell origin (#150): local account vs non-user ledger identity ---
+
+test('a local account id is plain text, live or deleted', () => {
+  assert.equal(userOrigin({ user_id: 7 }), 'local');
+  assert.equal(userOrigin({ user_id: 1 }), 'local');
+});
+
+test('the spoke federation identity and every negative band are identities', () => {
+  // 0 = this box serving the federation; -1 the plain Federation account;
+  // -2 and below one federation per hub connection; -1e9 and below a peering
+  // partner. None of them was ever a local account, so none may read as one.
+  assert.equal(userOrigin({ user_id: 0 }), 'identity');
+  assert.equal(userOrigin({ user_id: -1 }), 'identity');
+  assert.equal(userOrigin({ user_id: -2 }), 'identity');
+  assert.equal(userOrigin({ user_id: -1_000_000_001 }), 'identity');
 });

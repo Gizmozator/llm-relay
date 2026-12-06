@@ -5,6 +5,7 @@ package store_test
 
 import (
 	"database/sql"
+	"strconv"
 	"testing"
 	"time"
 
@@ -869,5 +870,93 @@ func TestFedUserTotalsPerConnection(t *testing.T) {
 	}
 	if v := byName[store.FedVirtualUser]; v.Consumed.Prompt != 3 {
 		t.Errorf("legacy Federation bucket = %+v, want consumed 3", v)
+	}
+}
+
+// The stamped fairness pass must name a peering account with EXACTLY the
+// string the Usage pages resolve for the same id (#150, OCR round): the SQL
+// copy of "Peer: <partner>" it used to build drifted from the ledger's own
+// fallback for the two shapes where the join cannot answer — a fed_link_id
+// whose link row is gone (usage_log.fed_link_id has no FK, so history
+// outlives the row) and a link row whose name is empty (NOT NULL, but nothing
+// stops ""). Both now read "Peer: link <id>" on BOTH pages, exactly as
+// linkLabel documents. A happy-path-only test would not catch either.
+func TestFedUserTotalsPeerLabelMatchesUsage(t *testing.T) {
+	d := migratedDB(t)
+
+	// Peering links require the hub role (CreatePeerLink's own guard).
+	if err := store.PutFederationSettings(d, store.FederationSettings{
+		Role: store.FedRoleHub, FedName: "relay-a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	named, _, err := store.CreatePeerLink(d, "partner-lab", "https://relay-b.example", "hp-tok1", store.PeerDirListener)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blank, _, err := store.CreatePeerLink(d, "renamed-away", "https://relay-c.example", "hp-tok2", store.PeerDirListener)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone, _, err := store.CreatePeerLink(d, "deleted-link", "https://relay-d.example", "hp-tok3", store.PeerDirListener)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One stamped consumed row per link: the shape the peering serve path
+	// writes (virtual account + fed_link_id).
+	for _, l := range []int64{named.ID, blank.ID, gone.ID} {
+		linkID := l
+		insertFed(t, d, &store.UsageEvent{
+			Endpoint: "chat", Status: 200, Prompt: 10, CostTotal: 5,
+			UserID: store.PeerLinkVirtualID(linkID), FedDirection: "consumed",
+			FedLinkID: &linkID,
+		})
+	}
+	// The two odd shapes AFTER the rows exist — that is the real order: the
+	// history outlives the link row, and an admin can blank the label.
+	if _, err := d.Exec(`UPDATE peering_links SET name='', partner_name='' WHERE id=?`, blank.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`DELETE FROM peering_links WHERE id=?`, gone.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	all, err := store.FedUserTotals(d, ago(24*time.Hour), "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[int64]store.FedUserTotal{}
+	for _, e := range all {
+		byID[e.UserID] = e
+	}
+
+	want := map[int64]string{
+		store.PeerLinkVirtualID(named.ID): "Peer: partner-lab",
+		// the old SQL gave "Peer: " here (COALESCE does not skip an empty
+		// string) and "Peer: partner" for the deleted link — the literal
+		// a never-handshaked link claims as its slug placeholder.
+		store.PeerLinkVirtualID(blank.ID): "Peer: link " + strconv.FormatInt(blank.ID, 10),
+		store.PeerLinkVirtualID(gone.ID):  "Peer: link " + strconv.FormatInt(gone.ID, 10),
+	}
+	for vid, w := range want {
+		e, ok := byID[vid]
+		if !ok {
+			t.Errorf("no ledger entry for virtual account %d: %+v", vid, all)
+			continue
+		}
+		if e.User != w {
+			t.Errorf("fairness ledger labels %d %q, want %q", vid, e.User, w)
+		}
+		// The Go resolver the Usage pages use must say the same thing —
+		// that equivalence is the whole point of the fix.
+		if got := store.UserLabel(d, vid, ""); got != w {
+			t.Errorf("UserLabel(%d) = %q, want %q (the two paths must not drift)", vid, got, w)
+		}
+		if e.Consumed.Prompt != 10 {
+			t.Errorf("%q consumed prompt = %d, want 10", w, e.Consumed.Prompt)
+		}
+	}
+	if len(all) != len(want) {
+		t.Errorf("ledger entries = %d, want %d: %+v", len(all), len(want), all)
 	}
 }

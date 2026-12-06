@@ -976,10 +976,19 @@ func PeerLinkVirtualID(linkID int64) int64 { return -1_000_000_000 - linkID }
 // InPeerLinkBand reports whether a user id is a peering virtual account.
 func InPeerLinkBand(userID int64) bool { return userID <= -1_000_000_000 }
 
+// PeerLinkVirtualLinkID is the inverse of PeerLinkVirtualID: the local
+// peering_links id a partner account was built from (the band a labeler has
+// already recognised with InPeerLinkBand).
+func PeerLinkVirtualLinkID(id int64) int64 { return -1_000_000_000 - id }
+
+// peerLabelPrefix is the fixed half of PeerLinkVirtualUser. A constant (not an
+// inline literal) so ReservedUserLabel can reserve the whole family.
+const peerLabelPrefix = "Peer: "
+
 // PeerLinkVirtualUser is that account's display label: "Peer: <partner>".
 // The partner's real usernames NEVER cross the link — the org is the
 // principal here, so the label is the partner hub's name, nothing more.
-func PeerLinkVirtualUser(name string) string { return "Peer: " + name }
+func PeerLinkVirtualUser(name string) string { return peerLabelPrefix + name }
 
 // PeerLinkNames maps link id → display name (partner name when the
 // handshake reported one, else the admin's link label).

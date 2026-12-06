@@ -915,6 +915,12 @@ func bootstrapAdmin(d *sql.DB, cfg *config.Config) error {
 	if err != nil {
 		return fmt.Errorf("startup: admin hash: %w", err)
 	}
+	// The reserved-NAME gate (api.validateUsername: the audit actors #135 and
+	// the usage identity labels #150) is deliberately not mirrored here. It
+	// exists so a self-service writer cannot park an account in a
+	// machine-owned bucket; ADMIN_USERNAME is the operator's own word on an
+	// empty database, and refusing to boot is a harsher failure than a Usage
+	// page that folds two buckets into one.
 	if _, err := store.CreateUser(d, cfg.AdminUsername, "", hash, "admin"); err != nil {
 		return fmt.Errorf("startup: admin create: %w", err)
 	}

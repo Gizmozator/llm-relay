@@ -79,6 +79,16 @@ export type GroupBy = 'day' | 'user' | 'key' | 'model' | 'ip' | 'endpoint' | 'se
 export interface UsageRow {
   id: number;
   ts: string;
+  /** The row's raw usage_log.user_id (0 when it has none). ≥ 1 is a local
+   *  account — its users row may be gone, which is what username's
+   *  "(deleted user)" marker means. 0 and every negative band is a NON-USER
+   *  ledger identity (this box serving the federation, one federation per
+   *  hub connection, a peering partner org) that the server names for you
+   *  (#150). Never parse the label to find this out — the id is the fact. */
+  user_id: number;
+  /** The resolved label for that id: a username, "(deleted user)", or the
+   *  federation/peering identity ("Federation - <hub>", "Peer: <partner>").
+   *  The same row reads the same here and in the by-user breakdown. */
   username?: string;
   key_name: string;
   /** False when the row never had a local key — it carries the synthetic

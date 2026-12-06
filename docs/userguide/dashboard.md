@@ -45,6 +45,34 @@ retention pass has purged are gone from History too.
 
 ![llm-relay history — every request with tokens, latency and cost](../screenshots/history.png)
 
+### Who a usage row is credited to
+
+Every view that names the user of a usage row — the Usage page's **Breakdown by
+user**, the **User** column of the request tables, and the `username` column of
+the CSV export — uses one vocabulary, the same one the fairness ledger uses
+([fairness.md](fairness.md)). A usage row's user is not always an account:
+
+| the row's user | it reads | meaning |
+|---|---|---|
+| a local account | its username | ordinary traffic |
+| a deleted account | `(deleted user)` | the account existed and is gone — and **only** then |
+| this box serving the federation | `federation` | a spoke's own served rows: no local account is behind them |
+| the remote side, unsplit | `Federation` | rows from before per-hub stamping, or a hub that reports no name |
+| one federation | `Federation - <hub>` | traffic through that hub connection |
+| a peering partner org | `Peer: <partner>` | hub↔hub peering — the org is the principal, its usernames never cross |
+
+So a spoke's federation traffic no longer piles into a `(deleted user)` row
+that reads as data corruption (#150): it was always federation traffic, and now
+it says so — the same names the Federation and Fairness pages already use, so
+the pages cannot disagree about who did it. `(deleted user)` is back to meaning
+exactly one thing: an account that was deleted.
+
+And an account can never *take* one of these names: signup, admin create and
+both rename paths refuse them (#150), so a label always means what it says.
+Where a view must tell an account from a federation identity it keys on the
+row's `user_id` (which the request feeds carry beside the name), never on the
+text — two deleted accounts share `(deleted user)`.
+
 ## Agent API
 
 The **Agent API** page explains how to point an AI agent at the relay: hand

@@ -14,6 +14,7 @@ import {
   keyFilterAfterOptions,
   keyFilterValue,
   keyOrigin,
+  userOrigin,
 } from './usageKey';
 import { loadKeyOptions } from './keyOptions';
 import { useToast } from '../components/Toast';
@@ -508,9 +509,14 @@ export default function UsagePage({ admin }: { admin: boolean }) {
                     <td className="nowrap">{fmtDateTime(r.ts)}</td>
                     {admin && (
                       <td>
-                        {r.username || (
-                          <span className="badge fed" title="Served to a hub user — this box’s own federation row">
-                            federation
+                        {userOrigin(r) === 'local' ? (
+                          r.username
+                        ) : (
+                          <span
+                            className="badge fed"
+                            title="Not a local account: a federation ledger identity — this box serving the federation, one federation per hub connection, or a peering partner org"
+                          >
+                            {r.username}
                           </span>
                         )}
                       </td>

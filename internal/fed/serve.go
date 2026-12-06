@@ -350,7 +350,7 @@ func (m *Manager) serveFrame(c *Conn, peer *store.Peer, origin int64, connID int
 		// (fed_user) so the spoke can say who it served without ever
 		// seeing a spoke-local username from anyone else. Local engines
 		// only.
-		fs.User = &store.User{ID: 0, Username: "federation", PriceMultiplier: 1}
+		fs.User = &store.User{ID: store.SpokeFedUserID, Username: store.SpokeFedUser, PriceMultiplier: 1}
 		fs.Key = &store.APIKey{ID: 0, Name: "federation"}
 		fs.LocalOnly = true
 		fs.FedDirection = proxy.FedServed

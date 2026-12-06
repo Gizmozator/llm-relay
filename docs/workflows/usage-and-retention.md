@@ -39,6 +39,15 @@ Raising retention does nothing (deleted is deleted). Logs: `retention: purged N 
 
 `GET/PUT /api/admin/settings` → `{currency, retention_days, version_warn}`; PUT requires `currency` (2–5 letters, uppercased), `retention_days`/`version_warn` optional (absent = unchanged); audited `settings.update`. Usage reads: `GET /api/usage/{summary,detail,requests,requests/export}` (own) and `/api/admin/usage/*` (all) → surfaced on dashboard Usage pages.
 
+**Naming a usage row's user (#150)**: `usage_log.user_id` is not always a `users` row — `0` is the spoke's federation identity (`store.SpokeFedUserID`, written by `fed/serve.go`), `-1`/`≤ -2` are the federation ledger accounts (`FedVirtualUserID`/`FedConnVirtualID`), `≤ -1e9` a peering partner (`PeerLinkVirtualID`). Every read that labels one resolves it through `store.UserLabeler` (`store/userlabel.go`) — the ledger's own helpers and fallbacks, so the Usage and Fairness pages cannot name the same row differently — and `(deleted user)` (`store.DeletedUserLabel`) is produced only for a `user_id ≥ 1` with no `users` row. `group_by=user` is the one dimension with its own query (`summarizeByUser`: group by id, label in Go, fold same-label buckets); the others stay plain SQL expressions. `UsageRow` carries the raw `user_id` beside the label so a view never parses it.
+Two consequences of folding on the label: `store.ReservedUserLabel` keeps that
+vocabulary unregistrable (`api.validateUsername` refuses `federation`,
+`Federation`, `Federation - <hub>`, `Peer: <partner>` and `(deleted user)` at
+every username writer, so a live account can never merge into an identity
+bucket), and the group cap bounds distinct **ids**, not label buckets — a fold
+that straddles the cut is only partly materialized, with `truncated` still
+honest and totals exact.
+
 ## Operator notes
 
 - Disk only shrinks via retention (no auto-vacuum documented); forever = plan your own rotation.

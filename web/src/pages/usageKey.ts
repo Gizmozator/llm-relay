@@ -16,6 +16,20 @@ export function keyOrigin(
   return r.key_local ? 'deleted' : 'federation';
 }
 
+/** Which label the Usage/History detail User cell shows for one row (#150):
+ *  a local account (plain text) or a non-user ledger identity the server has
+ *  already named — this box's federation identity, one federation per hub
+ *  connection, or a peering partner org (badge).
+ *
+ *  Keyed on the raw user_id, never on the label text: ≥ 1 is a local account,
+ *  live or deleted (the server says "(deleted user)" when the row is gone),
+ *  and anything else is a ledger identity that was never a deletion. Guessing
+ *  from an empty/blank name is exactly what made federation traffic read as
+ *  "deleted" (#150, and the mirror of #15 for the Key column). */
+export function userOrigin(r: Pick<UsageRow, 'user_id'>): 'local' | 'identity' {
+  return r.user_id >= 1 ? 'local' : 'identity';
+}
+
 /** Whether the Key dropdown is inert — admin scope only (the personal scope
  *  always lists the caller's own keys): no user picked yet (options are
  *  per-user), or the loaded list is stale (#41's useLoad flag: a refetch is

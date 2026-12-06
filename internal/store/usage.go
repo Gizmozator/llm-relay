@@ -293,9 +293,25 @@ type UsageGroup struct {
 	CostMicro  int64 `json:"cost_micro"`
 }
 
+// usageAggs is the aggregate list every usage rollup selects, in one order:
+// requests, prompt, completion, cached, cache-write, images, image cost,
+// total cost. Shared by the totals query, the grouped query and the by-user
+// query so the three cannot drift — each feeds the same UsageGroup fields.
+const usageAggs = `COUNT(*), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0),
+		COALESCE(SUM(cached_tokens),0), COALESCE(SUM(cache_write_tokens),0),
+		COALESCE(SUM(images),0), COALESCE(SUM(cost_images),0), COALESCE(SUM(cost_total),0)`
+
+// groupByUser names the one dimension that is NOT a plain SQL expression: its
+// label needs the non-user identity vocabulary (see UserLabeler), which lives
+// in Go, so SummarizeUsage routes it to summarizeByUser. Named here so the
+// router and ValidGroupBy cannot disagree about the dimension's name.
+const groupByUser = "user"
+
 var groupExprs = map[string]string{
-	"day":  `substr(u.ts, 1, 10)`,
-	"user": `COALESCE(us.username, '(deleted user)')`,
+	"day": `substr(u.ts, 1, 10)`,
+	// "user" is deliberately absent: see groupByUser. A plain
+	// COALESCE(us.username, '(deleted user)') here is what made every
+	// federation and peering identity read as a deletion (#150).
 	// A row with no local key (api_key_id 0/NULL — the synthetic federation
 	// key) never had a key to delete: it is federation/spoke traffic and
 	// buckets under the federation marker. Only a row that names a local key
@@ -365,6 +381,9 @@ const (
 // ValidGroupBy reports whether groupBy is a supported bucket dimension.
 // Handlers validate with it so a bad value is a 400, not a store error.
 func ValidGroupBy(groupBy string) bool {
+	if groupBy == groupByUser {
+		return true
+	}
 	_, ok := groupExprs[groupBy]
 	return ok
 }
@@ -391,12 +410,16 @@ var usageGroupCap = 10_000
 // when it bit (totals stay exact — they are a separate aggregate). Day
 // buckets cannot exceed the retention bound (≤3650), so the cap only ever
 // bites the unbounded dimensions.
+//
+// group_by=user is answered by summarizeByUser: its labels are resolved in
+// Go, because a usage row's user is not always a users row (#150).
 func SummarizeUsage(ctx context.Context, db *sql.DB, f *UsageFilter, groupBy string) (UsageGroup, []UsageGroup, bool, error) {
 	if err := f.scopedErr(); err != nil {
 		return UsageGroup{}, nil, false, err
 	}
+	byUser := groupBy == groupByUser
 	expr, ok := groupExprs[groupBy]
-	if !ok {
+	if !ok && !byUser {
 		return UsageGroup{}, nil, false, fmt.Errorf("bad group_by %q", groupBy)
 	}
 	// The by-key label names the hosting peer only in the admin all-users
@@ -426,9 +449,7 @@ func SummarizeUsage(ctx context.Context, db *sql.DB, f *UsageFilter, groupBy str
 	}
 
 	totals := UsageGroup{}
-	err := db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0),
-			COALESCE(SUM(cached_tokens),0), COALESCE(SUM(cache_write_tokens),0),
-			COALESCE(SUM(images),0), COALESCE(SUM(cost_images),0), COALESCE(SUM(cost_total),0)
+	err := db.QueryRowContext(ctx, `SELECT `+usageAggs+`
 		FROM usage_log u`+where, args...).
 		Scan(&totals.Requests, &totals.Prompt, &totals.Completion, &totals.Cached, &totals.CacheWrite,
 			&totals.Images, &totals.CostImages, &totals.CostMicro)
@@ -436,10 +457,13 @@ func SummarizeUsage(ctx context.Context, db *sql.DB, f *UsageFilter, groupBy str
 		return totals, nil, false, err
 	}
 
-	rows, err := db.QueryContext(ctx, `SELECT `+expr+` AS gk, COUNT(*), COALESCE(SUM(prompt_tokens),0),
-			COALESCE(SUM(completion_tokens),0), COALESCE(SUM(cached_tokens),0),
-			COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(images),0),
-			COALESCE(SUM(cost_images),0), COALESCE(SUM(cost_total),0)
+	if byUser {
+		// The by-user dimension labels in Go (see summarizeByUser).
+		groups, truncated, err := summarizeByUser(ctx, db, f)
+		return totals, groups, truncated, err
+	}
+
+	rows, err := db.QueryContext(ctx, `SELECT `+expr+` AS gk, `+usageAggs+`
 		FROM usage_log u
 		LEFT JOIN users us ON us.id = u.user_id
 		LEFT JOIN peers p ON p.id = u.fed_peer_id
@@ -467,6 +491,104 @@ func SummarizeUsage(ctx context.Context, db *sql.DB, f *UsageFilter, groupBy str
 		groups = append(groups, g)
 	}
 	return totals, groups, truncated, rows.Err()
+}
+
+// summarizeByUser is the group_by=user dimension (#150). It groups by the raw
+// user_id and labels in Go, because a usage row's user is not always a users
+// row: the spoke's federation identity (0) and every negative ledger band
+// (-1, one per hub connection, one per peering partner) have no row to join,
+// and the old `COALESCE(us.username,'(deleted user)')` called all of them a
+// deletion. The names come from UserLabeler — the same helpers and the same
+// fallbacks the fairness ledger folds with — so the Usage page and the
+// Federation page cannot disagree about who did it.
+//
+// Buckets are keyed by the resolved label: several deleted accounts (or two
+// links sharing a partner name) fold into one row exactly as the old
+// name-keyed GROUP BY did, and "(deleted user)" survives as the marker for a
+// user_id ≥ 1 whose row is gone. Ordering matches the other dimensions
+// (sorted by bucket key).
+//
+// The cap bounds DISTINCT IDS, not the label buckets this loop materializes:
+// a fold that straddles the cut is only partly materialized (say "(deleted
+// user)" covering the first three of ten deleted accounts) where the generic
+// path would have dropped whole label buckets. That is the honest trade for
+// bounding the fold's memory: totals stay exact either way and `truncated`
+// says the list is short (docs/api-contract.md, group_by=user).
+func summarizeByUser(ctx context.Context, db *sql.DB, f *UsageFilter) ([]UsageGroup, bool, error) {
+	// Re-checked here, not only in SummarizeUsage: a direct caller must not be
+	// able to bypass the scope guard (the same reason the fairness split
+	// helpers repeat their preconditions).
+	if err := f.scopedErr(); err != nil {
+		return nil, false, err
+	}
+	where, args := f.where()
+	// GROUP BY the id only: users.id is the primary key, so the LEFT JOIN
+	// gives every row of one id the same username (or none), and the bare
+	// column is constant inside the group. COALESCE keeps the key non-NULL —
+	// a NULL bucket key scanned into a string fails the whole query (#136).
+	rows, err := db.QueryContext(ctx, `SELECT COALESCE(u.user_id,0) AS uid, COALESCE(us.username,''), `+usageAggs+`
+		FROM usage_log u
+		LEFT JOIN users us ON us.id = u.user_id`+where+`
+		GROUP BY uid ORDER BY 2, 1 LIMIT ?`, append(args, usageGroupCap+1)...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+
+	labels := NewUserLabeler(db)
+	byLabel := map[string]*UsageGroup{}
+	order := []string{}
+	truncated := false
+	seen := 0
+	for rows.Next() {
+		seen++
+		if seen > usageGroupCap {
+			// The probe row exists: more distinct user ids than the cap.
+			// Honest bound on memory — on the ID key, so the last label
+			// bucket before the cut may hold only part of its ids (see the
+			// function comment); totals stay exact either way.
+			truncated = true
+			break
+		}
+		var uid int64
+		var username string
+		var g UsageGroup
+		if err := rows.Scan(&uid, &username, &g.Requests, &g.Prompt, &g.Completion,
+			&g.Cached, &g.CacheWrite, &g.Images, &g.CostImages, &g.CostMicro); err != nil {
+			return nil, truncated, err
+		}
+		key := labels.Label(uid, username)
+		e, ok := byLabel[key]
+		if !ok {
+			e = &UsageGroup{Key: key, Label: key}
+			byLabel[key] = e
+			order = append(order, key)
+		}
+		addUsageCounts(e, &g)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, truncated, err
+	}
+	out := make([]UsageGroup, 0, len(order))
+	for _, k := range order {
+		out = append(out, *byLabel[k])
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out, truncated, nil
+}
+
+// addUsageCounts folds one scanned bucket into a label-keyed one: the by-user
+// dimension can map several ids onto one label, so buckets must sum instead of
+// overwrite.
+func addUsageCounts(dst, src *UsageGroup) {
+	dst.Requests += src.Requests
+	dst.Prompt += src.Prompt
+	dst.Completion += src.Completion
+	dst.Cached += src.Cached
+	dst.CacheWrite += src.CacheWrite
+	dst.Images += src.Images
+	dst.CostImages += src.CostImages
+	dst.CostMicro += src.CostMicro
 }
 
 // LiveBucket is one minute of the live dashboard window. Cost is
@@ -686,8 +808,18 @@ func busyBuckets(ctx context.Context, db *sql.DB, f *UsageFilter, now time.Time,
 
 // UsageRow is one detailed usage record for the detail table.
 type UsageRow struct {
-	ID       int64  `json:"id"`
-	TS       string `json:"ts"`
+	ID int64  `json:"id"`
+	TS string `json:"ts"`
+	// UserID is the row's raw usage_log.user_id (NULL reads as 0) — the fact
+	// Username is derived from, so a view can tell a local account (≥ 1) from
+	// a non-user ledger identity (≤ 0) without parsing the label. It is also
+	// the seam #151 builds on: the hub-side identity a spoke cannot resolve
+	// locally will ride beside it, not inside it.
+	UserID int64 `json:"user_id"`
+	// Username is the resolved label: a local account's name, the
+	// "(deleted user)" marker for a user_id ≥ 1 whose row is gone, or the
+	// federation/peering identity the fairness ledger uses (#150). Never
+	// empty, so no view has to guess what a blank meant.
 	Username string `json:"username"`
 	// KeyName is the key's name as recorded on the row (usage_log.key_name,
 	// migration 0041): it survives the key row being deleted, so a purged key's
@@ -732,7 +864,8 @@ type UsageRow struct {
 // usageRowSelect is the shared per-request row SELECT: the detail table and
 // the History view/export read exactly these columns. Callers append their
 // own WHERE / ORDER BY / LIMIT clauses (the joins are named so where()
-// conditions resolve).
+// conditions resolve). The raw user_id rides next to the joined username:
+// scanUsageRow turns the pair into one label (UserLabeler, #150).
 //
 // The key name is the row's own snapshot (usage_log.key_name, 0041) — there is
 // no join on api_keys here, so a purged key's rows and a deleted account's rows
@@ -743,7 +876,7 @@ type UsageRow struct {
 // A synthetic row (api_key_id 0/NULL) reports no name whatever its column holds,
 // mirroring the by-key bucket (keyGroupExprAdmin): the row list and the rollup
 // must never disagree about whether a row is federation traffic or a named key.
-const usageRowSelect = `SELECT u.id, u.ts, COALESCE(us.username,''),
+const usageRowSelect = `SELECT u.id, u.ts, COALESCE(u.user_id,0), COALESCE(us.username,''),
 		CASE WHEN u.api_key_id IS NULL OR u.api_key_id = 0 THEN ''
 			ELSE COALESCE(u.key_name,'') END,
 		(u.api_key_id IS NOT NULL AND u.api_key_id != 0), p.name,
@@ -755,14 +888,17 @@ const usageRowSelect = `SELECT u.id, u.ts, COALESCE(us.username,''),
 	LEFT JOIN users us ON us.id = u.user_id
 	LEFT JOIN peers p ON p.id = u.fed_peer_id`
 
-// scanUsageRow reads one usageRowSelect row into r.
-func scanUsageRow(rows *sql.Rows, r *UsageRow) error {
+// scanUsageRow reads one usageRowSelect row into r, resolving the user label
+// through labels (one labeler per query — see UserLabeler).
+func scanUsageRow(rows *sql.Rows, r *UsageRow, labels *UserLabeler) error {
 	var streamed, est, keyLocal int
-	if err := rows.Scan(&r.ID, &r.TS, &r.Username, &r.KeyName, &keyLocal, &r.FedPeer, &r.ClientIP, &r.SessionID, &r.Endpoint,
+	var username string
+	if err := rows.Scan(&r.ID, &r.TS, &r.UserID, &username, &r.KeyName, &keyLocal, &r.FedPeer, &r.ClientIP, &r.SessionID, &r.Endpoint,
 		&r.ModelRequ, &r.ModelUpstream, &r.Prompt, &r.Completion, &r.Cached, &r.CacheWrite,
 		&r.Images, &r.CostMicro, &streamed, &est, &r.Status, &r.LatencyMS, &r.Error); err != nil {
 		return err
 	}
+	r.Username = labels.Label(r.UserID, username)
 	r.Streamed = streamed != 0
 	r.Estimated = est != 0
 	r.KeyLocal = keyLocal != 0
@@ -791,10 +927,11 @@ func UsageDetail(ctx context.Context, db *sql.DB, f *UsageFilter, page, pageSize
 		return total, nil, err
 	}
 	defer rows.Close()
+	labels := NewUserLabeler(db)
 	out := []UsageRow{}
 	for rows.Next() {
 		var r UsageRow
-		if err := scanUsageRow(rows, &r); err != nil {
+		if err := scanUsageRow(rows, &r, labels); err != nil {
 			return total, out, err
 		}
 		out = append(out, r)
@@ -853,10 +990,11 @@ func UsageRequests(ctx context.Context, db *sql.DB, f *UsageFilter, page, pageSi
 		return total, nil, err
 	}
 	defer rows.Close()
+	labels := NewUserLabeler(db)
 	out := []UsageRow{}
 	for rows.Next() {
 		var r UsageRow
-		if err := scanUsageRow(rows, &r); err != nil {
+		if err := scanUsageRow(rows, &r, labels); err != nil {
 			return total, out, err
 		}
 		out = append(out, r)
@@ -889,6 +1027,7 @@ func StreamUsageRequests(ctx context.Context, db *sql.DB, f *UsageFilter, limit 
 		return 0, err
 	}
 	defer rows.Close()
+	labels := NewUserLabeler(db)
 	streamed := 0
 	for rows.Next() {
 		if ctx.Err() != nil {
@@ -898,7 +1037,7 @@ func StreamUsageRequests(ctx context.Context, db *sql.DB, f *UsageFilter, limit 
 			return streamed, ctx.Err()
 		}
 		var r UsageRow
-		if err := scanUsageRow(rows, &r); err != nil {
+		if err := scanUsageRow(rows, &r, labels); err != nil {
 			return streamed, err
 		}
 		if err := fn(&r); err != nil {

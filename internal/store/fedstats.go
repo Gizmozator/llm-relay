@@ -76,10 +76,45 @@ const (
 // fed_conn_id column keep the plain FedVirtualUserID bucket.
 func FedConnVirtualID(connID int64) int64 { return -1 - connID }
 
+// fedConnLabelPrefix is the fixed half of FedConnVirtualUser. A constant (not
+// an inline literal) so ReservedUserLabel can reserve the whole family.
+const fedConnLabelPrefix = FedVirtualUser + " - "
+
 // FedConnVirtualUser is that account's display label: "Federation - <hub>",
 // where <hub> is the hub's reported federation name, else the admin's label,
 // else the slug (HubConnectionNames's precedence).
-func FedConnVirtualUser(name string) string { return FedVirtualUser + " - " + name }
+func FedConnVirtualUser(name string) string { return fedConnLabelPrefix + name }
+
+// FedConnVirtualConnID is the inverse of FedConnVirtualID: the hub-connection
+// id a per-connection ledger identity was built from (the band a labeler has
+// already recognised with the FedConnVirtualID shape).
+func FedConnVirtualConnID(id int64) int64 { return -1 - id }
+
+// connLabel is the <hub> half of FedConnVirtualUser for one connection: its
+// display name from HubConnectionNames, with an id-shaped fallback when the
+// connection is gone (a deleted hub connection's historical rows keep naming
+// the bucket they were folded into). ONE fallback so the ledger and the Usage
+// labels cannot drift (#150): no SQL copy of this string exists anywhere —
+// every pass that names a federation or peering account does it in Go through
+// these two helpers (the stamped fairness pass used to rebuild "Peer: <x>" in
+// SQL and drifted; TestFedUserTotalsPeerLabelMatchesUsage pins it).
+func connLabel(names map[int64]string, connID int64) string {
+	if n := names[connID]; n != "" {
+		return n
+	}
+	return "hub " + strconv.FormatInt(connID, 10)
+}
+
+// linkLabel is the <partner> half of PeerLinkVirtualUser for one peering
+// link, with the same id-shaped fallback as connLabel — including for a link
+// row that exists but carries no name at all (name is NOT NULL but may be
+// empty, and an empty label would render as the bare "Peer: " prefix).
+func linkLabel(names map[int64]string, linkID int64) string {
+	if n := names[linkID]; n != "" {
+		return n
+	}
+	return "link " + strconv.FormatInt(linkID, 10)
+}
 
 // untilBound appends the exclusive upper bound of a bounded window to a
 // WHERE clause. "" leaves it open (the rolling "last N days" shape); the
@@ -154,7 +189,12 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 	// real user (users.id ≥ 1) and from the spoke-side Federation buckets
 	// (those rows are unstamped or conn-keyed, never fed_link_id), so the
 	// extension cannot pull anything else in. The label names the partner
-	// org — real usernames never cross a link, the org IS the principal.
+	// org — real usernames never cross a link, the org IS the principal —
+	// and it comes from UserLabeler below, NOT from a SQL rebuild of it:
+	// rebuilding "Peer: <partner>" here from the joined link row was a
+	// second vocabulary three lines from the one this file claims to be
+	// (OCR #150 round), and it drifted for exactly the rows where the link
+	// is gone or unnamed.
 	where := `u.fed_direction != '' AND u.user_id IS NOT NULL AND (u.user_id > 0 OR u.fed_link_id IS NOT NULL) AND u.ts >= ?
 		AND ` + selfUse
 	args := []any{since}
@@ -168,30 +208,33 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 	// Keyed by user_id, never by the display name: several deleted users
 	// share the '(deleted user)' label and must not collapse into one
 	// entry (their totals would overwrite each other).
+	//
+	// The label is resolved in Go (#150): the id is the label's only input,
+	// so grouping by (user_id, username, direction) gives exactly the
+	// buckets the old `GROUP BY user_id, <label expr>, direction` gave —
+	// foldFedUser keys by id anyway — and the string is built in ONE place,
+	// the same resolver the Usage pages use. A dangling fed_link_id now
+	// reads "Peer: link 7" here as it does there, not "Peer: partner".
 	byUser := map[int64]*FedUserTotal{}
-	rows, err := db.Query(`SELECT u.user_id,
-			CASE WHEN u.user_id < 0
-				THEN 'Peer: ' || COALESCE(NULLIF(pl.partner_name,''), pl.name, 'partner')
-				ELSE COALESCE(us.username,'(deleted user)') END,
-			u.fed_direction, `+fedCountAggs+`
+	labels := NewUserLabeler(db)
+	rows, err := db.Query(`SELECT u.user_id, COALESCE(us.username,''), u.fed_direction, `+fedCountAggs+`
 		FROM usage_log u
 		LEFT JOIN users us ON us.id = u.user_id
-		LEFT JOIN peering_links pl ON pl.id = u.fed_link_id
 		WHERE `+where+`
-		GROUP BY u.user_id, 2, u.fed_direction`, args...)
+		GROUP BY u.user_id, us.username, u.fed_direction`, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var id int64
-		var user, dir string
+		var username, dir string
 		var c FedCounts
-		if err := rows.Scan(&id, &user, &dir, &c.Requests, &c.Prompt, &c.Completion,
+		if err := rows.Scan(&id, &username, &dir, &c.Requests, &c.Prompt, &c.Completion,
 			&c.Cached, &c.CacheWrite, &c.CostMicro); err != nil {
 			return nil, err
 		}
-		foldFedUser(byUser, id, user, dir, c)
+		foldFedUser(byUser, id, labels.Label(id, username), dir, c)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -395,20 +438,12 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 		// removed for plain peer ids). So the c<conn>.p<link> shape keeps the
 		// per-connection identity below, keyed by the hub connection it rode.
 		if ref.LinkID != 0 && ref.ConnID == 0 {
-			name := linkNames[ref.LinkID]
-			if name == "" {
-				name = "link " + strconv.FormatInt(ref.LinkID, 10)
-			}
-			return PeerLinkVirtualID(ref.LinkID), PeerLinkVirtualUser(name)
+			return PeerLinkVirtualID(ref.LinkID), PeerLinkVirtualUser(linkLabel(linkNames, ref.LinkID))
 		}
 		if ref.ConnID == 0 {
 			return FedVirtualUserID, FedVirtualUser
 		}
-		name := connNames[ref.ConnID]
-		if name == "" {
-			name = "hub " + strconv.FormatInt(ref.ConnID, 10)
-		}
-		return FedConnVirtualID(ref.ConnID), FedConnVirtualUser(name)
+		return FedConnVirtualID(ref.ConnID), FedConnVirtualUser(connLabel(connNames, ref.ConnID))
 	}
 	fcn, err := db.Query(`SELECT u.user_id, COALESCE(us.username,'(deleted user)'), b.base_url, `+fedCountAggs+`
 		FROM usage_log u
@@ -476,11 +511,8 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 				foldFedUser(byUser, FedVirtualUserID, FedVirtualUser, "consumed", c)
 				continue
 			}
-			name := connNames[connID]
-			if name == "" {
-				name = "hub " + strconv.FormatInt(connID, 10)
-			}
-			foldFedUser(byUser, FedConnVirtualID(connID), FedConnVirtualUser(name), "consumed", c)
+			foldFedUser(byUser, FedConnVirtualID(connID),
+				FedConnVirtualUser(connLabel(connNames, connID)), "consumed", c)
 		}
 		if err := in.Err(); err != nil {
 			return nil, err
@@ -566,6 +598,15 @@ func FedLocalOnlyUsers(db *sql.DB, since, until string, userID int64) ([]FedLoca
 	// about an account that does not exist. A deleted user's rows keep
 	// their real user_id and still appear (label "(deleted user)", keyed by
 	// id) — they are accounts, just gone.
+	//
+	// The "(deleted user)" label below is safe for the NEGATIVE ledger bands
+	// (#150) only by reachability, not by predicate: `!= 0` excludes 0 and
+	// NULL but lets a band id through. What keeps it from rendering a
+	// federation identity as a deleted account is that every writer of a
+	// band id stamps fed_direction (internal/fed/serve.go), and this view
+	// counts unstamped rows only. A future writer of an unstamped band-id row
+	// would mislabel here — add `u.user_id > 0` to the predicate if that ever
+	// changes, rather than trusting the writers.
 	where := `u.ts >= ? AND COALESCE(u.user_id,0) != 0`
 	args := []any{since}
 	uClause, uArgs := untilBound("u.ts", until)
@@ -783,6 +824,14 @@ type FedConsumedEntry struct {
 // FedUserTotals filters on empty fed_direction, and this is that pass's
 // consumed view: without the same predicate the ledger net and this slice
 // disagree on a hub, double-counting stamped rows.
+//
+// The "(deleted user)" label below has no id predicate at all (#150): it is
+// safe only because the unstamped predicate above cannot match a negative
+// ledger band — every writer of a band id stamps fed_direction — so a row
+// reaching this label has user_id >= 1 and "(deleted user)" means exactly
+// what the ticket says it means. Same reachability dependency as
+// FedLocalOnlyUsers: if an unstamped band-id row ever becomes possible,
+// bound user_id here instead of trusting the writers.
 func FedConsumedSlice(db *sql.DB, since, until string, userID int64) ([]FedConsumedEntry, error) {
 	where := `u.fed_direction = '' AND (` + syntheticWhereB + `) AND ` + serverOwnedFreeWhereB + ` AND u.ts >= ?`
 	args := []any{since}

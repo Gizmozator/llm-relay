@@ -20,8 +20,11 @@ still only applies on the very first run against an empty database.
 
 Anyone can rename their own username in the **Account** dialog (the avatar
 menu): type the new name and save — the same rules as signup apply (no
-whitespace-only names, at most 64 bytes, audit-reserved names like `system`
-refused), and a name someone else already holds is refused with "username
+whitespace-only names, at most 64 bytes, reserved names refused: the audit
+actors `system` and `user#<n>`, and the names the Usage pages use for
+federation identities — `federation`, `Federation`, `Federation - <hub>`,
+`Peer: <partner>`, `(deleted user)` — so an account can never impersonate one
+of those rows), and a name someone else already holds is refused with "username
 taken". An admin can rename **any** account from the **Users** page (edit
 the username cell in the row).
 

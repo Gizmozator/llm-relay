@@ -229,6 +229,12 @@ func validateUsername(raw string) (string, string) {
 	case len(name) > maxUsernameBytes:
 		return "", errUsernameTooLong
 	case reservedActorName(name):
+		// The audit actor namespace (#135): "system" and user#<n>.
+		return "", "username is reserved"
+	case store.ReservedUserLabel(name):
+		// The usage identity namespace (#150): the federation/peering labels
+		// and "(deleted user)". Same reason as above — a usage row folded
+		// into an identity bucket could never be untangled from it later.
 		return "", "username is reserved"
 	}
 	return name, ""

@@ -68,6 +68,17 @@ On a multi-hub spoke each federation gets **its own row** —
 served and consumed row — so a debt to one hub never hides inside another's
 black ink; rows from before per-connection stamping fold into the plain
 **Federation** bucket.
+When the hub connection or peering link a row was stamped with is **gone** (or
+its name was cleared), the row keeps naming the bucket it folded into by its id:
+**Federation - hub 7**, **Peer: link 3**. That id-shaped fallback is the same
+one the Usage pages use, so the two pages cannot name one row differently
+(#150).
+One deliberate difference: this table is keyed by **id**, so two identities that
+share a label stay two rows here, while the All usage breakdown folds same-label
+ids into one display row. The ledger is double-entry and feeds the red-limit
+check per account, so merging two identities there would merge two debts; the
+usage list is a display rollup and folding is what makes it readable. Same
+names, different grain, on purpose (#150).
 Summed over the table, served equals consumed: the ledger
 balances exactly when every serving backend has a fairness owner — server-owned
 backends keep the balance by being free on both sides inside their own family.
