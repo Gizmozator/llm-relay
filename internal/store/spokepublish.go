@@ -303,16 +303,19 @@ type spokeShareableGroup struct {
 	serverOwned bool
 	// modality fold (#147): the UNION over the shareable members' declared
 	// pairs, published as the merged entry's declaration. Union (not the
-	// conservative min/AND the numbers use) is deliberate: it is exactly what
-	// this box's own catalog and input gate already say for the group
-	// (store.UnionModalities over eligible members), so the hub's gate and
-	// the spoke's gate agree about what the pooled name accepts. The raw
+	// conservative min/AND the numbers use) is deliberate: it is the same
+	// fold this box's own catalog and input gate already apply to the group
+	// (store.UnionModalities over eligible members), so the hub and the spoke
+	// agree about what the pooled name IS. The raw
 	// stored CSVs accumulate in inCSVs/outCSVs and fold once at the end.
 	//
 	// #172: only members whose engine passed the `online` gate are collected.
 	// A capability that lives only on an offline member is not on offer, so it
 	// must not widen the published name — the hub would advertise it, admit
-	// the traffic, and the spoke would have nowhere to send it.
+	// the traffic, and the spoke would have nowhere to send it. This is the
+	// ONE place the published copy and the local fold diverge: the local gate
+	// reads stored rows and still admits the modality (the member walk then
+	// refuses 503), while the hub's narrowed copy refuses 400 at its gate.
 	inCSVs  []string
 	outCSVs []string
 	inMods  []string

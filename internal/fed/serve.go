@@ -965,7 +965,13 @@ func (m *Manager) meterTransit(fromPeer, targetPeer int64, mt *transitMeter) {
 		// #169: the resolved row's identity stamps BOTH legs — the pair is
 		// two struct copies of this base, so one stamp covers the consumed
 		// and the served leg (the mirror inherits it the same way).
-		ModelUID:      mdl.ModelUID,
+		ModelUID: mdl.ModelUID,
+		// #173: no serving-owner stamp, on purpose. The resolved row is a
+		// MATERIALIZED one on a synthetic (peer://) backend — the capacity is
+		// the far side's, and #136 forbids crediting a local account with
+		// served for remote hardware. These legs are credited through
+		// fed_peer_id / fed_link_id, which is what store.ServedOwnerOf
+		// deliberately refuses to guess.
 		ModelRequ:     in.Model,
 		ModelUpstream: mdl.UpstreamModel,
 		Prompt:        tok.Prompt,
@@ -1068,7 +1074,13 @@ func (m *Manager) meterTransitLink(fromPeer, linkID int64, mt *transitMeter) {
 		// #169: the resolved row's identity stamps BOTH legs — the pair is
 		// two struct copies of this base, so one stamp covers the consumed
 		// and the served leg (the mirror inherits it the same way).
-		ModelUID:      mdl.ModelUID,
+		ModelUID: mdl.ModelUID,
+		// #173: no serving-owner stamp, on purpose. The resolved row is a
+		// MATERIALIZED one on a synthetic (peer://) backend — the capacity is
+		// the far side's, and #136 forbids crediting a local account with
+		// served for remote hardware. These legs are credited through
+		// fed_peer_id / fed_link_id, which is what store.ServedOwnerOf
+		// deliberately refuses to guess.
 		ModelRequ:     in.Model,
 		ModelUpstream: mdl.UpstreamModel,
 		Prompt:        tok.Prompt,

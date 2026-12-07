@@ -126,6 +126,51 @@ func untilBound(col, until string) (string, []any) {
 	return ` AND ` + col + ` < ?`, []any{until}
 }
 
+// servedOwnerU (#173) is the ledger's ONE expression for "whose capacity served
+// this row" on the passes that derive the credit from the serving backend:
+//
+//	JOIN models m → JOIN backends b → b.owner_user_id
+//
+// is the pre-#173 read, and it is still the PREFERRED one — the join wins
+// whenever the rows exist, so a re-materialized model (#169) or a backend whose
+// owner was set after the fact attributes exactly as before. The write-time
+// stamp (migration 0046) is the fallback for the rows the join cannot resolve:
+// usage_log.model_id has no foreign key, so a hard-deleted model row drops the
+// row out of the pass entirely while pass 1 — which reads usage_log alone —
+// keeps charging its consumed half. One leg of the double entry surviving is
+// what drove an account's Net negative for traffic that credited nobody.
+//
+// The stamp is NULL for exactly the rows the passes must not credit: an
+// unowned backend (#47) and a SYNTHETIC peer:///hub:// one (#136), so the
+// fallback can never invent a local credit for remote capacity.
+const servedOwnerU = `COALESCE(b.owner_user_id, u.served_owner_user_id)`
+
+// servedOwnerPass1 is pass 1's mirror of servedOwnerU — the SAME precedence
+// (the live join names the owner when it can, the #173 stamp only when it
+// cannot), written as a scalar subquery because pass 1 reads usage_log alone
+// by design and must not gain a join that would fan its rows out. The
+// subquery yields NULL for both shapes the join cannot name: no model row, and
+// a model row on a backend with no owner — exactly the two cases COALESCE
+// falls back on over a JOIN.
+//
+// Precedence here is not a nicety: an unconditioned `OR stamp = user_id` is the
+// #173 defect wearing a different hat. A backend RE-POINTED at another account
+// (SetBackendOwner) makes the join name Y while the stamp still says X, so the
+// loose form dropped X's consumed half while the hub-owner pass — which reads
+// COALESCE(b.owner_user_id, stamp) = Y — still credited Y: one leg of the
+// double entry again, and the table stopped balancing. Pinned by
+// TestFedUserTotalsRepointedBackendStillBalances.
+const servedOwnerPass1 = `COALESCE((SELECT b.owner_user_id FROM models m
+			JOIN backends b ON b.id = m.backend_id WHERE m.id = u.model_id),
+			u.served_owner_user_id)`
+
+// servedBackendLocalU is the #136 synthetic exclusion rewritten for the #173
+// LEFT joins: an unresolvable backend (b is NULL — the model or backend row is
+// gone) is NOT proven synthetic, and the only way the pass can still claim the
+// row is through a stamp that was itself refused on synthetic backends. So
+// "unknown scheme" defers to the stamp instead of dropping the row again.
+const servedBackendLocalU = `(b.base_url IS NULL OR NOT (` + syntheticWhereB + `))`
+
 // spokeSelfUseWhereU drops from the spoke's fairness folds a served row whose
 // hub-side consumer is the SAME account that owns this spoke's connection
 // (#151) — the owner consuming their own hardware through the hub.
@@ -167,6 +212,13 @@ func untilBound(col, until string) (string, []any) {
 // fires and the #151 rule silently stops applying. The LEFT JOIN shape is what
 // keeps every pre-#169 NULL model_uid row falling back to u.model_id.
 //
+// #173 widens the same term to the write-time stamp (LEFT JOIN backends +
+// COALESCE(b_self.owner_user_id, u.served_owner_user_id)) because the owner
+// pass now credits through it: a row whose model row was hard-deleted is
+// CREDITED from the stamp, so calling it "unowned" here would drop the incoming
+// half alone and move one gross column without its partner — the failure mode
+// this rule exists to avoid, arriving from the other side.
+//
 // Shared by BOTH folds of the pair (the hub-owner pass and the incoming pass)
 // so they cannot drift; pinned by TestFedUserTotalsSpokeSelfUsePair.
 const spokeSelfUseWhereU = `NOT (u.fed_direction = 'served' AND u.fed_user != ''
@@ -176,9 +228,9 @@ const spokeSelfUseWhereU = `NOT (u.fed_direction = 'served' AND u.fed_user != ''
 				AND hc.hub_owner_name = u.fed_user)
 		AND EXISTS (SELECT 1 FROM models m_self
 			LEFT JOIN model_identity mi_self ON mi_self.uid = u.model_uid
-			JOIN backends b_self ON b_self.id = m_self.backend_id
+			LEFT JOIN backends b_self ON b_self.id = m_self.backend_id
 			WHERE m_self.id = COALESCE(mi_self.model_id, u.model_id)
-				AND b_self.owner_user_id IS NOT NULL))`
+				AND COALESCE(b_self.owner_user_id, u.served_owner_user_id) IS NOT NULL))`
 
 // addFedCounts folds one aggregated bucket into another. The rollups
 // accumulate per key so a key seen in several rows (or re-touched across
@@ -234,9 +286,24 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 	// consumed half alone and drive Net negative — FedRedCheck computes the
 	// cutoff from that Net, so the account that owns both the peer and the
 	// hub backend could be cut off /v1 purely for serving itself.
-	selfUse := `NOT (u.fed_peer_id IS NULL AND EXISTS (
-		SELECT 1 FROM models m JOIN backends b ON b.id = m.backend_id
-		WHERE m.id = u.model_id AND b.owner_user_id = u.user_id))`
+	//
+	// #173: the guard must recognize self-use through the SAME owner the
+	// hub-owner pass now credits with, at the SAME precedence: the live join
+	// names the owner when it can, the stamp only when it cannot. A self-use
+	// row whose model row was hard-deleted used to be invisible to both sides
+	// (the EXISTS found no backend, so the consumed half stayed charged — and
+	// the owner pass could not credit it either, so they cancelled by
+	// accident). Once the stamp resurrects the served half, an EXISTS-only
+	// guard would charge the consumed half of a self-use row whose owner the
+	// stamp still names, and the account would be punished for serving itself
+	// again.
+	//
+	// The COALESCE around the comparison is load-bearing, not style:
+	// `NULL = u.user_id` is NULL, and `NOT (TRUE AND NULL)` is NULL — a WHERE
+	// treats that as false, so an unguarded comparison would silently drop
+	// EVERY unstamped row with fed_peer_id NULL (every hub-hardware consumed
+	// row) from the ledger.
+	selfUse := `NOT (u.fed_peer_id IS NULL AND COALESCE(` + servedOwnerPass1 + ` = u.user_id, 0))`
 	// Peering virtual accounts (ticket #46): a stamped row whose user_id is
 	// negative AND whose fed_link_id names a peering link is the PARTNER
 	// ORG consuming this box's capacity. The band is disjoint from every
@@ -306,11 +373,13 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 	// serving: the hub mirror of the peer-owner served credit, so hub
 	// capacity finally appears in the per-user fairness table.
 	//
-	// Query-time join, not a write-time stamp: it leaves the metering path
-	// (usage.go) untouched and attributes historical rows the instant an
+	// Query-time join first, write-time stamp as the fallback (#173): the join
+	// still does all the work while the rows exist, so it leaves the metering
+	// path's answer untouched and attributes historical rows the instant an
 	// owner is set, with no backfill. Backends without an owner contribute
-	// nothing (the join requires owner_user_id NOT NULL), so their ledger is
-	// byte-identical to before; peer-hosted rows carry fed_peer_id NOT NULL
+	// nothing (the COALESCE is NULL for them too — the stamp refuses to
+	// invent one), so their ledger is byte-identical to before; peer-hosted
+	// rows carry fed_peer_id NOT NULL
 	// and are never seen here, so spoke crediting is unchanged. SELF-USE is
 	// excluded exactly as the local pass does: a row whose serving backend
 	// is owned by the consuming user (same account owns the peer AND the
@@ -327,26 +396,26 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 	// #151: spoke self-use is dropped here too (spokeSelfUseWhereU) — the
 	// hub-side consumer of this served row IS this connection's own owner, so
 	// the credit and the incoming pass's debt vanish together and Net stays 0.
-	ownerWhere := `u.fed_direction != '' AND u.fed_peer_id IS NULL AND b.owner_user_id IS NOT NULL AND u.ts >= ?
-			AND (u.user_id IS NULL OR u.user_id != b.owner_user_id)
-			AND NOT (` + syntheticWhereB + `)
+	ownerWhere := `u.fed_direction != '' AND u.fed_peer_id IS NULL AND ` + servedOwnerU + ` IS NOT NULL AND u.ts >= ?
+			AND (u.user_id IS NULL OR u.user_id != ` + servedOwnerU + `)
+			AND ` + servedBackendLocalU + `
 			AND ` + spokeSelfUseWhereU
 	ownerArgs := []any{since}
 	ouClause, ouArgs := untilBound("u.ts", until)
 	ownerWhere += ouClause
 	ownerArgs = append(ownerArgs, ouArgs...)
 	if userID != 0 {
-		ownerWhere += ` AND b.owner_user_id = ?`
+		ownerWhere += ` AND ` + servedOwnerU + ` = ?`
 		ownerArgs = append(ownerArgs, userID)
 	}
-	own, err := db.Query(`SELECT b.owner_user_id, COALESCE(us.username,'(deleted user)'), `+fedCountAggs+`
+	own, err := db.Query(`SELECT `+servedOwnerU+`, COALESCE(us.username,'(deleted user)'), `+fedCountAggs+`
 		FROM usage_log u
 		LEFT JOIN model_identity mi ON mi.uid = u.model_uid
-		JOIN models m ON m.id = COALESCE(mi.model_id, u.model_id)
-		JOIN backends b ON b.id = m.backend_id
-		LEFT JOIN users us ON us.id = b.owner_user_id
+		LEFT JOIN models m ON m.id = COALESCE(mi.model_id, u.model_id)
+		LEFT JOIN backends b ON b.id = m.backend_id
+		LEFT JOIN users us ON us.id = `+servedOwnerU+`
 		WHERE `+ownerWhere+`
-		GROUP BY b.owner_user_id, us.username`, ownerArgs...)
+		GROUP BY `+servedOwnerU+`, us.username`, ownerArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -384,9 +453,15 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 	// however ownership is set. One range scan + join + GROUP BY — the
 	// same shape as the hub-owner pass, no per-row subquery (see the
 	// FedLocalOnlyUsers comment for why).
-	localWhere := `u.fed_direction = '' AND u.ts >= ? AND b.owner_user_id IS NOT NULL
-			AND u.user_id IS NOT NULL AND u.user_id > 0 AND u.user_id != b.owner_user_id
-			AND NOT (` + syntheticWhereB + `)`
+	//
+	// #173: the same stamp fallback as the hub-owner pass. This pass folds
+	// BOTH halves of the pair from one row, so a dead model row never broke
+	// the balance here — it silently deleted a fairness event: the host lost
+	// the contribution and the spender the matching debt, and the ledger's
+	// Total column shrank with them. The stamp restores the pairing.
+	localWhere := `u.fed_direction = '' AND u.ts >= ? AND ` + servedOwnerU + ` IS NOT NULL
+			AND u.user_id IS NOT NULL AND u.user_id > 0 AND u.user_id != ` + servedOwnerU + `
+			AND ` + servedBackendLocalU
 	localArgs := []any{since}
 	luClause, luArgs := untilBound("u.ts", until)
 	localWhere += luClause
@@ -395,19 +470,19 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 		// Scoped: the user may appear on either side — hosting for others
 		// or spending on someone else's hardware. Only their own entry is
 		// folded out (the counterparty stays unlisted, as in the fed passes).
-		localWhere += ` AND (b.owner_user_id = ? OR u.user_id = ?)`
+		localWhere += ` AND (` + servedOwnerU + ` = ? OR u.user_id = ?)`
 		localArgs = append(localArgs, userID, userID)
 	}
-	loc, err := db.Query(`SELECT b.owner_user_id, COALESCE(us.username,'(deleted user)'),
+	loc, err := db.Query(`SELECT `+servedOwnerU+`, COALESCE(us.username,'(deleted user)'),
 			u.user_id, COALESCE(uc.username,'(deleted user)'), `+fedCountAggs+`
 		FROM usage_log u
 		LEFT JOIN model_identity mi ON mi.uid = u.model_uid
-		JOIN models m ON m.id = COALESCE(mi.model_id, u.model_id)
-		JOIN backends b ON b.id = m.backend_id
-		LEFT JOIN users us ON us.id = b.owner_user_id
+		LEFT JOIN models m ON m.id = COALESCE(mi.model_id, u.model_id)
+		LEFT JOIN backends b ON b.id = m.backend_id
+		LEFT JOIN users us ON us.id = `+servedOwnerU+`
 		LEFT JOIN users uc ON uc.id = u.user_id
 		WHERE `+localWhere+`
-		GROUP BY b.owner_user_id, us.username, u.user_id, uc.username`, localArgs...)
+		GROUP BY `+servedOwnerU+`, us.username, u.user_id, uc.username`, localArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -451,6 +526,16 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 	// stamp for the same traffic; nobody pays, nobody earns). The predicate
 	// is the canonical serverOwnedFreeWhereB, shared with FedConsumedSlice
 	// so the ledger net and its consumed view cannot drift.
+	//
+	// #173 deliberately does NOT reach this pass: its served side is a VIRTUAL
+	// account keyed on the backend's scheme (peer://<id>, hub://c<conn>), which
+	// only the live backends row can name — the owner stamp is NULL on exactly
+	// these rows, because crediting a local user with remote capacity is #136's
+	// forbidden move. That costs nothing in balance: this pass folds both halves
+	// from the SAME row, so a dead model row drops the debt and the virtual
+	// credit together (the pass-1 asymmetry needed one pass reading usage_log
+	// alone). The row is still visible on the Usage page; it is only the
+	// ledger's virtual bucket that misses it.
 	fedWhere := `u.fed_direction = '' AND u.ts >= ? AND u.user_id IS NOT NULL AND u.user_id > 0
 			AND (` + syntheticWhereB + `)
 			AND ` + serverOwnedFreeWhereB

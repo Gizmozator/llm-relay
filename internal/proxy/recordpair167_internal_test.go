@@ -64,7 +64,7 @@ func TestRecordSubmitsMirrorPairAtomically(t *testing.T) {
 	r := httptest.NewRequest("POST", "/v1/chat/completions", nil)
 	r.RemoteAddr = "192.0.2.10:5678"
 	p := peer.ID
-	h.record(true, time.Now(), consumer, key, r, EpChat, "", mdl, "fed-model",
+	h.record(true, time.Now(), consumer, key, r, EpChat, "", mdl, be, "fed-model",
 		pricing.Tokens{Prompt: 5, Completion: 2}, pricing.Costs{}, false, false, 200, "",
 		&fedAttrib{direction: FedConsumed, peerID: &p,
 			mirror: &fedMirror{hostPeer: peer.ID, originPeer: 0, consumer: "alice"}})

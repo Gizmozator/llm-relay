@@ -41,7 +41,20 @@ type UsageEvent struct {
 	// a pre-#169 row): stores NULL, and the COALESCE falls back to the
 	// row's own model_id — exactly today's behaviour. The federation mirror
 	// (mir := *ev) inherits it for free.
-	ModelUID      string
+	ModelUID string
+	// ServedOwner (#173, migration 0046) is the fairness-credit OWNER of the
+	// backend that served this request, snapshotted at write time so the
+	// ledger's served side does not depend on the models/backends rows
+	// surviving: passes 2 and 3 read COALESCE(b.owner_user_id, this) and a
+	// hard-deleted model row can no longer charge one leg of the double entry
+	// while crediting nobody.
+	//
+	// nil = the stamp claims nothing, which is the honest answer in three
+	// shapes: the serving backend had no owner (server-owned capacity, #47),
+	// it was a SYNTHETIC peer:///hub:// backend (whose owner must never be
+	// credited with local serving, #136), or no backend was resolved at all
+	// (a refused request). Writers leave it nil rather than guessing.
+	ServedOwner   *int64
 	ModelRequ     string
 	ModelUpstream string
 	Prompt        int64
@@ -147,6 +160,29 @@ func clampTokens(v int64) int64 {
 	}
 }
 
+// ServedOwnerOf is the #173 write-time stamp for one usage row: the fairness
+// owner of the backend that served the request, or nil when the stamp must
+// claim nothing. The two nil cases are not oversights — they are the ledger's
+// existing rules, applied at write time instead of at read time:
+//
+//   - no owner (server-owned capacity, #47): nobody is credited;
+//   - a SYNTHETIC peer:///hub:// backend (#136): its owner column may be set,
+//     but the hardware is REMOTE, and crediting a local account with served
+//     for it inflates their Net on capacity the partner provided.
+//
+// Writers hand this the backend they actually dialed (the resolved candidate,
+// not the name the client asked for) and store the result verbatim.
+func ServedOwnerOf(b *Backend) *int64 {
+	if b == nil || b.OwnerUserID == nil {
+		return nil
+	}
+	if _, ok := ParseSynthetic(b.BaseURL); ok {
+		return nil
+	}
+	o := *b.OwnerUserID
+	return &o
+}
+
 // InsertUsage is the context-less wrapper: NO deadline, so it parks forever
 // on conn acquisition or a wedged write lock — the exact failure
 // InsertUsageContext below exists to avoid. Production request paths must
@@ -166,15 +202,15 @@ type usageExec interface {
 
 func insertUsage(ctx context.Context, ex usageExec, e *UsageEvent) error {
 	_, err := ex.ExecContext(ctx, `INSERT INTO usage_log(ts, user_id, api_key_id, key_name, client_ip, session_id, endpoint,
-			model_id, model_requested, model_upstream, model_uid,
+			model_id, model_requested, model_upstream, model_uid, served_owner_user_id,
 			prompt_tokens, completion_tokens, cached_tokens, cache_write_tokens,
 			images,
 			cost_in, cost_out, cost_cache, cost_write, cost_images, cost_total,
 			streamed, usage_estimated, status_code, latency_ms, error,
 			fed_direction, fed_peer_id, fed_user, fed_conn_id, fed_link_id, fed_credit)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		e.TS, e.UserID, e.KeyID, nullable(e.KeyName), e.ClientIP, nullable(e.SessionID), e.Endpoint,
-		e.ModelID, e.ModelRequ, e.ModelUpstream, nullable(e.ModelUID),
+		e.ModelID, e.ModelRequ, e.ModelUpstream, nullable(e.ModelUID), e.ServedOwner,
 		clampTokens(e.Prompt), clampTokens(e.Completion), clampTokens(e.Cached), clampTokens(e.CacheWrite),
 		clampTokens(e.Images),
 		clampCost(e.CostIn), clampCost(e.CostOut), clampCost(e.CostCache), clampCost(e.CostWrite),

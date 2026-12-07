@@ -933,7 +933,7 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 			// attribution) would name a backend that was never contacted
 			// (#137).
 			model, backend = cand.Model, cand.Backend
-			h.record(meter, start, user, key, r, endpoint, session, model, peek.Model,
+			h.record(meter, start, user, key, r, endpoint, session, model, backend, peek.Model,
 				pricing.Tokens{}, pricing.Costs{}, false, false, http.StatusBadGateway, "upstream request failed", fedOf())
 			// Chat gets the per-attempt failure classes (#101); ordinary
 			// traffic keeps the exact generic phrase (#31). The usage-row
@@ -1175,7 +1175,7 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 		costs = pricing.Compute(servedBillingModel(h, model, tgt, fs), tok)
 		pricing.ApplyMultiplier(&costs, user.PriceMultiplier)
 	}
-	h.record(meter, start, user, key, r, endpoint, session, model, peek.Model,
+	h.record(meter, start, user, key, r, endpoint, session, model, backend, peek.Model,
 		tok, costs, stream, estimated, status, errMsg, fedOf())
 }
 
@@ -1470,11 +1470,16 @@ func (h *Handler) fedMirrorRow(m *fedMirror, ev *store.UsageEvent) *store.UsageE
 	// reconciliation depends on the copy (#146), so the pairing is stamped
 	// rather than smuggled in as a divergence of a shared field.
 	mir.FedCredit = true
+	// #173: the credit leg names a PEER's capacity, so it carries no local
+	// serving owner even if the primary row's stamp is set — the ledger reads
+	// fed_peer_id here, and a stamp on a peer-credited row would be a second,
+	// contradictory credit for the same request.
+	mir.ServedOwner = nil
 	return &mir
 }
 
 func (h *Handler) record(record bool, start time.Time, u *store.User, k *store.APIKey, r *http.Request,
-	endpoint, session string, m *store.Model, requested string,
+	endpoint, session string, m *store.Model, served *store.Backend, requested string,
 	tok pricing.Tokens, costs pricing.Costs, stream, estimated bool, status int, errMsg string, fed *fedAttrib) {
 	if !record {
 		return
@@ -1492,7 +1497,17 @@ func (h *Handler) record(record bool, start time.Time, u *store.User, k *store.A
 		// COALESCE(mi.model_id, u.model_id) join). "" on a pre-#169 row
 		// or a model with no identity — stores NULL, falls back to
 		// model_id, exactly today's behaviour.
-		ModelUID:      m.ModelUID,
+		ModelUID: m.ModelUID,
+		// #173: stamp the fairness owner of the backend that ACTUALLY served
+		// (the resolved candidate, so a group row credits the member's owner,
+		// not the pool's nominal one). The ledger's served side is otherwise
+		// derived by joining models→backends, and usage_log.model_id has no
+		// FK: hard-delete the model row and the served leg vanishes while the
+		// consumed leg keeps charging, driving the account's Net negative for
+		// traffic that credits nobody. The join still wins at read time
+		// (COALESCE(b.owner_user_id, this)), so a row whose model row lives
+		// is attributed exactly as before.
+		ServedOwner:   store.ServedOwnerOf(served),
 		ModelRequ:     requested,
 		ModelUpstream: m.UpstreamModel,
 		Prompt:        tok.Prompt,

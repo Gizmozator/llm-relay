@@ -62,6 +62,18 @@ hub mirrors), so Total reads double for that request. It is the same pair the
 Usage page bills, so it is a wording caveat about what "spend" counts, not a
 wrong sum.
 
+**Deleting a model no longer skews anyone's Net (#173).** Every usage row
+remembers whose capacity served it, so deleting a model (or a whole backend)
+later does not erase the credit its owner earned: the account that spent on it
+keeps its debt and the account that hosted it keeps its credit, and the ledger
+keeps balancing. Before this, a deleted model's past traffic was still charged
+to whoever spent it while crediting nobody, so that spender's Net went negative
+for capacity that had simply been deleted. Two honest limits: history written
+before this release is remembered only where the model row still exists (an
+already-orphaned row cannot be attributed after the fact — an admin can re-point
+it at a stub backend if the money matters), and a row whose serving backend had
+**no owner** still credits nobody, because there is nobody to credit.
+
 If the panel says **Total is unavailable for this window**, the account list was
 too large for one pass — the fairness columns are still exact and the amounts are
 on the **Usage** page. A **0** in that column is a different statement: nothing in
