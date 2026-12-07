@@ -85,7 +85,13 @@ func fedOwnUsage(db *sql.DB, since, until string, userID int64, selfUseOnly bool
 	uClause, uArgs := untilBound("u.ts", until)
 	where += uClause
 	args = append(args, uArgs...)
-	join := `JOIN models m ON m.id = u.model_id
+	// #169: resolve the model through the identity table first — a row
+	// whose models row died but whose identity survived re-attributes to
+	// the re-materialized row (COALESCE falls back to u.model_id for every
+	// NULL / unmatched uid, so pre-#169 rows behave exactly as today). The
+	// join stays INNER: an unresolvable row is still not claimed.
+	join := `LEFT JOIN model_identity mi ON mi.uid = u.model_uid
+		JOIN models m ON m.id = COALESCE(mi.model_id, u.model_id)
 		JOIN backends b ON b.id = m.backend_id`
 	if selfUseOnly {
 		// Hub: the join is load-bearing (it carries the owner), so an INNER

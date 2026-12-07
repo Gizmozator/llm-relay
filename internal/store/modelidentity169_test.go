@@ -380,6 +380,7 @@ func TestPerOriginUUIDsDoNotCollideAcrossPeers(t *testing.T) {
 		t.Errorf("identities cross-linked: %q→%d (want %d), %q→%d (want %d)", uidA, linkedA, idA, uidB, linkedB, idB)
 	}
 }
+
 // ---------------------------------------------------------------------------
 // The usage stamp: insertUsage persists usage_log.model_uid.
 

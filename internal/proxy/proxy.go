@@ -1466,13 +1466,13 @@ func (h *Handler) record(record bool, start time.Time, u *store.User, k *store.A
 		return
 	}
 	ev := &store.UsageEvent{
-		TS:            time.Now().UTC().Format(time.RFC3339),
-		UserID:        u.ID,
-		KeyID:         k.ID,
-		ClientIP:      h.clientIP(r),
-		SessionID:     session,
-		Endpoint:      endpoint,
-		ModelID:       m.ID,
+		TS:        time.Now().UTC().Format(time.RFC3339),
+		UserID:    u.ID,
+		KeyID:     k.ID,
+		ClientIP:  h.clientIP(r),
+		SessionID: session,
+		Endpoint:  endpoint,
+		ModelID:   m.ID,
 		// #169: stamp the resolved model's identity so the usage row
 		// re-attributes to it after a row death (the fairness passes'
 		// COALESCE(mi.model_id, u.model_id) join). "" on a pre-#169 row

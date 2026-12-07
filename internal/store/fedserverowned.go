@@ -92,7 +92,8 @@ func fedServerOwnedUsage(db *sql.DB, since, until string, userID int64, spoke bo
 	}
 	rows, err := db.Query(`SELECT u.user_id, COALESCE(us.username,'(deleted user)'), `+fedCountAggs+`
 		FROM usage_log u
-		JOIN models m ON m.id = u.model_id
+		LEFT JOIN model_identity mi ON mi.uid = u.model_uid
+		JOIN models m ON m.id = COALESCE(mi.model_id, u.model_id)
 		JOIN backends b ON b.id = m.backend_id
 		LEFT JOIN users us ON us.id = u.user_id
 		WHERE `+where+`

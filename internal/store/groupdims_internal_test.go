@@ -25,11 +25,27 @@ import (
 // the query gets, not on the Go identifier. The users join is listed because
 // #150 moved user labelling into Go (UserLabeler) and it belongs to no bucket
 // dimension any more — neither its alias nor the join itself may show up here.
+//
+// #169: the model_identity join (mi) is deliberately NOT in this table. It is
+// read by the models join's COALESCE condition (mi.model_id), not by any
+// bucket expression, so the "join present ⟺ expr names the alias" rule below
+// does not apply to it — its coupling is pinned separately (mi present ⟺ the
+// models join present, the two ride together in joinModels).
 var joinLines = []struct{ line, alias string }{
 	{"\t\tLEFT JOIN peers p ON p.id = u.fed_peer_id", "p."},
-	{"\t\tLEFT JOIN models m ON m.id = u.model_id", "m."},
+	{"\t\tLEFT JOIN models m ON m.id = COALESCE(mi.model_id, u.model_id)", "m."},
 	{"\t\tLEFT JOIN users us ON us.id = u.user_id", "us."},
 }
+
+// #169: the two join lines that ride together in joinModels. The identity
+// join feeds the models join's COALESCE, so it must be present exactly when
+// the models join is — dropping one and not the other would either 500 the
+// query (models references mi.model_id with no mi join) or silently stop
+// re-attributing dead rows (mi join with no models join to consume it).
+const (
+	miJoinLine     = "\t\tLEFT JOIN model_identity mi ON mi.uid = u.model_uid"
+	modelsJoinLine = "\t\tLEFT JOIN models m ON m.id = COALESCE(mi.model_id, u.model_id)"
+)
 
 func TestGroupDimJoinSetMatchesExpr(t *testing.T) {
 	// Both scopes: the scoped by-key label is a different expression with
@@ -50,6 +66,15 @@ func TestGroupDimJoinSetMatchesExpr(t *testing.T) {
 						"(the join set must be exactly what the expression reads)",
 						name, allUsers, jl.line, present, jl.alias, named)
 				}
+			}
+			// #169: the identity join rides with the models join — present
+			// exactly when the models join is (it feeds its COALESCE).
+			miPresent := strings.Contains(dim.joins, miJoinLine)
+			modelsPresent := strings.Contains(dim.joins, modelsJoinLine)
+			if miPresent != modelsPresent {
+				t.Errorf("dimension %q (allUsers=%v): model_identity join present=%v but models join present=%v "+
+					"(the identity join must ride with the models join it feeds, #169)",
+					name, allUsers, miPresent, modelsPresent)
 			}
 		}
 	}

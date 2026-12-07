@@ -1046,7 +1046,8 @@ func FedPeerRedCheck(db *sql.DB, cfg FedRedLimitConfig, linkID int64, now time.T
 	// this box; both buy the partner's cap back.
 	servedArgs := append([]any{since, PeerBackendURLLink(linkID), linkID}, untilArgs(until)...)
 	if err := db.QueryRow(`SELECT `+fedCountAggs+` FROM usage_log u
-		LEFT JOIN models m ON m.id=u.model_id
+		LEFT JOIN model_identity mi ON mi.uid = u.model_uid
+		LEFT JOIN models m ON m.id=COALESCE(mi.model_id, u.model_id)
 		LEFT JOIN backends b ON b.id=m.backend_id
 		WHERE u.ts>=? AND ((u.fed_direction='' AND u.user_id>0 AND b.base_url=?)
 			OR (u.fed_direction='served' AND u.fed_link_id=?))`+untilSQL(until),

@@ -325,7 +325,8 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 	}
 	own, err := db.Query(`SELECT b.owner_user_id, COALESCE(us.username,'(deleted user)'), `+fedCountAggs+`
 		FROM usage_log u
-		JOIN models m ON m.id = u.model_id
+		LEFT JOIN model_identity mi ON mi.uid = u.model_uid
+		JOIN models m ON m.id = COALESCE(mi.model_id, u.model_id)
 		JOIN backends b ON b.id = m.backend_id
 		LEFT JOIN users us ON us.id = b.owner_user_id
 		WHERE `+ownerWhere+`
@@ -384,7 +385,8 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 	loc, err := db.Query(`SELECT b.owner_user_id, COALESCE(us.username,'(deleted user)'),
 			u.user_id, COALESCE(uc.username,'(deleted user)'), `+fedCountAggs+`
 		FROM usage_log u
-		JOIN models m ON m.id = u.model_id
+		LEFT JOIN model_identity mi ON mi.uid = u.model_uid
+		JOIN models m ON m.id = COALESCE(mi.model_id, u.model_id)
 		JOIN backends b ON b.id = m.backend_id
 		LEFT JOIN users us ON us.id = b.owner_user_id
 		LEFT JOIN users uc ON uc.id = u.user_id
@@ -492,7 +494,8 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 	}
 	fcn, err := db.Query(`SELECT u.user_id, COALESCE(us.username,'(deleted user)'), b.base_url, `+fedCountAggs+`
 		FROM usage_log u
-		JOIN models m ON m.id = u.model_id
+		LEFT JOIN model_identity mi ON mi.uid = u.model_uid
+		JOIN models m ON m.id = COALESCE(mi.model_id, u.model_id)
 		JOIN backends b ON b.id = m.backend_id
 		LEFT JOIN users us ON us.id = u.user_id
 		WHERE `+fedWhere+`
@@ -896,7 +899,8 @@ func FedConsumedSlice(db *sql.DB, since, until string, userID int64) ([]FedConsu
 	}
 	rows, err := db.Query(`SELECT u.user_id, COALESCE(us.username,'(deleted user)'), `+fedCountAggs+`
 		FROM usage_log u
-		JOIN models m ON m.id = u.model_id
+		LEFT JOIN model_identity mi ON mi.uid = u.model_uid
+		JOIN models m ON m.id = COALESCE(mi.model_id, u.model_id)
 		JOIN backends b ON b.id = m.backend_id
 		LEFT JOIN users us ON us.id = u.user_id
 		WHERE `+where+`

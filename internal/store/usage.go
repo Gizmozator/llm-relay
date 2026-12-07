@@ -25,11 +25,11 @@ type UsageEvent struct {
 	// NULL: "(deleted key)" is reserved for a row with a local key id and no
 	// name, which after 0041 means a row whose key was already gone when it was
 	// written.
-	KeyName       string
-	ClientIP      string
-	SessionID     string
-	Endpoint      string
-	ModelID       int64
+	KeyName   string
+	ClientIP  string
+	SessionID string
+	Endpoint  string
+	ModelID   int64
 	// ModelUID (#169, migration 0045) is the resolved model's stable
 	// identity — the UUID minted at the origin, cached on models.model_uid.
 	// Stamped at write time so a usage row re-attributes to its model after
@@ -429,8 +429,14 @@ type groupDim struct {
 const (
 	// Each join carries its own leading newline, so a dimension with none still
 	// reads as one clean line (`FROM usage_log u WHERE …`).
-	joinPeers  = "\n\t\tLEFT JOIN peers p ON p.id = u.fed_peer_id"
-	joinModels = "\n\t\tLEFT JOIN models m ON m.id = u.model_id"
+	joinPeers = "\n\t\tLEFT JOIN peers p ON p.id = u.fed_peer_id"
+	// #169: the model join resolves through the identity table first — a row
+	// whose models row died but whose identity survived re-attributes to the
+	// re-materialized row (COALESCE falls back to u.model_id for every NULL /
+	// unmatched uid, so pre-#169 rows bucket exactly as today). LEFT JOIN
+	// shape kept: an unresolvable row still buckets under '(unknown)'.
+	joinModels = "\n\t\tLEFT JOIN model_identity mi ON mi.uid = u.model_uid" +
+		"\n\t\tLEFT JOIN models m ON m.id = COALESCE(mi.model_id, u.model_id)"
 )
 
 var groupDims = map[string]groupDim{
@@ -500,9 +506,10 @@ func groupDimFor(groupBy string, allUsers bool) (groupDim, bool) {
 }
 
 // modelFoldExpr buckets a usage row by its model's CANONICAL name: when the
-// requested name is the resolved row's alias (models m joined on
-// u.model_id), the bucket is m.name; otherwise the raw requested name
-// stands. Requires `LEFT JOIN models m ON m.id = u.model_id`.
+// requested name is the resolved row's alias (models m joined through the
+// identity table — see joinModels), the bucket is m.name; otherwise the raw
+// requested name stands. Requires the joinModels join set
+// (`LEFT JOIN model_identity mi … LEFT JOIN models m ON m.id = COALESCE(…)`).
 const modelFoldExpr = `COALESCE(CASE WHEN m.alias IS NOT NULL AND u.model_requested = m.alias
 			THEN m.name ELSE u.model_requested END, '(unknown)')`
 
@@ -951,7 +958,8 @@ func busyBuckets(ctx context.Context, db *sql.DB, f *UsageFilter, now time.Time,
 
 	rows, err := db.QueryContext(ctx, `SELECT u.ts, u.latency_ms, `+modelFoldExpr+`, u.model_id
 		FROM usage_log u
-		LEFT JOIN models m ON m.id = u.model_id`+where, args...)
+		LEFT JOIN model_identity mi ON mi.uid = u.model_uid
+		LEFT JOIN models m ON m.id = COALESCE(mi.model_id, u.model_id)`+where, args...)
 	if err != nil {
 		return nil, nil, err
 	}
