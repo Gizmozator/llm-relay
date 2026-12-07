@@ -46,7 +46,7 @@ func migratedForPlan(t *testing.T) *sql.DB {
 // planDetail runs EXPLAIN QUERY PLAN and returns the plan's detail lines.
 func planDetail(t *testing.T, d *sql.DB, query string) []string {
 	t.Helper()
-	rows, err := d.Query(`EXPLAIN QUERY PLAN ` + query, "2000-01-01T00:00:00Z")
+	rows, err := d.Query(`EXPLAIN QUERY PLAN `+query, "2000-01-01T00:00:00Z")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +150,7 @@ func TestSpokeSelfUsePredicateIsOneScalarConst(t *testing.T) {
 		body = body[:len("const spokeSelfUseWhereU = `")+end]
 	}
 	if strings.Contains(body, "LEFT JOIN") {
-		t.Error("spokeSelfUseWhereU contains a LEFT JOIN — the join form is the #178 "+
+		t.Error("spokeSelfUseWhereU contains a LEFT JOIN — the join form is the #178 " +
 			"defect: the planner cannot seek models' PK through a LEFT-joined COALESCE")
 	}
 	for _, want := range []string{"model_identity mi_self", "backends b_self", "u.served_owner_user_id"} {
