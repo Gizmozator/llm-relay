@@ -30,6 +30,18 @@ type UsageEvent struct {
 	SessionID     string
 	Endpoint      string
 	ModelID       int64
+	// ModelUID (#169, migration 0045) is the resolved model's stable
+	// identity — the UUID minted at the origin, cached on models.model_uid.
+	// Stamped at write time so a usage row re-attributes to its model after
+	// a row death: the fairness passes join
+	// model_identity ON uid = u.model_uid and resolve
+	// COALESCE(mi.model_id, u.model_id), so a re-materialized model (same
+	// UUID, fresh row) picks the old rows up instead of dropping them.
+	// "" = no identity was resolvable (a refused request with no model, or
+	// a pre-#169 row): stores NULL, and the COALESCE falls back to the
+	// row's own model_id — exactly today's behaviour. The federation mirror
+	// (mir := *ev) inherits it for free.
+	ModelUID      string
 	ModelRequ     string
 	ModelUpstream string
 	Prompt        int64
@@ -154,15 +166,15 @@ type usageExec interface {
 
 func insertUsage(ctx context.Context, ex usageExec, e *UsageEvent) error {
 	_, err := ex.ExecContext(ctx, `INSERT INTO usage_log(ts, user_id, api_key_id, key_name, client_ip, session_id, endpoint,
-			model_id, model_requested, model_upstream,
+			model_id, model_requested, model_upstream, model_uid,
 			prompt_tokens, completion_tokens, cached_tokens, cache_write_tokens,
 			images,
 			cost_in, cost_out, cost_cache, cost_write, cost_images, cost_total,
 			streamed, usage_estimated, status_code, latency_ms, error,
 			fed_direction, fed_peer_id, fed_user, fed_conn_id, fed_link_id, fed_credit)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		e.TS, e.UserID, e.KeyID, nullable(e.KeyName), e.ClientIP, nullable(e.SessionID), e.Endpoint,
-		e.ModelID, e.ModelRequ, e.ModelUpstream,
+		e.ModelID, e.ModelRequ, e.ModelUpstream, nullable(e.ModelUID),
 		clampTokens(e.Prompt), clampTokens(e.Completion), clampTokens(e.Cached), clampTokens(e.CacheWrite),
 		clampTokens(e.Images),
 		clampCost(e.CostIn), clampCost(e.CostOut), clampCost(e.CostCache), clampCost(e.CostWrite),

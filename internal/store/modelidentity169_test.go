@@ -4,14 +4,16 @@
 // models.model_uid, recorded in the durable model_identity table, and
 // stamped onto every usage row written against the model.
 //
-// These tests pin the mint side of the design (test plan item 1) and the
+// These tests pin the mint side of the design (test plan item 1), the
 // per-origin rule (item 4): two boxes syncing the SAME upstream model mint
 // DIFFERENT UUIDs — the UUID identifies the origin model, not the logical
-// model. The re-attribution pin (item 5, the one that matters most) lives
-// in identity169_test.go with the read-path tests.
+// model — the materialize-side identity writes, and the usage stamp. The
+// re-attribution pin (item 5, the one that matters most) lives in
+// identity169_test.go with the read-path tests.
 package store_test
 
 import (
+	"context"
 	"database/sql"
 	"testing"
 
@@ -376,5 +378,76 @@ func TestPerOriginUUIDsDoNotCollideAcrossPeers(t *testing.T) {
 	}
 	if linkedA != idA || linkedB != idB {
 		t.Errorf("identities cross-linked: %q→%d (want %d), %q→%d (want %d)", uidA, linkedA, idA, uidB, linkedB, idB)
+	}
+}
+// ---------------------------------------------------------------------------
+// The usage stamp: insertUsage persists usage_log.model_uid.
+
+// TestUsageStampPersistsModelUID: a UsageEvent carrying an identity lands
+// it in usage_log.model_uid; an event without one lands NULL (the
+// COALESCE fallback on the read path then behaves exactly as today).
+func TestUsageStampPersistsModelUID(t *testing.T) {
+	d := migratedDB(t)
+	b, err := store.CreateBackend(d, "origin-a", "http://127.0.0.1:1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.CreateModel(d, b.ID, "llama-up", "llama")
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid := fedUser(t, d, "stamper")
+
+	// With identity.
+	insertFed(t, d, &store.UsageEvent{UserID: uid, ModelID: m.ID, ModelUID: m.ModelUID, CostTotal: 100})
+	// Without identity (a pre-#169 row, or a refused request).
+	insertFed(t, d, &store.UsageEvent{UserID: uid, ModelID: m.ID, CostTotal: 100})
+
+	var stamped, unstamped int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM usage_log WHERE model_uid=?`, m.ModelUID).Scan(&stamped); err != nil {
+		t.Fatal(err)
+	}
+	if stamped != 1 {
+		t.Errorf("%d rows stamped with %q, want 1", stamped, m.ModelUID)
+	}
+	if err := d.QueryRow(`SELECT COUNT(*) FROM usage_log WHERE model_uid IS NULL`).Scan(&unstamped); err != nil {
+		t.Fatal(err)
+	}
+	if unstamped != 1 {
+		t.Errorf("%d rows with NULL model_uid, want 1 (the identity-less event)", unstamped)
+	}
+}
+
+// TestUsagePairStampsBothLegs: the federation double entry persists the
+// identity on BOTH legs — the writers build the pair as two struct copies
+// of one base event, so the stamp rides along; insertUsagePair is the
+// single persistence point and must write the column on each leg.
+func TestUsagePairStampsBothLegs(t *testing.T) {
+	d := migratedDB(t)
+	b, err := store.CreateBackend(d, "origin-a", "http://127.0.0.1:1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.CreateModel(d, b.ID, "llama-up", "llama")
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid := fedUser(t, d, "pairer")
+	base := store.UsageEvent{ModelID: m.ID, ModelUID: m.ModelUID, CostTotal: 100}
+	primary := base
+	primary.UserID = uid
+	primary.FedDirection = "consumed"
+	credit := base
+	credit.FedDirection = "served"
+	credit.FedCredit = true
+	if err := store.InsertUsagePair(context.Background(), d, &primary, &credit); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM usage_log WHERE model_uid=?`, m.ModelUID).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Errorf("%d rows stamped with %q, want 2 (both legs of the pair)", n, m.ModelUID)
 	}
 }

@@ -962,6 +962,10 @@ func (m *Manager) meterTransit(fromPeer, targetPeer int64, mt *transitMeter) {
 		ClientIP:      "federation:0",
 		Endpoint:      endpoint,
 		ModelID:       mdl.ID,
+		// #169: the resolved row's identity stamps BOTH legs — the pair is
+		// two struct copies of this base, so one stamp covers the consumed
+		// and the served leg (the mirror inherits it the same way).
+		ModelUID:      mdl.ModelUID,
 		ModelRequ:     in.Model,
 		ModelUpstream: mdl.UpstreamModel,
 		Prompt:        tok.Prompt,
@@ -1061,6 +1065,10 @@ func (m *Manager) meterTransitLink(fromPeer, linkID int64, mt *transitMeter) {
 		ClientIP:      "federation:0",
 		Endpoint:      endpoint,
 		ModelID:       mdl.ID,
+		// #169: the resolved row's identity stamps BOTH legs — the pair is
+		// two struct copies of this base, so one stamp covers the consumed
+		// and the served leg (the mirror inherits it the same way).
+		ModelUID:      mdl.ModelUID,
 		ModelRequ:     in.Model,
 		ModelUpstream: mdl.UpstreamModel,
 		Prompt:        tok.Prompt,

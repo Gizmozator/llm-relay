@@ -1473,6 +1473,12 @@ func (h *Handler) record(record bool, start time.Time, u *store.User, k *store.A
 		SessionID:     session,
 		Endpoint:      endpoint,
 		ModelID:       m.ID,
+		// #169: stamp the resolved model's identity so the usage row
+		// re-attributes to it after a row death (the fairness passes'
+		// COALESCE(mi.model_id, u.model_id) join). "" on a pre-#169 row
+		// or a model with no identity — stores NULL, falls back to
+		// model_id, exactly today's behaviour.
+		ModelUID:      m.ModelUID,
 		ModelRequ:     requested,
 		ModelUpstream: m.UpstreamModel,
 		Prompt:        tok.Prompt,
