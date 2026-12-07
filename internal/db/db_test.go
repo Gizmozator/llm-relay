@@ -1086,3 +1086,64 @@ func TestMigrate0043FedCreditStamp(t *testing.T) {
 		t.Fatalf("second Migrate: %v", err)
 	}
 }
+
+// 0045 (#169) is ADDITIVE: applying it to a database that already holds
+// usage_log rows must not rewrite them and must leave their model_uid NULL
+// (no backfill — old rows carry no UUID, and the read path's
+// COALESCE(mi.model_id, u.model_id) falls back to model_id for them). The
+// model_identity table is created empty and the two model_uid columns
+// appear. This is the migration half of design test plan item 7; the
+// read-path fallback itself is pinned at the store layer by
+// TestReAttributionPre169RowFallsBackToModelID.
+func TestMigrate0045IsAdditiveNoBackfill(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	d, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	// Build the pre-#169 schema (up to 0044) and write usage rows into it.
+	applyUpTo(t, d, "0044_fed_pruned.sql")
+	if _, err := d.Exec(`INSERT INTO usage_log(ts, endpoint, model_id, cost_total)
+		VALUES('2026-01-01T00:00:00Z','chat',1,100),('2026-01-02T00:00:00Z','chat',1,200)`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Apply 0045.
+	if err := Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+
+	// The old rows survived with model_uid NULL — 0045 must not backfill.
+	var nulls, total int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM usage_log WHERE model_uid IS NULL`).Scan(&nulls); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`SELECT COUNT(*) FROM usage_log`).Scan(&total); err != nil {
+		t.Fatal(err)
+	}
+	if total != 2 || nulls != total {
+		t.Errorf("usage_log: %d/%d rows have NULL model_uid, want all %d (0045 must not backfill, must not rewrite)", nulls, total, total)
+	}
+
+	// The identity table exists and is empty (no UUIDs yet).
+	var n int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM model_identity`).Scan(&n); err != nil {
+		t.Fatalf("model_identity table missing after 0045: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("model_identity holds %d rows, want 0 (0045 creates it empty)", n)
+	}
+
+	// Both model_uid cache columns exist.
+	for _, tbl := range []string{"models", "usage_log"} {
+		var hasCol int
+		if err := d.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name='model_uid'`, tbl).Scan(&hasCol); err != nil {
+			t.Fatal(err)
+		}
+		if hasCol != 1 {
+			t.Errorf("%s.model_uid column missing after 0045", tbl)
+		}
+	}
+}
