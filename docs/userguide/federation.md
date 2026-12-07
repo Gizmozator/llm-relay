@@ -114,7 +114,10 @@ nothing to dial, and the top bar shows the plain `spoke` chip); connections
 are added afterwards in their own card, which saves independently in any
 order. Every user mints their own `fed-…` server token on
 **My keys** and follows the **Connect server** guide (shown while the instance
-is a hub). A spoke can also attach to **several hubs at once**: the Federation
+is a hub). That page also lists the tokens you have minted, each with the spoke's
+**Last seen** moment: the cell reads as a relative time and its tooltip carries
+the exact instant, because the page does not poll and "3 h ago" would otherwise
+sit there unchanged for the rest of the session. A spoke can also attach to **several hubs at once**: the Federation
 page lists every hub connection with its own live status, and connections are
 added, edited, disabled or deleted there (the legacy single-hub form keeps
 working — it edits the primary connection). A connection's token is one you

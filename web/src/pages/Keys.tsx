@@ -429,7 +429,13 @@ export default function KeysPage() {
                     <tr key={p.id}>
                       <td>{p.name}</td>
                       <td className="nowrap">{fmtDateTime(p.created_at)}</td>
-                      <td className="nowrap">{p.last_seen ? fmtAgo(p.last_seen) : 'never'}</td>
+                      {/* fmtAgo is computed once per render and this page does
+                          not poll, so the relative text freezes for the whole
+                          session (#180) — the tooltip gives the exact instant,
+                          the AdminFederation servers table's shape. */}
+                      <td className="nowrap" title={p.last_seen ? fmtDateTime(p.last_seen) : undefined}>
+                        {p.last_seen ? fmtAgo(p.last_seen) : 'never'}
+                      </td>
                       <td className="mono">{p.version || '—'}</td>
                       <td>
                         {p.enabled ? (
