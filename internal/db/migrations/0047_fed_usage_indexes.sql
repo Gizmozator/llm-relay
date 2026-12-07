@@ -17,13 +17,13 @@
 --
 -- Measured on a scratch DB (migrations 0001-0046, 300 000 usage rows over 90
 -- days, 200 users, 20 backends, 5 000 models, 8 peers, 8 peering links, ~10%
--- of rows fed-stamped; nothing live was written to; median of 7 runs, and a
--- repeat run moved each figure by a few percent):
+-- of rows fed-stamped; nothing live was written to; median of 7 runs per
+-- figure, and a repeat run moved each one by a few percent):
 --
---   FedPeerRedCheck consumed (30 d)   150.2 ms -> 1.6 ms
---   FedPeerTotals   served  (30 d)    154.0 ms -> 11.8 ms
---   FedPeerTotals   served  (90 d)    451.4 ms -> 33.8 ms
---   FedPerf         fed leg (30 d)    137.6 ms -> 14.3 ms
+--   FedPeerRedCheck consumed (30 d)   136.3 ms -> 1.6 ms
+--   FedPeerTotals   served  (30 d)    139.8 ms -> 11.2 ms
+--   FedPeerTotals   served  (90 d)    416.8 ms -> 33.5 ms
+--   FedPerf         fed leg (30 d)    143.3 ms -> 13.6 ms
 --
 -- Both indexes are PARTIAL, and that is the whole point. These two columns
 -- are NULL on every row that is not federation traffic — the overwhelming
@@ -34,8 +34,9 @@
 -- (17 MiB of b-tree holding 90% NULLs, and 57 MiB at 1 000 000 rows), and
 -- every insert would pay for both regardless of what it is. Partial keeps the
 -- write-path cost proportional to the traffic that actually carries the stamp:
--- 20 000 fed-stamped inserts went 168 -> 207 ms, and 20 000 plain local
--- inserts were unchanged (165 -> 192 ms, inside the noise).
+-- 20 000 fed-stamped inserts went 168 -> 218 ms (+30%), while 20 000 plain
+-- local inserts went 165 -> 172 ms (+4% — SQLite still evaluates the predicate
+-- on every row, it just stores nothing for a NULL stamp).
 --
 -- The predicate is not a filter that loses rows. Every reader of these
 -- columns either names a counterparty (fed_link_id=? / fed_peer_id > 0, both
@@ -54,8 +55,8 @@
 --
 -- Cost, stated: two index entries per fed-stamped row for the life of the
 -- row, and a startup lock while the two b-trees build on an existing database
--- — 39 ms + 46 ms at 300 000 rows, 144 ms + 169 ms at 1 000 000 (the whole
--- file inside db.Migrate's single transaction measured end to end: 89 ms and
+-- — 41 ms + 47 ms at 300 000 rows, 144 ms + 169 ms at 1 000 000 (the whole
+-- file inside db.Migrate's single transaction measured end to end: 88 ms and
 -- 321 ms), before any listener accepts traffic. That is proportional to the
 -- rows the box keeps, so a box with ten times the history pays roughly ten
 -- times that at startup: seconds, not nothing, and not a background job.

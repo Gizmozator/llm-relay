@@ -92,7 +92,7 @@ transaction each, and only then opens its listeners — so a migration that
 rewrites or indexes a large table is a **startup lock**, not a background job.
 `usage_log` is the only unbounded table (retention caps it), so the size of your
 ledger is what a schema change there costs: migration 0047's two partial
-federation indexes built in 39 + 46 ms at 300 000 rows and 144 + 169 ms at
+federation indexes built in 41 + 47 ms at 300 000 rows and 144 + 169 ms at
 1 000 000, adding 1.1 MiB and 3.7 MiB (an un-partialled pair would have added
 ~17 MiB and ~57 MiB and paid on every insert). Startup logs one line per
 migration applied (`migration applied: 0047_fed_usage_indexes.sql`); the cost
