@@ -145,13 +145,15 @@ func InsertUsage(db *sql.DB, e *UsageEvent) error {
 	return InsertUsageContext(context.Background(), db, e)
 }
 
-// InsertUsageContext is InsertUsage with a caller context (scan2 #76). The
-// recorder wraps every write in a deadline: a bare Exec parks forever on
-// conn acquisition or a wedged write lock, which turns the recorder's
-// bounded shutdown into a hang and stalls every queued event behind the
-// wedged one. With a ctx the writer gives up on one insert and moves on.
-func InsertUsageContext(ctx context.Context, db *sql.DB, e *UsageEvent) error {
-	_, err := db.ExecContext(ctx, `INSERT INTO usage_log(ts, user_id, api_key_id, key_name, client_ip, session_id, endpoint,
+// usageExec is the slice of database/sql one usage insert needs: both *sql.DB
+// (autocommit, a single leg) and *sql.Tx (the #167 pair) satisfy it, so the
+// INSERT exists exactly once and the pair cannot drift from the single row.
+type usageExec interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func insertUsage(ctx context.Context, ex usageExec, e *UsageEvent) error {
+	_, err := ex.ExecContext(ctx, `INSERT INTO usage_log(ts, user_id, api_key_id, key_name, client_ip, session_id, endpoint,
 			model_id, model_requested, model_upstream,
 			prompt_tokens, completion_tokens, cached_tokens, cache_write_tokens,
 			images,
@@ -168,6 +170,49 @@ func InsertUsageContext(ctx context.Context, db *sql.DB, e *UsageEvent) error {
 		b2i(e.Streamed), b2i(e.Estimated), e.Status, e.LatencyMS, nullable(e.Error),
 		e.FedDirection, e.FedPeerID, e.FedUser, e.FedConnID, e.FedLinkID, b2i(e.FedCredit))
 	return err
+}
+
+// InsertUsageContext is InsertUsage with a caller context (scan2 #76). The
+// recorder wraps every write in a deadline: a bare Exec parks forever on
+// conn acquisition or a wedged write lock, which turns the recorder's
+// bounded shutdown into a hang and stalls every queued event behind the
+// wedged one. With a ctx the writer gives up on one insert and moves on.
+func InsertUsageContext(ctx context.Context, db *sql.DB, e *UsageEvent) error {
+	return insertUsage(ctx, db, e)
+}
+
+// InsertUsagePair writes a federation double entry — the primary leg and its
+// credit leg (#165) — in ONE transaction (#167). The two legs are one fact
+// about one request: written separately, a failed primary insert leaves the
+// stamped credit leg alone, and the busy math (which counts only
+// fed_credit = 0 legs) then reads the request as ZERO windows instead of one.
+// In one tx a partial pair is impossible: either both legs land or neither
+// does, and the spend is never lost while its credit survives.
+//
+// The ctx bounds the WHOLE pair, including conn acquisition, the BEGIN
+// IMMEDIATE lock wait and both inserts — the same detached-deadline contract
+// InsertUsageContext carries (#136): a wedged write lock fails the pair at
+// the deadline and releases its one pooled connection (database/sql rolls the
+// tx back when the ctx is done), never parking the metering goroutine. The
+// tx holds exactly one connection for the pair — the same peak the two
+// sequential inserts already reached — so the 4-conn pool is no tighter than
+// before; the only new cost is that the write lock spans both legs instead of
+// being released between them, which for two inserts is sub-millisecond.
+func InsertUsagePair(ctx context.Context, db *sql.DB, primary, credit *UsageEvent) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	// No-op once Commit landed; on any failure it rolls the pair back and
+	// releases the connection.
+	defer tx.Rollback()
+	if err := insertUsage(ctx, tx, primary); err != nil {
+		return err
+	}
+	if err := insertUsage(ctx, tx, credit); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func b2i(b bool) int {

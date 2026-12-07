@@ -993,13 +993,15 @@ func (m *Manager) meterTransit(fromPeer, targetPeer int64, mt *transitMeter) {
 	// #136: these writes run detached from any request ctx, so they carry
 	// their own deadline — a wedged write lock must not park the metering
 	// goroutine (and one of the four pooled conns) forever.
+	// #167: ONE transaction for the pair — two separate inserts could leave the
+	// stamped credit leg alone when the consumed insert failed (zero busy
+	// windows for a real occupation). The tx holds one conn for the pair, the
+	// same peak the two sequential inserts reached, and the ctx bounds the
+	// whole thing including conn acquisition and the BEGIN lock wait.
 	ctx, cancel := context.WithTimeout(context.Background(), fedMeterTimeout)
 	defer cancel()
-	if err := store.InsertUsageContext(ctx, m.db, &consumed); err != nil {
-		m.opts.Log.Printf("fed: transit consumed row: %v", err)
-	}
-	if err := store.InsertUsageContext(ctx, m.db, &served); err != nil {
-		m.opts.Log.Printf("fed: transit served row: %v", err)
+	if err := store.InsertUsagePair(ctx, m.db, &consumed, &served); err != nil {
+		m.opts.Log.Printf("fed: transit pair: %v", err)
 	}
 }
 
@@ -1087,13 +1089,12 @@ func (m *Manager) meterTransitLink(fromPeer, linkID int64, mt *transitMeter) {
 	// busy window, the credit leg is stamped so it does not add a second one.
 	served.FedCredit = true
 	// #136: own deadline for the same reason as meterTransit.
+	// #167: one transaction for the pair, same as meterTransit — a failed leg
+	// rolls both back instead of stranding the stamped credit leg.
 	ctx, cancel := context.WithTimeout(context.Background(), fedMeterTimeout)
 	defer cancel()
-	if err := store.InsertUsageContext(ctx, m.db, &consumed); err != nil {
-		m.opts.Log.Printf("fed peering: transit consumed row: %v", err)
-	}
-	if err := store.InsertUsageContext(ctx, m.db, &served); err != nil {
-		m.opts.Log.Printf("fed peering: transit served row: %v", err)
+	if err := store.InsertUsagePair(ctx, m.db, &consumed, &served); err != nil {
+		m.opts.Log.Printf("fed peering: transit pair: %v", err)
 	}
 }
 

@@ -1527,14 +1527,19 @@ func (h *Handler) record(record bool, start time.Time, u *store.User, k *store.A
 			status, endpoint, requested, u.Username, k.Name, ev.ClientIP, ev.LatencyMS,
 			stream, tok.Prompt, tok.Cached, tok.Completion, estimated, errMsg)
 	}
-	h.Rec.Submit(ev)
 	if fed != nil && fed.mirror != nil {
-		// The hub's double-entry counterpart, submitted after the primary
-		// row so the ledger never shows a credit without its spend.
+		// The hub's double-entry counterpart, submitted as ONE pair so the
+		// recorder writes both legs in a single transaction (#167): a partial
+		// pair — a stamped credit leg with no primary, or a primary whose
+		// credit was dropped by a full buffer — can no longer reach the
+		// ledger. The primary row still stands alone when the mirror's
+		// identities cannot be resolved.
 		if mir := h.fedMirrorRow(fed.mirror, ev); mir != nil {
-			h.Rec.Submit(mir)
+			h.Rec.SubmitPair(ev, mir)
+			return
 		}
 	}
+	h.Rec.Submit(ev)
 }
 
 // ErrNoKey signals "no credentials supplied" (as opposed to a bad key or a

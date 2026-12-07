@@ -35,9 +35,19 @@ var insertTimeout = 10 * time.Second
 // this stays finite. Tests shrink it.
 var abandonGrace = 2 * insertTimeout
 
+// usageItem is one queue slot: a single event, or a federation double entry
+// whose two legs must land atomically (#167). credit != nil means the writer
+// lands e and credit in ONE transaction (store.InsertUsagePair) — a partial
+// pair (a stamped credit leg with no primary) can never reach the ledger,
+// and a full buffer drops both legs or neither.
+type usageItem struct {
+	e      *store.UsageEvent
+	credit *store.UsageEvent
+}
+
 type Recorder struct {
 	db      *sql.DB
-	events  chan *store.UsageEvent
+	events  chan *usageItem
 	done    chan struct{}
 	stop    chan struct{} // Close's abandon-queue signal (see Close)
 	mu      sync.Mutex
@@ -60,7 +70,7 @@ type Recorder struct {
 func NewRecorder(db *sql.DB) *Recorder {
 	return &Recorder{
 		db:     db,
-		events: make(chan *store.UsageEvent, 1024),
+		events: make(chan *usageItem, 1024),
 		done:   make(chan struct{}),
 		stop:   make(chan struct{}),
 	}
@@ -90,6 +100,24 @@ func (r *Recorder) Start() {
 // throttled the same way (the old code logged every single one, an unbounded
 // flood for a long-lived stream finishing past shutdown).
 func (r *Recorder) Submit(e *store.UsageEvent) {
+	r.submit(&usageItem{e: e})
+}
+
+// SubmitPair queues a federation double entry — the primary leg and its
+// credit leg (#165) — as ONE item, so the writer lands both in a single
+// transaction (#167). Two separate Submit calls could split the pair: a full
+// buffer drops one leg and keeps the other, and a failed insert loses one leg
+// and keeps the other — either way a stamped credit leg can survive without
+// its primary, and the busy math reads the request as zero windows. As one
+// item the pair is all-or-nothing at both seams.
+//
+// Ownership and the never-block contract are Submit's, for both legs.
+func (r *Recorder) SubmitPair(primary, credit *store.UsageEvent) {
+	r.submit(&usageItem{e: primary, credit: credit})
+}
+
+func (r *Recorder) submit(item *usageItem) {
+	e := item.e
 	var flood string
 	r.mu.Lock()
 	if r.closed {
@@ -101,7 +129,7 @@ func (r *Recorder) Submit(e *store.UsageEvent) {
 		r.mu.Unlock()
 	} else {
 		select {
-		case r.events <- e:
+		case r.events <- item:
 			r.mu.Unlock()
 		default:
 			// A saturated buffer is a sustained condition; logging every drop
@@ -181,15 +209,23 @@ func (r *Recorder) run() {
 		default:
 		}
 		select {
-		case e, ok := <-r.events:
+		case item, ok := <-r.events:
 			if !ok {
 				return
 			}
 			// Each write gets its own bounded ctx (scan2 #76): a wedged
 			// insert fails loud at the deadline instead of parking the
 			// writer — and every queued event behind it — forever.
+			// A pair (#167) is ONE bounded write: both legs in a single
+			// transaction, so a failed leg rolls the pair back instead of
+			// stranding the stamped credit leg.
 			ctx, cancel := context.WithTimeout(context.Background(), insertTimeout)
-			err := store.InsertUsageContext(ctx, r.db, e)
+			var err error
+			if item.credit != nil {
+				err = store.InsertUsagePair(ctx, r.db, item.e, item.credit)
+			} else {
+				err = store.InsertUsageContext(ctx, r.db, item.e)
+			}
 			cancel()
 			if err != nil {
 				// Throttled like Submit drops (#137): a sustained DB
@@ -211,9 +247,9 @@ func (r *Recorder) run() {
 				return
 			default:
 			}
-			if e.KeyID != 0 {
+			if item.e.KeyID != 0 {
 				ctx, cancel := context.WithTimeout(context.Background(), insertTimeout)
-				err := store.TouchKeyContext(ctx, r.db, e.KeyID, e.TS)
+				err := store.TouchKeyContext(ctx, r.db, item.e.KeyID, item.e.TS)
 				cancel()
 				if err != nil {
 					if n := r.touchFailures.Add(1); n == 1 || n%100 == 0 {
