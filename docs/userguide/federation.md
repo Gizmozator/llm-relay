@@ -330,6 +330,9 @@ spoke served stay equal.
 **Security**: server tokens (`fed-…`) authenticate only the federation
 channel, never `/v1/*` (and API keys never the channel); they are hashed,
 shown once, rotatable, and disabling a peer drops its live channel at once.
+Rotating a token asks you to confirm first, because the old value dies at that
+moment: the spoke's channel drops and it cannot reconnect until its owner is
+given the new token.
 Spoke-local usernames never leave the spoke — the hub stamps its own identity
 onto forwarded traffic and is the attribution authority for the ledger. The
 channel is **TLS-only**: a spoke's hub URL must be `https://`, and against a

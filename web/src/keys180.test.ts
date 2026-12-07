@@ -72,3 +72,44 @@ test('#180 the server-token table keeps its rows on a failed refresh too', () =>
     /Refresh failed — showing the last loaded server tokens: \{peers\.error\}\{' '\}\s*<button className="btn small" onClick=\{\(\) => peers\.reload\(\)\}>\s*Retry\s*<\/button>/,
   );
 });
+
+// ── 2. rotating a live token is a two-step action ───────────────────────────
+
+/** The Rotate ConfirmButton's own JSX block, from its tag to its close. */
+const rotateBlock = (): string => {
+  const i = at(keys, "'Rotating…'", 'the rotate in-flight label');
+  const start = keys.lastIndexOf('<ConfirmButton', i);
+  const end = keys.indexOf('/>', i);
+  assert.ok(start >= 0 && end > i, 'rotate must be a ConfirmButton, not a one-click button');
+  return keys.slice(start, end);
+};
+
+test('#180 Rotate token arms before it invalidates the live credential', () => {
+  // A single click used to kill the token: the peer's tunnel dropped and could
+  // not reconnect until its owner was handed the replacement. Nothing may call
+  // rotatePeer outside the confirm path.
+  assert.doesNotMatch(
+    keys,
+    /onClick=\{\(\) => rotatePeer\(/,
+    'rotate must not fire from a plain onClick',
+  );
+  const block = rotateBlock();
+  assert.match(
+    block,
+    /label=\{pending\[`peer-\$\{p\.id\}`\] === 'rotate' \? 'Rotating…' : 'Rotate token'\}/,
+  );
+  assert.match(block, /disabled=\{pending\[`peer-\$\{p\.id\}`\] !== undefined\}/);
+  assert.match(block, /onConfirm=\{\(\) => rotatePeer\(p\.id, p\.name\)\}/);
+  // Arm must not survive the row guard landing (the #148 remount rule), and the
+  // namespace is per action so no other button can inherit the arm.
+  assert.match(block, /key=\{confirmKey\('rotate', pending\[`peer-\$\{p\.id\}`\]\)\}/);
+});
+
+test('#180 the rotate confirm names the blast radius', () => {
+  // The PeeringSection rotate is the reference: the title says what breaks and
+  // who has to act, so the click is informed rather than merely confirmed.
+  const block = rotateBlock();
+  assert.match(block, /title="[^"]*invalidates the current token[^"]*"/);
+  assert.match(block, /tunnel drops/);
+  assert.match(block, /until its owner is given the new token/);
+});

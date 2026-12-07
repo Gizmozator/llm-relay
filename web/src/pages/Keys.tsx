@@ -441,26 +441,23 @@ export default function KeysPage() {
                       <td className="actions">
                         {/* One row-level guard covers both actions: while
                             either holds the row, both buttons go inert and
-                            begin() refuses the other (#55). The Delete
-                            ConfirmButton remounts on guard change (key):
-                            an arm made before the guard landed must not
-                            survive it (scan2 ocr round — disabled clears
-                            the button, not the arm). Namespaced like the
-                            key rows' buttons so no ConfirmButton in this
-                            file keys off the bare guard value: only this
-                            cell has one ConfirmButton today, and the next
-                            one must not be able to inherit its arm. */}
-                        <button
-                          className="btn small"
+                            begin() refuses the other (#55). Both ConfirmButtons
+                            remount on guard change (key): an arm made before the
+                            guard landed must not survive it (scan2 ocr round —
+                            disabled clears the button, not the arm), and the
+                            per-action namespace keeps the two arms disjoint, so
+                            Rotate cannot inherit Delete's arm when the row
+                            re-renders (#148 rule). Rotate is armed for the same
+                            reason Delete is (#180): it invalidates a live
+                            credential, and the blast radius is the peer's
+                            tunnel, not this browser. */}
+                        <ConfirmButton
+                          key={confirmKey('rotate', pending[`peer-${p.id}`])}
+                          label={pending[`peer-${p.id}`] === 'rotate' ? 'Rotating…' : 'Rotate token'}
+                          title="Rotating invalidates the current token immediately — the spoke's tunnel drops and it cannot reconnect until its owner is given the new token."
                           disabled={pending[`peer-${p.id}`] !== undefined}
-                          onClick={() => rotatePeer(p.id, p.name)}
-                        >
-                          {pending[`peer-${p.id}`] === 'rotate'
-                            ? 'Rotating…'
-                            : pending[`peer-${p.id}`] === 'delete'
-                              ? 'Deleting…'
-                              : 'Rotate token'}
-                        </button>
+                          onConfirm={() => rotatePeer(p.id, p.name)}
+                        />
                         <ConfirmButton
                           key={confirmKey('delete', pending[`peer-${p.id}`])}
                           label="Delete"
