@@ -7,6 +7,7 @@ package proxy
 
 import (
 	"context"
+	"database/sql"
 	"log"
 	"math"
 	"net/http"
@@ -94,6 +95,36 @@ func deriveStatus(online, draining bool, active int, limit int64, pct, thr float
 	default:
 		return "free"
 	}
+}
+
+// groupMembershipByModel maps each member model id to the name of the group
+// it belongs to, for the given groups (#158). ONE members query for every
+// group — ticket #40's N+1 guard: a group deleted between the group read and
+// this one simply has no member rows. A member whose model row no longer
+// resolves is skipped. The singular name is sound because model_group_members
+// has model_id UNIQUE (one group per model, no nesting — see
+// docs/workflows/model-groups.md), so a row belongs to at most one group.
+func groupMembershipByModel(db *sql.DB, groups []store.Group) (map[int64]string, error) {
+	out := map[int64]string{}
+	if len(groups) == 0 {
+		return out, nil
+	}
+	ids := make([]int64, 0, len(groups))
+	for _, g := range groups {
+		ids = append(ids, g.ID)
+	}
+	membersByGroup, err := store.GroupMembersByIDs(db, ids)
+	if err != nil {
+		return nil, err
+	}
+	for _, g := range groups {
+		for _, mem := range membersByGroup[g.ID] {
+			if mem.Model != nil {
+				out[mem.Model.ID] = g.Name
+			}
+		}
+	}
+	return out, nil
 }
 
 // Utilization builds the payload shared by GET /v1/utilization and the MCP
@@ -188,6 +219,27 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 
 	out := []ModelStatus{}
 	if adminView {
+		// #158: annotate each physical row with the ENABLED group it is a
+		// member of, so a consumer reads a member row as a child of its
+		// pool instead of an independent consumer. ONE members query for
+		// every enabled group (ticket #40's N+1 guard). A member of a
+		// DISABLED group stays unannotated: the group advertises no pool
+		// row, so naming it would point at a name the catalog does not
+		// serve.
+		groups, err := store.ListGroups(h.DB)
+		if err != nil {
+			return nil, err
+		}
+		enabled := make([]store.Group, 0, len(groups))
+		for _, g := range groups {
+			if g.Enabled {
+				enabled = append(enabled, g)
+			}
+		}
+		memberGroup, err := groupMembershipByModel(h.DB, enabled)
+		if err != nil {
+			return nil, err
+		}
 		// Admin: physical rows, unchanged (IDs, per-row wiring, sort).
 		for _, m := range models {
 			if !m.Enabled {
@@ -200,6 +252,7 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 				ConcurrencyLimit: m.ConcurrencyLimit,
 				MaxTokensCap:     m.MaxTokensCap,
 				UtilizationPct:   math.Round(rowPct[m.ID]*10) / 10,
+				Group:            memberGroup[m.ID],
 			}
 			ms.Queued, ms.FastpassArmed = snaps[m.ID].Queued, snaps[m.ID].Armed
 			ms.Online = status[m.BackendID].Online
@@ -242,6 +295,12 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 		if err != nil {
 			return nil, err
 		}
+		// #158: model id → the group whose pool row is EMITTED for it. Built
+		// inside the pool loop below and scoped to emitted pools only: a
+		// member of a group this viewer cannot reach (disabled, or enabled
+		// with no servable member) stays unannotated, so the public payload
+		// never names a group the catalog does not serve.
+		memberGroup := map[int64]string{}
 		poolNames := map[string]bool{}
 		for _, g := range groups {
 			if !g.Enabled {
@@ -323,6 +382,17 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 			if !servable {
 				continue // nothing servable: the catalog does not advertise it either
 			}
+			// #158: this pool's row is emitted, so its members are reachable
+			// by name — record each member's group so the standalone-row loop
+			// below annotates a public member (expose_members) as a child of
+			// this pool. Every member is recorded, not just the accepting
+			// ones: the annotation is membership, and a member that is merely
+			// offline still has its own reachable row.
+			for _, mem := range members {
+				if mem.Model != nil {
+					memberGroup[mem.Model.ID] = g.Name
+				}
+			}
 			if unknown {
 				limit = 0 // any-unset ⇒ unknown, same rule as the live view
 			}
@@ -398,6 +468,10 @@ func (h *Handler) Utilization(ctx context.Context, adminView bool) (map[string]a
 				ConcurrencyLimit: m.ConcurrencyLimit,
 				MaxTokensCap:     m.MaxTokensCap,
 				UtilizationPct:   math.Round(rowPct[m.ID]*10) / 10,
+				// #158: a public member of an emitted pool (expose_members)
+				// is annotated with its group; a plain standalone row is not
+				// (memberGroup lookup misses → "" → omitted).
+				Group: memberGroup[m.ID],
 			}
 			ms.Queued, ms.FastpassArmed = snaps[m.ID].Queued, snaps[m.ID].Armed
 			ms.Online = status[m.BackendID].Online

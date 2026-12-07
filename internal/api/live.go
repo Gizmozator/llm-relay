@@ -330,6 +330,12 @@ func (s *Server) Live(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	var pools []livePool
 	poolNames := map[string]bool{}
 	memberNameToPool := map[string]string{}
+	// #158: util-row name → the group that name is a member of, so the
+	// dashboard folds a member's series under its pool instead of drawing two
+	// peer lines for one traffic. Populated per route below (non-admin from
+	// the emitted pools, admin from every enabled group); a row whose name IS
+	// the group name is the pool's own row and is never annotated.
+	utilGroupByName := map[string]string{}
 	if !isAdmin {
 		groups, err := store.ListGroups(s.DB)
 		if err != nil {
@@ -390,6 +396,20 @@ func (s *Server) Live(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 			}
 			if !servable {
 				continue // no servable member: the catalog does not advertise it either
+			}
+			// #158: this pool's row is emitted. Annotate its PUBLIC members
+			// (expose_members): they keep a row of their own, so the dashboard
+			// folds that row under the pool instead of drawing it as a peer.
+			// Internal members are folded into the pool series above and have
+			// no row of their own — annotating their name would mis-nest a
+			// same-name public standalone row, so they are skipped. A member
+			// whose name IS the group name is the pool's own row, never a
+			// child of itself.
+			for _, mem := range members {
+				if mem.Model != nil && mem.Model.Visibility == "public" &&
+					mem.Model.Name != g.Name {
+					utilGroupByName[mem.Model.Name] = g.Name
+				}
 			}
 			if unknown {
 				p.limit = 0
@@ -614,10 +634,50 @@ func (s *Server) Live(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 			delete(series, name)
 		}
 	}
+	// #158 (admin route): annotate the members of every ENABLED group. The
+	// admin util series are NOT folded server-side (the member→pool fold above
+	// is !isAdmin), so a group's completed work (keyed by the requested group
+	// name) and its members' in-flight busy (keyed by the resolved member
+	// name) arrive as two peer rows — this map is what lets the dashboard fold
+	// the member under the group instead of drawing two lines for one traffic.
+	// ONE members query for every enabled group (ticket #40's N+1 guard).
+	if isAdmin {
+		groups, err := store.ListGroups(s.DB)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		enabled := make([]store.Group, 0, len(groups))
+		for _, g := range groups {
+			if g.Enabled {
+				enabled = append(enabled, g)
+			}
+		}
+		groupIDs := make([]int64, 0, len(enabled))
+		for _, g := range enabled {
+			groupIDs = append(groupIDs, g.ID)
+		}
+		membersByGroup, err := store.GroupMembersByIDs(s.DB, groupIDs)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		for _, g := range enabled {
+			for _, mem := range membersByGroup[g.ID] {
+				if mem.Model != nil && mem.Model.Name != g.Name {
+					utilGroupByName[mem.Model.Name] = g.Name
+				}
+			}
+		}
+	}
 	type utilRow struct {
 		Model            string    `json:"model"`
 		Values           []float64 `json:"values"`
 		ConcurrencyLimit int64     `json:"concurrency_limit"`
+		// Group is the enabled model group this row's name is a member of
+		// (#158), omitted on pool rows (they ARE the group), on standalone
+		// rows, and on a member of a group the viewer cannot reach.
+		Group string `json:"group,omitempty"`
 	}
 	util := []utilRow{}
 	for model, vals := range series {
@@ -625,7 +685,7 @@ func (s *Server) Live(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		for i, ms := range vals {
 			pct[i] = math.Round(float64(ms)/60) / 10 // ms → % of 60 s, 1 decimal
 		}
-		util = append(util, utilRow{Model: model, Values: pct, ConcurrencyLimit: limits[model]})
+		util = append(util, utilRow{Model: model, Values: pct, ConcurrencyLimit: limits[model], Group: utilGroupByName[model]})
 	}
 	sort.Slice(util, func(i, j int) bool { return util[i].Model < util[j].Model })
 

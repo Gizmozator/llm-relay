@@ -183,6 +183,7 @@ type liveResp struct {
 		Model            string    `json:"model"`
 		Values           []float64 `json:"values"`
 		ConcurrencyLimit int64     `json:"concurrency_limit"`
+		Group            string    `json:"group"`
 	} `json:"util"`
 }
 
