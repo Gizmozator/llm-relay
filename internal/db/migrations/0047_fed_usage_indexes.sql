@@ -17,12 +17,13 @@
 --
 -- Measured on a scratch DB (migrations 0001-0046, 300 000 usage rows over 90
 -- days, 200 users, 20 backends, 5 000 models, 8 peers, 8 peering links, ~10%
--- of rows fed-stamped; nothing live was written to):
+-- of rows fed-stamped; nothing live was written to; median of 7 runs, and a
+-- repeat run moved each figure by a few percent):
 --
---   FedPeerRedCheck consumed (30 d)   125.8 ms -> 1.2 ms
---   FedPeerTotals   served  (30 d)    128.9 ms -> 11.2 ms
---   FedPeerTotals   served  (90 d)    441.9 ms -> 34.5 ms
---   FedPerf         fed leg (30 d)    153.8 ms -> 13.8 ms
+--   FedPeerRedCheck consumed (30 d)   150.2 ms -> 1.6 ms
+--   FedPeerTotals   served  (30 d)    154.0 ms -> 11.8 ms
+--   FedPeerTotals   served  (90 d)    451.4 ms -> 33.8 ms
+--   FedPerf         fed leg (30 d)    137.6 ms -> 14.3 ms
 --
 -- Both indexes are PARTIAL, and that is the whole point. These two columns
 -- are NULL on every row that is not federation traffic — the overwhelming
@@ -30,11 +31,11 @@
 -- would add one entry per row of the largest table in the box to index a
 -- value most rows do not have. At the fixture above the partial pair costs
 -- 0.45 + 0.69 MiB; the same two indexes without the WHERE cost 8.6 + 8.6 MiB
--- (17 MiB of b-tree holding 90% NULLs), and every insert would pay for both
--- regardless of what it is. Partial keeps the write-path cost proportional to
--- the traffic that actually carries the stamp: 20 000 fed-stamped inserts
--- went 170 -> 214 ms, and 20 000 plain local inserts were unchanged (167 ->
--- 174 ms, inside the noise).
+-- (17 MiB of b-tree holding 90% NULLs, and 57 MiB at 1 000 000 rows), and
+-- every insert would pay for both regardless of what it is. Partial keeps the
+-- write-path cost proportional to the traffic that actually carries the stamp:
+-- 20 000 fed-stamped inserts went 168 -> 207 ms, and 20 000 plain local
+-- inserts were unchanged (165 -> 192 ms, inside the noise).
 --
 -- The predicate is not a filter that loses rows. Every reader of these
 -- columns either names a counterparty (fed_link_id=? / fed_peer_id > 0, both
@@ -53,9 +54,11 @@
 --
 -- Cost, stated: two index entries per fed-stamped row for the life of the
 -- row, and a startup lock while the two b-trees build on an existing database
--- — 39 ms + 46 ms at 300 000 rows here, inside the single transaction
--- db.Migrate gives every file, before any listener accepts traffic. A box
--- holding several million rows should read that as seconds, not nothing.
+-- — 39 ms + 46 ms at 300 000 rows, 144 ms + 169 ms at 1 000 000 (the whole
+-- file inside db.Migrate's single transaction measured end to end: 89 ms and
+-- 321 ms), before any listener accepts traffic. That is proportional to the
+-- rows the box keeps, so a box with ten times the history pays roughly ten
+-- times that at startup: seconds, not nothing, and not a background job.
 --
 -- Additive: two CREATE INDEX. No column, no row rewrite, no backfill — an old
 -- row is untouched and reads exactly as it does today.
