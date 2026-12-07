@@ -1118,6 +1118,15 @@ type Model struct {
 	// its own endpoint (GET /api/admin/models/{id}/raw-entry). False on
 	// federated rows — the spoke never sees the origin engine's entry.
 	HasRawEntry bool `json:"has_raw_entry"`
+	// ModelUID (#169) is this box's stable identity for the model: a UUID
+	// v4 minted at creation/sync (AddModels, CreateModel) or carried in by
+	// a materialization frame, cached here so the usage writer can stamp
+	// usage_log.model_uid without a second query. The durable truth is the
+	// model_identity table (migration 0045), which outlives the row; this
+	// column dies with it. "" = no identity (a pre-#169 row, or a row
+	// materialized from a pre-#169 frame). Deliberately NOT an API field:
+	// the UUID is internal identity plumbing, not a user-facing surface.
+	ModelUID string `json:"-"`
 }
 
 const modelCols = `m.id, m.backend_id, b.name, m.name, m.upstream_model, m.visibility, m.enabled,
@@ -1132,7 +1141,7 @@ const modelCols = `m.id, m.backend_id, b.name, m.name, m.upstream_model, m.visib
 	m.price_pending, m.pending_price_in, m.pending_price_out,
 	m.pending_price_cache_read, m.pending_price_cache_write,
 	m.fed_provider_online, m.input_modalities, m.output_modalities,
-	m.modalities_source, m.raw_entry IS NOT NULL`
+	m.modalities_source, m.raw_entry IS NOT NULL, COALESCE(m.model_uid,'')`
 
 // backendJoinCols is backendCols qualified for joins where backends is b.
 const backendJoinCols = `b.id, b.name, b.base_url, COALESCE(b.api_key,''), b.enabled, b.draining,
@@ -1170,6 +1179,7 @@ func modelScanTargets(m *Model) (targets []any, finalize func()) {
 		&m.FastpassMode, &fpUsers, &m.FastpassSchedule, &m.FastpassLimit, &m.FastpassSlots,
 		&pricePending, &pIn, &pOut, &pCR, &pCW,
 		&providerOnline, &inCSV, &outCSV, &m.ModalitiesSource, &hasRawEntry,
+		&m.ModelUID,
 	}
 	finalize = func() {
 		m.Enabled = en != 0
@@ -1272,19 +1282,30 @@ func CreateModel(db *sql.DB, backendID int64, upstreamModel, name string) (*Mode
 	if err := assertAliasFree(tx, 0, name, false); err != nil {
 		return nil, err
 	}
-	res, err := tx.Exec(`INSERT INTO models(backend_id, upstream_model, name, busy_threshold_pct) VALUES(?,?,?,80)`,
-		backendID, upstreamModel, name)
+	// #169: a manually created model is born with its own identity, exactly
+	// like a synced one — the UUID is minted here (the origin), cached on
+	// the row and recorded in the durable model_identity table, so a later
+	// share publishes it and a receiver's materialized row ties back.
+	uid, err := newModelUID()
+	if err != nil {
+		return nil, err
+	}
+	res, err := tx.Exec(`INSERT INTO models(backend_id, upstream_model, name, busy_threshold_pct, model_uid) VALUES(?,?,?,80,?)`,
+		backendID, upstreamModel, name, uid)
 	if err != nil {
 		if isUniqueErr(err) {
 			return nil, ErrExists
 		}
 		return nil, err
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
 	id, err := res.LastInsertId()
 	if err != nil {
+		return nil, err
+	}
+	if err := upsertModelIdentity(tx, uid, id); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return ModelByID(db, id)
@@ -1567,15 +1588,26 @@ func AddModels(db *sql.DB, backendID int64, upstreamIDs []string, seeds map[stri
 		// values and source 'auto' (the column default), so creation from
 		// a proposal never passes through the PATCH door and never flips
 		// the source to manual.
+		//
+		// #169: every synced row is BORN with its own identity — a fresh
+		// UUID v4 minted HERE (the origin), cached on the row
+		// (models.model_uid) and recorded in the durable model_identity
+		// table. A row that already exists (the unique-clash skip below)
+		// keeps whatever identity it carries — a pre-#169 row stays NULL
+		// until a deletion + re-sync mints a fresh one (owner decision: a
+		// re-synced local model does NOT re-link).
+		uid, err := newModelUID()
+		if err != nil {
+			return nil, nil, err
+		}
 		var res sql.Result
-		var err error
 		if sc, ok := compiled[mid]; ok {
 			res, err = tx.Exec(`INSERT INTO models(backend_id, upstream_model, name,
-				busy_threshold_pct, input_modalities, output_modalities) VALUES(?,?,?,80,?,?)`,
-				backendID, mid, mid, sc.in, sc.out)
+				busy_threshold_pct, input_modalities, output_modalities, model_uid) VALUES(?,?,?,80,?,?,?)`,
+				backendID, mid, mid, sc.in, sc.out, uid)
 		} else {
-			res, err = tx.Exec(`INSERT INTO models(backend_id, upstream_model, name, busy_threshold_pct) VALUES(?,?,?,80)`,
-				backendID, mid, mid)
+			res, err = tx.Exec(`INSERT INTO models(backend_id, upstream_model, name, busy_threshold_pct, model_uid) VALUES(?,?,?,80,?)`,
+				backendID, mid, mid, uid)
 		}
 		if err != nil {
 			if isUniqueErr(err) {
@@ -1586,6 +1618,9 @@ func AddModels(db *sql.DB, backendID int64, upstreamIDs []string, seeds map[stri
 		}
 		id, err := res.LastInsertId()
 		if err != nil {
+			return nil, nil, err
+		}
+		if err := upsertModelIdentity(tx, uid, id); err != nil {
 			return nil, nil, err
 		}
 		ids = append(ids, id)
