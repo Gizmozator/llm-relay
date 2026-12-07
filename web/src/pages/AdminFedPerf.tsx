@@ -12,10 +12,10 @@ import {
   Empty,
   Loading,
   StatsWindowSelect,
-  windowLabel,
   windowToQuery,
 } from '../components/ui';
 import type { StatsWindow } from '../components/ui';
+import { utcWindowLabel } from '../windowlabel';
 import { perfHeadline, latencySeries, numericSeries, chartBucketLabel, concurrencyAxisMax, nextShownWindow, linkLatencyCaption } from '../fedperf';
 import type { LatencyStat } from '../fedperf';
 import type { FedPerfHost } from '../api';
@@ -74,7 +74,19 @@ export default function FedPerfContent() {
     const next = nextShownWindow(shown, win, perf.data, perf.stale);
     if (next) setShown(next);
   }, [shown, win, perf.data, perf.stale]);
-  const winLabel = windowLabel(shown.win);
+  // The label NAMES the interval the payload on screen resolved (#164): the
+  // perf payload echoes the same since/until pair the stats payloads carry
+  // (fedWindow, UTC-anchored, `until` exclusive), so the figures and their
+  // interval can never disagree — a stale refetch keeps BOTH old, and the
+  // shown pair above still decides WHEN the label flips. The client-side
+  // `windowLabel` builder is gone: a browser-rebuilt "last N days" is a
+  // guess at the instant the query ran at — the #154 ban, applied to the
+  // third page. Empty until a hub payload has been adopted; that state is
+  // never painted (the layout effect above flips the label before paint).
+  const winLabel =
+    shown.data && shown.data.role === 'hub'
+      ? utcWindowLabel({ since: shown.data.since, until: shown.data.until })
+      : '';
 
   return (
     <>

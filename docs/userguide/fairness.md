@@ -195,6 +195,12 @@ requests latency is the full stream wall time including queue wait, so the fed-v
 gap is effectively the WAN+tunnel cost. Hub-side only (a spoke's rows carry no per-peer
 attribution); engine occupancy stays on the **Dashboard**.
 
+The charts and cards name the window they cover with the interval the server actually
+bounded — `6 Nov 2026, 14:23 → now (UTC)` for a rolling window, `1–30 Nov 2026 (UTC)`
+for a month — the same statement the fairness panel and the Usage page make, so the
+drawer can no longer be compared against them on a vague "last 7 days" (#164,
+finishing #154).
+
 The two live-telemetry series — link latency (the tunnel's pong round-trip, sampled every
 20 s) and the container's own CPU/RAM headroom — come from in-memory rings, so after a
 restart their history starts from zero: sparse series render as visible points until
