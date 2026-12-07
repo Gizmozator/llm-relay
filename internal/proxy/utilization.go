@@ -63,6 +63,19 @@ type ModelStatus struct {
 	// busy (the physical row that served, group-name sessions included) —
 	// not a pool-wide sum.
 	Status string `json:"status"`
+	// Group names the ENABLED model group this row is a member of (#158),
+	// so a consumer can read a member row as a child of its pool instead of
+	// an independent consumer: the group row's UtilizationPct is the MAX
+	// per-member load, never a sum of the members, so a member's figure is
+	// one reading of the same pool, not a second one. Additive — the member
+	// row is NOT removed or merged away (the payload is public: agents and
+	// the MCP check_utilization tool read it, and a member a provider pool
+	// exposes stays reachable by its own name). Omitted on pool rows (they
+	// ARE the group), on rows in no enabled group, and — on the non-admin
+	// view — on a member whose group this viewer cannot reach (a disabled
+	// group advertises no pool row, so naming it would point at a name the
+	// catalog does not serve).
+	Group string `json:"group,omitempty"`
 }
 
 // deriveStatus is the verdict switch shared by physical and pool rows:
