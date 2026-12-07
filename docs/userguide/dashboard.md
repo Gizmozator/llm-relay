@@ -19,6 +19,19 @@ same live health verdict as its Status badge (re-probed at most once a minute,
 the page re-polls every 10 s); the **Last probe** column keeps the result of
 the last manual Probe.
 
+On the **utilization graph** a model group and its members are no longer drawn
+as two peer lines for the same traffic: each member folds into an indented
+sub-row (`└─ member`) directly beneath its group's line (#158). The group's
+line stays the group's own figure — the **MAX** per-member load, never a total —
+and every member's line stays an individual reading; the graph never sums the
+members into the group, because that would double-count the same busy time. The
+fold works on both views: an admin sees the physical member rows nested under
+the group, and on the personal route — where a group is one synthetic pool row
+and only an `expose_members` provider pool keeps its members public — a public
+member nests under the pool it belongs to. A member whose group emitted no line
+in the window (no completed work under the group's name yet) simply renders on
+its own rather than disappearing.
+
 Every logged-in user also sees **🐛 Report a bug** on the left of the top bar:
 it opens the project's issue tracker in a new tab — the address rides
 `/api/version` → `issues_url` (the same single source as the drawer's *Report

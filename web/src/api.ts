@@ -1066,6 +1066,11 @@ export interface LiveUtil {
   values: number[];
   /** Catalog concurrency limit; 0 = unset (frontend auto-scales the axis). */
   concurrency_limit: number;
+  /** #158: the enabled model group this row's name is a member of, so the
+   *  dashboard folds a member's series under its pool instead of drawing two
+   *  peer lines for one traffic. Omitted on pool rows (they ARE the group),
+   *  standalone rows, and a member of a group the viewer cannot reach. */
+  group?: string;
 }
 
 /** One proxied request in the admin connections panel: running now, or

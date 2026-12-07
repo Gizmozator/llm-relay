@@ -10,6 +10,7 @@ import LineChart from '../components/LineChart';
 import { ModelStatusBadges, POOL_HINT, PoolStatusCell } from '../components/ModelCells';
 import { splitConnections } from './dashboardConnections';
 import { utilAxisMax } from '../utilaxis';
+import { foldUtil } from '../utilfold';
 
 const POLL_MS = 5000;
 const WINDOW_MIN = 60;
@@ -115,16 +116,17 @@ export default function DashboardPage() {
   // empty currency is never rendered (no money metric reaches this page).
   const fmtValue = (v: number) => formatMetricValue(metric, v, '');
 
-  // Utilization graph: one line per model with traffic in the window. The
-  // axis tops out at the widest concurrency_limit × 100 % (4 slots → 400 %),
-  // raised to the highest plotted value when traffic exceeds every limit —
-  // unlimited models (and busy time reconstructed above a lowered limit)
-  // legitimately plot above the cap and must not be clipped (scan2 #49;
-  // the pure rule lives in utilaxis.ts, same fix as AdminFedPerf's concYMax).
-  const utilSeries = useMemo(
-    () => (data?.util ?? []).map((u) => ({ label: u.model, values: u.values })),
-    [data],
-  );
+  // Utilization graph: one line per model with traffic in the window. A member
+  // row folds under its group as an indented sub-row instead of a second peer
+  // line for the same traffic (#158) — the pure rule lives in utilfold.ts, and
+  // it never sums: the group's line is the group's own MAX-per-member figure,
+  // the members stay individual readings. The axis tops out at the widest
+  // concurrency_limit × 100 % (4 slots → 400 %), raised to the highest plotted
+  // value when traffic exceeds every limit — unlimited models (and busy time
+  // reconstructed above a lowered limit) legitimately plot above the cap and
+  // must not be clipped (scan2 #49; the pure rule lives in utilaxis.ts, same
+  // fix as AdminFedPerf's concYMax).
+  const utilSeries = useMemo(() => foldUtil(data?.util ?? []), [data]);
   const utilAxis = useMemo(() => utilAxisMax(data?.util ?? []), [data]);
 
   if (!data && !error) return <Loading label="Loading live data…" />;
