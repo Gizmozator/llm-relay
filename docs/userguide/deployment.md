@@ -85,6 +85,20 @@ upstream broke mid-generation", and is the line to cross-reference against a
 reverse proxy's access log when a 499 appears (the relay cannot see *which*
 hop upstream hung up — an app, a tunnel and a proxy all look the same).
 
+## Startup and migrations
+
+The relay applies pending SQL migrations at startup, in filename order, one
+transaction each, and only then opens its listeners — so a migration that
+rewrites or indexes a large table is a **startup lock**, not a background job.
+`usage_log` is the only unbounded table (retention caps it), so the size of your
+ledger is what a schema change there costs: `usage_log` holds ~210 bytes per row
+plus its indexes, and migration 0047's two partial federation indexes built in
+39 + 46 ms at 300 000 rows and added 1.1 MiB (an un-partialled pair would have
+added ~17 MiB and paid on every insert). Startup logs one line per migration
+applied (`migration applied: 0047_fed_usage_indexes.sql`); a box with millions of
+rows should expect that migration to take seconds and plan the restart window
+accordingly.
+
 ## Common tasks
 
 | task | command |

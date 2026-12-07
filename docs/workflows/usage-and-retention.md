@@ -47,6 +47,14 @@ Retention is unaffected — rows age out on `ts`, and nothing on the purge path 
 
 **Follow-up seam (owner decision, not part of this fix):** with the name independent of the key row, `PurgeKey`'s `NOT EXISTS (usage_log …)` guard and its revoke precondition are no longer needed to keep history readable — what they now protect is #44's by-key filter (a purged id stops being filterable) and the key list's own history. Whether a served key should become freely deletable is a product call; do not drop the guard on the strength of 0041 alone.
 
+## Federation read indexes (migration 0047, #179)
+
+`usage_log`'s four original indexes (0001) cover `ts`, `api_key_id`, `user_id` and `session_id` — nothing covered the federation stamps, so every read filtering on `fed_peer_id` or `fed_link_id` walked the whole window through `idx_usage_ts` and kept the few rows that carry the stamp. That includes `store.FedPeerRedCheck`'s consumed fold, which `proxy/redlimit.go` runs on the federation request path, plus `store.FedPeerTotals` (fairness panel) and `store.FedPerf`'s fed leg.
+
+Migration 0047 adds two **partial** indexes: `(fed_peer_id, ts) WHERE fed_peer_id IS NOT NULL` and `(fed_link_id, ts) WHERE fed_link_id IS NOT NULL`. Partial because these columns are NULL on every non-federation row — the majority on any box that is not a pure hub — so a full index would add an entry per row of the largest table to index a value most rows do not have. Measured on a 300 k-row / 90-day fixture: the red-limit fold 125.8 → 1.2 ms, the fairness served fold 128.9 → 11.2 ms (30 d) and 441.9 → 34.5 ms (90 d), `FedPerf`'s fed leg 153.8 → 13.8 ms. Cost: 0.45 + 0.69 MiB of b-tree (the same indexes un-partialled: 8.6 + 8.6 MiB), ~44 ms per 20 000 fed-stamped inserts, plain local inserts unchanged, and a startup lock while the two b-trees build on an existing DB (39 + 46 ms at 300 k rows, inside `db.Migrate`'s transaction, before any listener accepts traffic).
+
+Partial only works if the planner can prove the query's `WHERE` implies the index predicate, and every reader either names a counterparty (`fed_link_id=?`, `fed_peer_id > 0`) or writes `IS NOT NULL` — so it does. `TestMigrate0047FedIndexesAreUsed` pins the `EXPLAIN QUERY PLAN` of both real shapes; `TestMigrate0047LeavesPlainRowsUnindexed` pins that an unstamped row still costs nothing. An index on `fed_direction` was measured and does **not** help (`''` is the majority value, `!= ''` is a negation) and is deliberately not there.
+
 ## Retention
 
 Setting `usage_retention_days` (settings table): `0`=forever (default — upgrading must never delete history), else 30..3650 (`retentionMinDays/MaxDays`; junk/unparseable reads as forever). Rows with `ts < now−days` (strict) are purged; comparison is lexicographic on RFC3339 UTC.
