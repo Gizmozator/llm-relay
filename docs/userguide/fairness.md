@@ -85,6 +85,14 @@ both sides are left out, exactly as your own local usage is: **Own** and
 still on the Usage page. What the table is left saying is the interesting part —
 who gave capacity to whom across accounts.
 
+**Own survives deleting a backend (#175).** When a backend or model is retired
+and its row deleted, the traffic it served used to vanish from **Own** — the
+column asked the deleted row who owned the hardware and got no answer. It now
+remembers: each usage row already records the owner it served, and **Own**
+reads that record when the backend row is gone, exactly as the fairness ledger
+has since #173. **Local** cannot do this, because server-owned capacity has no
+owner to record — it keeps showing only what still resolves.
+
 If the panel says **Total is unavailable for this window**, the account list was
 too large for one pass — the fairness columns are still exact and the amounts are
 on the **Usage** page. A **0** in that column is a different statement: nothing in

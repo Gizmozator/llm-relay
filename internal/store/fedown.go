@@ -20,6 +20,8 @@
 //     backend has a fairness owner and the owner IS the consuming user.
 //     Exactly the set FedUserTotals' local pass deliberately excludes from
 //     the net ("serving yourself is neither contribution nor consumption").
+//     The owner is read at the ledger's precedence: the live join first, the
+//     row's own #173 stamp when the backend row is gone (#175).
 //     Cross-user local traffic is NOT Own here — the ledger already shows
 //     it as served/consumed, and double-listing it would read as extra
 //     context it does not carry. Ownerless (server-owned) backends are out
@@ -42,12 +44,15 @@
 // RFC3339 text, lexicographic >= / <, "" until = open) so the column always
 // covers exactly the window the table shows. Rows with no local user
 // (anonymous, or a spoke's incoming served rows) belong to no account and
-// are never listed. Rows whose model or backend row was hard-deleted since:
-// neither variant can call them own — the hub variant has no owner to match
-// (the join drops them), and the spoke variant cannot prove the traffic ran
-// on this box's engines (a deleted materialized row was hub-hosted traffic;
-// #136 made the spoke join INNER for exactly that reason). userID 0 = every
-// account; otherwise only that user's entry (the personal view).
+// are never listed. Rows whose model or backend row was hard-deleted since
+// split by role (#175): the HUB still claims them when the row's own
+// `served_owner_user_id` stamp (#173) names the consuming account — the fact
+// outlives the row that derived it, and the ledger already reads it that way —
+// while the SPOKE cannot, because it has no way to prove the traffic ran on
+// its own engines (a deleted materialized row was hub-hosted traffic; #136
+// made the spoke join INNER for exactly that reason). A row neither the join
+// nor a stamp can place is claimed by neither. userID 0 = every account;
+// otherwise only that user's entry (the personal view).
 package store
 
 import "database/sql"
@@ -88,18 +93,38 @@ func fedOwnUsage(db *sql.DB, since, until string, userID int64, selfUseOnly bool
 	// #169: resolve the model through the identity table first — a row
 	// whose models row died but whose identity survived re-attributes to
 	// the re-materialized row (COALESCE falls back to u.model_id for every
-	// NULL / unmatched uid, so pre-#169 rows behave exactly as today). The
-	// join stays INNER: an unresolvable row is still not claimed.
-	join := `LEFT JOIN model_identity mi ON mi.uid = u.model_uid
+	// NULL / unmatched uid, so pre-#169 rows behave exactly as today).
+	//
+	// The join DIRECTION is per-variant and both directions are load-bearing.
+	// The hub reads the same owner precedence the ledger does (#175): the
+	// join while it resolves, then the row's own `served_owner_user_id`
+	// stamp (migration 0046). With an INNER join here, hard-deleting a
+	// backend erased self-use history the data could still prove — measured
+	// on a live hub, 72,487 rows / 6.51 EUR left the column when the operator
+	// deleted a retired backend, while the ledger, which reads exactly this
+	// COALESCE, did not move by a micro-unit. The spoke keeps the INNER join
+	// for the #136 reason spelled out below, which the stamp does not
+	// contradict.
+	join := `LEFT JOIN model_identity mi ON mi.uid = u.model_uid`
+	if selfUseOnly {
+		join += `
+		LEFT JOIN models m ON m.id = COALESCE(mi.model_id, u.model_id)
+		LEFT JOIN backends b ON b.id = m.backend_id`
+		// Neither side of the comparison can smuggle a false claim: both
+		// NULL makes `NULL = u.user_id` NULL and the WHERE drops the row, so
+		// "an unprovable row is not claimed" survives the LEFT join. And the
+		// synthetic exclusion is servedBackendLocalU (#173's rewrite for the
+		// same situation in passes 2/3): an unresolvable backend is not
+		// PROVEN synthetic, and the only way this pass can still claim the
+		// row is through a stamp that was itself refused for synthetic and
+		// for unowned backends — so a stamp-backed row cannot be remote
+		// traffic either.
+		where += ` AND COALESCE(b.owner_user_id, u.served_owner_user_id) = u.user_id
+			AND ` + servedBackendLocalU
+	} else {
+		join += `
 		JOIN models m ON m.id = COALESCE(mi.model_id, u.model_id)
 		JOIN backends b ON b.id = m.backend_id`
-	if selfUseOnly {
-		// Hub: the join is load-bearing (it carries the owner), so an INNER
-		// join drops nothing that should count — a row whose model or backend
-		// was hard-deleted has no owner to match, so it is not self-use.
-		where += ` AND b.owner_user_id IS NOT NULL AND u.user_id = b.owner_user_id
-			AND NOT (` + syntheticWhereB + `)`
-	} else {
 		// Spoke: the exclusion is load-bearing (#136), so the join is an
 		// INNER one — a row whose model or backend was hard-deleted cannot
 		// be PROVEN to have run on this box's own engines. Consuming a
@@ -109,7 +134,11 @@ func fedOwnUsage(db *sql.DB, since, until string, userID int64, selfUseOnly bool
 		// usage_log.model_id — with the old LEFT join + b.id IS NULL those
 		// remote rows fell into OWN, inflating the column with traffic that
 		// ran on the hub. Same honest stance as the Local column
-		// (fedserverowned.go): an unprovable row is not claimed.
+		// (fedserverowned.go): an unprovable row is not claimed. The #173
+		// stamp is deliberately NOT consulted here: on a spoke these rows
+		// were never stamped from a local owned backend, so the stamp adds
+		// evidence this box does not have — and a LEFT join would reopen the
+		// exact inflation #136 closed.
 		where += ` AND NOT (` + syntheticWhereB + `)`
 	}
 	if userID != 0 {
