@@ -414,14 +414,32 @@ func (m *Manager) Reload() error {
 		prev = *p
 	}
 	if !m.roleKnown || prev != f.Role {
-		// Purge ONLY on a committed role change, never on the first start
-		// of a process: a restart's rows are rebuilt from the same frames
-		// (#155), so deleting them would orphan their usage refs for no
-		// gain. m.roleKnown is false until the first Reload commits, so
-		// this gate is exactly "the role changed under a running manager".
+		// Purge on a ROLE CHANGE, never on a same-role restart. A restart
+		// rebuilds the SAME rows from the same frames (#155), so deleting them
+		// would orphan their usage refs for no gain. A role change is the one
+		// genuine teardown: the outgoing role's rows are stale and nothing will
+		// re-materialize them.
+		//
+		// Two shapes of role change:
+		//   - under a running manager: roleKnown && prev != f.Role;
+		//   - made while the relay was DOWN: the first start cannot see the old
+		//     role in memory, so it infers staleness from the persisted
+		//     backends' scheme (SyntheticStaleForRole) — rows that do not match
+		//     the current role's scheme are the outgoing role's leftovers. A
+		//     same-role restart matches its own scheme, so nothing is purged.
 		if m.roleKnown && prev != f.Role {
 			if err := store.PurgeSynthetic(m.db); err != nil {
 				return fmt.Errorf("fed: purge synthetic backends: %w", err)
+			}
+		} else if !m.roleKnown {
+			stale, serr := store.SyntheticStaleForRole(m.db, f.Role)
+			if serr != nil {
+				return fmt.Errorf("fed: check synthetic staleness: %w", serr)
+			}
+			if stale {
+				if err := store.PurgeSynthetic(m.db); err != nil {
+					return fmt.Errorf("fed: purge synthetic backends: %w", err)
+				}
 			}
 		}
 		// The hub notice cache is materialized data too (#51): a box that

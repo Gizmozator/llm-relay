@@ -473,6 +473,36 @@ func DeleteBackendCascade(db *sql.DB, id int64) error {
 	return tx.Commit()
 }
 
+// SyntheticStaleForRole reports whether any synthetic backend in the DB was
+// materialized by a DIFFERENT role than the one given. A role change made
+// while the relay was down leaves the outgoing role's rows with no frame left
+// to prune them (#155), so the first start after such a change must detect
+// and purge them. The scheme table (the URL builders above) is the ground
+// truth: a hub materializes ONLY peer://<peer> and peer://p<link>; a spoke
+// materializes ONLY hub://c<conn>, peer://c<conn>.<peer> and
+// peer://c<conn>.p<link>; standalone materializes nothing. So a hub holding a
+// hub:// or peer://c… backend, a spoke holding a bare peer://… backend, or
+// any role holding synthetic rows while standalone is stale. Keep in sync
+// with the builders and syntheticWhere.
+func SyntheticStaleForRole(db *sql.DB, role string) (bool, error) {
+	var where string
+	switch role {
+	case FedRoleHub:
+		where = `base_url LIKE 'hub://%' OR base_url LIKE 'peer://c%'`
+	case FedRoleSpoke:
+		where = `base_url LIKE 'peer://%' AND base_url NOT LIKE 'peer://c%'`
+	case FedRoleStandalone:
+		where = syntheticWhere
+	default:
+		return false, nil
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM backends WHERE ` + where).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 // PurgeSynthetic clears every materialized artifact (synthetic backends with
 // their model rows, federated groups): the startup / role-transition sweep.
 // Everything materialized is rebuilt from live catalog frames, so anything

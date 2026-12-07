@@ -89,3 +89,53 @@ func TestRestartKeepsMaterializedRows(t *testing.T) {
 		t.Fatalf("usage row resolves to %d live models, want 1 — orphaned (#155)", resolves)
 	}
 }
+
+// TestRoleChangeWhileDownCleansUp is the other half of #155.
+// TestRestartKeepsMaterializedRows pins that a SAME-role restart must NOT
+// purge; this pins that a role change made while the relay was DOWN must
+// purge the outgoing role's rows. The first start cannot see the old role in
+// memory, so it infers staleness from the persisted backends' scheme
+// (SyntheticStaleForRole): a spoke's hub://c… rows under role=standalone are
+// the outgoing role's leftovers, and nothing will ever re-materialize or prune
+// them. Remove the first-start cleanup and this test dies.
+func TestRoleChangeWhileDownCleansUp(t *testing.T) {
+	hub := newRelay(t, "hub")
+	hub.becomeHub()
+	peer, tok := hub.enroll("spoke-a")
+	hub.serveConnect()
+	hub.shareLocal("open", "hub")
+
+	spoke := newRelay(t, "spoke-a")
+	spoke.becomeSpoke(hub, tok)
+	poll(t, "peer online at hub", func() bool { return hub.mgr.Online(peer.ID) })
+	pollLog(t, spoke, hub)("open materialized on spoke", func() bool {
+		return countRows(spoke.db, `SELECT COUNT(*) FROM models m JOIN backends b ON b.id=m.backend_id
+			WHERE m.alias='open' AND m.name LIKE '%/open' AND b.base_url LIKE 'hub://c%'`) == 1
+	})
+
+	const synthetic = `SELECT COUNT(*) FROM backends
+		WHERE base_url LIKE 'peer://%' OR base_url LIKE 'hub://%'`
+	if n := countRows(spoke.db, synthetic); n == 0 {
+		t.Fatal("no synthetic backends before the role change — test setup broken")
+	}
+
+	// --- the relay goes down; the role changes while it is down ---
+	spoke.mgr.Close()
+	if err := store.SetSetting(spoke.db, store.SettingFedRole, store.FedRoleStandalone); err != nil {
+		t.Fatal(err)
+	}
+
+	// --- the relay restarts with the new role ---
+	opts := quietOpts()
+	restarted := fed.NewManager(spoke.db, &opts)
+	t.Cleanup(restarted.Close)
+	if err := restarted.Reload(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The outgoing role's rows are cleaned up: the first start detected the
+	// spoke-scheme backends as stale for role=standalone and purged them.
+	if n := countRows(spoke.db, synthetic); n != 0 {
+		t.Fatalf("%d synthetic backends survived the role change made while the relay was down — no first-start cleanup (#155)", n)
+	}
+}
