@@ -261,14 +261,17 @@ func TestCatalogNullVsEmptyPruneRule(t *testing.T) {
 		t.Fatalf("null-models frame pruned materialized models (%d rows, want 1)", n)
 	}
 
-	// [] = shares nothing: both sections prune.
+	// [] = shares nothing: both sections prune. #168: the model prune now
+	// DISABLES the row instead of deleting it, so "pruned" means the group
+	// is gone and the model survives disabled (enabled=0, fed_pruned=1) —
+	// inert, out of every serving and catalog path.
 	if err := hub.mgr.Send(peer.ID, &fed.Catalog{T: fed.TCatalog,
 		Models: []fed.CatalogModel{}, Groups: []fed.CatalogGroup{}}); err != nil {
 		t.Fatal(err)
 	}
-	pollLog(t, spoke, hub)("empty-list frame pruned pool and m1", func() bool {
+	pollLog(t, spoke, hub)("empty-list frame pruned pool and disabled m1", func() bool {
 		return countRows(spoke.db, `SELECT COUNT(*) FROM model_groups WHERE name LIKE '%/pool'`) == 0 &&
-			countRows(spoke.db, `SELECT COUNT(*) FROM models WHERE alias='m1'`) == 0
+			countRows(spoke.db, `SELECT COUNT(*) FROM models WHERE alias='m1' AND enabled=0 AND fed_pruned=1`) == 1
 	})
 }
 
@@ -382,9 +385,9 @@ func modelVisibility(t *testing.T, db *sql.DB, id int64) string {
 
 // C6 (corrected by the task-4 design ruling): admin groups MAY adopt
 // materialized (synthetic-backend) models — a federated group is exactly
-// a group whose members live on other relays. The materializer owns the
-// FK hazard: DeleteFedModelsNotIn clears memberships before pruning rows,
-// so a prune leaves the group intact.
+// a group whose members live on other relays. #168: the catalog prune
+// DISABLES a row instead of deleting it, so there is no FK hazard at all —
+// the membership survives and the group stays intact.
 func TestUpdateGroupAcceptsSyntheticMember(t *testing.T) {
 	d := migratedDB(t)
 	sb, err := store.EnsureSyntheticBackend(d, "peer 7", store.PeerBackendURL(7))
@@ -419,24 +422,32 @@ func TestUpdateGroupAcceptsSyntheticMember(t *testing.T) {
 	if v := modelVisibility(t, d, sm.ID); v != "internal" {
 		t.Errorf("synthetic member visibility = %s, want internal", v)
 	}
-	// Catalog prune (a frame that no longer advertises "sm"): memberships
-	// are cleared before the row delete — no FK error — and the group
-	// survives with its remaining member.
-	if err := store.DeleteFedModelsNotIn(d, sb.ID, []string{keep.Name}); err != nil {
+	// Catalog prune (a frame that no longer advertises "sm"): the row is
+	// DISABLED, not deleted (#168), so the membership survives and the group
+	// keeps both members — the pruned one is simply ineligible until the
+	// provider re-advertises it.
+	if err := store.DisableFedModelsNotIn(d, sb.ID, []string{keep.Name}); err != nil {
 		t.Fatalf("prune: %v", err)
+	}
+	var enabled, pruned int
+	if err := d.QueryRow(`SELECT enabled, fed_pruned FROM models WHERE id=?`, sm.ID).Scan(&enabled, &pruned); err != nil {
+		t.Fatalf("pruned row vanished: %v (want it to survive disabled, #168)", err)
+	}
+	if enabled != 0 || pruned != 1 {
+		t.Errorf("pruned member enabled/fed_pruned = %d/%d, want 0/1", enabled, pruned)
 	}
 	var n int
 	if err := d.QueryRow(`SELECT COUNT(*) FROM model_group_members WHERE model_id=?`, sm.ID).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
-	if n != 0 {
-		t.Errorf("pruned synthetic member left %d membership rows behind", n)
+	if n != 1 {
+		t.Errorf("pruned synthetic member has %d membership rows, want 1 (membership survives the disable, #168)", n)
 	}
 	if err := d.QueryRow(`SELECT COUNT(*) FROM model_group_members WHERE group_id=?`, g.ID).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
-	if n != 1 {
-		t.Errorf("group members after prune = %d, want 1 (local member intact)", n)
+	if n != 2 {
+		t.Errorf("group members after prune = %d, want 2 (pruned member kept, local member intact)", n)
 	}
 	if _, err := store.GroupByID(d, g.ID); err != nil {
 		t.Errorf("group row after prune: %v", err)

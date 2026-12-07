@@ -379,9 +379,9 @@ func (m *materializer) applyModels(backendID int64, models []CatalogModel, slug 
 		gate, err := store.UpsertFedModelGated(m.db, backendID, in)
 		if err != nil {
 			// Transient failure: keep the existing row (add to keep) —
-			// leaving it out would let one SQLITE_BUSY delete a live
-			// materialized model and its group memberships, churning the
-			// model id that usage rows reference.
+			// leaving it out would let one SQLITE_BUSY disable a live
+			// materialized model the provider IS still advertising,
+			// taking it offline until the next successful frame.
 			m.logf("fed: upsert shared model %q: %v (keeping previous row)", canonical, err)
 			keep = append(keep, canonical)
 			continue
@@ -406,7 +406,7 @@ func (m *materializer) applyModels(backendID int64, models []CatalogModel, slug 
 		m.logf("fed: backend %d frame carried unstamped entries — skipping the prune this frame", backendID)
 		return
 	}
-	if err := store.DeleteFedModelsNotIn(m.db, backendID, keep); err != nil {
+	if err := store.DisableFedModelsNotIn(m.db, backendID, keep); err != nil {
 		m.logf("fed: prune backend %d models: %v", backendID, err)
 	}
 }

@@ -1,8 +1,9 @@
 // Scan-3 store batch (#136), fedmaterialize: the durable price-acceptance
-// record (#128) must follow a row through the CHANGE-gate rename, keep its
-// FULL history when it moves, and be forgotten when a prune frees its
-// canonical name — the three gaps migration 0037's own rules imply but the
-// code left open.
+// record (#128) must follow a row through the CHANGE-gate rename and keep its
+// FULL history when it moves. #168 changed the third rule: a prune no longer
+// frees a canonical name (the row survives, disabled), so the acceptance is
+// KEPT — only the permanent teardowns, which DO delete the rows and free the
+// names, forget it.
 package store_test
 
 import (
@@ -77,20 +78,38 @@ func TestPriceGateRekeyKeepsFullHistory(t *testing.T) {
 	}
 }
 
-func TestPruneFreesAcceptedNames(t *testing.T) {
+func TestPruneKeepsAcceptedNames(t *testing.T) {
 	env := newGateEnv(t)
-	// The accepted row's canonical name carries a record (#128). Pruning
-	// the row (the provider stopped advertising it) frees the name — and a
-	// freed name must not keep an acceptance a stranger could later claim
-	// (migration 0037: the permanent teardowns already forget records; the
-	// prune was the gap).
+	// The accepted row's canonical name carries a record (#128). #168: the
+	// prune DISABLES the row instead of deleting it, so the name is NOT
+	// freed — FedNameTaken still reserves it and a stranger cannot claim it
+	// to inherit the approval. The acceptance record therefore survives the
+	// prune; only the permanent teardowns (which delete the rows and free
+	// the names) forget it.
 	if n := acceptedCountRaw(t, env.d, "hub/alice/model"); n != 1 {
 		t.Fatalf("pre-state accepted rows = %d, want 1", n)
 	}
-	if err := store.DeleteFedModelsNotIn(env.d, env.backendID, nil); err != nil {
+	if err := store.DisableFedModelsNotIn(env.d, env.backendID, nil); err != nil {
 		t.Fatal(err)
 	}
-	if n := acceptedCountRaw(t, env.d, "hub/alice/model"); n != 0 {
-		t.Fatalf("accepted rows after prune = %d, want 0 (freed name forgotten)", n)
+	if n := acceptedCountRaw(t, env.d, "hub/alice/model"); n != 1 {
+		t.Fatalf("accepted rows after prune = %d, want 1 (the name is not freed, #168)", n)
+	}
+	// The row survived, disabled and marked pruned …
+	var enabled, pruned int
+	if err := env.d.QueryRow(`SELECT enabled, fed_pruned FROM models WHERE id=?`,
+		env.rowID).Scan(&enabled, &pruned); err != nil {
+		t.Fatalf("pruned row vanished: %v", err)
+	}
+	if enabled != 0 || pruned != 1 {
+		t.Errorf("pruned row enabled/fed_pruned = %d/%d, want 0/1", enabled, pruned)
+	}
+	// … and still reserves its name, so the acceptance cannot be inherited.
+	taken, err := store.FedNameTaken(env.d, "hub/alice/model", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !taken {
+		t.Errorf("pruned row no longer reserves its name — a stranger could claim it and inherit the acceptance (#128)")
 	}
 }

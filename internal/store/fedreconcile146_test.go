@@ -429,7 +429,7 @@ func TestReconcile146RestartAttributesTheMaterializedRow(t *testing.T) {
 	if _, err := store.UpsertFedModelGated(d, b2.ID, in); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.DeleteFedModelsNotIn(d, b2.ID, []string{in.Name}); err != nil {
+	if err := store.DisableFedModelsNotIn(d, b2.ID, []string{in.Name}); err != nil {
 		t.Fatal(err)
 	}
 

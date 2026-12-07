@@ -1,0 +1,30 @@
+-- 0044: the per-backend prune DISABLES instead of deletes (#168).
+--
+-- models.fed_pruned — 1 marks a materialized row the prune disabled because
+-- the provider stopped advertising it. The prune used to DELETE the row, so a
+-- model the hub dropped and later re-advertised re-materialized as a fresh
+-- INSERT with a fresh autoincrement id: every usage_log.model_id pointing at
+-- the old id was orphaned again (the fairness passes INNER JOIN models/
+-- backends drop it while SummarizeUsage still bills it) — the same bug #155
+-- fixed for the restart path, on the narrower catalog-churn route.
+--
+-- A pruned row now keeps its id, so a re-advertised model reuses its row and
+-- its usage refs stay attributed. The flag is what lets the upsert tell a
+-- PRUNE-disable (reversible: the provider re-advertised, so re-enable it) from
+-- an ADMIN disable (#116, durable: a provider re-push must never resurrect a
+-- row the local admin pulled back). The two are the same enabled=0 on the same
+-- column, so the distinction has to be stored: fed_pruned=1 is the materializer's
+-- own disable, fed_pruned=0 is everyone else's (the admin's veto, or a row that
+-- was never pruned).
+--
+-- Additive: ADD COLUMN with a constant default is a schema change only in
+-- SQLite — no row rewrite, O(1) whatever the models table holds. models is
+-- bounded by the catalog, not by traffic, and usage_log (the only unbounded
+-- table) is NOT touched at all, so an upgrade is cheap on a large ledger.
+--
+-- No backfill: every pre-existing row is fed_pruned=0, which is correct. The
+-- old prune DELETED rows, so no row was ever left disabled-by-prune; a row
+-- disabled by the admin (#116) is a veto, not a prune, and must stay 0 so a
+-- re-push never resurrects it.
+
+ALTER TABLE models ADD COLUMN fed_pruned INTEGER NOT NULL DEFAULT 0;

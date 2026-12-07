@@ -1232,8 +1232,11 @@ func TestAdminGroupSyntheticLifecycle(t *testing.T) {
 		t.Errorf("offline peer's engine took %d extra hits, want 0", n-before)
 	}
 	// (b) Back online, then the spoke un-shares alpha: the hub's next
-	// frame prunes the row — membership cleared before the delete, group
-	// intact with its remaining member, catalog consistent.
+	// frame prunes the row. #168: the prune DISABLES the row instead of
+	// deleting it, so the membership survives (the row still holds its
+	// name), the group keeps both members — the pruned one inert until the
+	// spoke re-shares — and the catalog drops alpha (disabled = not
+	// advertised).
 	if err := store.SetPeerEnabled(hub.db, peer.ID, true); err != nil {
 		t.Fatal(err)
 	}
@@ -1244,13 +1247,13 @@ func TestAdminGroupSyntheticLifecycle(t *testing.T) {
 	}
 	spoke.mgr.CatalogChanged()
 	poll(t, "alpha pruned on hub", func() bool {
-		return countRows(hub.db, `SELECT COUNT(*) FROM models WHERE alias='alpha'`) == 0
+		return countRows(hub.db, `SELECT COUNT(*) FROM models WHERE alias='alpha' AND enabled=0 AND fed_pruned=1`) == 1
 	})
-	if n := countRows(hub.db, `SELECT COUNT(*) FROM model_group_members WHERE model_id=?`, alphaID); n != 0 {
-		t.Errorf("pruned synthetic member left %d membership rows behind", n)
+	if n := countRows(hub.db, `SELECT COUNT(*) FROM model_group_members WHERE model_id=?`, alphaID); n != 1 {
+		t.Errorf("pruned synthetic member has %d membership rows, want 1 (membership survives the disable, #168)", n)
 	}
-	if n := countRows(hub.db, `SELECT COUNT(*) FROM model_group_members WHERE group_id=?`, g.ID); n != 1 {
-		t.Errorf("group members after prune = %d, want 1 (local member intact)", n)
+	if n := countRows(hub.db, `SELECT COUNT(*) FROM model_group_members WHERE group_id=?`, g.ID); n != 2 {
+		t.Errorf("group members after prune = %d, want 2 (local member + disabled synthetic member, #168)", n)
 	}
 	_, body = hub.get("/v1/models")
 	if !strings.Contains(modelsList(body), "mix") || strings.Contains(modelsList(body), "alpha") {

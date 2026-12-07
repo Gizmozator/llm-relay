@@ -34,12 +34,15 @@ func makeGroup(t *testing.T, r *relay, name string, memberIDs ...int64) {
 	r.mgr.CatalogChanged()
 }
 
-// hubHasAlias reports whether the hub carries a materialized row whose
-// wire alias is name (the spoke's plain catalog name).
+// hubHasAlias reports how many ENABLED (advertised) materialized rows the hub
+// carries whose wire alias is name (the spoke's plain catalog name). #168: a
+// pruned row survives DISABLED instead of being deleted, so "the name is in
+// the hub's catalog" is now "an enabled row exists", not "a row exists" —
+// the count filters on enabled so a held-back / pruned name reads as absent.
 func hubHasAlias(hub *relay, peerID int64, name string) int {
 	return countRows(hub.db, `SELECT COUNT(*) FROM models m
 		JOIN backends b ON b.id=m.backend_id
-		WHERE m.alias=? AND b.base_url=?`, name, store.PeerBackendURL(peerID))
+		WHERE m.alias=? AND b.base_url=? AND m.enabled=1`, name, store.PeerBackendURL(peerID))
 }
 
 // TestSpokeGroupOneRow proves the owner decision end to end: the group

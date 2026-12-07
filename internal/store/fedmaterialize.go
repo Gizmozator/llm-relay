@@ -818,9 +818,10 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 	var curPrice [4]int64
 	var curPending int
 	var curPendingPrice [4]sql.NullInt64
+	var curPruned int
 	q := `SELECT id, alias, name, fed_wire_name, price_in, price_out, price_cache_read,
 		price_cache_write, price_pending, pending_price_in, pending_price_out,
-		pending_price_cache_read, pending_price_cache_write FROM models WHERE backend_id=? AND (name=?`
+		pending_price_cache_read, pending_price_cache_write, fed_pruned FROM models WHERE backend_id=? AND (name=?`
 	args := []any{backendID, in.Name}
 	if in.Alias != "" {
 		q += ` OR alias=?`
@@ -834,7 +835,8 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 	args = append(args, in.Name, in.Alias)
 	err = tx.QueryRow(q, args...).Scan(&rowID, &curAlias, &rowName, &curWire,
 		&curPrice[0], &curPrice[1], &curPrice[2], &curPrice[3], &curPending,
-		&curPendingPrice[0], &curPendingPrice[1], &curPendingPrice[2], &curPendingPrice[3])
+		&curPendingPrice[0], &curPendingPrice[1], &curPendingPrice[2], &curPendingPrice[3],
+		&curPruned)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return PriceGateNone, err
 	}
@@ -899,6 +901,22 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 	// the local input gate enforces.
 	inMods, outMods := sanitizeFedModalities(in.InputModalities, in.OutputModalities)
 	if err == nil { // existing row: update in place, keep its id
+		// #168: a row the per-backend prune disabled because the provider
+		// stopped advertising it is RE-ENABLED here — the provider is
+		// advertising it again, so the disable is lifted and the flag
+		// cleared. The flag is what makes this safe against #116: an
+		// ADMIN disable carries fed_pruned=0 and is never touched, so a
+		// re-push can never resurrect a row the local admin pulled back.
+		// The re-enable is independent of the price gate below: a pruned
+		// row that is also gated stays gated (price_pending=1 keeps it
+		// unservable until the admin accepts), and a pruned row that the
+		// admin re-enabled by hand (fed_pruned still 1) is simply
+		// re-confirmed here.
+		if curPruned == 1 {
+			if _, err := tx.Exec(`UPDATE models SET enabled=1, fed_pruned=0 WHERE id=?`, rowID); err != nil {
+				return PriceGateNone, err
+			}
+		}
 		newPrice := [4]int64{in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite}
 		if newPrice != curPrice {
 			// #59 gate: the provider is repricing a row this box's users are
@@ -1549,12 +1567,29 @@ func orDefault(v, def int64) int64 {
 	return v
 }
 
-// DeleteFedModelsNotIn prunes a synthetic backend's model rows that the
-// latest catalog no longer advertises (memberships first, no cascade on that
-// FK — and for ANY group, admin or federated: a materialized model an admin
-// group adopted must not FK-block the sweep). An empty keep set clears the
-// backend.
-func DeleteFedModelsNotIn(db *sql.DB, backendID int64, keep []string) error {
+// DisableFedModelsNotIn prunes a synthetic backend's model rows that the
+// latest catalog no longer advertises by DISABLING them (#168), not deleting
+// them. A deleted row takes its models.id with it: every usage_log.model_id
+// pointing at it is orphaned — billed by SummarizeUsage (which reads
+// usage_log alone) but invisible to every join-based fairness pass (which
+// INNER JOIN models/backends on row existence). #155 fixed that for the
+// restart path by reconciling instead of purging; this is the same fix for
+// the narrower catalog-churn route: a model the hub drops and later
+// re-advertises reuses its row and its id, so the usage refs stay attributed
+// across the gap.
+//
+// The disable is marked fed_pruned=1 so the upsert can tell it from an ADMIN
+// disable (#116, durable): a re-advertised pruned row is re-enabled by
+// UpsertFedModelGated, a re-pushed admin-disabled row is not.
+//
+// Memberships, allowlist entries and price acceptances are KEPT: the row
+// still holds its canonical name, so the name is NOT freed and #136's "a
+// freed name must not keep an acceptance" does not apply — FedNameTaken still
+// reserves it, so a stranger cannot claim it and inherit the approval. The
+// permanent teardowns (DeleteConnSynthetic / DeleteLinkSynthetic /
+// DeleteBackendCascade), which DO delete the rows and free the names, still
+// sweep all three. An empty keep set disables the whole backend.
+func DisableFedModelsNotIn(db *sql.DB, backendID int64, keep []string) error {
 	ph := strings.TrimSuffix(strings.Repeat("?,", len(keep)), ",")
 	var args []any
 	for _, k := range keep {
@@ -1564,36 +1599,9 @@ func DeleteFedModelsNotIn(db *sql.DB, backendID int64, keep []string) error {
 	if len(keep) > 0 {
 		clause = ` AND name NOT IN (` + ph + `)`
 	}
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	sel := `SELECT id FROM models WHERE backend_id=?` + clause
-	if _, err := tx.Exec(`DELETE FROM model_group_members WHERE model_id IN (`+sel+`)`,
-		append([]any{backendID}, args...)...); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`DELETE FROM fed_allowlist WHERE model_id IN (`+sel+`)`,
-		append([]any{backendID}, args...)...); err != nil {
-		return err
-	}
-	// #136: the prune frees these canonical names, and migration 0037's rule
-	// is that a freed name must NOT keep an acceptance ("a stranger must not
-	// inherit an acceptance the admin made for someone else") — the permanent
-	// teardowns already do this, the prune was the gap. A provider that
-	// re-shares the model later re-arms the birth gate; that is the honest
-	// cost of the name being claimable by anyone once this box drops it.
-	if _, err := tx.Exec(`DELETE FROM fed_price_accepted WHERE name IN (SELECT name FROM models WHERE backend_id=?`+clause+`)`,
-		append([]any{backendID}, args...)...); err != nil {
-		return err
-	}
-	_, err = tx.Exec(`DELETE FROM models WHERE backend_id=?`+clause,
+	_, err := db.Exec(`UPDATE models SET enabled=0, fed_pruned=1 WHERE backend_id=?`+clause,
 		append([]any{backendID}, args...)...)
-	if err != nil {
-		return err
-	}
-	return tx.Commit()
+	return err
 }
 
 // ------------------------------------------------------------- groups

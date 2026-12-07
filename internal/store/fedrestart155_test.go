@@ -72,7 +72,7 @@ func TestRestartRepushKeepsMaterializedModelID(t *testing.T) {
 	if _, err := store.UpsertFedModelGated(d, b2.ID, in); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.DeleteFedModelsNotIn(d, b2.ID, []string{in.Name}); err != nil {
+	if err := store.DisableFedModelsNotIn(d, b2.ID, []string{in.Name}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -99,10 +99,12 @@ func TestRestartRepushKeepsMaterializedModelID(t *testing.T) {
 	}
 }
 
-// TestRestartRepushStillPrunesUnadvertised (#155 hard constraint): skipping
-// the restart purge must NOT leave a stale row servable. A model the hub
-// stops advertising is removed by the per-backend prune (DeleteFedModelsNotIn)
-// on the next frame — the same sweep the wholesale purge used to do.
+// TestRestartRepushStillPrunesUnadvertised (#155 hard constraint, #168
+// update): skipping the restart purge must NOT leave a stale row servable. A
+// model the hub stops advertising is DISABLED by the per-backend prune
+// (DisableFedModelsNotIn) on the next frame — the row survives (its id and
+// usage refs stay attributed, #168) but enabled=0 takes it out of every
+// serving, catalog and group-eligibility path, exactly as a delete used to.
 func TestRestartRepushStillPrunesUnadvertised(t *testing.T) {
 	d := migratedDB(t)
 	b, err := store.EnsureSyntheticBackend(d, "federation: hub 1", store.HubBackendURL(1))
@@ -130,14 +132,34 @@ func TestRestartRepushStillPrunesUnadvertised(t *testing.T) {
 	if _, err := store.UpsertFedModelGated(d, b2.ID, kept); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.DeleteFedModelsNotIn(d, b2.ID, []string{kept.Name}); err != nil {
+	if err := store.DisableFedModelsNotIn(d, b2.ID, []string{kept.Name}); err != nil {
 		t.Fatal(err)
 	}
-	// The unadvertised row is gone …
-	if n := countModelsByName(t, d, dropped.Name); n != 0 {
-		t.Fatalf("unadvertised model survived the prune: %d rows, want 0 (a stale row would stay servable)", n)
+	// The unadvertised row SURVIVES the prune (#168: its id and usage refs
+	// stay attributed) but is DISABLED and marked pruned …
+	var droppedEnabled, droppedPruned int
+	if err := d.QueryRow(`SELECT enabled, fed_pruned FROM models WHERE name=?`,
+		dropped.Name).Scan(&droppedEnabled, &droppedPruned); err != nil {
+		t.Fatalf("pruned row vanished: %v (want it to survive disabled, #168)", err)
 	}
-	// … and the advertised one survived with its id.
+	if droppedEnabled != 0 {
+		t.Errorf("pruned model enabled = %d, want 0 (a stale row would stay servable)", droppedEnabled)
+	}
+	if droppedPruned != 1 {
+		t.Errorf("pruned model fed_pruned = %d, want 1 (the upsert must be able to tell this from an admin disable)", droppedPruned)
+	}
+	// … and is NOT servable: ModelByName refuses a disabled row.
+	if _, _, err := store.ModelByName(d, dropped.Name); err == nil {
+		t.Errorf("pruned model still resolves via ModelByName — a disabled row must not serve")
+	}
+	// … and the advertised one survived with its id, still enabled.
+	var keptEnabled int
+	if err := d.QueryRow(`SELECT enabled FROM models WHERE name=?`, kept.Name).Scan(&keptEnabled); err != nil {
+		t.Fatal(err)
+	}
+	if keptEnabled != 1 {
+		t.Errorf("advertised model enabled = %d, want 1", keptEnabled)
+	}
 	if n := countModelsByName(t, d, kept.Name); n != 1 {
 		t.Fatalf("advertised model = %d rows, want 1", n)
 	}
