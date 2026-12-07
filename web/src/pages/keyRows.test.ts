@@ -144,6 +144,10 @@ test('the delete refresh is awaited before the success toast (#141)', () => {
 /** Every guard value the row's pending map can hold for a key row. */
 const GUARDS = [undefined, 'create', 'revoke', 'rotate', 'delete'];
 
+/** Every action that arms a ConfirmButton through confirmKey. The servers cell
+ *  gained 'rotate' in #180, so the disjointness rule has to cover it too. */
+const ACTIONS = ['revoke', 'delete', 'rotate'] as const;
+
 test('Revoke and Delete can never be handed the same React key', () => {
   // The whole fix in one line: for every guard state, the two actions in the
   // cell must produce different keys — otherwise React may match them.
@@ -161,7 +165,7 @@ test('the key namespace is injective over (action, guard)', () => {
   // so a fiber can never be handed to a different action OR survive a change of
   // guard — which is the remount the key was added for in the first place.
   const seen = new Map<string, string>();
-  for (const action of ['revoke', 'delete'] as const) {
+  for (const action of ACTIONS) {
     for (const guard of GUARDS) {
       const key = confirmKey(action, guard);
       const owner = `${action}/${String(guard)}`;
@@ -170,13 +174,13 @@ test('the key namespace is injective over (action, guard)', () => {
       seen.set(key, owner);
     }
   }
-  assert.equal(seen.size, 2 * GUARDS.length, 'every pair produced its own key');
+  assert.equal(seen.size, ACTIONS.length * GUARDS.length, 'every pair produced its own key');
 });
 
 test('a guard that lands mid-arm still remounts the button', () => {
   // The original purpose of the key, kept intact by the prefix: an arm made
   // before the row guard arrived must not survive it.
-  for (const action of ['revoke', 'delete'] as const) {
+  for (const action of ACTIONS) {
     assert.notEqual(confirmKey(action, undefined), confirmKey(action, 'revoke'));
     assert.notEqual(confirmKey(action, undefined), confirmKey(action, 'delete'));
   }

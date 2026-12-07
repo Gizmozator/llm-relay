@@ -54,7 +54,15 @@ export function keyDeletable(k: ApiKey): boolean {
  *  Prefixing with the action makes the two key sets disjoint, so that
  *  transition always remounts. Disjointness only has to hold among siblings of
  *  one cell (React scopes keys to the array), so the same action prefix may
- *  legitimately appear in the servers table too. */
-export function confirmKey(action: 'revoke' | 'delete', guard: string | undefined): string {
+ *  legitimately appear in the servers table too.
+ *
+ *  The servers cell has that same shape with a different pair (#180): Rotate
+ *  token became a ConfirmButton, so 'rotate' joins the union — one cell, both
+ *  buttons armable, and a Rotate arm must not survive onto Delete any more than
+ *  a Revoke arm survives onto Delete above. */
+export function confirmKey(
+  action: 'revoke' | 'delete' | 'rotate',
+  guard: string | undefined,
+): string {
   return `${action}-${guard ?? 'idle'}`;
 }

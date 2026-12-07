@@ -114,13 +114,16 @@ nothing to dial, and the top bar shows the plain `spoke` chip); connections
 are added afterwards in their own card, which saves independently in any
 order. Every user mints their own `fed-…` server token on
 **My keys** and follows the **Connect server** guide (shown while the instance
-is a hub). A spoke can also attach to **several hubs at once**: the Federation
-page lists every hub connection with its own live status, and connections are
-added, edited, disabled or deleted there (the legacy single-hub form keeps
-working — it edits the primary connection). A connection's token is one you
-**paste in** from the hub's **My keys** page: it is stored on save and never
-shown again — the row carries a **set** badge to confirm it, and later reads only
-say a token is set.
+is a hub). That page also lists the tokens you have minted, each with the spoke's
+**Last seen** moment: the cell reads as a relative time and its tooltip carries
+the exact instant, because the page does not poll and "3 h ago" would otherwise
+sit there unchanged for the rest of the session. A spoke can also attach to
+**several hubs at once**: the Federation page lists every hub connection with
+its own live status, and connections are added, edited, disabled or deleted
+there (the legacy single-hub form keeps working — it edits the primary
+connection). A connection's token is one you **paste in** from the hub's **My
+keys** page: it is stored on save and never shown again — the row carries a
+**set** badge to confirm it, and later reads only say a token is set.
 A hub admin names the federation there (**Federation name**, **required for
 role=hub**, ≤64 characters): it is the identity spokes and peers see, so a hub
 save without one is refused with a 400 (switching the role select to hub
@@ -330,6 +333,9 @@ spoke served stay equal.
 **Security**: server tokens (`fed-…`) authenticate only the federation
 channel, never `/v1/*` (and API keys never the channel); they are hashed,
 shown once, rotatable, and disabling a peer drops its live channel at once.
+Rotating a token asks you to confirm first, because the old value dies at that
+moment: the spoke's channel drops and it cannot reconnect until its owner is
+given the new token.
 Spoke-local usernames never leave the spoke — the hub stamps its own identity
 onto forwarded traffic and is the attribution authority for the ledger. The
 channel is **TLS-only**: a spoke's hub URL must be `https://`, and against a

@@ -268,7 +268,7 @@ export default function KeysPage() {
       <section className="panel">
         {keys.loading && !keys.data ? (
           <Loading />
-        ) : keys.error ? (
+        ) : keys.error && (!keys.data || keys.data.length === 0) ? (
           <Banner>{keys.error}</Banner>
         ) : !keys.data || keys.data.length === 0 ? (
           <Empty label="No API keys yet. Create one above." />
@@ -276,11 +276,38 @@ export default function KeysPage() {
           // Every key is revoked and folded away: the table is empty, but
           // "No API keys yet" would be a lie — say what is hidden instead
           // (#148: hiding must never read as losing).
+          //
+          // HAZARD (#180 review): this branch carries no refresh-failure note,
+          // so a reload that fails while every key is revoked leaves the panel
+          // asserting a count it can no longer verify. Unreachable today —
+          // nothing calls keys.reload() while allHidden and this page does not
+          // poll — but #188 adds a visibility-aware poll here and makes it
+          // live. When that lands, hoist the note out of the table branch to
+          // just above this ternary chain, gated on
+          // `keys.error && keys.data && keys.data.length > 0` (the
+          // Backends.tsx:211/235 shape): that covers this branch and the table
+          // branch from one place, and the data guard keeps it from
+          // double-messaging the bare-error banner above.
           <Empty
             label={`No active keys — all ${view.revoked} of your keys are revoked.`}
           />
         ) : (
-          <div className="table-scroll">
+          <>
+            {/* A failed reload must not replace the table (#180, the two-case
+                pattern of Models / Users / AdminModels): useLoad keeps `data`
+                across a failed reload, so the retained rows stay and the
+                failure rides above them with a retry — the operator can still
+                read the names and prefixes and revoke a key. Only the no-data
+                case above swaps the panel for the bare banner. */}
+            {keys.error && (
+              <Banner>
+                Refresh failed — showing the last loaded keys: {keys.error}{' '}
+                <button className="btn small" onClick={() => keys.reload()}>
+                  Retry
+                </button>
+              </Banner>
+            )}
+            <div className="table-scroll">
             <table>
               <thead>
                 <tr>
@@ -356,7 +383,8 @@ export default function KeysPage() {
                 ))}
               </tbody>
             </table>
-          </div>
+            </div>
+          </>
         )}
         {view.revoked > 0 && (
           // Outside the conditional above on purpose: when every key is
@@ -380,12 +408,23 @@ export default function KeysPage() {
           <h3>My servers</h3>
           {peers.loading && !peers.data ? (
             <Loading />
-          ) : peers.error ? (
+          ) : peers.error && (!peers.data || peers.data.length === 0) ? (
             <Banner>{peers.error}</Banner>
           ) : !peers.data || peers.data.length === 0 ? (
             <Empty label="No server tokens yet. Create one above (type: Server token)." />
           ) : (
-            <div className="table-scroll">
+            <>
+              {/* The same two-case rule as the key table above (#180): a failed
+                  reload keeps the rows and says so beside them, with a retry. */}
+              {peers.error && (
+                <Banner>
+                  Refresh failed — showing the last loaded server tokens: {peers.error}{' '}
+                  <button className="btn small" onClick={() => peers.reload()}>
+                    Retry
+                  </button>
+                </Banner>
+              )}
+              <div className="table-scroll">
               <table>
                 <thead>
                   <tr>
@@ -402,7 +441,13 @@ export default function KeysPage() {
                     <tr key={p.id}>
                       <td>{p.name}</td>
                       <td className="nowrap">{fmtDateTime(p.created_at)}</td>
-                      <td className="nowrap">{p.last_seen ? fmtAgo(p.last_seen) : 'never'}</td>
+                      {/* fmtAgo is computed once per render and this page does
+                          not poll, so the relative text freezes for the whole
+                          session (#180) — the tooltip gives the exact instant,
+                          the AdminFederation servers table's shape. */}
+                      <td className="nowrap" title={p.last_seen ? fmtDateTime(p.last_seen) : undefined}>
+                        {p.last_seen ? fmtAgo(p.last_seen) : 'never'}
+                      </td>
                       <td className="mono">{p.version || '—'}</td>
                       <td>
                         {p.enabled ? (
@@ -414,26 +459,23 @@ export default function KeysPage() {
                       <td className="actions">
                         {/* One row-level guard covers both actions: while
                             either holds the row, both buttons go inert and
-                            begin() refuses the other (#55). The Delete
-                            ConfirmButton remounts on guard change (key):
-                            an arm made before the guard landed must not
-                            survive it (scan2 ocr round — disabled clears
-                            the button, not the arm). Namespaced like the
-                            key rows' buttons so no ConfirmButton in this
-                            file keys off the bare guard value: only this
-                            cell has one ConfirmButton today, and the next
-                            one must not be able to inherit its arm. */}
-                        <button
-                          className="btn small"
+                            begin() refuses the other (#55). Both ConfirmButtons
+                            remount on guard change (key): an arm made before the
+                            guard landed must not survive it (scan2 ocr round —
+                            disabled clears the button, not the arm), and the
+                            per-action namespace keeps the two arms disjoint, so
+                            Rotate cannot inherit Delete's arm when the row
+                            re-renders (#148 rule). Rotate is armed for the same
+                            reason Delete is (#180): it invalidates a live
+                            credential, and the blast radius is the peer's
+                            tunnel, not this browser. */}
+                        <ConfirmButton
+                          key={confirmKey('rotate', pending[`peer-${p.id}`])}
+                          label={pending[`peer-${p.id}`] === 'rotate' ? 'Rotating…' : 'Rotate token'}
+                          title="Rotating invalidates the current token immediately — the spoke's tunnel drops and it cannot reconnect until its owner is given the new token."
                           disabled={pending[`peer-${p.id}`] !== undefined}
-                          onClick={() => rotatePeer(p.id, p.name)}
-                        >
-                          {pending[`peer-${p.id}`] === 'rotate'
-                            ? 'Rotating…'
-                            : pending[`peer-${p.id}`] === 'delete'
-                              ? 'Deleting…'
-                              : 'Rotate token'}
-                        </button>
+                          onConfirm={() => rotatePeer(p.id, p.name)}
+                        />
                         <ConfirmButton
                           key={confirmKey('delete', pending[`peer-${p.id}`])}
                           label="Delete"
@@ -445,7 +487,8 @@ export default function KeysPage() {
                   ))}
                 </tbody>
               </table>
-            </div>
+              </div>
+            </>
           )}
         </section>
       )}
