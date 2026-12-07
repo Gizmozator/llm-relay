@@ -12,7 +12,7 @@ Settings keys `federation_role` (`standalone` default | `hub` | `spoke`), `fed_n
 
 ## Peers (hub side) & tokens
 
-`peers` row = one spoke: `{name, owner_user_id, key_hash, enabled, last_seen, version}`. Self-service: `POST /api/peers {name}` mints `fed-`+40hex token (shown once, owner=creator); `GET /api/peers`; rotate/delete own. Admin: `GET /api/admin/peers` (+`online`,`version_state`,`shared_models`), rotate/PATCH `{enabled}`/delete any. Disable/rotate/delete kick the live channel immediately; sweeps catch bypasses ≤30 s.
+`peers` row = one spoke: `{name, owner_user_id, key_hash, enabled, last_seen, version}`. Self-service: `POST /api/peers {name}` mints `fed-`+40hex token (shown once, owner=creator); `GET /api/peers`; rotate/delete own. Admin: `GET /api/admin/peers` (+`online`,`version_state`,`shared_models`), rotate/PATCH `{enabled}`/delete any. Disable/rotate/delete kick the live channel immediately; sweeps catch bypasses ≤30 s. The admin Servers row asks before it does damage (#181): Rotate and Delete are two-step confirms, Rotate's title naming the kick and the lockout that lasts until the peer's owner pastes the new token, and each button's arm is keyed on the row's peer id plus its own action so an arm made for one row cannot be handed to another by a poll.
 
 ## Hub connections (spoke side, ticket #24)
 

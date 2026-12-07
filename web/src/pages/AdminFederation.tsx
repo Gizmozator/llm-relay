@@ -750,10 +750,29 @@ export default function AdminFederationPage() {
                         />
                       </td>
                       <td className="actions">
-                        <button className="btn small" onClick={() => rotate(p)}>
-                          Rotate token
-                        </button>
-                        <ConfirmButton label="Delete" onConfirm={() => remove(p)} />
+                        {/* #181: rotating is a credential kill — the peer's
+                            tunnel drops the moment the token changes and it
+                            cannot dial back in until its owner pastes the new
+                            one — so one click must not do it. Same shape as
+                            the peering drawer's Rotate. Both buttons in this
+                            cell key their arm on the row's identity plus
+                            their own action: ConfirmButton keeps the arm in
+                            its fiber and a fiber is reused by key, so an arm
+                            made for one peer must never be handed to another
+                            row by a poll, and Rotate's arm must never be
+                            inherited by Delete (the #148/#180 lesson from
+                            the Keys page). */}
+                        <ConfirmButton
+                          key={`peer-${p.id}-rotate`}
+                          label="Rotate token"
+                          title="Rotate this server's token? Its tunnel drops now and it cannot reconnect until its owner pastes the new token."
+                          onConfirm={() => rotate(p)}
+                        />
+                        <ConfirmButton
+                          key={`peer-${p.id}-delete`}
+                          label="Delete"
+                          onConfirm={() => remove(p)}
+                        />
                       </td>
                     </tr>
                     {expanded === p.id && (
