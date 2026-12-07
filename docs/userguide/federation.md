@@ -117,13 +117,13 @@ order. Every user mints their own `fed-…` server token on
 is a hub). That page also lists the tokens you have minted, each with the spoke's
 **Last seen** moment: the cell reads as a relative time and its tooltip carries
 the exact instant, because the page does not poll and "3 h ago" would otherwise
-sit there unchanged for the rest of the session. A spoke can also attach to **several hubs at once**: the Federation
-page lists every hub connection with its own live status, and connections are
-added, edited, disabled or deleted there (the legacy single-hub form keeps
-working — it edits the primary connection). A connection's token is one you
-**paste in** from the hub's **My keys** page: it is stored on save and never
-shown again — the row carries a **set** badge to confirm it, and later reads only
-say a token is set.
+sit there unchanged for the rest of the session. A spoke can also attach to
+**several hubs at once**: the Federation page lists every hub connection with
+its own live status, and connections are added, edited, disabled or deleted
+there (the legacy single-hub form keeps working — it edits the primary
+connection). A connection's token is one you **paste in** from the hub's **My
+keys** page: it is stored on save and never shown again — the row carries a
+**set** badge to confirm it, and later reads only say a token is set.
 A hub admin names the federation there (**Federation name**, **required for
 role=hub**, ≤64 characters): it is the identity spokes and peers see, so a hub
 save without one is refused with a 400 (switching the role select to hub

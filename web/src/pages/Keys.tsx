@@ -276,6 +276,18 @@ export default function KeysPage() {
           // Every key is revoked and folded away: the table is empty, but
           // "No API keys yet" would be a lie — say what is hidden instead
           // (#148: hiding must never read as losing).
+          //
+          // HAZARD (#180 review): this branch carries no refresh-failure note,
+          // so a reload that fails while every key is revoked leaves the panel
+          // asserting a count it can no longer verify. Unreachable today —
+          // nothing calls keys.reload() while allHidden and this page does not
+          // poll — but #188 adds a visibility-aware poll here and makes it
+          // live. When that lands, hoist the note out of the table branch to
+          // just above this ternary chain, gated on
+          // `keys.error && keys.data && keys.data.length > 0` (the
+          // Backends.tsx:211/235 shape): that covers this branch and the table
+          // branch from one place, and the data guard keeps it from
+          // double-messaging the bare-error banner above.
           <Empty
             label={`No active keys — all ${view.revoked} of your keys are revoked.`}
           />

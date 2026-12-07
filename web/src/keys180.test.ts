@@ -63,6 +63,13 @@ test('#180 the server-token table keeps its rows on a failed refresh too', () =>
     'Refresh failed — showing the last loaded server tokens',
     'the peers stale-data banner',
   );
+  // Same position semantics as the key table above: the note belongs inside the
+  // branch that has rows. Hoisted above the empty branch it would fire with no
+  // rows to stale and double-message the bare-error banner (#115).
+  assert.ok(
+    banner > at(keys, 'No server tokens yet', 'the peers empty branch'),
+    'the peers stale banner must not sit above the no-data branches',
+  );
   assert.ok(
     banner < at(keys, 'peers.data.map', 'the server-token rows'),
     'the peers stale banner must be inside the branch that renders the rows',
