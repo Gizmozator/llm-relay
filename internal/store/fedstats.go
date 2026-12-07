@@ -305,12 +305,36 @@ const servedBackendLocalU = `(b.base_url IS NULL OR NOT (` + syntheticWhereB + `
 // fires and the #151 rule silently stops applying. The LEFT JOIN shape is what
 // keeps every pre-#169 NULL model_uid row falling back to u.model_id.
 //
-// #173 widens the same term to the write-time stamp (LEFT JOIN backends +
-// COALESCE(b_self.owner_user_id, u.served_owner_user_id)) because the owner
-// pass now credits through it: a row whose model row was hard-deleted is
-// CREDITED from the stamp, so calling it "unowned" here would drop the incoming
-// half alone and move one gross column without its partner — the failure mode
-// this rule exists to avoid, arriving from the other side.
+// #173 widens the same term to the write-time stamp — the backend lookup stays
+// a LEFT join in MEANING (`COALESCE(b_self.owner_user_id, u.served_owner_user_id)`)
+// — because the owner pass now credits through it: a row whose model row was
+// hard-deleted is CREDITED from the stamp, so calling it "unowned" here would
+// drop the incoming half alone and move one gross column without its partner —
+// the failure mode this rule exists to avoid, arriving from the other side.
+//
+// #178: the identity and backend lookups are SCALAR SUBQUERIES (the same idiom
+// `servedOwnerPass1` uses), not joins, and that is a performance law rather than
+// a style preference. Written as
+//
+//	FROM models m_self LEFT JOIN model_identity mi_self ON mi_self.uid = u.model_uid
+//	LEFT JOIN backends b_self ON b_self.id = m_self.backend_id
+//	WHERE m_self.id = COALESCE(mi_self.model_id, u.model_id)
+//
+// the value being sought is derived from a LEFT-JOINed table, so the planner
+// cannot seek `models`' primary key: the plan becomes `SCAN m_self USING
+// COVERING INDEX` — a full walk of the catalog ONCE PER OUTER usage row.
+// Measured on a scratch hub (100k usage rows in the window, 100k rows scanned
+// per query): 0.40 s at 100 models → 19.7 s at 5 000 models, linear in catalog
+// size, so a hub that materializes many peer models degrades toward the shape
+// that once made `FedLocalOnlyUsers` time out the dashboard while holding a
+// pooled connection. The scalar form seeks the PK (`SEARCH m_self USING INTEGER
+// PRIMARY KEY`) and measured 0.09 s / 0.12 s for byte-identical answers — 4× at
+// 100 models, 164× at 5 000. Pinned by TestSpokeSelfUsePlanSeeksModelsPK.
+//
+// Do NOT "tidy" this back into joins. The two forms answer identically — a
+// scalar subquery yields NULL for exactly the rows a LEFT join leaves the table
+// unjoined (no identity row, no backend row), so COALESCE falls back on the
+// stamp in the same two cases — and only one of them scales.
 //
 // Shared by BOTH folds of the pair (the hub-owner pass and the incoming pass)
 // so they cannot drift; pinned by TestFedUserTotalsSpokeSelfUsePair.
@@ -320,10 +344,10 @@ const spokeSelfUseWhereU = `NOT (u.fed_direction = 'served' AND u.fed_user != ''
 				AND COALESCE(hc.hub_owner_name,'') != ''
 				AND hc.hub_owner_name = u.fed_user)
 		AND EXISTS (SELECT 1 FROM models m_self
-			LEFT JOIN model_identity mi_self ON mi_self.uid = u.model_uid
-			LEFT JOIN backends b_self ON b_self.id = m_self.backend_id
-			WHERE m_self.id = COALESCE(mi_self.model_id, u.model_id)
-				AND COALESCE(b_self.owner_user_id, u.served_owner_user_id) IS NOT NULL))`
+			WHERE m_self.id = COALESCE((SELECT mi_self.model_id FROM model_identity mi_self
+					WHERE mi_self.uid = u.model_uid), u.model_id)
+				AND COALESCE((SELECT b_self.owner_user_id FROM backends b_self
+					WHERE b_self.id = m_self.backend_id), u.served_owner_user_id) IS NOT NULL))`
 
 // addFedCounts folds one aggregated bucket into another. The rollups
 // accumulate per key so a key seen in several rows (or re-touched across
