@@ -24,6 +24,7 @@ package store
 import (
 	"database/sql"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -66,26 +67,33 @@ func planDetail(t *testing.T, d *sql.DB, query string) []string {
 	return out
 }
 
-// The two queries that interpolate the predicate, rebuilt from the SAME consts
-// FedUserTotals uses (so the plan under test is the plan production runs).
+// The two queries that interpolate the predicate, transcribed from the two
+// production call sites in fedstats.go (the hub-owner pass and the incoming
+// pass) clause for clause: same SELECT list (servedOwnerU, the '(deleted user)'
+// label default, fedCountAggs), same joins, same WHERE, same GROUP BY. Sharing
+// the consts is not enough on its own — the pass's own grouping and aggregate
+// shape feed the planner too, so a planner change to the GROUPed form is only
+// caught if this mirror has the GROUP BY and the aggregates. If a call site
+// changes shape, this mirror has to change with it.
 func selfUsePlanQueries() map[string]string {
-	ownerWhere := `u.fed_direction != '' AND u.fed_peer_id IS NULL AND ` + servedOwnerU + ` IS NOT NULL
-			AND u.ts >= ? AND (u.user_id IS NULL OR u.user_id != ` + servedOwnerU + `)
-			AND ` + servedBackendLocalU + ` AND ` + spokeSelfUseWhereU
+	ownerWhere := `u.fed_direction != '' AND u.fed_peer_id IS NULL AND ` + servedOwnerU + ` IS NOT NULL AND u.ts >= ?
+			AND (u.user_id IS NULL OR u.user_id != ` + servedOwnerU + `)
+			AND ` + servedBackendLocalU + `
+			AND ` + spokeSelfUseWhereU
 	return map[string]string{
 		// pass 5 (spoke incoming): usage_log alone, so it isolates the predicate.
-		"incoming pass": `SELECT COALESCE(u.fed_conn_id, 0), COUNT(*) FROM usage_log u
-			WHERE u.fed_direction = 'served' AND (u.user_id IS NULL OR u.user_id = 0)
-				AND u.ts >= ? AND ` + spokeSelfUseWhereU + `
-			GROUP BY COALESCE(u.fed_conn_id, 0)`,
+		"incoming pass": `SELECT COALESCE(u.fed_conn_id, 0), ` + fedCountAggs + `
+			FROM usage_log u WHERE u.fed_direction = 'served' AND (u.user_id IS NULL OR u.user_id = 0) AND u.ts >= ?
+				AND ` + spokeSelfUseWhereU + ` GROUP BY COALESCE(u.fed_conn_id, 0)`,
 		// pass 2 (hub-owner): the predicate on top of the pass's own joins.
-		"hub-owner pass": `SELECT ` + servedOwnerU + `, COALESCE(us.username,''), COUNT(*)
+		"hub-owner pass": `SELECT ` + servedOwnerU + `, COALESCE(us.username,'(deleted user)'), ` + fedCountAggs + `
 			FROM usage_log u
 			LEFT JOIN model_identity mi ON mi.uid = u.model_uid
 			LEFT JOIN models m ON m.id = COALESCE(mi.model_id, u.model_id)
 			LEFT JOIN backends b ON b.id = m.backend_id
 			LEFT JOIN users us ON us.id = ` + servedOwnerU + `
-			WHERE ` + ownerWhere,
+			WHERE ` + ownerWhere + `
+			GROUP BY ` + servedOwnerU + `, us.username`,
 	}
 }
 
@@ -114,30 +122,78 @@ func TestSpokeSelfUsePlanSeeksModelsPK(t *testing.T) {
 	}
 }
 
+// spokeSelfUseSource returns the store package's non-test Go source concatenated
+// (so the pins watch the whole package, not one file whose name happens to be
+// right today) plus the name of the file that DECLARES spokeSelfUseWhereU. A
+// const that moves to a file of its own is a legitimate refactor and must not
+// surface as `open fedstats.go: no such file or directory`; a const that
+// disappears is the invariant breaking, and that is what the failure says.
+func spokeSelfUseSource(t *testing.T) (string, string) {
+	t.Helper()
+	const decl = "const spokeSelfUseWhereU = `"
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatalf("list the package's source files: %v", err)
+	}
+	var (
+		text     strings.Builder
+		declFile string
+	)
+	for _, name := range files {
+		// The pins themselves name the const and quote its SQL, so only
+		// production source can be the single copy they count.
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		if strings.Contains(string(src), decl) {
+			if declFile != "" {
+				t.Fatalf("spokeSelfUseWhereU is declared in both %s and %s — the #178 rule is ONE "+
+					"shared predicate that both folds interpolate", declFile, name)
+			}
+			declFile = name
+		}
+		text.Write(src)
+		text.WriteByte('\n')
+	}
+	if declFile == "" {
+		t.Fatal("no non-test file in this package declares `const spokeSelfUseWhereU` — the #178 " +
+			"invariant is that the spoke self-use predicate exists exactly once in the store package " +
+			"and BOTH folds of the hub-owner/incoming pair interpolate that one const. If it moved out " +
+			"of internal/store, this pin moves with it; deleting it re-opens the defect.")
+	}
+	return text.String(), declFile
+}
+
 // TestSpokeSelfUsePredicateIsOneScalarConst pins the two laws the plan pin
 // cannot see: the predicate exists exactly ONCE (both folds of the pair read
 // the same const, so they cannot drift), and it is the SCALAR shape — no joins
 // inside the second EXISTS.
 func TestSpokeSelfUsePredicateIsOneScalarConst(t *testing.T) {
-	src, err := os.ReadFile("fedstats.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := string(src)
+	text, declFile := spokeSelfUseSource(t)
 
-	// One definition + the two call sites (the hub-owner pass and the incoming
-	// pass) that must both interpolate it.
-	if n := strings.Count(text, "spokeSelfUseWhereU"); n < 3 {
-		t.Errorf("spokeSelfUseWhereU appears %d times in fedstats.go, want >= 3 "+
-			"(the const plus BOTH folds of the pair — one shared predicate is the rule)", n)
+	// Both folds (the hub-owner pass and the incoming pass) must INTERPOLATE the
+	// const. Counting the bare name would be satisfied by the prose that explains
+	// it, and a fold that dropped the predicate or hand-copied it would still pass;
+	// the Go concatenation operator in front of the name is only there if the fold
+	// really reads the shared const.
+	if n := strings.Count(text, "+ spokeSelfUseWhereU"); n != 2 {
+		t.Errorf("`+ spokeSelfUseWhereU` is interpolated %d times in the store package's non-test "+
+			"source (const declared in %s), want 2 — the hub-owner pass and the incoming pass each "+
+			"once. One shared predicate is the rule: a fold that drops it or copies it is how the "+
+			"pair drifts apart (#178)", n, declFile)
 	}
 	// The raw text may not be hand-copied anywhere: the const is the only copy.
 	// (The marker is the const's own `EXISTS (SELECT 1 FROM ...` opener — the
 	// comment block quotes the join form it replaced, so a looser marker would
 	// match the warning as well as the code.)
 	if n := strings.Count(text, "EXISTS (SELECT 1 FROM models m_self"); n != 1 {
-		t.Errorf("`EXISTS (SELECT 1 FROM models m_self` appears %d times, want 1 (the const "+
-			"definition) — a hand-copied variant is how the two folds drift apart", n)
+		t.Errorf("`EXISTS (SELECT 1 FROM models m_self` appears %d times in the store package's "+
+			"non-test source, want 1 (the const definition) — a hand-copied variant is how the "+
+			"two folds drift apart", n)
 	}
 
 	// The const body itself: scalar subqueries, no joins.
