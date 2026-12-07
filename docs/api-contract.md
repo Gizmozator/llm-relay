@@ -686,10 +686,12 @@ health, drain, `/v1/models` and metering treat them like local rows.
 Rules: upsert by `(backend,name)` keeps row ids stable across catalog
 churn; a frame prunes what it no longer advertises (subject to the
 null-vs-empty rule above — a section with no data never prunes); a peer
-delete removes its backend and rows; startup and role transitions purge
-all synthetic rows (they are rebuilt from live frames), and the purge also
-returns federated-group members to `public` — leaving the federation
-undoes what a federated group did to a local model. The materializer's
+delete removes its backend and rows; a role transition purges
+all synthetic rows (they are rebuilt from live frames) — a restart
+reconciles instead, upserting by (backend, name) and keeping ids (#155) —
+and the purge returns federated-group members to their recorded pre-join
+visibility (`prev_visibility`), so leaving the federation undoes what a
+federated group did to a local model. The materializer's
 UPDATE arms never write `enabled`, `visibility` or `fed_visibility`, so an
 admin's edit of those three on a hub-borrowed row is **durable** (#116): a
 provider re-push cannot resurrect a disabled row or undo a share override
