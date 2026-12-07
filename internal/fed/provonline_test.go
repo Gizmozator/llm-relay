@@ -73,7 +73,7 @@ func newToggleEngine(t *testing.T) *toggleEngine {
 }
 
 // shareOnEngine shares a model whose backend answers from a toggleEngine.
-func shareOnEngine(t *testing.T, r *relay, name string, e *toggleEngine) {
+func shareOnEngine(t *testing.T, r *relay, name string, e *toggleEngine) *store.Model {
 	t.Helper()
 	b, err := store.CreateBackend(r.db, "engine-"+name, e.srv.URL, "")
 	if err != nil {
@@ -87,6 +87,7 @@ func shareOnEngine(t *testing.T, r *relay, name string, e *toggleEngine) {
 		t.Fatal(err)
 	}
 	r.mgr.CatalogChanged()
+	return m
 }
 
 // providerFlag reads the materialized row's persisted provider stamp; -1 =

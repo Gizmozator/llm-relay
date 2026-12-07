@@ -303,7 +303,12 @@ members or that a pool stands behind the name. The shared entry carries
 conservative numbers (the smallest member's context) and the **union** of the
 shared members' declared modalities — a pool with one image-capable member
 publishes image input, because that is what this spoke's own gate already
-admits (#147). Its four prices are published **uniform across the shared
+admits (#147). That union is folded over the members whose engine is
+**reachable** (#172): an image capability that only a down member has is not
+published, and it comes back on its own when that engine answers again — no
+operator edit needed. Health moves the modalities and nothing else: the
+prices, context and limits describe what the pool *is*, so a member that is
+merely offline keeps its say in them. Its four prices are published **uniform across the shared
 members** — or, when the group picked a
 **hub price** (the member whose prices label the whole pool), from that member
 even when the others disagree: the picker lives in the group's drawer on the

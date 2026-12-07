@@ -83,7 +83,16 @@ type PublishReport struct {
 // the publish validation rejects. Problems carries one actionable line per
 // exclusion (empty when the set is clean); it is a notice list, not an
 // error — a non-nil err is the only failure.
-func SpokePublishReport(db *sql.DB) (*PublishReport, error) {
+//
+// `online` is the provider-health predicate (#172): the merged group entry's
+// modality union is folded over the members whose engine is currently
+// reachable, so the hub never advertises a capability that only an offline
+// member has. nil means no health cache is wired and every member counts —
+// the pre-#113 optimism, and what every non-fed caller and test wants. It
+// affects the MODALITY fold only: price, context and the other merged numbers
+// describe what the pool IS, not what is up right now, and a member that is
+// merely offline has not changed its price.
+func SpokePublishReport(db *sql.DB, online func(backendID int64) bool) (*PublishReport, error) {
 	// #136: both halves are read in ONE tx (deferred Rollback — this is a
 	// read-only snapshot). As two autocommit reads, a group-membership commit
 	// landing between them makes the set match neither the pre- nor the
@@ -105,7 +114,7 @@ func SpokePublishReport(db *sql.DB) (*PublishReport, error) {
 		entries = append(entries, spokePublishEntry{model: m})
 	}
 
-	groups, err := spokeShareableGroups(tx)
+	groups, err := spokeShareableGroups(tx, online)
 	if err != nil {
 		return nil, err
 	}
@@ -299,6 +308,11 @@ type spokeShareableGroup struct {
 	// (store.UnionModalities over eligible members), so the hub's gate and
 	// the spoke's gate agree about what the pooled name accepts. The raw
 	// stored CSVs accumulate in inCSVs/outCSVs and fold once at the end.
+	//
+	// #172: only members whose engine passed the `online` gate are collected.
+	// A capability that lives only on an offline member is not on offer, so it
+	// must not widen the published name — the hub would advertise it, admit
+	// the traffic, and the spoke would have nowhere to send it.
 	inCSVs  []string
 	outCSVs []string
 	inMods  []string
@@ -313,8 +327,11 @@ type spokeShareableGroup struct {
 // disabled drops out with them (the same "advertised ⇔ resolvable" rule
 // ListPublicCatalog applies locally). Takes dbExec so SpokePublishReport
 // can read it on its snapshot tx (#136).
-func spokeShareableGroups(q dbExec) ([]spokeShareableGroup, error) {
-	rows, err := q.Query(`SELECT g.id, g.name, m.price_in, m.price_out,
+//
+// `online` (#172) gates which members contribute to the modality union; nil
+// counts every member. It changes nothing else — see SpokePublishReport.
+func spokeShareableGroups(q dbExec, online func(backendID int64) bool) ([]spokeShareableGroup, error) {
+	rows, err := q.Query(`SELECT g.id, g.name, m.backend_id, m.price_in, m.price_out,
 		m.price_cache_read, m.price_cache_write, m.context_length, m.bench_tok_per_s,
 		m.concurrency_limit, m.busy_threshold_pct, m.max_tokens_cap, m.max_tokens_default,
 		m.fastpass_mode, m.fastpass_schedule, m.fastpass_limit, m.fastpass_slots,
@@ -335,6 +352,7 @@ func spokeShareableGroups(q dbExec) ([]spokeShareableGroup, error) {
 	for rows.Next() {
 		var id int64
 		var name string
+		var backendID int64
 		var priceIn, priceOut, cacheRe, cacheWr, ctx, conc, busy int64
 		var bench float64
 		var capV, defV int64
@@ -342,10 +360,19 @@ func spokeShareableGroups(q dbExec) ([]spokeShareableGroup, error) {
 		var fpLimit, fpSlots int64
 		var serverOwned int
 		var inCSV, outCSV string
-		if err := rows.Scan(&id, &name, &priceIn, &priceOut, &cacheRe, &cacheWr,
+		if err := rows.Scan(&id, &name, &backendID, &priceIn, &priceOut, &cacheRe, &cacheWr,
 			&ctx, &bench, &conc, &busy, &capV, &defV,
 			&fpMode, &fpSchedule, &fpLimit, &fpSlots, &serverOwned, &inCSV, &outCSV); err != nil {
 			return nil, err
+		}
+		// #172: an offline member is still a member — it keeps the group's
+		// price/context/etc. fold exactly as before — but its declared
+		// capabilities are not on offer right now, so they stay out of the
+		// union. A nil predicate means no health cache is wired.
+		live := online == nil || online(backendID)
+		var inCSVs, outCSVs []string
+		if live {
+			inCSVs, outCSVs = []string{inCSV}, []string{outCSV}
 		}
 		if busy == 0 {
 			// #136: 80 is the PROXY's fallback constant (busyPctThreshold,
@@ -371,7 +398,7 @@ func spokeShareableGroups(q dbExec) ([]spokeShareableGroup, error) {
 				scheduleOK: true,
 				minLimit:   fpLimit, minSlots: fpSlots,
 				serverOwned: serverOwned != 0,
-				inCSVs:      []string{inCSV}, outCSVs: []string{outCSV},
+				inCSVs:      inCSVs, outCSVs: outCSVs,
 			})
 			continue
 		}
@@ -381,9 +408,10 @@ func spokeShareableGroups(q dbExec) ([]spokeShareableGroup, error) {
 		}
 		// Modality fold (#147): union, so a member that gained a modality
 		// widens the pooled name — the same direction the local group view
-		// takes. Collected raw and folded once after the loop.
-		e.inCSVs = append(e.inCSVs, inCSV)
-		e.outCSVs = append(e.outCSVs, outCSV)
+		// takes. Collected raw and folded once after the loop. #172: an
+		// offline member contributes nothing (inCSVs is empty for it).
+		e.inCSVs = append(e.inCSVs, inCSVs...)
+		e.outCSVs = append(e.outCSVs, outCSVs...)
 		if priceIn != e.priceIn || priceOut != e.priceOut ||
 			cacheRe != e.priceCacheRe || cacheWr != e.priceCacheWr {
 			e.priceUniform = false

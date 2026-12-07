@@ -203,6 +203,28 @@ over its shareable members) are in
 [federation.md](federation.md) → *What a borrowed row declares about
 modalities*.
 
+**A group's published union is folded over its REACHABLE members (#172).** The
+union is a promise about what the pooled name will accept, and a promise an
+offline member made is not one the spoke can keep: with the vision engine down
+and a text-only engine up, the old union still said `image`, the hub's gate
+admitted vision traffic, and the spoke's member walk — which already skips
+offline members — dialed it to a model that cannot see it. So
+`SpokePublishReport(db, online)` folds the modality union over members whose
+backend passes the same #113 provider-health gate that stamps single-backend
+rows (`publishGate`, i.e. `HealthCache.CachedOnline`: never-probed counts as
+online), and a health flip already re-pushes the catalog through
+`BackendHealthChanged`, so the hub's copy narrows and restores itself with no
+operator action. Two boundaries keep the change surgical: a `nil` predicate (no
+health cache wired) counts every member, byte-for-byte the pre-#172 fold; and
+the gate moves the MODALITIES ONLY — price, context, limits and fast-pass still
+fold over every shareable member, because a member that is merely offline has
+not changed what it is, and re-folding the numbers on health would make the
+hub's copy flap and could re-fire the #59 price gate. On the serving side the
+same honesty is enforced per request: the group's candidate list is narrowed to
+members declaring every carried modality, and when none of the reachable
+members does the request is refused 503 + `Retry-After` (`no_capable_member`)
+rather than the gate's 400 — the capability is real, the engine may come back.
+
 ## Adding a new engine's modality shape
 
 1. **Get the real JSON.** `curl -s <engine>/v1/models` and keep the entry.

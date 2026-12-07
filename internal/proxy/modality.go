@@ -9,8 +9,10 @@
 // Fail-open on text (Decision 3): the scanners below report only NON-TEXT
 // modalities, so a corrupt or empty input set still admits plain text —
 // bad data must never silence a working text model. Groups gate on the
-// union over their eligible members (permissive; per-member capability
-// stays the engine's problem, documented). The OUTPUT side is NOT
+// union over their eligible members (permissive), and since #172 the member
+// walk narrows that union's promise to the members that actually declare what
+// the request carries — the pooled name may accept image, but no member that
+// cannot see it is ever dialed with it. The OUTPUT side is NOT
 // enforced — declared output is advertising, not a wall (non-goal in the
 // plan; documented at the field).
 package proxy
@@ -18,6 +20,7 @@ package proxy
 import (
 	"encoding/json"
 	"net/http"
+	"strconv"
 
 	"llm-relay/internal/store"
 )
@@ -144,28 +147,55 @@ func scanPartsDepth(raw json.RawMessage, types map[string]string, carried map[st
 	}
 }
 
-// modalityGate returns the first carried modality (canonical sorted order,
-// so the answer is deterministic when several are missing) that the
-// resolved target does not declare, or "" when the request may proceed.
-func modalityGate(endpoint string, body []byte, tgt *store.Target) string {
-	var carried map[string]bool
+// carriedForEndpoint reports which NON-TEXT modalities a request claims,
+// including the claims the JSON scanners cannot read: an upload to an STT
+// endpoint IS audio input (#120 Decision 5), an upload to an image-editing
+// endpoint IS image input (#121 Decision 3) — endpoint-level and
+// unconditional, whatever the body says. Speech claims nothing: its input is
+// text, and text is never blocked.
+//
+// Split out of modalityGate because the group member walk (#172) must ask the
+// SAME question of the SAME body: the pooled name declares the union of its
+// members, and the member that actually answers has to cover what the request
+// carries. One scanner, two consumers — a second reader of the body is where
+// the gate and the walk would drift apart.
+func carriedForEndpoint(endpoint string, body []byte) map[string]bool {
 	switch endpoint {
 	case EpTranscriptions, EpTranslations:
-		// #120 Decision 5: an upload to an STT endpoint IS audio input,
-		// endpoint-level and unconditionally — the JSON scanners cannot (and
-		// need not) parse multipart to know it. Speech claims nothing: its
-		// input is text, and text is never blocked.
-		carried = map[string]bool{store.ModalityAudio: true}
+		return map[string]bool{store.ModalityAudio: true}
 	case EpImageEdits, EpImageVariations:
-		// #121 Decision 3: an upload to an image-editing endpoint IS image
-		// input, same endpoint-level law as the STT audio claim above —
-		// regardless of what the JSON scanners can read.
-		carried = map[string]bool{store.ModalityImage: true}
+		return map[string]bool{store.ModalityImage: true}
 	default:
-		carried = carriedModalities(endpoint, body)
+		return carriedModalities(endpoint, body)
 	}
+}
+
+// firstMissingModality returns the first carried modality (canonical sorted
+// order, so the answer is deterministic when several are missing) that the
+// declared set does not cover, or "" when it covers every one of them.
+// Canonical order is the sorted enum minus text — text is never carried and
+// never blocked: audio, image, video.
+func firstMissingModality(carried map[string]bool, declared []string) string {
+	set := make(map[string]bool, len(declared))
+	for _, d := range declared {
+		set[d] = true
+	}
+	for _, m := range []string{store.ModalityAudio, store.ModalityImage, store.ModalityVideo} {
+		if carried[m] && !set[m] {
+			return m
+		}
+	}
+	return ""
+}
+
+// modalityGate returns the first carried modality that the resolved target
+// does not declare ("" when the request may proceed) AND the carried set
+// itself, so the group member walk (#172) can narrow its candidates by the
+// same scan instead of reading the body a second time.
+func modalityGate(endpoint string, body []byte, tgt *store.Target) (string, map[string]bool) {
+	carried := carriedForEndpoint(endpoint, body)
 	if len(carried) == 0 {
-		return ""
+		return "", carried
 	}
 	var declared []string
 	switch tgt.Kind {
@@ -180,18 +210,7 @@ func modalityGate(endpoint string, body []byte, tgt *store.Target) string {
 			declared = tgt.Model.InputModalities
 		}
 	}
-	set := make(map[string]bool, len(declared))
-	for _, d := range declared {
-		set[d] = true
-	}
-	// Canonical order (sorted enum minus text — text is never carried and
-	// never blocked): audio, image, video.
-	for _, m := range []string{store.ModalityAudio, store.ModalityImage, store.ModalityVideo} {
-		if carried[m] && !set[m] {
-			return m
-		}
-	}
-	return ""
+	return firstMissingModality(carried, declared), carried
 }
 
 // writeModalityError answers the gate's refusal in the OpenAI error shape
@@ -203,6 +222,36 @@ func writeModalityError(w http.ResponseWriter, modality string) {
 			"message": "model does not accept " + modality + " input",
 			"type":    "invalid_request_error",
 			"code":    "unsupported_modality",
+		},
+	})
+}
+
+// writeGroupModalityUnavailable answers the case the union gate cannot see
+// (#172): the pooled name declares the modality — some member of the group
+// does — but no member that could serve THIS request right now does, because
+// every member that declares it is offline, draining or filtered out.
+//
+// It is a 503 + Retry-After, not the gate's 400: the capability is real and
+// the engine that has it may come back, and the documented status family here
+// is "503 = capacity (no eligible group member)". A 400 unsupported_modality
+// would tell the client this model can never take the input, which is a
+// different (and wrong) promise — the 400 stays reserved for a group whose
+// declared union genuinely does not cover the request.
+func writeGroupModalityUnavailable(w http.ResponseWriter, group, modality string) {
+	if modality == "" {
+		// Every carried modality is declared by SOME reachable member, but no
+		// single member declares them all (a multi-modality request spread
+		// across the pool). Name the whole request rather than nothing.
+		modality = "all of this request's"
+	}
+	w.Header().Set("Retry-After", "60")
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+		"error": map[string]string{
+			"message": "model group " + strconv.Quote(group) +
+				" has no available member that accepts " + modality +
+				" input: the members that declare it are offline or draining",
+			"type": "server_error",
+			"code": "no_capable_member",
 		},
 	})
 }

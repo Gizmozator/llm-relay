@@ -502,7 +502,7 @@ func (s *Server) fedSettingsView(f store.FederationSettings) map[string]any {
 			// "shares nothing, all clean" — the client must render the
 			// state as unavailable instead.
 		}
-		if rep, err := store.SpokePublishReport(s.DB); err == nil {
+		if rep, err := store.SpokePublishReport(s.DB, s.healthStatus().CachedOnline); err == nil {
 			names := make([]string, 0, len(rep.Models))
 			for _, m := range rep.Models {
 				names = append(names, m.Name)

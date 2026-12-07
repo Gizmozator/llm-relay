@@ -291,7 +291,7 @@ func TestSpokePublishGroupModalityUnion(t *testing.T) {
 	vision := localShareable(t, d, "pool-vision", []string{"image", "text"}, []string{"image"})
 	newGroup(t, d, "pool", text.ID, vision.ID)
 
-	rep, err := store.SpokePublishReport(d)
+	rep, err := store.SpokePublishReport(d, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +318,7 @@ func TestSpokePublishGroupModalityUnion(t *testing.T) {
 	setModsCSV(t, d, plainA.ID, "", "")
 	setModsCSV(t, d, plainB.ID, "", "")
 	newGroup(t, d, "flat", plainA.ID, plainB.ID)
-	rep, err = store.SpokePublishReport(d)
+	rep, err = store.SpokePublishReport(d, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -342,7 +342,7 @@ func TestSpokePublishGroupUnionIgnoresUnsharedMember(t *testing.T) {
 		t.Fatal(err)
 	}
 	newGroup(t, d, "u-pool", shared.ID, vision.ID)
-	rep, err := store.SpokePublishReport(d)
+	rep, err := store.SpokePublishReport(d, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

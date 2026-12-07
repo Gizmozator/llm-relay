@@ -170,7 +170,13 @@ refusal). **Text is never blocked** — even a model with
 an empty input set still gets plain text through (bad data must not silence a
 working model). **Groups gate on the union** of their enabled members: a pool
 that routes a vision member accepts image (which member serves stays the
-relay's routing decision). The gate reads the STORED row — the engine's live
+relay's routing decision) — but **the member that answers must be able to keep
+that promise** (#172): a request carrying image input is only ever offered to
+members that declare image, so a pooled name never sends vision traffic to a
+text-only member. When the members that declare the modality are all offline or
+draining the request is refused **503** with `Retry-After` (the capability is
+real and its engine may come back — that is why it is not the gate's 400).
+The gate reads the STORED row — the engine's live
 claims are never consulted at request time, so what the drawer shows is exactly
 what the relay means.
 
@@ -185,7 +191,10 @@ different set — see the Federation guide) — the provider's own drawer is whe
 that pair is corrected. A borrowed row from a peer that predates this release
 reads `text`/`text` until that peer upgrades. A spoke's model group publishes
 the union over the members
-it shares, so the pooled name means the same thing on both boxes.
+it shares, so the pooled name means the same thing on both boxes — and since
+#172 that union is folded over the members whose engine is **reachable**, so a
+capability that lives only on a member that is currently down is not advertised
+to the hub either; it returns to the pooled name when that engine comes back.
 
 **The output side is advertising, not a wall.** Declared `output_modalities`
 tell clients what to expect; the relay does not verify what the engine returns

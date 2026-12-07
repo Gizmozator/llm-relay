@@ -636,7 +636,8 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	// reads the stored row (engine claims are never consulted at request
 	// time); text is never blocked; groups gate on their eligible-member
 	// union. See modality.go for the per-dialect scanners.
-	if blocked := modalityGate(endpoint, body, tgt); blocked != "" {
+	blocked, carried := modalityGate(endpoint, body, tgt)
+	if blocked != "" {
 		writeModalityError(w, blocked)
 		return
 	}
@@ -722,6 +723,19 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 				fmt.Sprintf("group %q has no available member: every member is disabled, draining, or unhealthy", tgt.Group.Name))
 			return
 		}
+		// #172: the union gate is permissive by design — the pooled name
+		// accepts whatever ANY member declares. Narrow the candidates to the
+		// members that can actually keep that promise for THIS request: with
+		// the capable member offline, draining or filtered out for this
+		// transport, the request must not be dialed to a member that cannot
+		// see the content it carries. Before Enter, so a refusal never
+		// occupies an InFlight slot.
+		capable, gap := capableMembers(eligible, carried)
+		if len(capable) == 0 {
+			writeGroupModalityUnavailable(w, tgt.Group.Name, gap)
+			return
+		}
+		eligible = capable
 		// Enter BEFORE ranking: the session-less ranking reads the InFlight
 		// counts, and a burst of siblings must each see the others' streams
 		// or they all read identical counts and herd onto one member. The

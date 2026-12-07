@@ -683,7 +683,7 @@ func (cc *catalogCtl) pushSpokeLocked() bool {
 	if len(conns) == 0 {
 		return true
 	}
-	report, err := store.SpokePublishReport(cc.db)
+	report, err := store.SpokePublishReport(cc.db, cc.mgr.publishGate())
 	if err != nil {
 		cc.mgr.opts.Log.Printf("fed: spoke shareable list: %v", err)
 		return false
@@ -714,7 +714,7 @@ func (cc *catalogCtl) pushSpokeLocked() bool {
 // — logged here, surfaced to the operator on the Federation page. It
 // reports whether the push delivered.
 func (cc *catalogCtl) pushSpokeConn(connID int64) bool {
-	report, err := store.SpokePublishReport(cc.db)
+	report, err := store.SpokePublishReport(cc.db, cc.mgr.publishGate())
 	if err != nil {
 		cc.mgr.opts.Log.Printf("fed: spoke shareable list: %v", err)
 		return false

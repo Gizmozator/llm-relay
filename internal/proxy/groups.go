@@ -164,3 +164,53 @@ func (h *Handler) eligibleMembers(ctx context.Context, members []store.GroupMemb
 	}
 	return out
 }
+
+// capableMembers narrows a group's reachable members to those declaring
+// EVERY modality the request carries (#172).
+//
+// The union gate is deliberately permissive: a pooled name accepts what ANY
+// of its members can do. That is only honest while a member that can actually
+// do it is on offer. With the image engine down and a text-only engine up,
+// the union still says "image", the gate admits the request, and the walk
+// would dial the text-only engine and let it decide what to do with pixels it
+// cannot see. The member that answers must be able to keep the promise the
+// pooled name made.
+//
+// It returns the narrowed set, and when that set is empty the modality to
+// name in the refusal: the first carried modality NO reachable member
+// declares, or "" when every carried modality is declared by someone but no
+// single member declares them all (a multi-modality request spread across the
+// pool — the caller names the whole request).
+//
+// A member that declares nothing reads as text-only (the column default), so
+// any carried non-text modality excludes it — the same reading the gate gives
+// a standalone row.
+func capableMembers(members []store.GroupMember, carried map[string]bool) ([]store.GroupMember, string) {
+	if len(carried) == 0 {
+		return members, ""
+	}
+	capable := make([]store.GroupMember, 0, len(members))
+	for _, mem := range members {
+		if memberAccepts(mem, carried) {
+			capable = append(capable, mem)
+		}
+	}
+	if len(capable) > 0 {
+		return capable, ""
+	}
+	declared, _ := store.UnionModalities(members, nil)
+	return nil, firstMissingModality(carried, declared)
+}
+
+// memberAccepts reports whether one member declares every carried modality.
+func memberAccepts(mem store.GroupMember, carried map[string]bool) bool {
+	if mem.Model == nil {
+		return false
+	}
+	for m := range carried {
+		if !slices.Contains(mem.Model.InputModalities, m) {
+			return false
+		}
+	}
+	return true
+}

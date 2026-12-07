@@ -74,7 +74,7 @@ func hasStr(ss []string, want string) bool {
 // verdict (#145) call store.SpokePublishReport directly.
 func publishSet(t *testing.T, d *sql.DB) ([]store.CatalogShareableModel, []string) {
 	t.Helper()
-	rep, err := store.SpokePublishReport(d)
+	rep, err := store.SpokePublishReport(d, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,7 @@ func TestSpokePublishSetPlainAndMerged(t *testing.T) {
 	}
 	halfID := newGroup(t, d, "half", m1.ID)
 
-	rep, err := store.SpokePublishReport(d)
+	rep, err := store.SpokePublishReport(d, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,7 +278,7 @@ func TestSpokePublishSetDuplicateNameGroupState(t *testing.T) {
 	setPrices(t, d, p2.ID, 100, 200, 10, 20)
 	gid := newGroup(t, d, "X", p1.ID, p2.ID)
 
-	rep, err := store.SpokePublishReport(d)
+	rep, err := store.SpokePublishReport(d, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +301,7 @@ func TestSpokePublishSetDuplicateNameGroupState(t *testing.T) {
 	if _, err := store.UpdateModel(d, plain.ID, ptr("X-plain"), nil, [4]*int64{}); err != nil {
 		t.Fatal(err)
 	}
-	rep, err = store.SpokePublishReport(d)
+	rep, err = store.SpokePublishReport(d, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +340,7 @@ func TestSpokePublishSetMixedPrices(t *testing.T) {
 	setPrices(t, d, m2.ID, 3, 2, 0, 0) // price_in differs
 	gid := newGroup(t, d, "mixpool", m1.ID, m2.ID)
 
-	rep, err := store.SpokePublishReport(d)
+	rep, err := store.SpokePublishReport(d, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -359,7 +359,7 @@ func TestSpokePublishSetMixedPrices(t *testing.T) {
 	if _, err := store.UpdateGroup(d, gid, nil, nil, nil, store.WithPriceSource(&m2.ID)); err != nil {
 		t.Fatal(err)
 	}
-	rep, err = store.SpokePublishReport(d)
+	rep, err = store.SpokePublishReport(d, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,7 +383,7 @@ func TestSpokePublishSetMixedPrices(t *testing.T) {
 	// price changes what publishes (the hub sees it through its existing
 	// change gate — no new machinery on the spoke side).
 	setPrices(t, d, m2.ID, 7, 2, 0, 0)
-	rep, err = store.SpokePublishReport(d)
+	rep, err = store.SpokePublishReport(d, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -398,7 +398,7 @@ func TestSpokePublishSetMixedPrices(t *testing.T) {
 	if _, err := store.UpdateGroup(d, gid, nil, nil, nil, store.WithPriceSource(nil)); err != nil {
 		t.Fatal(err)
 	}
-	rep, err = store.SpokePublishReport(d)
+	rep, err = store.SpokePublishReport(d, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -409,7 +409,7 @@ func TestSpokePublishSetMixedPrices(t *testing.T) {
 	// Aligning prices publishes it (no source needed — the next read/push
 	// re-checks).
 	setPrices(t, d, m2.ID, 1, 2, 0, 0)
-	rep, err = store.SpokePublishReport(d)
+	rep, err = store.SpokePublishReport(d, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -599,7 +599,7 @@ func TestSpokePublishSetPriceSourceUnshared(t *testing.T) {
 	gid := newGroup(t, d, "labelpool", src.ID, srv.ID)
 
 	// No source: the group publishes at the shareable member's own price.
-	rep, err := store.SpokePublishReport(d)
+	rep, err := store.SpokePublishReport(d, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -613,7 +613,7 @@ func TestSpokePublishSetPriceSourceUnshared(t *testing.T) {
 	if _, err := store.UpdateGroup(d, gid, nil, nil, nil, store.WithPriceSource(&src.ID)); err != nil {
 		t.Fatal(err)
 	}
-	rep, err = store.SpokePublishReport(d)
+	rep, err = store.SpokePublishReport(d, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -656,7 +656,7 @@ func TestSpokePublishSetPriceSourceDeleted(t *testing.T) {
 	if _, err := store.UpdateGroup(d, gid, nil, nil, nil, store.WithPriceSource(&m2.ID)); err != nil {
 		t.Fatal(err)
 	}
-	rep, err := store.SpokePublishReport(d)
+	rep, err := store.SpokePublishReport(d, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -670,7 +670,7 @@ func TestSpokePublishSetPriceSourceDeleted(t *testing.T) {
 	if err := store.DeleteModel(d, m2.ID); err != nil {
 		t.Fatal(err)
 	}
-	rep, err = store.SpokePublishReport(d)
+	rep, err = store.SpokePublishReport(d, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

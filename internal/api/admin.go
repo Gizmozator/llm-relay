@@ -2215,7 +2215,7 @@ func (s *Server) groupPublishStates() map[int64]store.GroupPublishState {
 	if s.fedRoleFromSettings() != store.FedRoleSpoke {
 		return nil
 	}
-	rep, err := store.SpokePublishReport(s.DB)
+	rep, err := store.SpokePublishReport(s.DB, s.healthStatus().CachedOnline)
 	if err != nil {
 		log.Printf("api: spoke publish report read failed: %v (group publish state omitted)", err)
 		return nil
