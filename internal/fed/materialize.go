@@ -342,9 +342,16 @@ func (m *materializer) applyModels(backendID int64, models []CatalogModel, slug 
 		// "unmeasured" sentinel (every fold treats 0 as unset), not a
 		// plausible-but-wrong value like a clamp — and the quarantine is
 		// logged, never silent.
+		//
+		// A NEGATIVE bench is refused here as well, unlike on the admin doors:
+		// MemberWeightInBounds admits negatives because a negative member
+		// WEIGHT is meaningful there ("seed from the model's benchmark"), but
+		// bench_tok_per_s is a MEASURED SPEED — a negative one carries no such
+		// meaning, it is garbage of exactly the class the ceiling exists to
+		// quarantine. Without this arm a peer could still store -1e300.
 		bench := cm.BenchTokPerS
-		if !store.MemberWeightInBounds(bench) {
-			m.logf("fed: shared model %q bench_tok_per_s %v out of range (max 1e12), "+
+		if bench < 0 || !store.MemberWeightInBounds(bench) {
+			m.logf("fed: shared model %q bench_tok_per_s %v out of range (0 .. 1e12), "+
 				"storing as unmeasured", canonical, bench)
 			bench = 0
 		}

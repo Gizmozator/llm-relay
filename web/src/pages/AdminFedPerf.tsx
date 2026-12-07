@@ -62,6 +62,12 @@ export default function FedPerfContent() {
   // up. nextShownWindow (pure, tested) adopts {win, data} only when a
   // fresh payload LANDS, so the label flips with the figures, never ahead
   // of them; a failed refresh keeps naming the window actually on screen.
+  //
+  // NOTE: the label below reads the ADOPTED PAYLOAD's own since/until, not
+  // shown.win — the `win` half of the pair is carried because that is
+  // nextShownWindow's contract (it adopts a PAIR, and the pair is what the
+  // effect flips atomically), but nothing renders it. Do not read the label
+  // as depending on the selection: it depends on the figures.
   const [shown, setShown] = useState<{ win: StatsWindow; data: FedPerfStats | null }>({
     win,
     data: null,

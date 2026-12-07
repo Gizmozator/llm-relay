@@ -1649,6 +1649,15 @@ func orDefault(v, def int64) int64 {
 // disable (#116, durable): a re-advertised pruned row is re-enabled by
 // UpsertFedModelGated, a re-pushed admin-disabled row is not.
 //
+// The mark is stamped ONLY on rows this call is actually taking offline
+// (enabled=1). A row that is already enabled=0 is by construction either an
+// admin disable (fed_pruned=0, written by UpdateFedBorrowedPatch, which
+// deliberately clears the flag) or a previous prune (fed_pruned=1 already) —
+// and stamping the first would convert the admin's veto into a prune mark,
+// which the re-advertise re-enable arm would then lift, resurrecting a row the
+// local admin pulled back. That is the exact #116 inversion the flag exists to
+// prevent, so the guard is part of the invariant, not an optimisation.
+//
 // Memberships, allowlist entries and price acceptances are KEPT: the row
 // still holds its canonical name, so the name is NOT freed and #136's "a
 // freed name must not keep an acceptance" does not apply — FedNameTaken still
@@ -1666,7 +1675,7 @@ func DisableFedModelsNotIn(db *sql.DB, backendID int64, keep []string) error {
 	if len(keep) > 0 {
 		clause = ` AND name NOT IN (` + ph + `)`
 	}
-	_, err := db.Exec(`UPDATE models SET enabled=0, fed_pruned=1 WHERE backend_id=?`+clause,
+	_, err := db.Exec(`UPDATE models SET enabled=0, fed_pruned=1 WHERE backend_id=? AND enabled=1`+clause,
 		append([]any{backendID}, args...)...)
 	return err
 }

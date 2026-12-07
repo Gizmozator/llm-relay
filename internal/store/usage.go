@@ -722,6 +722,9 @@ func summarizeByUser(ctx context.Context, db *sql.DB, f *UsageFilter) ([]UsageGr
 	// gives every row of one id the same username (or none), and the bare
 	// column is constant inside the group. COALESCE keeps the key non-NULL —
 	// a NULL bucket key scanned into a string fails the whole query (#136).
+	// Warmed BEFORE the cursor opens — this loop labels while the cursor is
+	// open, and a lazy name load would query the same *sql.DB (NewCursorLabeler).
+	labels := NewCursorLabeler(db)
 	rows, err := db.QueryContext(ctx, `SELECT COALESCE(u.user_id,0) AS uid, COALESCE(us.username,''), `+usageAggs+`
 		FROM usage_log u
 		LEFT JOIN users us ON us.id = u.user_id`+where+`
@@ -731,7 +734,6 @@ func summarizeByUser(ctx context.Context, db *sql.DB, f *UsageFilter) ([]UsageGr
 	}
 	defer rows.Close()
 
-	labels := NewUserLabeler(db)
 	byLabel := map[string]*UsageGroup{}
 	order := []string{}
 	truncated := false
@@ -956,10 +958,15 @@ func busyBuckets(ctx context.Context, db *sql.DB, f *UsageFilter, now time.Time,
 		where += " AND " + busyLegCond
 	}
 
+	// The join set is the shared joinModels constant, not a second copy: this
+	// query and the model bucket encode the SAME non-obvious rule (identity
+	// first, then models on COALESCE(mi.model_id, u.model_id)) that migration
+	// 0045 documents as the single re-attribution path. Two copies could drift
+	// and the dashboard would fold rows under one model name while the per-row
+	// verdict attributed them to another. groupDims["model"] already pins the
+	// constant with a test; this is the other consumer of it.
 	rows, err := db.QueryContext(ctx, `SELECT u.ts, u.latency_ms, `+modelFoldExpr+`, u.model_id
-		FROM usage_log u
-		LEFT JOIN model_identity mi ON mi.uid = u.model_uid
-		LEFT JOIN models m ON m.id = COALESCE(mi.model_id, u.model_id)`+where, args...)
+		FROM usage_log u`+joinModels+where, args...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1146,13 +1153,16 @@ func UsageDetail(ctx context.Context, db *sql.DB, f *UsageFilter, page, pageSize
 	if pageSize < 1 || pageSize > 500 {
 		pageSize = 50
 	}
+	// Warmed before the cursor opens: scanUsageRow labels inside the loop
+	// below, and a lazy name load would query the same *sql.DB while this
+	// cursor holds a connection (NewCursorLabeler).
+	labels := NewCursorLabeler(db)
 	rows, err := db.QueryContext(ctx, usageRowSelect+where+
 		` ORDER BY u.id DESC LIMIT ? OFFSET ?`, append(args, pageSize, (page-1)*pageSize)...)
 	if err != nil {
 		return total, nil, err
 	}
 	defer rows.Close()
-	labels := NewUserLabeler(db)
 	out := []UsageRow{}
 	for rows.Next() {
 		var r UsageRow
@@ -1209,13 +1219,14 @@ func UsageRequests(ctx context.Context, db *sql.DB, f *UsageFilter, page, pageSi
 		pageSize = RequestsMaxPageSize
 	}
 	where, args := f.where()
+	// Warmed before the cursor opens — see UsageDetail.
+	labels := NewCursorLabeler(db)
 	rows, err := db.QueryContext(ctx, usageRowSelect+where+
 		` ORDER BY u.id DESC LIMIT ? OFFSET ?`, append(args, pageSize, (page-1)*pageSize)...)
 	if err != nil {
 		return total, nil, err
 	}
 	defer rows.Close()
-	labels := NewUserLabeler(db)
 	out := []UsageRow{}
 	for rows.Next() {
 		var r UsageRow
@@ -1236,7 +1247,9 @@ func UsageRequests(ctx context.Context, db *sql.DB, f *UsageFilter, page, pageSi
 // making the relay scan 50 000 rows into a dead socket (pool is 4). fn runs
 // while the row cursor is open: it must not query the same DB handle (the
 // cursor holds the read snapshot — the export writes straight to the
-// response writer).
+// response writer). The row labeler is warmed BEFORE the cursor opens for
+// exactly this reason: its lazy name load would be a second query on the same
+// handle from inside the loop (NewCursorLabeler).
 func StreamUsageRequests(ctx context.Context, db *sql.DB, f *UsageFilter, limit int, fn func(*UsageRow) error) (int, error) {
 	if err := f.scopedErr(); err != nil {
 		return 0, err
@@ -1247,12 +1260,13 @@ func StreamUsageRequests(ctx context.Context, db *sql.DB, f *UsageFilter, limit 
 		query += ` LIMIT ?`
 		args = append(args, limit)
 	}
+	// Warmed before the cursor opens — see UsageDetail.
+	labels := NewCursorLabeler(db)
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return 0, err
 	}
 	defer rows.Close()
-	labels := NewUserLabeler(db)
 	streamed := 0
 	for rows.Next() {
 		if ctx.Err() != nil {

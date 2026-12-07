@@ -57,13 +57,20 @@ export const seedMembers = (members: readonly StoredMember[]): MemberDraft[] =>
   members.map((m) => ({ model_id: m.model_id, weight: m.weight > 0 ? weightSeed(m.weight) : '' }));
 
 /**
- * The member-weight ceiling, mirroring the API's `maxMemberWeight`
- * (internal/api/admin.go, #163): the API refuses to store anything larger, so a
- * weight above it is a mistake rather than a share of traffic. It exists because
- * a weight at or above 1e21 cannot be spelled back by the strict parser — there
- * the fixed digits name a DIFFERENT double, and #140's refusal of that band
- * stays — and one such stored weight blocks EVERY membership edit, because the
- * group PATCH replaces the whole member list.
+ * The member-weight ceiling, mirroring `store.MaxMemberWeight`
+ * (internal/store/fedmaterialize.go, #163/#166) — the ONE constant the admin
+ * doors and the federation wire path all consult; internal/api/admin.go only
+ * reads it (`if v > store.MaxMemberWeight`). The API refuses to store anything
+ * larger, so a weight above it is a mistake rather than a share of traffic. It
+ * exists because a weight at or above 1e21 cannot be spelled back by the strict
+ * parser — there the fixed digits name a DIFFERENT double, and #140's refusal
+ * of that band stays — and one such stored weight blocks EVERY membership
+ * edit, because the group PATCH replaces the whole member list.
+ *
+ * This is a hand-copied mirror with no compile-time link to the Go constant, so
+ * it drifts silently if the server bound ever moves: the pin is
+ * internal/store/memberweight166_test.go, and that is where to look when
+ * changing the ceiling.
  *
  * In the editor this number is only the line between the two refusals below
  * ("out of range" vs "not a number"), deliberately not a second validator: the

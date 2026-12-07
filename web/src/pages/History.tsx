@@ -18,8 +18,8 @@ import {
   keyFilterAfterOptions,
   keyFilterValue,
   keyOrigin,
-  userOrigin,
 } from './usageKey';
+import { UserCell } from './usageCell';
 import { loadKeyOptions } from './keyOptions';
 import { useToast } from '../components/Toast';
 import { Banner, Empty, Loading } from '../components/ui';
@@ -452,20 +452,11 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
                     <td className="nowrap">{fmtDateTime(r.ts)}</td>
                     {admin && (
                       <td>
-                        {/* Same rule as Usage.tsx (userOrigin): the server
-                            already resolved the label — a local account is
-                            plain text, a federation/peering identity gets the
-                            badge. Keyed on user_id, never on the text. */}
-                        {userOrigin(r) === 'local' ? (
-                          r.username
-                        ) : (
-                          <span
-                            className="badge fed"
-                            title="Not a local account: a federation ledger identity — this box serving the federation, one federation per hub connection, or a peering partner org"
-                          >
-                            {r.username}
-                          </span>
-                        )}
+                        {/* Shared with Usage.tsx (UserCell): the server already
+                            resolved the label — a local account is plain text,
+                            a federation/peering identity gets the badge. Keyed
+                            on user_id, never on the text. */}
+                        <UserCell r={r} />
                       </td>
                     )}
                     <td>

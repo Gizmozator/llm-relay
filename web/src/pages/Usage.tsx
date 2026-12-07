@@ -15,8 +15,8 @@ import {
   keyFilterAfterOptions,
   keyFilterValue,
   keyOrigin,
-  userOrigin,
 } from './usageKey';
+import { UserCell } from './usageCell';
 import { loadKeyOptions } from './keyOptions';
 import { useToast } from '../components/Toast';
 import { Banner, Card, Empty, Loading } from '../components/ui';
@@ -527,16 +527,9 @@ export default function UsagePage({ admin }: { admin: boolean }) {
                     <td className="nowrap">{fmtDateTime(r.ts)}</td>
                     {admin && (
                       <td>
-                        {userOrigin(r) === 'local' ? (
-                          r.username
-                        ) : (
-                          <span
-                            className="badge fed"
-                            title="Not a local account: a federation ledger identity — this box serving the federation, one federation per hub connection, or a peering partner org"
-                          >
-                            {r.username}
-                          </span>
-                        )}
+                        {/* Shared with History.tsx (UserCell) — one renderer,
+                            one tooltip, so the two pages cannot drift. */}
+                        <UserCell r={r} />
                       </td>
                     )}
                     {/* Origin keys on whether the row ever had a LOCAL key

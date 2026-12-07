@@ -21,7 +21,10 @@
 //     cannot resurrect the admin's veto, and
 //  6. (#168 follow-up) an admin action that does NOT touch `enabled` leaves
 //     fed_pruned alone, so an unrelated patch cannot release a prune-controlled
-//     row.
+//     row, and
+//  7. (#168 follow-up) a prune between an admin veto and a re-advertise does
+//     not convert the veto into a prune mark — the prune only marks rows it is
+//     actually taking offline.
 package store_test
 
 import (
@@ -270,6 +273,54 @@ func TestAdminDisableNotResurrected(t *testing.T) {
 	}
 	if enabled != 0 {
 		t.Errorf("admin-disabled row resurrected by a re-push: enabled = %d, want 0 (#116)", enabled)
+	}
+}
+
+// TestAdminDisableSurvivesAPruneCycle (#116 pin, the gap the disable-swap
+// opened): the admin vetoes a materialized row, the provider STOPS advertising
+// it for an unrelated reason, then RE-ADVERTISES it. The veto must hold across
+// all three steps.
+//
+// The middle step is the one TestAdminDisableNotResurrected does not run. A
+// prune that stamps fed_pruned=1 unconditionally converts the admin's veto
+// (fed_pruned=0) into a prune mark, and the re-advertise re-enable arm — which
+// fires on fed_pruned=1 — then resurrects the row the local admin pulled back.
+// So the prune may only mark rows it is actually taking offline.
+func TestAdminDisableSurvivesAPruneCycle(t *testing.T) {
+	d, b, modelID := materialize168(t, "hub/alice/model")
+	// The admin pulls the row back (the #116 veto): enabled=0, fed_pruned=0.
+	off := false
+	if _, err := store.UpdateModel(d, modelID, nil, &off, [4]*int64{}); err != nil {
+		t.Fatal(err)
+	}
+	// --- the provider STOPS advertising it, for a reason unrelated to the veto
+	// (the relay filter consults the HUB's view of the origin, never this
+	// box's admin state) ---
+	if err := store.DisableFedModelsNotIn(d, b, nil); err != nil {
+		t.Fatal(err)
+	}
+	var enabled, pruned int
+	if err := d.QueryRow(`SELECT enabled, fed_pruned FROM models WHERE id=?`, modelID).Scan(&enabled, &pruned); err != nil {
+		t.Fatalf("admin-disabled row vanished across the prune: %v", err)
+	}
+	if enabled != 0 {
+		t.Errorf("admin-disabled row enabled = %d, want 0", enabled)
+	}
+	if pruned != 0 {
+		t.Errorf("prune converted the admin veto into a prune mark: fed_pruned = %d, want 0 (#116)", pruned)
+	}
+	// --- the provider RE-ADVERTISES ---
+	if _, err := store.UpsertFedModelGated(d, b, prune168Input("hub/alice/model")); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`SELECT enabled, fed_pruned FROM models WHERE id=?`, modelID).Scan(&enabled, &pruned); err != nil {
+		t.Fatal(err)
+	}
+	if enabled != 0 {
+		t.Errorf("admin veto resurrected by a re-advertise after a prune: enabled = %d, want 0 (#116)", enabled)
+	}
+	if pruned != 0 {
+		t.Errorf("fed_pruned = %d after the re-advertise, want 0", pruned)
 	}
 }
 

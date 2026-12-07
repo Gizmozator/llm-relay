@@ -88,6 +88,27 @@ function totalCounts(counts: FedCounts | null, state: TotalState): FedCounts | n
   return state === 'figure' ? counts : null;
 }
 
+/** The sentence one Total state owes the drawer.
+ *
+ *  A switch, not a ternary chain: the repo's frontend convention prohibits a
+ *  `? (` branch following another ternary (pinned in AdminNotices.test.ts),
+ *  and a fifth Total state is plausible — four arms of nested ternaries read
+ *  as one expression and extend badly. Each arm is a FRAGMENT, never a <p>:
+ *  BreakdownSection renders `help` inside <p className="drawer-help">, and a
+ *  <p> in there is invalid nesting. */
+function totalHelpFor(state: TotalState) {
+  switch (state) {
+    case 'unknown':
+      return <TotalTruncatedText />;
+    case 'not-account':
+      return <TotalNotAnAccountText />;
+    case 'zero':
+      return <TotalNothingText />;
+    default:
+      return <TotalColumnFootnote />;
+  }
+}
+
 /** The four figures one side of the ledger is made of (REQ / IN NEW / OUT /
  *  COST). The drawer sections take these pre-computed numbers rather than a
  *  FedCounts so the Net section can carry the served−consumed delta — whose
@@ -191,16 +212,7 @@ function UserBreakdownDrawer({
   // <p className="drawer-help">, and a <p> in there is invalid nesting.
   const tState = totalState(spend, spendTruncated, user.user_id);
   const tCounts = totalCounts(spend, tState);
-  const totalHelp =
-    tState === 'unknown' ? (
-      <TotalTruncatedText />
-    ) : tState === 'not-account' ? (
-      <TotalNotAnAccountText />
-    ) : tState === 'zero' ? (
-      <TotalNothingText />
-    ) : (
-      <TotalColumnFootnote />
-    );
+  const totalHelp = totalHelpFor(tState);
   return (
     <Drawer title={user.user} target={user.user_id} onClose={onClose}>
       <p className="dim drawer-meta">Fairness ledger · {winLabel}</p>
@@ -698,6 +710,17 @@ export function FairnessPanel({ users, localOnly, own, local, spend, spendTrunca
         <>
           <Empty label="Nothing to attribute between accounts in this window." />
           <SpendOnlyNote variant={variant} />
+          {/* Aligned with the two branches above even though it is unreachable
+              today: fedLedgerState only returns 'spend-only' when spend.length >
+              0, and store.FedUserSpend returns an EMPTY list whenever the bucket
+              cap bit is set — so spendTruncated and 'spend-only' cannot
+              co-occur. The invariant is enforced in the store, not here, and if
+              FedUserSpend ever starts returning a partial list on truncation
+              (the natural fix for "more accounts than the cap") this branch
+              would render every Total cell as an em-dash with no explanation —
+              exactly the silent-gap ambiguity the Total column was added to
+              remove. The note costs nothing and makes the branch self-defending. */}
+          {spendTruncated && <TotalUnavailableNote />}
           <OwnLocalSummary rows={summary} currency={currency} truncated={spendTruncated} />
         </>
       )}

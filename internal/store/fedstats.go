@@ -157,6 +157,16 @@ func untilBound(col, until string) (string, []any) {
 //     without its partner and shift the ledger's balance gap — the exact
 //     failure mode this rule exists to avoid.
 //
+// The owner term resolves the serving model through the #169 identity table,
+// exactly as the hub-owner pass's FROM clause does (LEFT JOIN model_identity +
+// COALESCE(mi.model_id, u.model_id)). Resolving it on the raw u.model_id
+// instead would let the two disagree on precisely the rows #169 re-attributes:
+// a row whose models row died but whose identity re-linked to a live owned row
+// is CREDITED by the owner pass (it resolves through the identity) while the
+// raw predicate finds no m_self and calls it unowned — so the exclusion never
+// fires and the #151 rule silently stops applying. The LEFT JOIN shape is what
+// keeps every pre-#169 NULL model_uid row falling back to u.model_id.
+//
 // Shared by BOTH folds of the pair (the hub-owner pass and the incoming pass)
 // so they cannot drift; pinned by TestFedUserTotalsSpokeSelfUsePair.
 const spokeSelfUseWhereU = `NOT (u.fed_direction = 'served' AND u.fed_user != ''
@@ -164,8 +174,11 @@ const spokeSelfUseWhereU = `NOT (u.fed_direction = 'served' AND u.fed_user != ''
 			WHERE hc.id = u.fed_conn_id
 				AND COALESCE(hc.hub_owner_name,'') != ''
 				AND hc.hub_owner_name = u.fed_user)
-		AND EXISTS (SELECT 1 FROM models m_self JOIN backends b_self ON b_self.id = m_self.backend_id
-			WHERE m_self.id = u.model_id AND b_self.owner_user_id IS NOT NULL))`
+		AND EXISTS (SELECT 1 FROM models m_self
+			LEFT JOIN model_identity mi_self ON mi_self.uid = u.model_uid
+			JOIN backends b_self ON b_self.id = m_self.backend_id
+			WHERE m_self.id = COALESCE(mi_self.model_id, u.model_id)
+				AND b_self.owner_user_id IS NOT NULL))`
 
 // addFedCounts folds one aggregated bucket into another. The rollups
 // accumulate per key so a key seen in several rows (or re-touched across
@@ -257,7 +270,10 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 	// the same resolver the Usage pages use. A dangling fed_link_id now
 	// reads "Peer: link 7" here as it does there, not "Peer: partner".
 	byUser := map[int64]*FedUserTotal{}
-	labels := NewUserLabeler(db)
+	// Warmed before the cursor opens: the fold below labels while the cursor
+	// is open, and a lazy name load would query the same *sql.DB
+	// (NewCursorLabeler).
+	labels := NewCursorLabeler(db)
 	rows, err := db.Query(`SELECT u.user_id, COALESCE(us.username,''), u.fed_direction, `+fedCountAggs+`
 		FROM usage_log u
 		LEFT JOIN users us ON us.id = u.user_id

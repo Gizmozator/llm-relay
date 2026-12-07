@@ -85,7 +85,31 @@ type UserLabeler struct {
 
 // NewUserLabeler returns a labeler for queries against db. It does no I/O;
 // see UserLabeler for when the name tables are read.
+//
+// Use this only where NO row cursor is open when Label runs (a one-off row, or
+// a fold over an already-closed result set). A query that labels rows WHILE
+// its own cursor is open must use NewCursorLabeler instead.
 func NewUserLabeler(db *sql.DB) *UserLabeler { return &UserLabeler{db: db} }
+
+// NewCursorLabeler returns a labeler whose two name tables are ALREADY
+// loaded, for a query whose rows are labelled while the row cursor is open.
+//
+// The lazy load in Label issues two queries on the same *sql.DB, and an open
+// *sql.Rows holds its pooled connection for the whole loop — so loading from
+// inside the loop is a hold-and-wait, not mere contention: with the
+// 4-connection pool (internal/db/db.go), four concurrent views can each take
+// a cursor and then all four block in loadNames waiting for a fifth
+// connection that nobody will release, because each is still holding its own.
+// The requests hang until the client hangs up. Warming before the cursor
+// opens takes the extra connection while none is held.
+//
+// It costs two small reads of hub_connections / peering_links per query,
+// which is why the lazy form still exists for callers with no cursor open.
+func NewCursorLabeler(db *sql.DB) *UserLabeler {
+	l := &UserLabeler{db: db}
+	l.loadNames()
+	return l
+}
 
 // Label resolves one usage_log.user_id. `username` is whatever the caller's
 // LEFT JOIN on users produced ("" when there is no row) and is only consulted

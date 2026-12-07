@@ -92,8 +92,13 @@ test('an uncomputable Total column says so instead of reading "spent nothing" (#
     'admin hub + spoke and personal hub + spoke all carry spend_truncated');
   assert.equal((admin.match(/spendTruncated=\{stats\.data\.spend_truncated\}/g) ?? []).length, 2);
   assert.match(personal, /spendTruncated=\{d\.spend_truncated\}/);
-  assert.equal((fp.match(/\{spendTruncated && <TotalUnavailableNote \/>/g) ?? []).length, 2,
-    'the note renders in the ledger state and in the no-fed-activity state');
+  // Three render sites, not two: the ledger state, the no-fed-activity state,
+  // and the spend-only state. The third is unreachable today (FedUserSpend
+  // returns an EMPTY list whenever the cap bit is set, so spendTruncated and
+  // 'spend-only' cannot co-occur) — it is there so the branch stays
+  // self-defending if that store invariant ever changes.
+  assert.equal((fp.match(/\{spendTruncated && <TotalUnavailableNote \/>/g) ?? []).length, 3,
+    'the note renders in the ledger, no-fed-activity and spend-only states');
   assert.match(fp, /<b>Total<\/b> is unavailable for this window/);
 });
 
@@ -129,7 +134,7 @@ test('an em-dash Total is never "spent nothing" (#146 OCR M2)', () => {
   // One truncation sentence, shared by the note and the drawer.
   assert.equal((fp.match(/<b>Total<\/b> is unavailable for this window/g) ?? []).length, 1,
     'the truncation sentence exists once');
-  assert.match(fp, /tState === 'unknown' \?\s*\(\s*<TotalTruncatedText \/>/);
+  assert.match(fp, /case 'unknown':\s*\n\s*return <TotalTruncatedText \/>;/);
   // Valid nesting: BreakdownSection renders `help` inside a <p>, so the drawer
   // must be handed fragments — never the <p>-shaped panel note.
   assert.match(fp, /function TotalTruncatedText\(\) \{\s*return \(\s*</);

@@ -8,7 +8,9 @@ import (
 	"context"
 	"database/sql"
 	"testing"
+	"time"
 
+	"llm-relay/internal/db"
 	"llm-relay/internal/store"
 )
 
@@ -308,5 +310,86 @@ func TestReservedUserLabel(t *testing.T) {
 		if store.ReservedUserLabel(n) {
 			t.Errorf("ReservedUserLabel(%q) = true, want false", n)
 		}
+	}
+}
+
+// The labeler must never query the same *sql.DB while a row cursor is open —
+// #150's lazy load did exactly that. An open *sql.Rows holds its pooled
+// connection for the whole loop, so a name load from inside the loop is a
+// hold-and-wait rather than mere contention: with the production pool of 4
+// (internal/db/db.go) four concurrent usage views can each take a cursor and
+// then all four block in loadNames waiting for a fifth connection that nobody
+// will release, because each is still holding its own.
+//
+// Pinned at the extreme — a ONE-connection pool, where even a single view
+// hangs — across every entry point that labels under a cursor.
+//
+// Fail-first: put NewUserLabeler back at any of these sites and the matching
+// case stops completing. HubConnectionNames/PeerLinkNames use db.Query, which
+// takes no ctx, so the wait cannot be cancelled — the case times out instead of
+// erroring, and the handle is deliberately left open on that path because
+// sql.DB.Close waits for in-flight queries and would block forever.
+func TestCursorLabelingNeverQueriesUnderAnOpenCursor(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/cursor.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	d.SetMaxOpenConns(1)
+	// Every non-user band the labeler has to resolve by name: a hub connection
+	// and a peering link, so loadNames has real work to do.
+	labelSeed(t, d)
+
+	cases := []struct {
+		name string
+		run  func() error
+	}{
+		{"UsageDetail", func() error {
+			_, _, err := store.UsageDetail(context.Background(), d,
+				&store.UsageFilter{AllUsers: true}, 1, 50)
+			return err
+		}},
+		{"UsageRequests", func() error {
+			_, _, err := store.UsageRequests(context.Background(), d,
+				&store.UsageFilter{AllUsers: true}, 1, 50)
+			return err
+		}},
+		{"StreamUsageRequests", func() error {
+			_, err := store.StreamUsageRequests(context.Background(), d,
+				&store.UsageFilter{AllUsers: true}, 0, func(*store.UsageRow) error { return nil })
+			return err
+		}},
+		{"SummarizeUsage by-user", func() error {
+			_, _, _, err := store.SummarizeUsage(context.Background(), d,
+				&store.UsageFilter{AllUsers: true}, "user")
+			return err
+		}},
+		{"FedUserTotals", func() error {
+			_, err := store.FedUserTotals(d, "2026-11-01T00:00:00Z", "", 0)
+			return err
+		}},
+	}
+
+	hung := false
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			done := make(chan error, 1)
+			go func() { done <- c.run() }()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("%s over a one-connection pool: %v", c.name, err)
+				}
+			case <-time.After(10 * time.Second):
+				hung = true
+				t.Fatalf("%s blocked: the user labeler queried the same *sql.DB "+
+					"while its row cursor was open", c.name)
+			}
+		})
+	}
+	if !hung {
+		d.Close()
 	}
 }
