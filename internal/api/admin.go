@@ -1235,8 +1235,9 @@ func (s *Server) AdminUpdateModel(w http.ResponseWriter, r *http.Request, c *aut
 		// a blank member weight seeds from: bounding only the weight would
 		// still let an unspellable speed create an unspellable weight one step
 		// later. bench_pp_tok_per_s keeps just the negative guard — it is a
-		// display/range column and never seeds anything.
-		if v > maxMemberWeight {
+		// display/range column and never seeds anything. The ceiling is the
+		// shared store.MaxMemberWeight (#166).
+		if v > store.MaxMemberWeight {
 			writeErr(w, http.StatusBadRequest, "bench_tok_per_s is out of range (max 1e12)")
 			return
 		}
@@ -2311,45 +2312,53 @@ func (s *Server) AdminGetGroup(w http.ResponseWriter, r *http.Request, c *auth.C
 	writeJSON(w, http.StatusOK, s.groupViewOf(r.Context(), g, members, s.groupPublishStates()))
 }
 
-// maxMemberWeight bounds a group member weight — and the bench_tok_per_s a
-// blank weight seeds from. Why a ceiling at all when a float64 carries up to
-// ~1.8e308: because a weight the web editor cannot spell back makes the WHOLE
-// group uneditable. The member editor pre-fills each field with the raw stored
-// weight (a rounded seed would rewrite it on every unrelated edit — #160/#162),
-// and the strict number parser refuses every value at or above 1e21: there the
-// fixed spelling of the digits names a DIFFERENT double, and silently rounding
-// is what #50/#140 forbid. That refusal is correct and stays, so the value has
-// to be bounded where it is created instead — and because the group PATCH
-// replaces the entire member list, ONE such weight blocks every membership
-// edit: adding a member, reordering, changing another row (#163).
-//
-// 1e12 is absurd as a weight but comfortably below that refusal band. A weight
-// is only a relative share of new sessions (HRW scores compare members), and a
-// bench speed is whole tokens/second since #161 — no engine comes near 1e12 of
-// either — so the ceiling never refuses a value an operator could mean, while
-// every stored weight stays inside the band the editor round-trips exactly.
-const maxMemberWeight = 1e12
+// The member-weight ceiling itself is store.MaxMemberWeight, and the
+// usability rule is store.MemberWeightInBounds — both live in the store
+// package because the federation wire path (the materializer) enforces the
+// SAME bound on peer-supplied values (#166). One ceiling, one predicate, so
+// the admin doors and the wire path cannot drift apart; the #163 rationale
+// (why a ceiling at all, and why 1e12) is documented there.
 
-// memberWeightErr returns the refusal for a weight that must not be stored, or
-// "" when it is usable. It runs on the SUBMITTED weight and again on the SEEDED
-// one, so a bench speed that is itself absurd (a legacy row, a value typed in
-// before this bound existed, a peer's catalog number) cannot smuggle an
-// unspellable weight in through the seed path.
-//
-// Non-finite is refused first and on purpose: encoding/json cannot carry NaN or
-// +Inf, but a Go caller can, and NaN fails every comparison — so it would slip
-// past both the ≤0 seed branch and the ceiling below and land in the row.
-// Zero and negative are NOT refusals: they keep their meaning of "seed this
-// member from the model's benchmark speed".
+// memberWeightErr returns the refusal for a SUBMITTED member weight that must
+// not be stored, or "" when it is usable. It runs on the SUBMITTED weight and
+// again on the SEEDED one (seededMemberWeightErr), so a bench speed that is
+// itself absurd (a legacy row, a value typed in before this bound existed)
+// cannot smuggle an unspellable weight in through the seed path.
 func memberWeightErr(modelID int64, weight float64) string {
+	return memberWeightRefusal(modelID, weight, false)
+}
+
+// seededMemberWeightErr is memberWeightErr for the SEEDED weight: the request
+// sent 0/omitted (or a negative), so the effective weight came from the model's
+// bench_tok_per_s. On a MATERIALIZED (borrowed) row that benchmark is
+// provider-owned — a local admin cannot fix it — so the "0 or omitted seeds
+// from the benchmark" advice is circular there (clearing the field re-fails),
+// and the refusal instead names the escape that works on a borrowed row: type
+// an explicit weight (#166).
+func seededMemberWeightErr(modelID int64, weight float64) string {
+	return memberWeightRefusal(modelID, weight, true)
+}
+
+// memberWeightRefusal is the shared guard behind both doors. Non-finite is
+// refused first and on purpose: encoding/json cannot carry NaN or +Inf, but a
+// Go caller can, and NaN fails every comparison — so it would slip past both
+// the ≤0 seed branch and the ceiling and land in the row. Zero and negative
+// are NOT refusals: they keep their meaning of "seed this member from the
+// model's benchmark speed" (the wire path's store normalises ≤0 to 1).
+func memberWeightRefusal(modelID int64, weight float64, seeded bool) string {
+	if store.MemberWeightInBounds(weight) {
+		return ""
+	}
 	if math.IsNaN(weight) || math.IsInf(weight, 0) {
 		return fmt.Sprintf("member weight for model %d must be a finite number", modelID)
 	}
-	if weight > maxMemberWeight {
+	if seeded {
 		return fmt.Sprintf("member weight for model %d is out of range (max 1e12); "+
-			"0 or omitted seeds from the model's benchmark speed", modelID)
+			"a blank weight seeds from the model's benchmark speed — on a federated row "+
+			"that speed is provider-owned, so type an explicit weight instead", modelID)
 	}
-	return ""
+	return fmt.Sprintf("member weight for model %d is out of range (max 1e12); "+
+		"0 or omitted seeds from the model's benchmark speed", modelID)
 }
 
 // AdminUpdateGroup applies {name?, enabled?, members?, price_model_id?};
@@ -2358,7 +2367,8 @@ func memberWeightErr(modelID int64, weight float64) string {
 // from empty; price_model_id (#145) tells absent from null with RawMessage.
 // A member weight of 0/omitted seeds from that model's bench_tok_per_s (the
 // best available proxy for relative capacity), falling back to 1. Every
-// weight — submitted or seeded — stays within maxMemberWeight (#163).
+// weight — submitted or seeded — stays within the shared store.MaxMemberWeight
+// ceiling (#163, shared home #166).
 func (s *Server) AdminUpdateGroup(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	id, err := pathID(r)
 	if err != nil {
@@ -2452,8 +2462,10 @@ func (s *Server) AdminUpdateGroup(w http.ResponseWriter, r *http.Request, c *aut
 			// And guard the effective one: the seed is a stored column this
 			// request did not choose, so an absurd bench speed is refused here
 			// rather than written into the membership as a weight no editor
-			// can save (#163).
-			if msg := memberWeightErr(m.ModelID, weight); msg != "" {
+			// can save (#163). The seeded refusal names the escape that works
+			// on a borrowed row — its benchmark is provider-owned, so the
+			// operator must type an explicit weight (#166).
+			if msg := seededMemberWeightErr(m.ModelID, weight); msg != "" {
 				writeErr(w, http.StatusBadRequest, msg)
 				return
 			}

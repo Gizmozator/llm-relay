@@ -331,11 +331,28 @@ func (m *materializer) applyModels(backendID int64, models []CatalogModel, slug 
 			m.logf("fed: skipping shared model %q: %s", canonical, reason)
 			continue
 		}
+		// Bound the peer-supplied benchmark at the wire boundary (#166): the
+		// same ceiling the admin doors enforce (store.MaxMemberWeight), because
+		// this column is what a blank member weight seeds from — an absurd
+		// speed stored here would recreate the #163 uneditable-weight symptom
+		// one step later, from the other side of the connection. The policy is
+		// to quarantine the VALUE, not the model: a bench is an attribute, so
+		// refusing the whole model would let one absurd number take a model
+		// down (the DoS the ticket rules out). 0 is the schema's honest
+		// "unmeasured" sentinel (every fold treats 0 as unset), not a
+		// plausible-but-wrong value like a clamp — and the quarantine is
+		// logged, never silent.
+		bench := cm.BenchTokPerS
+		if !store.MemberWeightInBounds(bench) {
+			m.logf("fed: shared model %q bench_tok_per_s %v out of range (max 1e12), "+
+				"storing as unmeasured", canonical, bench)
+			bench = 0
+		}
 		in := store.FedModelInput{
 			Name: canonical, UpstreamModel: cm.UpstreamModel,
 			PriceIn: cm.PriceIn, PriceOut: cm.PriceOut,
 			PriceCacheRead: cm.PriceCacheRead, PriceCacheWrite: cm.PriceCacheWrite,
-			ContextLength: cm.ContextLength, BenchTokPerS: cm.BenchTokPerS,
+			ContextLength: cm.ContextLength, BenchTokPerS: bench,
 			ConcurrencyLimit: cm.ConcurrencyLimit, BusyThresholdPct: cm.BusyThresholdPct,
 			MaxTokensCap: cm.MaxTokensCap, MaxTokensDefault: cm.MaxTokensDefault,
 			Alias: alias, LegacyName: legacy, Owner: cm.Owner,
@@ -423,6 +440,24 @@ func (m *materializer) applyGroups(groups []CatalogGroup, slug string) {
 		var weights []float64
 		broken := false
 		for _, mem := range g.Members {
+			// Bound the peer-supplied weight at the wire boundary (#166): the
+			// same ceiling the admin doors enforce (store.MaxMemberWeight), so
+			// a malicious, buggy or pre-#163 peer cannot store an unspellable
+			// weight and make the materialized group uneditable — the #163
+			// symptom, reachable from the other side of the connection. The
+			// policy is to DROP THE OFFENDING MEMBER, not the group: refusing
+			// the whole group would let one absurd weight take a group down
+			// (the DoS the ticket rules out), and clamping would store a
+			// plausible-but-wrong routing share that looks legitimate (the
+			// #160 lesson). The member is quarantined, the group keeps serving
+			// from its remaining members, and the drop is logged — never
+			// silent. ≤0 weights are NOT out of range: they keep their meaning
+			// of "default" and the store normalises them to 1.
+			if !store.MemberWeightInBounds(mem.Weight) {
+				m.logf("fed: group %q: member %q weight %v out of range (max 1e12), dropping",
+					canonical, mem.ModelName, mem.Weight)
+				continue
+			}
 			// On a spoke the member's materialized row is namespaced, so
 			// resolve the plain name (local-first) and the namespaced form
 			// (the materialized row). On the hub (slug "") alt is empty and

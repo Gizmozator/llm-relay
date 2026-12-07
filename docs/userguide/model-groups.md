@@ -14,7 +14,10 @@ far below the point where a value becomes *unsavable* — at or above 1e21 the
 member editor cannot round-trip it at all, and because saving a group replaces
 its whole member list, one such row would make every edit fail. If a row ever
 reports its weight **out of range**, clear that field: it re-seeds from the
-benchmark.
+benchmark. On a **borrowed** (federated) row the benchmark belongs to the
+provider, so clearing re-fails — type an explicit weight instead (#166). The
+same ceiling guards the federation wire: a peer-supplied weight above 1e12 is
+dropped at materialization rather than stored (#166).
 
 **Routing** is a weighted rendezvous hash of the session id: one conversation
 is pinned to one member so each engine's prompt cache stays warm. Send a

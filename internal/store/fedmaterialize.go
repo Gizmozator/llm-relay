@@ -9,11 +9,53 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
 	"llm-relay/internal/admission"
 )
+
+// MaxMemberWeight bounds a group member weight — and the bench_tok_per_s a
+// blank weight seeds from. Why a ceiling at all when a float64 carries up to
+// ~1.8e308: because a weight the web editor cannot spell back makes the WHOLE
+// group uneditable. The member editor pre-fills each field with the raw stored
+// weight (a rounded seed would rewrite it on every unrelated edit — #160/#162),
+// and the strict number parser refuses every value at or above 1e21: there the
+// fixed spelling of the digits names a DIFFERENT double, and silently rounding
+// is what #50/#140 forbid. That refusal is correct and stays, so the value has
+// to be bounded where it is created instead — and because the group PATCH
+// replaces the entire member list, ONE such weight blocks every membership
+// edit: adding a member, reordering, changing another row (#163).
+//
+// 1e12 is absurd as a weight but comfortably below that refusal band. A weight
+// is only a relative share of new sessions (HRW scores compare members), and a
+// bench speed is whole tokens/second since #161 — no engine comes near 1e12 of
+// either — so the ceiling never refuses a value an operator could mean, while
+// every stored weight stays inside the band the editor round-trips exactly.
+//
+// The ceiling lives HERE — in the store package that owns the two columns
+// (model_group_members.weight, models.bench_tok_per_s) — because BOTH doors
+// that create these values must agree on it: the admin doors (group PATCH,
+// model PATCH — internal/api) and the federation wire path (the materializer —
+// internal/fed, #166). A second copy of 1e12 in either package is exactly the
+// duplicated-rule drift #95/#106 forbid, so there is ONE ceiling in the tree
+// and both doors consult MemberWeightInBounds rather than re-deriving it.
+const MaxMemberWeight = 1e12
+
+// MemberWeightInBounds reports whether w is a storable group member weight —
+// or the bench_tok_per_s a blank weight seeds from: finite AND at or below
+// MaxMemberWeight. Non-finite is refused first and on purpose: encoding/json
+// cannot carry NaN or +Inf, but a Go caller can, and NaN fails every
+// comparison — so it would slip past both a ≤0 seed branch and the ceiling.
+// Zero and negative are NOT refusals here: on the admin path they keep their
+// meaning of "seed this member from the model's benchmark speed", and on the
+// wire path the store normalises ≤0 to 1. This ONE predicate is what both the
+// admin guard and the federation wire path call, so the ceiling cannot drift
+// between them (#166).
+func MemberWeightInBounds(w float64) bool {
+	return !math.IsNaN(w) && !math.IsInf(w, 0) && w <= MaxMemberWeight
+}
 
 // Synthetic backend schemes. A peer's advertised models are ordinary model
 // rows on a backend whose base_url names the federation location instead of

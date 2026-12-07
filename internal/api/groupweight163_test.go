@@ -3,9 +3,12 @@
 // a different double (#140's refusal, which stays), and the member PATCH
 // replaces the ENTIRE member list, so one such weight blocked every membership
 // edit. The fix bounds the value where it is created: the API refuses a weight
-// (or a bench_tok_per_s, which a blank weight seeds from) above maxMemberWeight.
+// (or a bench_tok_per_s, which a blank weight seeds from) above
+// store.MaxMemberWeight (#166 moved the bound out of the api package so the
+// federation wire path enforces the same number — one ceiling, not two).
 //
-// The ceiling lives in the API, never in the parser — see web/src/numinput.ts.
+// The ceiling lives at the doors that create the value, never in the parser —
+// see web/src/numinput.ts.
 package api_test
 
 import (
