@@ -803,6 +803,16 @@ func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
 // clearing there would lift the gate on the next reconnect without the
 // admin ever deciding. Only ACCEPT clears a birth gate.
 //
+// IDENTITY (#169): when the frame carries a ModelUID, the resolve query
+// matches it FIRST — a canonical-name change (slug/owner/uniquify) then
+// follows the identity instead of orphaning the row, and the row's
+// model_uid cache column plus the durable model_identity table are written
+// in the same tx (the identity re-links after a row death). A frame with
+// no UUID (pre-#169 sender) never matches the UUID arm and writes no
+// identity: today's name/alias/legacy matching, byte for byte. The UUID
+// arm is also exempt from the alias-arm rename-hijack guard — a row
+// reached by its own UUID belongs to the frame by construction.
+//
 // The gate is receiver-side and role-agnostic: it lands on every materialized
 // row, on a hub (peer://) and on a spoke (hub://) alike — the local admin of
 // whichever box borrows the row decides whether to carry it. Pre-existing
@@ -815,12 +825,16 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 		return PriceGateNone, err
 	}
 	defer tx.Rollback()
-	// Resolve the row this frame refers to: canonical name first (the stable
+	// Resolve the row this frame refers to: the UUID FIRST when the frame
+	// carries one (#169 — a canonical-name change then follows the identity
+	// instead of orphaning the row), then the canonical name (the stable
 	// case), then the alias (a slug change renamed the row last time), then
 	// the legacy plain name (a pre-namespacing row awaiting migration on
 	// this backend). Each extra clause only applies when the frame carries
-	// that value.
+	// that value; a pre-#169 frame carries no UUID and the name/alias/legacy
+	// arms stand byte-for-byte as they were.
 	var rowID int64
+	var curUID string
 	var curAlias sql.NullString
 	var curWire string
 	var rowName string
@@ -828,10 +842,16 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 	var curPending int
 	var curPendingPrice [4]sql.NullInt64
 	var curPruned int
-	q := `SELECT id, alias, name, fed_wire_name, price_in, price_out, price_cache_read,
+	q := `SELECT id, COALESCE(model_uid,''), alias, name, fed_wire_name, price_in, price_out, price_cache_read,
 		price_cache_write, price_pending, pending_price_in, pending_price_out,
-		pending_price_cache_read, pending_price_cache_write, fed_pruned FROM models WHERE backend_id=? AND (name=?`
-	args := []any{backendID, in.Name}
+		pending_price_cache_read, pending_price_cache_write, fed_pruned FROM models WHERE backend_id=? AND (`
+	args := []any{backendID}
+	if in.ModelUID != "" {
+		q += `model_uid=? OR `
+		args = append(args, in.ModelUID)
+	}
+	q += `name=?`
+	args = append(args, in.Name)
 	if in.Alias != "" {
 		q += ` OR alias=?`
 		args = append(args, in.Alias)
@@ -840,16 +860,28 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 		q += ` OR name=?`
 		args = append(args, in.LegacyName)
 	}
-	q += `) ORDER BY CASE WHEN name=? THEN 0 WHEN alias=? THEN 1 ELSE 2 END LIMIT 1`
+	// Precedence: UUID (when carried) > canonical name > alias > legacy.
+	caseExpr := `CASE WHEN name=? THEN 0 WHEN alias=? THEN 1 ELSE 2 END`
+	if in.ModelUID != "" {
+		caseExpr = `CASE WHEN model_uid=? THEN 0 WHEN name=? THEN 1 WHEN alias=? THEN 2 ELSE 3 END`
+		args = append(args, in.ModelUID)
+	}
+	q += `) ORDER BY ` + caseExpr + ` LIMIT 1`
 	args = append(args, in.Name, in.Alias)
-	err = tx.QueryRow(q, args...).Scan(&rowID, &curAlias, &rowName, &curWire,
+	err = tx.QueryRow(q, args...).Scan(&rowID, &curUID, &curAlias, &rowName, &curWire,
 		&curPrice[0], &curPrice[1], &curPrice[2], &curPrice[3], &curPending,
 		&curPendingPrice[0], &curPendingPrice[1], &curPendingPrice[2], &curPendingPrice[3],
 		&curPruned)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return PriceGateNone, err
 	}
-	if err == nil && rowName != in.Name && rowName != in.LegacyName &&
+	// #169: a UUID match is PROOF of identity — the rename-hijack guard
+	// below exists for the ALIAS arm (two frame entries sharing one alias,
+	// where renaming the wrong row would steal it), and a row reached by
+	// its own UUID belongs to this frame by construction. The guard stands
+	// unchanged for every non-UUID match.
+	uuidMatch := in.ModelUID != "" && curUID == in.ModelUID
+	if err == nil && !uuidMatch && rowName != in.Name && rowName != in.LegacyName &&
 		!aliasArmMayRename(rowName, in.Owner, in.Alias) {
 		// The match came through the ALIAS arm and the row belongs to a
 		// different owner: two frame entries share this alias and this one
@@ -910,6 +942,16 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 	// the local input gate enforces.
 	inMods, outMods := sanitizeFedModalities(in.InputModalities, in.OutputModalities)
 	if err == nil { // existing row: update in place, keep its id
+		// #169: the frame's UUID is the row's identity. Refresh the durable
+		// table's hint to this row — the re-link after a row death (the
+		// identity outlived the row; this is the row it points back to) —
+		// and the UPDATE arms below write the cache column. A frame with no
+		// UUID (pre-#169 sender) writes neither: today's behaviour.
+		if in.ModelUID != "" {
+			if err := upsertModelIdentity(tx, in.ModelUID, rowID); err != nil {
+				return PriceGateNone, err
+			}
+		}
 		// #168: a row the per-backend prune disabled because the provider
 		// stopped advertising it is RE-ENABLED here — the provider is
 		// advertising it again, so the disable is lifted and the flag
@@ -948,6 +990,7 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 				alias=?, fed_wire_name=?,
 				fastpass_mode=?, fastpass_schedule=?, fastpass_limit=?, fastpass_slots=?,
 				server_owned=?, fed_provider_online=?, input_modalities=?, output_modalities=?,
+				model_uid=COALESCE(?, model_uid),
 				price_pending=1,
 				pending_price_in=?, pending_price_out=?, pending_price_cache_read=?,
 				pending_price_cache_write=? WHERE id=?`,
@@ -955,7 +998,7 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 				in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit, in.BusyThresholdPct,
 				capV, defV,
 				nullable(wantAlias), wire, fpMode, fpSchedule, fpLimit, fpSlots,
-				b2i(in.ServerOwned), provOnline, inMods, outMods,
+				b2i(in.ServerOwned), provOnline, inMods, outMods, nullable(in.ModelUID),
 				in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite, rowID); err != nil {
 				return PriceGatePending, err
 			}
@@ -1015,13 +1058,14 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 				concurrency_limit=?, busy_threshold_pct=?, max_tokens_cap=?, max_tokens_default=?,
 				alias=?, fed_wire_name=?,
 				fastpass_mode=?, fastpass_schedule=?, fastpass_limit=?, fastpass_slots=?,
-				server_owned=?, fed_provider_online=?, input_modalities=?, output_modalities=?
+				server_owned=?, fed_provider_online=?, input_modalities=?, output_modalities=?,
+				model_uid=COALESCE(?, model_uid)
 				WHERE id=?`,
 				in.Name, in.UpstreamModel,
 				in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit, in.BusyThresholdPct,
 				capV, defV,
 				nullable(wantAlias), wire, fpMode, fpSchedule, fpLimit, fpSlots,
-				b2i(in.ServerOwned), provOnline, inMods, outMods, rowID); err != nil {
+				b2i(in.ServerOwned), provOnline, inMods, outMods, nullable(in.ModelUID), rowID); err != nil {
 				return PriceGatePending, err
 			}
 			return PriceGatePending, tx.Commit()
@@ -1032,13 +1076,14 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 			alias=?, fed_wire_name=?,
 			fastpass_mode=?, fastpass_schedule=?, fastpass_limit=?, fastpass_slots=?,
 			server_owned=?, fed_provider_online=?, input_modalities=?, output_modalities=?,
+			model_uid=COALESCE(?, model_uid),
 			price_pending=0, pending_price_in=NULL, pending_price_out=NULL,
 			pending_price_cache_read=NULL, pending_price_cache_write=NULL WHERE id=?`,
 			in.Name, in.UpstreamModel, in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite,
 			in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit, in.BusyThresholdPct,
 			capV, defV,
 			nullable(wantAlias), wire, fpMode, fpSchedule, fpLimit, fpSlots,
-			b2i(in.ServerOwned), provOnline, inMods, outMods, rowID); err != nil {
+			b2i(in.ServerOwned), provOnline, inMods, outMods, nullable(in.ModelUID), rowID); err != nil {
 			return PriceGateNone, err
 		}
 		// #128 rename-after-accept: this arm renames the row when the frame
@@ -1132,15 +1177,15 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 
 // insertMaterializedModelCols is the shared column list of the two INSERT
 // arms of UpsertFedModelGated (#128 ocr): the birth gate and the #128
-// auto-accept must land the same 31 columns in the same order — hoisting the
+// auto-accept must land the same 32 columns in the same order — hoisting the
 // list means a future models column cannot silently arrive in one arm only.
 const insertMaterializedModelCols = `INSERT INTO models(backend_id, upstream_model, name, visibility,
 		enabled, price_in, price_out, price_cache_read, price_cache_write, context_length,
 		bench_tok_per_s, concurrency_limit, busy_threshold_pct, max_tokens_cap, max_tokens_default,
 		alias, fed_wire_name, fastpass_mode, fastpass_schedule, fastpass_limit, fastpass_slots, server_owned,
-		fed_provider_online, input_modalities, output_modalities, fed_visibility, price_pending,
+		fed_provider_online, input_modalities, output_modalities, model_uid, fed_visibility, price_pending,
 		pending_price_in, pending_price_out, pending_price_cache_read, pending_price_cache_write)
-		VALUES(?,?,?,'public',1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'all',`
+		VALUES(?,?,?,'public',1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'all',`
 
 // insertMaterializedModel writes one materialized row on the INSERT side of
 // UpsertFedModelGated, where the frame refers to no existing row. The two
@@ -1150,6 +1195,11 @@ const insertMaterializedModelCols = `INSERT INTO models(backend_id, upstream_mod
 // columns NULL (the active columns ARE the accepted price). The column list
 // and the common argument order live here once so the two arms cannot
 // silently diverge when models grows a column (#128 ocr).
+//
+// #169: the row is born with the frame's identity — the cache column
+// (models.model_uid) and the durable table (model_identity, refreshed to
+// this row's id) in the SAME tx. A frame with no UUID (pre-#169 sender)
+// writes neither: the row's model_uid stays NULL, exactly as before.
 func insertMaterializedModel(tx *sql.Tx, backendID int64, in FedModelInput,
 	wantAlias, wire string, fpMode, fpSchedule string, fpLimit, fpSlots, capV, defV int64,
 	provOnline int, inMods, outMods string, gated bool) error {
@@ -1157,7 +1207,8 @@ func insertMaterializedModel(tx *sql.Tx, backendID int64, in FedModelInput,
 		in.PriceCacheWrite, in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit,
 		orDefault(in.BusyThresholdPct, 80), capV, defV,
 		nullable(wantAlias), wire,
-		fpMode, fpSchedule, fpLimit, fpSlots, b2i(in.ServerOwned), provOnline, inMods, outMods}
+		fpMode, fpSchedule, fpLimit, fpSlots, b2i(in.ServerOwned), provOnline, inMods, outMods,
+		nullable(in.ModelUID)}
 	q := insertMaterializedModelCols
 	if gated {
 		q += `1,?,?,?,?)`
@@ -1165,8 +1216,15 @@ func insertMaterializedModel(tx *sql.Tx, backendID int64, in FedModelInput,
 	} else {
 		q += `0,NULL,NULL,NULL,NULL)`
 	}
-	_, err := tx.Exec(q, args...)
-	return err
+	res, err := tx.Exec(q, args...)
+	if err != nil {
+		return err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return err
+	}
+	return upsertModelIdentity(tx, in.ModelUID, id)
 }
 
 // readPriceProposal loads one row's gate state for Accept: the stored

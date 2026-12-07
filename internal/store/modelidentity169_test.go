@@ -119,3 +119,262 @@ func TestAddModelsMintsPerOriginIdentity(t *testing.T) {
 		t.Errorf("model %d has %d identity rows, want exactly 1 (a re-sync must not re-mint)", m1[0].ID, n)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Materialization: the UUID match arm and the identity writes.
+
+// mat169Input is the standard materialized row these tests churn, with an
+// identity.
+func mat169Input(name, uid string) store.FedModelInput {
+	return store.FedModelInput{
+		Name: name, UpstreamModel: "up",
+		PriceIn: 100, PriceOut: 200, PriceCacheRead: 300, PriceCacheWrite: 400,
+		ContextLength: 1000,
+		ModelUID:      uid,
+	}
+}
+
+// TestUUIDMatchSurvivesRename is the rename pin (design test plan item 3):
+// a frame whose canonical name changed (the hub's slug moved) but whose
+// UUID is unchanged matches the EXISTING row — the UPDATE arm keeps the row
+// id, so the usage refs written before the rename stay attributed. Before
+// #169 this was the orphan route: the name arm missed, a fresh INSERT
+// landed, and the old row (with its usage refs) was pruned.
+func TestUUIDMatchSurvivesRename(t *testing.T) {
+	d := migratedDB(t)
+	b, err := store.EnsureSyntheticBackend(d, "federation: hub 1", store.HubBackendURL(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid := "3f1c2a6e-0000-4000-8000-000000000001"
+	in := mat169Input("hub/alice/llama", uid)
+	if _, err := store.UpsertFedModelGated(d, b.ID, in); err != nil {
+		t.Fatal(err)
+	}
+	var id1 int64
+	if err := d.QueryRow(`SELECT id FROM models WHERE name=?`, in.Name).Scan(&id1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AcceptFedModelPrice(d, id1); err != nil {
+		t.Fatal(err)
+	}
+	// The hub's slug changed: the canonical name is recomputed, the UUID is
+	// the same. The frame must land on the SAME row.
+	in2 := mat169Input("hub2/alice/llama", uid)
+	if _, err := store.UpsertFedModelGated(d, b.ID, in2); err != nil {
+		t.Fatal(err)
+	}
+	var id2 int64
+	if err := d.QueryRow(`SELECT id FROM models WHERE name=?`, in2.Name).Scan(&id2); err != nil {
+		t.Fatalf("renamed row vanished: %v", err)
+	}
+	if id2 != id1 {
+		t.Fatalf("model id changed across the rename: %d → %d — the UUID arm must "+
+			"match the existing row, not insert a duplicate and orphan the old one (#169)", id1, id2)
+	}
+	// The row kept its identity, and the durable table still points at it.
+	assertIdentity169(t, d, id1, uid)
+	// The old canonical name is free again (the row moved, it did not
+	// duplicate): a fresh frame under the OLD name with the same UUID still
+	// matches this row (the UUID arm outranks the name arm).
+	in3 := mat169Input("hub/alice/llama", uid)
+	if _, err := store.UpsertFedModelGated(d, b.ID, in3); err != nil {
+		t.Fatal(err)
+	}
+	var id3 int64
+	if err := d.QueryRow(`SELECT id FROM models WHERE name=?`, in3.Name).Scan(&id3); err != nil {
+		t.Fatal(err)
+	}
+	if id3 != id1 {
+		t.Errorf("UUID frame under the old name landed on row %d, want the same row %d", id3, id1)
+	}
+}
+
+// TestNoUUIDFrameMatchesByNameAsToday is the fallback pin (design test
+// plan item 4): a frame with no UUID (a pre-#169 sender) matches by
+// name/alias/legacy exactly as before, writes no identity, and the row's
+// model_uid stays NULL — byte-for-byte today's behaviour.
+func TestNoUUIDFrameMatchesByNameAsToday(t *testing.T) {
+	d := migratedDB(t)
+	b, err := store.EnsureSyntheticBackend(d, "federation: hub 1", store.HubBackendURL(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := mat169Input("hub/alice/llama", "") // no identity
+	if _, err := store.UpsertFedModelGated(d, b.ID, in); err != nil {
+		t.Fatal(err)
+	}
+	var id1 int64
+	if err := d.QueryRow(`SELECT id FROM models WHERE name=?`, in.Name).Scan(&id1); err != nil {
+		t.Fatal(err)
+	}
+	// No identity anywhere: the column is NULL, the table has no row.
+	var uid sql.NullString
+	if err := d.QueryRow(`SELECT model_uid FROM models WHERE id=?`, id1).Scan(&uid); err != nil {
+		t.Fatal(err)
+	}
+	if uid.Valid {
+		t.Errorf("pre-#169 frame wrote model_uid=%q — it must stay NULL", uid.String)
+	}
+	var n int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM model_identity`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("pre-#169 frame wrote %d model_identity rows, want 0", n)
+	}
+	// A re-push by NAME still reuses the row (today's matching, unchanged):
+	// a price change gates the SAME row instead of inserting a duplicate.
+	in2 := mat169Input("hub/alice/llama", "")
+	in2.PriceIn = 999
+	if _, err := store.UpsertFedModelGated(d, b.ID, in2); err != nil {
+		t.Fatal(err)
+	}
+	var id2 int64
+	if err := d.QueryRow(`SELECT id FROM models WHERE name=?`, in2.Name).Scan(&id2); err != nil {
+		t.Fatal(err)
+	}
+	if id2 != id1 {
+		t.Errorf("name-matched re-push landed on row %d, want the same row %d", id2, id1)
+	}
+	var pending int
+	if err := d.QueryRow(`SELECT price_pending FROM models WHERE id=?`, id1).Scan(&pending); err != nil {
+		t.Fatal(err)
+	}
+	if pending != 1 {
+		t.Errorf("price change on the name-matched row did not gate it (price_pending=%d, want 1)", pending)
+	}
+}
+
+// TestUUIDFillsPreExistingRow: a row materialized before #169 (model_uid
+// NULL) is FILLED on the next materialization that carries a UUID — the
+// design's "filled on the next materialization/creation" path. The match
+// comes through the name arm (the row has no UUID to match on), and the
+// frame's UUID then becomes the row's identity.
+func TestUUIDFillsPreExistingRow(t *testing.T) {
+	d := migratedDB(t)
+	b, err := store.EnsureSyntheticBackend(d, "federation: hub 1", store.HubBackendURL(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pre-#169 row: no identity.
+	if _, err := store.UpsertFedModelGated(d, b.ID, mat169Input("hub/alice/llama", "")); err != nil {
+		t.Fatal(err)
+	}
+	var id1 int64
+	if err := d.QueryRow(`SELECT id FROM models WHERE name=?`, "hub/alice/llama").Scan(&id1); err != nil {
+		t.Fatal(err)
+	}
+	// The upgraded sender re-pushes WITH the identity.
+	uid := "3f1c2a6e-0000-4000-8000-000000000002"
+	if _, err := store.UpsertFedModelGated(d, b.ID, mat169Input("hub/alice/llama", uid)); err != nil {
+		t.Fatal(err)
+	}
+	assertIdentity169(t, d, id1, uid)
+}
+
+// TestIdentityRelinksAfterRowDeath: the row dies (hard delete — the
+// teardown shape), the same origin re-materializes with the same UUID, and
+// the durable identity re-links to the NEW row. This is the mechanism the
+// usage re-attribution pin rides on: the usage rows stamped with the UUID
+// resolve to the new row through COALESCE(mi.model_id, u.model_id).
+func TestIdentityRelinksAfterRowDeath(t *testing.T) {
+	d := migratedDB(t)
+	b, err := store.EnsureSyntheticBackend(d, "federation: hub 1", store.HubBackendURL(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid := "3f1c2a6e-0000-4000-8000-000000000003"
+	in := mat169Input("hub/alice/llama", uid)
+	if _, err := store.UpsertFedModelGated(d, b.ID, in); err != nil {
+		t.Fatal(err)
+	}
+	var id1 int64
+	if err := d.QueryRow(`SELECT id FROM models WHERE name=?`, in.Name).Scan(&id1); err != nil {
+		t.Fatal(err)
+	}
+	// Row death: the hard delete (no FK on usage_log.model_id — the row
+	// simply goes, and the identity table OUTLIVES it).
+	if _, err := d.Exec(`DELETE FROM models WHERE id=?`, id1); err != nil {
+		t.Fatal(err)
+	}
+	var gone int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM model_identity WHERE uid=?`, uid).Scan(&gone); err != nil {
+		t.Fatal(err)
+	}
+	if gone != 1 {
+		t.Fatalf("row death swept the identity table — it must OUTLIVE the row (#169)")
+	}
+	// Re-materialization with the same UUID: a fresh row, and the identity
+	// re-links to it.
+	if _, err := store.UpsertFedModelGated(d, b.ID, in); err != nil {
+		t.Fatal(err)
+	}
+	var id2 int64
+	if err := d.QueryRow(`SELECT id FROM models WHERE name=?`, in.Name).Scan(&id2); err != nil {
+		t.Fatal(err)
+	}
+	if id2 == id1 {
+		t.Fatalf("re-materialization reused the dead row id %d — impossible after a hard delete", id1)
+	}
+	var linked int64
+	if err := d.QueryRow(`SELECT model_id FROM model_identity WHERE uid=?`, uid).Scan(&linked); err != nil {
+		t.Fatal(err)
+	}
+	if linked != id2 {
+		t.Errorf("identity %q points at row %d, want the re-materialized row %d (the re-link)", uid, linked, id2)
+	}
+	// The new row carries the cache column too.
+	assertIdentity169(t, d, id2, uid)
+}
+
+// TestPerOriginUUIDsDoNotCollideAcrossPeers: two peers advertising the
+// same logical model (same canonical name on their own backends) carry
+// DIFFERENT origin UUIDs, and the receiver keeps them as two independent
+// rows + identities — the UUID identifies the origin model, not the
+// logical model (owner decision 4, #168's name collision).
+func TestPerOriginUUIDsDoNotCollideAcrossPeers(t *testing.T) {
+	d := migratedDB(t)
+	bA, err := store.EnsureSyntheticBackend(d, "federation: peer 1", store.PeerBackendURL(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bB, err := store.EnsureSyntheticBackend(d, "federation: peer 2", store.PeerBackendURL(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	uidA := "3f1c2a6e-0000-4000-8000-00000000000a"
+	uidB := "3f1c2a6e-0000-4000-8000-00000000000b"
+	// Same canonical name, two origins, two backends (names are unique
+	// PER BACKEND since 0010, so this is legal SQL).
+	if _, err := store.UpsertFedModelGated(d, bA.ID, mat169Input("hub/alice/gamma", uidA)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertFedModelGated(d, bB.ID, mat169Input("hub/alice/gamma", uidB)); err != nil {
+		t.Fatal(err)
+	}
+	var idA, idB int64
+	if err := d.QueryRow(`SELECT id FROM models WHERE backend_id=? AND name=?`, bA.ID, "hub/alice/gamma").Scan(&idA); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`SELECT id FROM models WHERE backend_id=? AND name=?`, bB.ID, "hub/alice/gamma").Scan(&idB); err != nil {
+		t.Fatal(err)
+	}
+	if idA == idB {
+		t.Fatalf("two peers share one row %d — the match is backend-scoped and must stay so", idA)
+	}
+	assertIdentity169(t, d, idA, uidA)
+	assertIdentity169(t, d, idB, uidB)
+	// Each identity points at its OWN row: neither origin inherits the
+	// other's.
+	var linkedA, linkedB int64
+	if err := d.QueryRow(`SELECT model_id FROM model_identity WHERE uid=?`, uidA).Scan(&linkedA); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`SELECT model_id FROM model_identity WHERE uid=?`, uidB).Scan(&linkedB); err != nil {
+		t.Fatal(err)
+	}
+	if linkedA != idA || linkedB != idB {
+		t.Errorf("identities cross-linked: %q→%d (want %d), %q→%d (want %d)", uidA, linkedA, idA, uidB, linkedB, idB)
+	}
+}
