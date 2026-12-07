@@ -1,0 +1,89 @@
+-- 0047: federation reads stop scanning the whole window (#179).
+--
+-- usage_log has exactly four indexes, all from 0001: ts, (api_key_id,ts),
+-- (user_id,ts), (session_id,ts). None of them mentions the two federation
+-- stamps — fed_peer_id (0013) and fed_link_id (0029) — so every read that
+-- filters on one takes idx_usage_ts, walks EVERY row in the window, and
+-- throws away all but the few that carry the stamp. The window is not small:
+-- the fairness panel and the red limit ask for a month, and usage_log is the
+-- one unbounded table in the box.
+--
+-- Three readers live on that path:
+--   - store.FedPeerRedCheck's consumed fold — WHERE fed_direction='consumed'
+--     AND fed_link_id=? AND ts>=? — runs on the federation REQUEST path
+--     (proxy/redlimit.go gates the partner's next request on it);
+--   - store.FedPeerTotals' served fold feeds the fairness panel;
+--   - store.FedPerf's fed leg feeds the Fed performance drawer.
+--
+-- Measured on a scratch DB (migrations 0001-0046, 300 000 usage rows over 90
+-- days, 200 users, 20 backends, 5 000 models, 8 peers, 8 peering links, ~10%
+-- of rows fed-stamped; nothing live was written to; median of 7 runs per
+-- figure, and a repeat run moved each one by a few percent):
+--
+--   FedPeerRedCheck consumed (30 d)   136.3 ms -> 1.6 ms
+--   FedPeerTotals   served  (30 d)    139.8 ms -> 11.2 ms
+--   FedPeerTotals   served  (90 d)    416.8 ms -> 33.5 ms
+--   FedPerf         fed leg (30 d)    143.3 ms -> 13.6 ms
+--
+-- Both indexes are PARTIAL, and that is the whole point. These two columns
+-- are NULL on every row that is not federation traffic — the overwhelming
+-- majority on any box that is not a pure federation hub — so a full index
+-- would add one entry per row of the largest table in the box to index a
+-- value most rows do not have. At the fixture above the partial pair costs
+-- 0.45 + 0.69 MiB; the same two indexes without the WHERE cost 8.6 + 8.6 MiB
+-- (17 MiB of b-tree holding 90% NULLs, and 57 MiB at 1 000 000 rows), and
+-- every insert would pay for both regardless of what it is. Partial keeps the
+-- write-path cost proportional to the traffic that actually carries the stamp:
+-- 20 000 fed-stamped inserts went 168 -> 218 ms (+30%), while 20 000 plain
+-- local inserts went 165 -> 172 ms (+4% — SQLite still evaluates the predicate
+-- on every row, it just stores nothing for a NULL stamp).
+--
+-- The predicate is not a filter that loses rows. Every reader that filters on
+-- one of these columns alone either names a counterparty (fed_link_id=? /
+-- fed_peer_id > 0, both of which exclude NULL on their own) or says IS NOT
+-- NULL out loud, so the planner can prove the query's WHERE implies the index
+-- predicate and does use the index — including for `fed_peer_id > 0`, where
+-- SQLite has to derive NOT NULL from the comparison. A reader that buries the
+-- stamp test inside an OR is not covered: store.FedUserTotals' by-user fold
+-- writes `(u.user_id > 0 OR u.fed_link_id IS NOT NULL)`, the planner cannot
+-- prove the predicate from that, and that fold keeps its old plan — it is not
+-- harmed by these indexes, it just does not get them.
+-- TestMigrate0047FedIndexesAreUsed pins the EXPLAIN QUERY PLAN of the real
+-- shapes and of the calendar-window form, because a partial index nobody uses
+-- is pure write amplification.
+--
+-- One honest limit on the read side: the served fold binds the leading column
+-- only through IS NOT NULL, which the planner takes as a range bound, so its
+-- plan is `(fed_peer_id>?)` and `ts` does not constrain the index scan at all.
+-- That read has a floor proportional to the stamped history the box retains,
+-- not to its window, so below about a week a shorter window buys almost
+-- nothing. Measured on a 300 000-row / 90-day / 5 %-stamped fixture built
+-- from these migrations (median of 11): 4 -> 1 ms at 1 d, 30 -> 2 at 7 d,
+-- 133 -> 6 at 30 d, 399 -> 20 at 90 d, and the stamped-index walk alone costs
+-- ~1 ms at 1 d and at 90 d alike — that flat figure is the floor. Where it
+-- lands against the scan it replaces is box-dependent (per-row cost of the
+-- plain idx_usage_ts scan vs per-entry cost of this walk), so a sub-week read
+-- can come out slightly slower than before this migration on a box whose
+-- plain scan is cheap per row. The plan shape is pinned by
+-- TestMigrate0047FedIndexesAreUsed; the write-up is in
+-- docs/workflows/usage-and-retention.md.
+--
+-- What this deliberately does NOT add: an index on fed_direction. It was
+-- measured and does not help (#179): the column is '' for the majority of
+-- rows, so `= ''` matches nearly the whole table and `!= ''` is a negation the
+-- planner cannot narrow with, and every query that filters on direction also
+-- filters on a peer or a link — which is what these two indexes key on.
+--
+-- Cost, stated: two index entries per fed-stamped row for the life of the
+-- row, and a startup lock while the two b-trees build on an existing database
+-- — 41 ms + 47 ms at 300 000 rows, 144 ms + 169 ms at 1 000 000 (the whole
+-- file inside db.Migrate's single transaction measured end to end: 88 ms and
+-- 321 ms), before any listener accepts traffic. That is proportional to the
+-- rows the box keeps, so a box with ten times the history pays roughly ten
+-- times that at startup: seconds, not nothing, and not a background job.
+--
+-- Additive: two CREATE INDEX. No column, no row rewrite, no backfill — an old
+-- row is untouched and reads exactly as it does today.
+
+CREATE INDEX idx_usage_peer_ts ON usage_log(fed_peer_id, ts) WHERE fed_peer_id IS NOT NULL;
+CREATE INDEX idx_usage_link_ts ON usage_log(fed_link_id, ts) WHERE fed_link_id IS NOT NULL;
