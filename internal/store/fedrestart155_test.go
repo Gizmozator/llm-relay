@@ -10,10 +10,10 @@
 // catalog frame upserts each model by (synthetic backend, name), keeping its
 // id. These store-level tests pin the two halves of that claim:
 //
-//   1. the re-push matches the SURVIVING row and keeps its id (the upsert
-//      question that decides whether the fix works at all), and
-//   2. the prune still removes whatever the hub no longer advertises, so
-//      skipping the purge never leaves a stale row servable.
+//  1. the re-push matches the SURVIVING row and keeps its id (the upsert
+//     question that decides whether the fix works at all), and
+//  2. the prune still removes whatever the hub no longer advertises, so
+//     skipping the purge never leaves a stale row servable.
 package store_test
 
 import (
