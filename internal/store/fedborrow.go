@@ -401,6 +401,16 @@ func UpdateFedBorrowedPatch(db *sql.DB, id int64, p FedBorrowedPatch) (*Model, e
 		if err := updateModelTx(tx, id, nil, p.Enabled, [4]*int64{}); err != nil {
 			return nil, err
 		}
+		// #168 follow-up: an explicit admin action on `enabled` moves the row
+		// out of prune-controlled state. Without this clear, a pruned row the
+		// admin re-enables (enabled=1, fed_pruned still 1) and then disables
+		// again (enabled=0, fed_pruned still 1) would be re-enabled by the
+		// next catalog frame's upsert — its re-enable arm fires on
+		// fed_pruned=1 — undoing the admin's #116 veto. Clearing here makes
+		// the admin's last word on the flag durable.
+		if _, err := tx.Exec(`UPDATE models SET fed_pruned=0 WHERE id=?`, id); err != nil {
+			return nil, err
+		}
 	}
 	if p.Visibility != nil {
 		if err := updateModelVisibilityTx(tx, id, *p.Visibility); err != nil {

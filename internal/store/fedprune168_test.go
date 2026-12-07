@@ -6,7 +6,7 @@
 // every join-based pass). #155 fixed that for the restart path; this is the
 // same fix for the catalog-churn route.
 //
-// These tests pin the four claims the ticket asks for:
+// These tests pin the claims the ticket asks for:
 //
 //  1. stop-advertise → re-advertise keeps models.id, and a pre-gap usage_log
 //     row still resolves to a live model (the pin that matters),
@@ -15,7 +15,13 @@
 //  3. the prune's re-enable is gated on fed_pruned=1, so an ADMIN disable
 //     (#116, fed_pruned=0) is never resurrected by a re-push,
 //  4. the permanent teardowns still reach a disabled row (they key on the
-//     backend/name, not on enabled).
+//     backend/name, not on enabled),
+//  5. (#168 follow-up) an explicit admin action on `enabled` releases the row
+//     from prune control, so a re-enable → disable → re-advertise sequence
+//     cannot resurrect the admin's veto, and
+//  6. (#168 follow-up) an admin action that does NOT touch `enabled` leaves
+//     fed_pruned alone, so an unrelated patch cannot release a prune-controlled
+//     row.
 package store_test
 
 import (
@@ -41,6 +47,28 @@ func materialize168(t *testing.T, name string) (*sql.DB, int64, int64) {
 	t.Helper()
 	d := migratedDB(t)
 	b, err := store.EnsureSyntheticBackend(d, "federation: hub 1", store.HubBackendURL(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertFedModelGated(d, b.ID, prune168Input(name)); err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	if err := d.QueryRow(`SELECT id FROM models WHERE name=?`, name).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AcceptFedModelPrice(d, id); err != nil {
+		t.Fatal(err)
+	}
+	return d, b.ID, id
+}
+
+// materialize168Peer is materialize168 on a hub-side peer:// backend — the
+// hub-borrowed shape the #116 admin door (UpdateFedBorrowedPatch) opens on.
+func materialize168Peer(t *testing.T, name string) (*sql.DB, int64, int64) {
+	t.Helper()
+	d := migratedDB(t)
+	b, err := store.EnsureSyntheticBackend(d, "federation: peer 7", store.PeerBackendURL(7))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,6 +331,114 @@ func TestPurgeReachesDisabledRow(t *testing.T) {
 	}
 	if backends != 0 {
 		t.Errorf("synthetic backend survived PurgeSynthetic")
+	}
+}
+
+// TestPrunedRowAdminVetoSurvivesReenableDisable is the #168 follow-up pin:
+// the exact sequence the reviewer found. A pruned row (enabled=0,
+// fed_pruned=1) that the admin re-enables and then disables again must stay
+// disabled when the next catalog frame arrives — the admin's #116 veto is
+// durable, not undone by the upsert's prune re-enable arm. Without the
+// fed_pruned=0 clear in UpdateFedBorrowedPatch, the re-enable leaves the flag
+// at 1, the re-disable keeps it at 1, and the re-advertisement resurrects the
+// row.
+func TestPrunedRowAdminVetoSurvivesReenableDisable(t *testing.T) {
+	d, b, modelID := materialize168Peer(t, "hub/alice/model")
+	// The provider stops advertising: the prune disables the row and marks it.
+	if err := store.DisableFedModelsNotIn(d, b, nil); err != nil {
+		t.Fatal(err)
+	}
+	var enabled, pruned int
+	if err := d.QueryRow(`SELECT enabled, fed_pruned FROM models WHERE id=?`, modelID).Scan(&enabled, &pruned); err != nil {
+		t.Fatal(err)
+	}
+	if enabled != 0 || pruned != 1 {
+		t.Fatalf("pruned row enabled/fed_pruned = %d/%d, want 0/1", enabled, pruned)
+	}
+
+	// The admin re-enables the row (the #116 door). The fix must clear
+	// fed_pruned here, or the row stays prune-controlled.
+	on := true
+	if _, err := store.UpdateFedBorrowedPatch(d, modelID, store.FedBorrowedPatch{Enabled: &on}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`SELECT enabled, fed_pruned FROM models WHERE id=?`, modelID).Scan(&enabled, &pruned); err != nil {
+		t.Fatal(err)
+	}
+	if enabled != 1 || pruned != 0 {
+		t.Errorf("after admin re-enable: enabled/fed_pruned = %d/%d, want 1/0 (the fix clears the prune flag)", enabled, pruned)
+	}
+
+	// The admin changes their mind and disables it again.
+	off := false
+	if _, err := store.UpdateFedBorrowedPatch(d, modelID, store.FedBorrowedPatch{Enabled: &off}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`SELECT enabled, fed_pruned FROM models WHERE id=?`, modelID).Scan(&enabled, &pruned); err != nil {
+		t.Fatal(err)
+	}
+	if enabled != 0 || pruned != 0 {
+		t.Errorf("after admin re-disable: enabled/fed_pruned = %d/%d, want 0/0", enabled, pruned)
+	}
+
+	// The provider re-advertises: a catalog frame arrives. The upsert's
+	// re-enable arm must NOT fire (fed_pruned=0), so the admin's veto holds.
+	if _, err := store.UpsertFedModelGated(d, b, prune168Input("hub/alice/model")); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`SELECT enabled, fed_pruned FROM models WHERE id=?`, modelID).Scan(&enabled, &pruned); err != nil {
+		t.Fatal(err)
+	}
+	if enabled != 0 {
+		t.Errorf("admin veto undone by a re-advertisement: enabled = %d, want 0 (#116/#168)", enabled)
+	}
+}
+
+// TestPatchWithoutEnabledKeepsPruneFlag is the converse pin: an admin action
+// that does NOT touch `enabled` (p.Enabled == nil) must leave fed_pruned
+// alone, so a prune-controlled row is not accidentally released by an
+// unrelated patch. The prune's re-enable on the next re-advertisement must
+// still work.
+func TestPatchWithoutEnabledKeepsPruneFlag(t *testing.T) {
+	d, b, modelID := materialize168Peer(t, "hub/alice/model")
+	// The provider stops advertising: the prune disables the row and marks it.
+	if err := store.DisableFedModelsNotIn(d, b, nil); err != nil {
+		t.Fatal(err)
+	}
+	var enabled, pruned int
+	if err := d.QueryRow(`SELECT enabled, fed_pruned FROM models WHERE id=?`, modelID).Scan(&enabled, &pruned); err != nil {
+		t.Fatal(err)
+	}
+	if enabled != 0 || pruned != 1 {
+		t.Fatalf("pruned row enabled/fed_pruned = %d/%d, want 0/1", enabled, pruned)
+	}
+
+	// The admin patches a field that is NOT `enabled` (visibility). The fix
+	// must NOT clear fed_pruned here — the row stays prune-controlled.
+	vis := "internal"
+	if _, err := store.UpdateFedBorrowedPatch(d, modelID, store.FedBorrowedPatch{Visibility: &vis}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`SELECT enabled, fed_pruned FROM models WHERE id=?`, modelID).Scan(&enabled, &pruned); err != nil {
+		t.Fatal(err)
+	}
+	if pruned != 1 {
+		t.Errorf("unrelated patch released the prune flag: fed_pruned = %d, want 1 (Enabled=nil must not clear it)", pruned)
+	}
+	if enabled != 0 {
+		t.Errorf("unrelated patch changed enabled: %d, want 0", enabled)
+	}
+
+	// The provider re-advertises: the prune's re-enable arm still fires
+	// (fed_pruned=1), so the row comes back — the prune lifecycle is intact.
+	if _, err := store.UpsertFedModelGated(d, b, prune168Input("hub/alice/model")); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`SELECT enabled, fed_pruned FROM models WHERE id=?`, modelID).Scan(&enabled, &pruned); err != nil {
+		t.Fatal(err)
+	}
+	if enabled != 1 || pruned != 0 {
+		t.Errorf("re-advertised pruned row enabled/fed_pruned = %d/%d, want 1/0 (prune lifecycle intact)", enabled, pruned)
 	}
 }
 
