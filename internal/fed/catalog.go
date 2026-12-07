@@ -802,6 +802,14 @@ func catalogModels(rows []store.CatalogShareableModel, healthy func(backendID in
 			// behaviour of every borrowed row today.
 			InputModalities:  r.InputModalities,
 			OutputModalities: r.OutputModalities,
+			// The origin's stable identity rides the wire (#169): the
+			// receiver matches on it FIRST and persists it, so a canonical
+			// rename follows the identity instead of orphaning the row.
+			// Copied verbatim — the hub's relay (pushHubCatalog) restamps
+			// Owner/GlobalName but never touches this: it is the origin's
+			// identity, not the hub's. An old sender never sets it: absent
+			// = name/alias/legacy matching = today's behaviour.
+			ModelUID: r.ModelUID,
 		}
 		if healthy != nil && r.BackendID != 0 {
 			// #113: the provider stamps its own probe verdict — the

@@ -230,6 +230,21 @@ type CatalogModel struct {
 	// catalog and gate show for that name.
 	InputModalities  []string `json:"input_modalities,omitempty"`
 	OutputModalities []string `json:"output_modalities,omitempty"`
+	// ModelUID is the origin's stable identity for this model (#169): a
+	// UUID v4 minted once at the advertising box and carried on every frame
+	// about the model, so a receiver can tell "the same model
+	// re-advertised" from "a different model that happens to share a name"
+	// even when the canonical name changed (a slug/owner/uniquify rename),
+	// and usage rows written before a row death re-attribute to the model
+	// after it comes back. The hub's relay passes it through VERBATIM — it
+	// is the origin's identity, not the hub's (unlike Owner, which the hub
+	// restamps and the spoke clears). Optional and backward-compatible: an
+	// old receiver ignores the unknown field, and a frame from an old
+	// sender never sets it — absent = fall back to name/alias/legacy
+	// matching = today's behaviour, byte for byte. No hub<->spoke version
+	// pairing is forced. Per-origin on purpose: two peers advertising the
+	// same logical model carry DIFFERENT UUIDs.
+	ModelUID string `json:"model_uid,omitempty"`
 }
 
 // CatalogGroupMember is one group member by MODEL NAME (ids are local to

@@ -375,6 +375,12 @@ func (m *materializer) applyModels(backendID int64, models []CatalogModel, slug 
 			// the field existed.
 			InputModalities:  cm.InputModalities,
 			OutputModalities: cm.OutputModalities,
+			// The origin's stable identity persists on the row and in the
+			// durable model_identity table (#169): the upsert matches an
+			// existing row on it FIRST, so a canonical rename follows the
+			// identity instead of orphaning it. Empty (a pre-#169 sender)
+			// = no UUID arm, no identity row — today's matching, unchanged.
+			ModelUID: cm.ModelUID,
 		}
 		gate, err := store.UpsertFedModelGated(m.db, backendID, in)
 		if err != nil {

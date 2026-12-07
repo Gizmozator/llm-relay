@@ -675,6 +675,15 @@ type FedModelInput struct {
 	// — exactly the row a pre-#147 materialization produced.
 	InputModalities  []string
 	OutputModalities []string
+	// ModelUID (#169) is the ORIGIN's stable identity for this model,
+	// carried on the frame verbatim — the receiver never mints for a
+	// materialized model, it stores what the wire carries. The upsert
+	// matches an existing row on it FIRST (a canonical-name change then
+	// follows the identity instead of orphaning it), and writes it to
+	// models.model_uid + model_identity in the same tx. "" = the frame
+	// carries no identity (a pre-#169 sender): no UUID arm, no identity
+	// row — today's name/alias/legacy matching, byte for byte.
+	ModelUID string
 }
 
 // PriceGateOutcome is what one UpsertFedModel call did about #59's price
@@ -1897,6 +1906,12 @@ type CatalogShareableModel struct {
 	// gate refuses traffic the provider would serve.
 	InputModalities  []string `json:"input_modalities"`
 	OutputModalities []string `json:"output_modalities"`
+	// ModelUID (#169) is this box's stable identity for the row — the UUID
+	// minted at creation/sync or carried in by a materialization frame —
+	// published so a receiver's materialized row ties back to the origin's
+	// identity. "" = no identity (a pre-#169 row): the frame simply omits
+	// it and the receiver falls back to name/alias/legacy matching.
+	ModelUID string `json:"model_uid"`
 }
 
 const catalogModelCols = `m.name, m.upstream_model, m.price_in, m.price_out,
@@ -1904,7 +1919,8 @@ const catalogModelCols = `m.name, m.upstream_model, m.price_in, m.price_out,
 	m.concurrency_limit, m.busy_threshold_pct, m.max_tokens_cap, m.max_tokens_default,
 	m.backend_id, COALESCE(o.username,''),
 	m.fastpass_mode, m.fastpass_schedule, m.fastpass_limit, m.fastpass_slots,
-	(b.owner_user_id IS NULL), m.input_modalities, m.output_modalities`
+	(b.owner_user_id IS NULL), m.input_modalities, m.output_modalities,
+	COALESCE(m.model_uid,'')`
 
 func scanCatalogModel(row interface{ Scan(...any) error }) (CatalogShareableModel, error) {
 	var c CatalogShareableModel
@@ -1914,7 +1930,7 @@ func scanCatalogModel(row interface{ Scan(...any) error }) (CatalogShareableMode
 		&c.PriceCacheWrite, &c.ContextLength, &c.BenchTokPerS, &c.ConcurrencyLimit,
 		&c.BusyThresholdPct, &c.MaxTokensCap, &c.MaxTokensDefault, &c.BackendID, &c.Owner,
 		&c.FastpassMode, &c.FastpassSchedule, &c.FastpassLimit, &c.FastpassSlots,
-		&serverOwned, &inCSV, &outCSV)
+		&serverOwned, &inCSV, &outCSV, &c.ModelUID)
 	c.ServerOwned = serverOwned != 0
 	// Canonicalized at the boundary (#147): the wire carries the closed enum,
 	// so a corrupt stored token never leaves the box, and a row that declares
