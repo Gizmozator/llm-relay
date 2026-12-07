@@ -81,7 +81,12 @@ func deleteBackendUnderFK(t *testing.T, d *sql.DB, backendID int64) {
 
 func (f *spoke178Fixture) row(t *testing.T, prompt int, stamp *int64) {
 	t.Helper()
-	insertFed(t, f.db, &store.UsageEvent{UserID: 0, ModelID: f.model,
+	f.rowUID(t, prompt, stamp, "")
+}
+
+func (f *spoke178Fixture) rowUID(t *testing.T, prompt int, stamp *int64, uid string) {
+	t.Helper()
+	insertFed(t, f.db, &store.UsageEvent{UserID: 0, ModelID: f.model, ModelUID: uid,
 		FedDirection: "served", FedUser: "host", FedConnID: &f.conn,
 		Prompt: int64(prompt), CostTotal: int64(prompt) * 5, ServedOwner: stamp})
 }
@@ -165,4 +170,62 @@ func countOrDie(t *testing.T, d *sql.DB, q string, args ...any) int {
 		t.Fatal(err)
 	}
 	return n
+}
+
+// TestFedUserTotalsSpokeSelfUseResolvesThroughIdentity pins the OTHER leg of
+// the same lookup: the guard resolves the serving model through the #169
+// identity table, exactly as the hub-owner pass's FROM clause does. A row whose
+// `models` row died and whose identity re-linked to a fresh OWNED row is
+// CREDITED by the owner pass (it resolves through the identity), so the guard
+// must resolve it the same way — resolving on the raw `u.model_id` instead finds
+// no row, calls the row "unowned", and #151 silently stops applying to precisely
+// the rows #169 re-attributes.
+//
+// Found by mutation: rewriting this lookup for #178 was the edit most likely to
+// drop the identity leg, and nothing else in the family could tell.
+func TestFedUserTotalsSpokeSelfUseResolvesThroughIdentity(t *testing.T) {
+	f := spoke178(t)
+	const uid = "3f1c2a6e-0000-4000-8000-000000000178"
+	if _, err := f.db.Exec(`UPDATE models SET model_uid=? WHERE id=?`, uid, f.model); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec(`INSERT INTO model_identity(uid,model_id,created_at) VALUES(?,?,?)`,
+		uid, f.model, "2026-01-01T00:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	host := f.host
+	f.rowUID(t, 100, &host, uid)
+	if e := totalsByUser(t, f.db, 0); e["host"].Served.Prompt != 0 {
+		t.Fatalf("baseline: host served = %d, want 0 (self-use while the row lives)", e["host"].Served.Prompt)
+	}
+
+	// The row dies, and the same identity re-materializes as a FRESH row on the
+	// same owned backend (the #169 re-link).
+	if _, err := f.db.Exec(`DELETE FROM models WHERE id=?`, f.model); err != nil {
+		t.Fatal(err)
+	}
+	reborn, err := store.CreateModel(f.db, f.backend, "up-reborn", "local-reborn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec(`UPDATE models SET model_uid=? WHERE id=?`, uid, reborn.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec(`UPDATE model_identity SET model_id=? WHERE uid=?`, reborn.ID, uid); err != nil {
+		t.Fatal(err)
+	}
+
+	// The usage row's own model_id now dangles; only the identity names a live
+	// owned row. The owner pass credits host through it, so the guard must drop
+	// the pair — host stays uncredited and the connection stays out of the ledger.
+	after := totalsByUser(t, f.db, 0)
+	if e := after["host"]; e.Served.Prompt != 0 {
+		t.Errorf("host served = %d after the row was re-materialized under its identity, want 0 — "+
+			"the hub-owner pass credits this account through the identity, so the guard must "+
+			"resolve the serving model the same way (#169 in #178's shape)", e.Served.Prompt)
+	}
+	if e, ok := after[store.FedConnVirtualUser("hub-me")]; ok {
+		t.Errorf("self-use federation account present (%+v), want absent — the pair moved apart: "+
+			"one gross column alone is the failure #151 exists to prevent", e)
+	}
 }
