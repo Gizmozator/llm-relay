@@ -427,9 +427,18 @@ func (m *Manager) Reload() error {
 		//     backends' scheme (SyntheticStaleForRole) — rows that do not match
 		//     the current role's scheme are the outgoing role's leftovers. A
 		//     same-role restart matches its own scheme, so nothing is purged.
-		if m.roleKnown && prev != f.Role {
+		// ONE purge, one error contract: both shapes of role change below must
+		// stay in lockstep, and a future change to the purge (a different error
+		// contract, an extra sweep) has to land in both or neither.
+		purge := func() error {
 			if err := store.PurgeSynthetic(m.db); err != nil {
 				return fmt.Errorf("fed: purge synthetic backends: %w", err)
+			}
+			return nil
+		}
+		if m.roleKnown && prev != f.Role {
+			if err := purge(); err != nil {
+				return err
 			}
 		} else if !m.roleKnown {
 			stale, serr := store.SyntheticStaleForRole(m.db, f.Role)
@@ -437,8 +446,8 @@ func (m *Manager) Reload() error {
 				return fmt.Errorf("fed: check synthetic staleness: %w", serr)
 			}
 			if stale {
-				if err := store.PurgeSynthetic(m.db); err != nil {
-					return fmt.Errorf("fed: purge synthetic backends: %w", err)
+				if err := purge(); err != nil {
+					return err
 				}
 			}
 		}

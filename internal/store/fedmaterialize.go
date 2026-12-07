@@ -948,7 +948,7 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 		// and the UPDATE arms below write the cache column. A frame with no
 		// UUID (pre-#169 sender) writes neither: today's behaviour.
 		if in.ModelUID != "" {
-			if err := upsertModelIdentity(tx, in.ModelUID, rowID); err != nil {
+			if err := upsertFedModelIdentity(tx, in.ModelUID, rowID, backendID); err != nil {
 				return PriceGateNone, err
 			}
 		}
@@ -1224,7 +1224,7 @@ func insertMaterializedModel(tx *sql.Tx, backendID int64, in FedModelInput,
 	if err != nil {
 		return err
 	}
-	return upsertModelIdentity(tx, in.ModelUID, id)
+	return upsertFedModelIdentity(tx, in.ModelUID, id, backendID)
 }
 
 // readPriceProposal loads one row's gate state for Accept: the stored

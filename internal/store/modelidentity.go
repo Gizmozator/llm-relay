@@ -67,3 +67,65 @@ func upsertModelIdentity(q dbExec, uid string, modelID int64) error {
 		uid, modelID)
 	return err
 }
+
+// modelIdentityForeign reports whether uid is ALREADY claimed by a row on a
+// DIFFERENT backend (#171). That is the cross-origin hijack: model_identity.uid
+// is a bare global primary key, so an unconditional upsert lets a peer that
+// replays a victim origin's UUID re-point the victim's durable identity at its
+// own row — and every COALESCE(mi.model_id, u.model_id) consumer (busyBuckets,
+// FedConsumedSlice, the identity-keyed fairness folds) then attributes the
+// victim's usage to the attacker.
+//
+// The UUID is observable, so this is not a theoretical peer: the hub relays
+// each origin's catalog to every other spoke with ModelUID intact
+// (internal/fed/catalog.go), which is exactly what makes the field worth
+// carrying. A peer that learns a UUID must not be able to spend it.
+//
+// An identity whose row is GONE (model_id = 0) is NOT foreign: the JOIN drops
+// it, so the claim is free. That is the legitimate re-link — the row died and
+// the same origin re-materialized it (#169). It is also the one residual
+// window: a dead identity can be claimed by a stranger, because nothing in the
+// table records which origin owned it. Closing that needs the owning backend
+// persisted alongside the uid; left open deliberately rather than guessed at,
+// and noted on #171.
+func modelIdentityForeign(q rowQuerier, uid string, backendID int64) (bool, error) {
+	if uid == "" {
+		return false, nil
+	}
+	var n int
+	err := q.QueryRow(`SELECT COUNT(*) FROM model_identity mi
+		JOIN models m ON m.id = mi.model_id
+		WHERE mi.uid=? AND m.backend_id<>?`, uid, backendID).Scan(&n)
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// upsertFedModelIdentity is the FEDERATION ingest boundary for #169's
+// identity: it records the frame's UUID only when that UUID is not already
+// claimed by a row on another backend (#171). The frame's UUID is a peer's
+// CLAIM, like every other field on a catalog frame — the modalities are
+// sanitized (sanitizeFedModalities) and the bench speed is quarantined
+// (MemberWeightInBounds) for the same reason, and so is this.
+//
+// A refused claim is SILENT, not an error: the row still materializes, it just
+// keeps no durable identity, so it behaves exactly like a pre-#169 frame. That
+// is the safe degradation — a lying peer loses identity stability for itself
+// and cannot touch anyone else's.
+//
+// The local creation paths (store.go) do NOT go through here: they mint a
+// fresh UUID from newModelUID, which cannot collide with a peer's claim.
+func upsertFedModelIdentity(q dbExec, uid string, modelID, backendID int64) error {
+	if uid == "" {
+		return nil
+	}
+	foreign, err := modelIdentityForeign(q, uid, backendID)
+	if err != nil {
+		return err
+	}
+	if foreign {
+		return nil
+	}
+	return upsertModelIdentity(q, uid, modelID)
+}
