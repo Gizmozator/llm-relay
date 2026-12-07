@@ -97,7 +97,13 @@ federation indexes built in 41 + 47 ms at 300 000 rows and 144 + 169 ms at
 ~17 MiB and ~57 MiB and paid on every insert). Startup logs one line per
 migration applied (`migration applied: 0047_fed_usage_indexes.sql`); the cost
 scales with the rows you keep, so a box with ten times that history should
-expect a second or two of extra startup before its listeners open.
+expect a second or two of extra startup before its listeners open. A second
+process may boot against the same file and waits its turn behind that lock,
+but its patience is bounded by the DSN's `busy_timeout(5000)`
+(`internal/db/db.go`): a migration that holds the write lock past five seconds
+makes the other process's writes fail with `SQLITE_BUSY` rather than merely
+wait. The builds above are nowhere near that ceiling; a ledger hundreds of
+times larger could be.
 
 ## Common tasks
 
