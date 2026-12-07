@@ -74,6 +74,17 @@ already-orphaned row cannot be attributed after the fact — an admin can re-poi
 it at a stub backend if the money matters), and a row whose serving backend had
 **no owner** still credits nobody, because there is nobody to credit.
 
+**Traffic on your own spoke is no longer shown as a debt (#174).** If you host a
+spoke and also use it through this server, that traffic used to appear twice in
+the table: once as your **Consumed** (you spent it) and once as your **Served**
+(your spoke hosted it). Your Net already cancelled the pair, but the row read
+like a debt you were paying yourself, and it could not be explained by **Own** —
+Own is this box's own engines, and a spoke is by definition not this box. Now
+both sides are left out, exactly as your own local usage is: **Own** and
+**Total** still show that traffic, your Net is unchanged, and every request is
+still on the Usage page. What the table is left saying is the interesting part —
+who gave capacity to whom across accounts.
+
 If the panel says **Total is unavailable for this window**, the account list was
 too large for one pass — the fairness columns are still exact and the amounts are
 on the **Usage** page. A **0** in that column is a different statement: nothing in

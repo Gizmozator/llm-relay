@@ -164,6 +164,99 @@ const servedOwnerPass1 = `COALESCE((SELECT b.owner_user_id FROM models m
 			JOIN backends b ON b.id = m.backend_id WHERE m.id = u.model_id),
 			u.served_owner_user_id)`
 
+// selfUsePeer (#174) is the hub-side mirror of #151's spoke rule: a stamped row
+// whose HOSTING PEER belongs to the same account the row is attributed to is
+// self-use — the account consumed capacity its own spoke provided.
+//
+// Why it was not covered before: the hub's self-use guard is gated on
+// `fed_peer_id IS NULL` (hub hardware served), because the hub's own
+// self-use shape is a backend the consumer owns. A row naming a peer was never
+// examined, so an account that hosts a spoke and also uses it through the hub
+// was charged consumed for its own hardware — and the hub's mirror credited the
+// SAME account as that peer's owner. Net cancelled (the pair is equal), but
+// both gross columns moved for self-supplied traffic, and the row can never
+// reach the OWN column (the hub's OWN wants a plain row on a non-synthetic
+// backend, #136), so the panel showed a debt where there is none.
+//
+// TWO shapes, one per leg, because the pair names the consumer differently:
+//
+//   - the `consumed` row carries the consumer in `user_id` (the uniform
+//     convention), so the test is simply "the hosting peer's owner is that
+//     account";
+//   - the mirror's `user_id` is the peer's OWNER (that is what a served row
+//     credits), so testing it the same way would drop EVERY mirror on the box —
+//     including the legitimate credits for other accounts' spending. The
+//     consumer of a mirror lives in `fed_user`, the hub-stamped consumer NAME,
+//     and the test is "that name is this same account's username". The joined
+//     alias is `own`, never `us`: pass 1's outer query already binds `us` to
+//     `u.user_id`, and a shadowed alias here would read as "the row's own
+//     account" — which is always true, and would drop every mirror again.
+//
+// The name match is safe about PROVENANCE in a way #151's cannot be: both sides
+// are HUB-side identities written by `fedMirrorRow` from local `users` rows
+// (the consumer's own name, or the origin peer owner's name), never a name that
+// crossed a federation boundary. It is NOT safe about STABILITY: `fed_user` is a
+// frozen snapshot (#141's rule for these columns) while `users.username` moves,
+// and the consumed leg matches by id, so a rename would split the pair — the
+// consumed half still dropped, the mirror counted, and the ledger's nets sum
+// positive. `PATCH /api/me` renames are self-service (#134), so that is not a
+// remote scenario: the term therefore matches the account's NAME TRAIL —
+// `username` OR `previous_username` (migration 0039: the ORIGINAL name, stamped
+// once and never rewritten). That covers every row written under the original or
+// the current name, which is every row a single rename can leave behind.
+//
+// The ORIGINAL-name arm needs a guard the current-name arm does not:
+// `previous_username` is NOT unique (migration 0039 says so out loud — "al
+// renames away and a fresh account later takes al"), while `users.username` is.
+// And `p.owner_user_id = u.user_id` is true of EVERY mirror, so this name
+// comparison is the ONLY thing separating "this mirror credits my own spending"
+// from "this mirror credits a stranger's". A stranger who currently holds the
+// peer owner's original name would therefore have the host's credit dropped as
+// self-use while the stranger's own consumed leg stays: one leg alone, and Net
+// goes NEGATIVE — the half FedRedCheck gates on, so an innocent account could be
+// throttled for traffic that genuinely bought someone else's capacity. The trail
+// arm is therefore trusted only while NO LIVE ACCOUNT holds that name
+// (`NOT EXISTS` on `users.username`, which is UNIQUE-indexed: an index seek).
+// Dropping the credit is never the safe guess; keeping an unprovable pair is.
+//
+// Named residual: a row written under an INTERMEDIATE name (renamed twice, the
+// row stamped between the two renames) matches neither, so the mirror is counted
+// while its consumed half stays dropped. The direction is a credit without a
+// debt — the account's Net goes positive, nobody is debited, and the red limit
+// only ever fires on a negative Net — so this is accepted rather than chased
+// with a usage_log self-join on a table with no index to pair on. Pinned by
+// TestFedUserTotalsOwnSpokePairSurvivesRename and …OwnSpokeIntermediateNameResidual.
+//
+// A mirror with an empty `fed_user` keeps today's behaviour: both legs count,
+// Net still cancels.
+//
+// EXISTS is boolean, so neither term can go NULL the way the comparison in
+// selfUse can, and a `fed_peer_id` pointing at a deleted peer matches nothing —
+// an unprovable peer is not proof of self-use.
+//
+// Reachability dependency (same class as the one `FedLocalOnlyUsers` documents):
+// the two terms stay equivalent only while every mirror carries its consumer
+// name. `fedMirrorRow` always fills `fed_user` — from the hub user's own name,
+// or the origin peer owner's name for a relay — and the transit shape that
+// leaves `consumer` empty always carries a non-zero `originPeer`, so an
+// unstamped mirror does not exist (checked on a live hub: 0 of 10,842 served
+// rows). Should that change, the pair splits: the consumed half is still
+// provably self-use while the mirror is not, and the served leg would stand
+// alone. Fix it by making the SERVED term accept an empty `fed_user`, never by
+// loosening the consumed term.
+const selfUsePeer = `(
+		(u.fed_direction = 'consumed' AND EXISTS (
+			SELECT 1 FROM peers p WHERE p.id = u.fed_peer_id
+				AND p.owner_user_id = u.user_id))
+		OR (u.fed_direction = 'served' AND u.fed_user != '' AND EXISTS (
+			SELECT 1 FROM peers p JOIN users own ON own.id = p.owner_user_id
+			WHERE p.id = u.fed_peer_id AND p.owner_user_id = u.user_id
+				AND (own.username = u.fed_user
+					OR (COALESCE(own.previous_username,'') = u.fed_user
+						AND NOT EXISTS (SELECT 1 FROM users live
+							WHERE live.username = u.fed_user
+								AND live.id != own.id))))))`
+
 // servedBackendLocalU is the #136 synthetic exclusion rewritten for the #173
 // LEFT joins: an unresolvable backend (b is NULL — the model or backend row is
 // gone) is NOT proven synthetic, and the only way the pass can still claim the
@@ -303,7 +396,12 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 	// treats that as false, so an unguarded comparison would silently drop
 	// EVERY unstamped row with fed_peer_id NULL (every hub-hardware consumed
 	// row) from the ledger.
-	selfUse := `NOT (u.fed_peer_id IS NULL AND COALESCE(` + servedOwnerPass1 + ` = u.user_id, 0))`
+	//
+	// #174 adds the second shape: self-supplied capacity reached through the
+	// account's OWN peer (see selfUsePeer). Both shapes drop a pair, so neither
+	// gross column moves.
+	selfUse := `NOT ((u.fed_peer_id IS NULL AND COALESCE(` + servedOwnerPass1 + ` = u.user_id, 0))
+		OR ` + selfUsePeer + `)`
 	// Peering virtual accounts (ticket #46): a stamped row whose user_id is
 	// negative AND whose fed_link_id names a peering link is the PARTNER
 	// ORG consuming this box's capacity. The band is disjoint from every

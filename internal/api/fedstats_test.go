@@ -105,13 +105,21 @@ func TestFedStatsEndpoints(t *testing.T) {
 	if err := e.db.QueryRow(`SELECT id FROM users WHERE username='alice'`).Scan(&aliceID); err != nil {
 		t.Fatal(err)
 	}
-	peer, _, err := store.CreatePeer(e.db, "spoke-a", adminID)
+	// The peer is owned by a THIRD account on purpose (#174): a peer owned by
+	// the consuming account is self-use and its pair drops out of the ledger
+	// entirely, which would leave this fixture with nothing to fold. (alice
+	// cannot own it either — she must stay the local-only example below.)
+	peerOwner, err := store.CreateUser(e.db, "host-bob", "", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, _, err := store.CreatePeer(e.db, "spoke-a", peerOwner.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pid := peer.ID
-	// admin consumed 10p from the peer; alice (the peer's owner here is
-	// admin, but the ledger keys on rows) served 7p to someone.
+	// admin consumed 10p from the peer (owned by bob, so a real cross-account
+	// flow); admin was also credited 7p served to someone else's connection.
 	insertFedRow(t, e, &store.UsageEvent{UserID: adminID, FedDirection: "consumed",
 		FedPeerID: &pid, Prompt: 10, Completion: 5, CostTotal: 42})
 	insertFedRow(t, e, &store.UsageEvent{UserID: adminID, FedDirection: "served",
