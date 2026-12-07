@@ -375,40 +375,95 @@ func TestReconcile146LedgerAccountsForSpend(t *testing.T) {
 	}
 }
 
-// The leftover, named: a row whose model row was hard-deleted is billed in the
-// Total column (Usage bills it) but is invisible to every join-based ledger
-// pass, so the columns no longer add up and the difference is exactly that
-// row. This is a real, separate defect — filed as #155, and pinned here so that
-// fix flips this test rather than drifting silently.
-func TestReconcile146LeftoverIsTheDanglingRow(t *testing.T) {
-	h := setupHub146(t)
-	d := h.d
-	since := ago(30 * 24 * time.Hour)
-	peerID := h.peerB
-
-	insertFed(t, d, &store.UsageEvent{UserID: h.userB, KeyID: h.keyB,
-		ModelID: h.model, CostTotal: 1000})
-	insertFed(t, d, &store.UsageEvent{UserID: h.userB, KeyID: 0,
-		ModelID: h.model, FedDirection: "served", FedPeerID: &peerID, CostTotal: 80})
-	insertFed(t, d, &store.UsageEvent{UserID: h.userB, KeyID: h.keyB,
-		ModelID: 999999, CostTotal: 611}) // the model row is gone
-
-	spend := spendOf(t, d, h.userB, since, "")
-	consumed := consumedOf(t, d, h.userB, since)
-	own, local, served := contextMicro(t, d, h.userB, since)
-
-	if got := spend - (consumed + own + local + served); got != 611 {
-		t.Errorf("leftover = %d, want 611 (exactly the dangling row)", got)
+// The leftover, named — then un-named (#155). A row whose model row was
+// hard-deleted is billed in the Total column (Usage bills it) but is invisible
+// to every join-based ledger pass, so the columns no longer add up and the
+// difference is exactly that row. #155 made this the NORMAL state on a spoke:
+// every restart hard-deleted the synthetic backend and its materialized model
+// rows (PurgeSynthetic), and the catalog re-push re-INSERTed them with fresh
+// autoincrement ids — so every usage_log row on a materialized model was
+// orphaned on every restart, billed by Usage but invisible to the fairness
+// ledger.
+//
+// The fix reconciles instead of purging: a restart keeps the rows, and the
+// catalog frame upserts each model by (synthetic backend, name), keeping its
+// id. This test flips the #146 leftover assertion: the row that used to be a
+// leftover is now ATTRIBUTED — the reconciliation identity holds, because the
+// federation-consumption pass (pass 4) joins models/backends and books the
+// plain row as consumed.
+func TestReconcile146RestartAttributesTheMaterializedRow(t *testing.T) {
+	d := migratedDB(t)
+	// A spoke's materialized model rides the hub connection's synthetic
+	// backend (hub://c<conn>) — the exact shape #155 reports.
+	b, err := store.EnsureSyntheticBackend(d, "federation: hub 1", store.HubBackendURL(1))
+	if err != nil {
+		t.Fatal(err)
 	}
-	// The asymmetry that makes it a defect rather than a policy: the SAME
-	// dangling row, once stamped and once plain. Pass 1 reads usage_log alone
-	// and charges the stamped one; only the plain row is lost.
-	stamped := setupHub146(t)
-	insertFed(t, stamped.d, &store.UsageEvent{UserID: stamped.userB, KeyID: 0,
+	in := store.FedModelInput{
+		Name: "hub/alice/model", UpstreamModel: "up",
+		PriceIn: 100, PriceOut: 200, PriceCacheRead: 300, PriceCacheWrite: 400,
+		ContextLength: 1000,
+	}
+	if _, err := store.UpsertFedModelGated(d, b.ID, in); err != nil {
+		t.Fatal(err)
+	}
+	var modelID int64
+	if err := d.QueryRow(`SELECT id FROM models WHERE name=?`, in.Name).Scan(&modelID); err != nil {
+		t.Fatal(err)
+	}
+	// The row is born gated (#124); accept so it serves, exactly like the
+	// spoke admin accepting the hub's catalog.
+	if _, err := store.AcceptFedModelPrice(d, modelID); err != nil {
+		t.Fatal(err)
+	}
+	// Traffic through the materialized model records a usage row on it.
+	uid := fedUser(t, d, "spender")
+	insertFed(t, d, &store.UsageEvent{UserID: uid, ModelID: modelID, CostTotal: 611})
+
+	// --- the restart path (#155): NO purge — the rows survive — then the
+	// catalog re-push upserts each model by (backend, name), keeping its id. ---
+	b2, err := store.EnsureSyntheticBackend(d, "federation: hub 1", store.HubBackendURL(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertFedModelGated(d, b2.ID, in); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteFedModelsNotIn(d, b2.ID, []string{in.Name}); err != nil {
+		t.Fatal(err)
+	}
+
+	since := ago(30 * 24 * time.Hour)
+	spend := spendOf(t, d, uid, since, "")
+	consumed := consumedOf(t, d, uid, since)
+	own, local, served := spokeContextMicro(t, d, uid, since)
+
+	// The row is ATTRIBUTED, not a leftover: the reconciliation identity holds.
+	// The federation-consumption pass (pass 4) joins models/backends and books
+	// the plain row as consumed; the Own and Local columns exclude synthetic
+	// backends, so nothing double-counts it. Before #155 the restart had
+	// hard-deleted the model row, the join found nothing, and the row sat in
+	// the Total column alone (leftover 611).
+	if got := spend - (consumed + own + local + served); got != 0 {
+		t.Errorf("leftover = %d, want 0 — the materialized row is no longer attributed (#155)", got)
+	}
+	if consumed != 611 {
+		t.Errorf("consumed = %d, want 611 — the row should be booked by the federation-consumption pass", consumed)
+	}
+
+	// The contrast that made #155 a defect rather than a policy: a row whose
+	// model row is GONE for good is still invisible to the plain pass — but a
+	// STAMPED one is charged, because pass 1 reads usage_log alone. The restart
+	// used to manufacture exactly these plain rows for every materialized
+	// model; now it does not.
+	orphan := migratedDB(t)
+	orph := fedUser(t, orphan, "spender")
+	peerID := int64(7)
+	insertFed(t, orphan, &store.UsageEvent{UserID: orph, KeyID: 0,
 		ModelID: 999999, FedDirection: "consumed", FedPeerID: &peerID, CostTotal: 200})
-	insertFed(t, stamped.d, &store.UsageEvent{UserID: stamped.userB, KeyID: stamped.keyB,
+	insertFed(t, orphan, &store.UsageEvent{UserID: orph, KeyID: 1,
 		ModelID: 999999, CostTotal: 300})
-	if got := consumedOf(t, stamped.d, stamped.userB, since); got != 200 {
+	if got := consumedOf(t, orphan, orph, since); got != 200 {
 		t.Errorf("stamped vs plain orphan: consumed = %d, want 200 (only the stamped one is charged — the asymmetry)", got)
 	}
 }
