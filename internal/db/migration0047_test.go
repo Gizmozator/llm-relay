@@ -25,6 +25,7 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -68,9 +69,14 @@ func plan(t *testing.T, d *sql.DB, q string, args ...any) []string {
 	return out
 }
 
+// planMentions reports whether a plan line names the index as a whole word.
+// A plain substring would let "idx_usage_link_ts" be satisfied by a plan that
+// picked "idx_usage_link_ts_something_else", and the whole point of the pin is
+// that it names the index the migration actually creates.
 func planMentions(lines []string, index string) bool {
+	re := regexp.MustCompile(`(^|[^\w])` + regexp.QuoteMeta(index) + `([^\w]|$)`)
 	for _, l := range lines {
-		if strings.Contains(l, index) {
+		if re.MatchString(l) {
 			return true
 		}
 	}
