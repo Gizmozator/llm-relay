@@ -117,9 +117,10 @@ test('#60 each fairness entry is ONE compact row — the two-row pair is gone', 
     fp,
     /<th>User<\/th>[\s\S]*?className="num"[^>]*>\s*Net\s*<\/th>[\s\S]*?className="num"[^>]*>\s*Served\s*<\/th>[\s\S]*?className="num"[^>]*>\s*Consumed\s*<\/th>[\s\S]*?className="num"[^>]*>\s*Own\s*<\/th>[\s\S]*?className="num"[^>]*>\s*Local\s*<\/th>/,
   );
-  // Net is the cost delta, colored by sign (green provider / red consumer).
+  // Net is the cost delta, colored by sign (green provider / red consumer)
+  // AND printing that sign in the digits (#182) — the colour is reinforcement.
   assert.match(fp, /const net = u\.served\.cost_micro - u\.consumed\.cost_micro/);
-  assert.match(fp, /<td className=\{`num money \$\{netClass\(net\)\}`\}>\{fmtMoney\(net, currency\)\}<\/td>/);
+  assert.match(fp, /<td className=\{`num money \$\{netClass\(net\)\}`\}>\{fmtNetMoney\(net, currency\)\}<\/td>/);
   // Owner decision: Own/Local ALWAYS show — em-dashes when not attributable.
   assert.match(fp, /\{o \? `\$\{fmtInt\(totalTokens\(o\)\)\} tok` : '—'\}/);
   assert.match(fp, /\{l \? `\$\{fmtInt\(totalTokens\(l\)\)\} tok` : '—'\}/);

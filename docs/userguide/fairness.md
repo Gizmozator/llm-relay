@@ -11,13 +11,16 @@ user and per server. Usage through a federated model is metered to the
 consuming user and credited to the serving account: fairness bookkeeping,
 not billing. The ledger tables carry the token usage itself — requests, new
 input tokens, output tokens and cost per user and per server. Each user is
-**one compact row** — Total (cost · requests), Net (cost, green when giving /
-red when taking), Served and Consumed (cost · requests), Own and Local (tokens
+**one compact row** — Total (cost · requests), Net (cost, **signed**: `+` when
+giving, `−` when taking, and coloured green/red as reinforcement — the sign
+rides the digits, so it survives a greyscale screen or a colour-blind reader
+(#182)), Served and Consumed (cost · requests), Own and Local (tokens
 · cost, dashes when not attributable) — and clicking a row opens an
 **explained side drawer** with the full labeled breakdown: requests, new-input,
 output and cost for each of Total, Served, Consumed, Own, Local and Net, every
-figure under its own label. The table stays narrow and the drawer carries the
-detail.
+figure under its own label — and the drawer's Net cost is the same signed figure
+the table's Net column shows, because both read one formatter (#182). The table
+stays narrow and the drawer carries the detail.
 
 The ledger counts
 **cross-account** traffic whichever transport it took: using another account's

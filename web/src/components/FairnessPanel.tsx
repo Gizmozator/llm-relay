@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { FedCounts, FedLocalOnlyEntry, FedLocalUsageEntry, FedOwnUsageEntry, FedSpendEntry, FedUserTotals } from '../api';
-import { fmtInt, fmtMoney, inNewTokens } from '../format';
+import { fmtInt, fmtMoney, fmtNetMoney, inNewTokens } from '../format';
 import { totalTokens } from '../metrics';
 import { contextSummaryRows, fedLedgerState, localOnlyLabel } from '../pages/fedLedger';
 import { userOrigin } from '../pages/usageKey';
@@ -11,7 +11,9 @@ import { Drawer } from './Drawer';
 import { Empty } from './ui';
 
 /** Sign class for a served−consumed delta: green when the row gave more than
- *  it took (net provider), red when it took more (net consumer), plain at 0. */
+ *  it took (net provider), red when it took more (net consumer), plain at 0.
+ *  Reinforcement only since #182: the figure itself prints its sign through
+ *  fmtNetMoney, so the reading survives without colour. */
 function netClass(n: number): string {
   if (n > 0) return 'net-pos';
   if (n < 0) return 'net-neg';
@@ -128,7 +130,8 @@ function diffValues(a: LedgerValues, b: LedgerValues): LedgerValues {
  * One drawer section: a labeled REQ / IN NEW / OUT / COST breakdown of one
  * side of the ledger (#60). Every value sits under ITS OWN label — the whole
  * point of the drawer is that nothing rides a column header that belongs to
- * another figure. `signed` colors each value by sign (the Net section);
+ * another figure. `signed` marks the section as a delta: its values are colored
+ * by sign and its money prints the sign (#182);
  * `values: null` (an unattributable Own/Local) keeps honest em-dashes.
  */
 function BreakdownSection({
@@ -151,7 +154,15 @@ function BreakdownSection({
     const cls = signed && n !== null ? netClass(n) : undefined;
     // Flattened from the old nested ternary (#141).
     let text = '—';
-    if (n !== null) text = money ? fmtMoney(n, currency) : fmtInt(n);
+    if (n !== null) {
+      // #182: a signed section prints its money through fmtNetMoney — the same
+      // formatter the table's Net cell uses — so the drawer can never read
+      // "1.50 EUR" where the table says "+1.50 EUR". The counts stay fmtInt:
+      // the Net FIGURE is the cost delta (what the table column shows), and
+      // Req/In new/Out are the components behind it, not the score.
+      if (money) text = signed ? fmtNetMoney(n, currency) : fmtMoney(n, currency);
+      else text = fmtInt(n);
+    }
     return <dd className={cls}>{text}</dd>;
   };
   return (
@@ -794,7 +805,7 @@ export function FairnessPanel({ users, localOnly, own, local, spend, spendTrunca
                           '—'
                         )}
                       </td>
-                      <td className={`num money ${netClass(net)}`}>{fmtMoney(net, currency)}</td>
+                      <td className={`num money ${netClass(net)}`}>{fmtNetMoney(net, currency)}</td>
                       <td className="num money">
                         {fmtMoney(u.served.cost_micro, currency)}
                         <span className="dim"> · {fmtInt(u.served.requests)} req</span>

@@ -41,6 +41,27 @@ export function fmtMoney(micro: number, currency: string): string {
   return currency ? `${s} ${currency}` : s;
 }
 
+/**
+ * Money for a fairness **Net** delta: `fmtMoney` plus an explicit `+` on a
+ * strictly positive value (#182).
+ *
+ * The Net figure is a signed score (served − consumed). Negatives already
+ * carried a minus and positives carried nothing, so the sign lived entirely in
+ * the green/red class — invisible to colour-blind operators, on a greyscale
+ * screen, and in any screenshot pasted into a ticket. Printing the sign makes
+ * the colour reinforcement instead of the signal.
+ *
+ * Deliberately NOT a `fmtMoney` option: fmtMoney prices every ordinary money
+ * value in the dashboard, and a `+` on a price or a total would be wrong. Only
+ * the Net call sites call this one. Zero stays unsigned and a non-finite value
+ * keeps the bare em-dash — `Infinity > 0`, so the finiteness check is what
+ * stops a missing figure from printing "+—".
+ */
+export function fmtNetMoney(micro: number, currency: string): string {
+  const s = fmtMoney(micro, currency);
+  return Number.isFinite(micro) && micro > 0 ? `+${s}` : s;
+}
+
 /** Micro-units per 1M tokens → plain number string for price inputs.
  * Fixed notation only: String() switches to exponential below 1e-6
  * (0.5 micro → "5e-7"), which the price inputs would choke on. */
