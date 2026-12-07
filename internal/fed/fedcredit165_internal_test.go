@@ -20,20 +20,22 @@ import (
 )
 
 // fedLeg is one row of a metered pair, with exactly the fields the busy
-// reconstruction reads plus the #165 stamp.
+// reconstruction reads plus the #165 stamp and the #169 identity stamp.
 type fedLeg struct {
-	dir     string
-	credit  int
-	ts      string
-	modelID int64
-	latency int64
-	peer    int64
-	link    int64
+	dir      string
+	credit   int
+	ts       string
+	modelID  int64
+	latency  int64
+	peer     int64
+	link     int64
+	modelUID string
 }
 
 // runTransit meters one spoke→spoke request through meterTransit over a real
-// hub db and returns the two rows it wrote, in insertion order.
-func runTransit(t *testing.T) []fedLeg {
+// hub db and returns the two rows it wrote, in insertion order, plus the
+// identity the served model was born with (#169).
+func runTransit(t *testing.T) ([]fedLeg, string) {
 	t.Helper()
 	d := scanDB(t)
 	fromU, err := store.CreateUser(d, "origin", "", "hash", "user")
@@ -56,22 +58,23 @@ func runTransit(t *testing.T) []fedLeg {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.CreateModel(d, sb.ID, "up-m", "m"); err != nil {
+	m, err := store.CreateModel(d, sb.ID, "up-m", "m")
+	if err != nil {
 		t.Fatal(err)
 	}
 
-	m := &Manager{db: d, opts: Options{Log: log.New(io.Discard, "", 0)}}
+	mgr := &Manager{db: d, opts: Options{Log: log.New(io.Discard, "", 0)}}
 	mt := &transitMeter{start: time.Now().Add(-2 * time.Second), path: "/v1/chat/completions",
 		reqBody: []byte(`{"model":"m"}`)}
 	mt.feed([]byte(`{"usage":{"prompt_tokens":5,"completion_tokens":2}}`))
-	m.meterTransit(fromPeer.ID, targetPeer.ID, mt)
-	return readLegs(t, d)
+	mgr.meterTransit(fromPeer.ID, targetPeer.ID, mt)
+	return readLegs(t, d), m.ModelUID
 }
 
 func readLegs(t *testing.T, d *sql.DB) []fedLeg {
 	t.Helper()
 	rows, err := d.Query(`SELECT fed_direction, fed_credit, ts, model_id, latency_ms,
-			COALESCE(fed_peer_id,0), COALESCE(fed_link_id,0) FROM usage_log ORDER BY id`)
+			COALESCE(fed_peer_id,0), COALESCE(fed_link_id,0), COALESCE(model_uid,'') FROM usage_log ORDER BY id`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +82,7 @@ func readLegs(t *testing.T, d *sql.DB) []fedLeg {
 	var legs []fedLeg
 	for rows.Next() {
 		var l fedLeg
-		if err := rows.Scan(&l.dir, &l.credit, &l.ts, &l.modelID, &l.latency, &l.peer, &l.link); err != nil {
+		if err := rows.Scan(&l.dir, &l.credit, &l.ts, &l.modelID, &l.latency, &l.peer, &l.link, &l.modelUID); err != nil {
 			t.Fatal(err)
 		}
 		legs = append(legs, l)
@@ -96,7 +99,7 @@ func readLegs(t *testing.T, d *sql.DB) []fedLeg {
 // The transit pair contributes ONE busy window: the consumed leg carries it,
 // the served (credit) leg is stamped so it does not add a second one.
 func TestMeterTransitStampsCreditLeg(t *testing.T) {
-	legs := runTransit(t)
+	legs, _ := runTransit(t)
 	var consumed, served *fedLeg
 	for i := range legs {
 		switch legs[i].dir {
@@ -127,5 +130,22 @@ func TestMeterTransitStampsCreditLeg(t *testing.T) {
 	// Both legs name the hosting peer (the uniform convention fedperf reads).
 	if served.peer == 0 || consumed.peer != served.peer {
 		t.Errorf("peer stamps = consumed %d served %d, want both naming the host", consumed.peer, served.peer)
+	}
+}
+
+// TestMeterTransitStampsModelUID (#169): meterTransit stamps the resolved
+// model's identity onto BOTH legs of the transit pair, so a usage row written
+// for transit traffic re-attributes to the model after a row death. The pair
+// is two struct copies of one base event, so one stamp covers both legs.
+func TestMeterTransitStampsModelUID(t *testing.T) {
+	legs, uid := runTransit(t)
+	if uid == "" {
+		t.Fatal("the served model was created without an identity (#169)")
+	}
+	for _, l := range legs {
+		if l.modelUID != uid {
+			t.Errorf("the %s leg stamped model_uid=%q, want the model's identity %q — "+
+				"meterTransit must stamp usage_log.model_uid (#169)", l.dir, l.modelUID, uid)
+		}
 	}
 }
