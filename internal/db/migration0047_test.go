@@ -14,11 +14,15 @@
 //     below copy the predicates from the real readers (store.FedPeerRedCheck's
 //     consumed fold, store.FedPeerTotals' served fold) rather than inventing a
 //     shape that flatters them;
-//   - the predicate must not lose rows. Every reader names a counterparty
-//     (equality, or `> 0`, both of which exclude NULL) or writes IS NOT NULL,
-//     so the partial index covers every row those queries can see — and a
-//     query that looks for the ABSENT stamp must fall back, not silently read
-//     an index that excludes it.
+//   - the predicate must not lose rows. Every reader that filters on one of
+//     these stamps alone names a counterparty (equality, or `> 0`, both of
+//     which exclude NULL) or writes IS NOT NULL, so the partial index covers
+//     every row those queries can see — and a query that looks for the ABSENT
+//     stamp must fall back, not silently read an index that excludes it. A
+//     reader that buries the stamp test inside an OR (store.FedUserTotals'
+//     `(u.user_id > 0 OR u.fed_link_id IS NOT NULL)`) is neither: the planner
+//     cannot prove it implies the predicate, so that fold keeps its old plan.
+//     It is not broken by 0047, it is just not helped by it.
 package db
 
 import (
@@ -38,6 +42,19 @@ const (
 	// the federation request path).
 	queryFedPeerRedCheck = `SELECT COUNT(*), COALESCE(SUM(cost_total),0) FROM usage_log
 		WHERE fed_direction='consumed' AND fed_link_id=? AND ts>=?`
+
+	// store.FedPeerRedCheck again, with a calendar window: FedRedWindowBounds
+	// returns a non-empty `until` for month/week (store/fedredlimit.go), so
+	// production really issues `ts>=? AND ts<?` and the plan must keep both.
+	queryFedPeerRedCheckMonth = `SELECT COUNT(*), COALESCE(SUM(cost_total),0) FROM usage_log
+		WHERE fed_direction='consumed' AND fed_link_id=? AND ts>=? AND ts<?`
+
+	// store.FedUserTotals' hub-hardware credit pass (store/fedstats.go) is the
+	// reader that asks for rows WITHOUT a peer stamp. The joins and self-use
+	// guards around it do not touch the two indexed columns, so this is the
+	// stamp half of what it writes: `u.fed_peer_id IS NULL`.
+	queryFedPeerAbsentStamp = `SELECT COUNT(*) FROM usage_log u
+		WHERE u.fed_direction != '' AND u.fed_peer_id IS NULL AND u.ts >= ?`
 
 	// store.FedPeerTotals — the served fold behind the fairness panel.
 	queryFedPeerTotals = `SELECT u.fed_peer_id, COALESCE(p.name,'(deleted peer)'), COUNT(*)
@@ -144,13 +161,16 @@ func TestMigrate0047FedIndexesAreUsed(t *testing.T) {
 	seedFed(t, d)
 
 	since := "2026-12-01T00:00:00Z"
-	for _, tc := range []struct {
+	until := "2027-01-01T00:00:00Z"
+	cases := []struct {
 		name, q, index string
 		args           []any
 	}{
 		{"FedPeerRedCheck", queryFedPeerRedCheck, "idx_usage_link_ts", []any{int64(1), since}},
+		{"FedPeerRedCheck/month", queryFedPeerRedCheckMonth, "idx_usage_link_ts", []any{int64(1), since, until}},
 		{"FedPeerTotals", queryFedPeerTotals, "idx_usage_peer_ts", []any{since}},
-	} {
+	}
+	for _, tc := range cases {
 		if before := plan(t, d, tc.q, tc.args...); planMentions(before, tc.index) {
 			t.Fatalf("%s: plan already uses %s before 0047 exists: %v", tc.name, tc.index, before)
 		}
@@ -160,24 +180,38 @@ func TestMigrate0047FedIndexesAreUsed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, tc := range []struct {
-		name, q, index string
-		args           []any
-	}{
-		{"FedPeerRedCheck", queryFedPeerRedCheck, "idx_usage_link_ts", []any{int64(1), since}},
-		{"FedPeerTotals", queryFedPeerTotals, "idx_usage_peer_ts", []any{since}},
-	} {
+	for _, tc := range cases {
 		after := plan(t, d, tc.q, tc.args...)
 		if !planMentions(after, tc.index) {
 			t.Errorf("%s: planner does not use %s after 0047; plan = %v", tc.name, tc.index, after)
 		}
 	}
 
-	// The window bound must be part of the used key, not just the stamp column:
-	// a plan that picks the index but ignores ts>=? would still scan every
-	// stamped row the box has ever kept.
+	// The window bounds must be part of the used key where the query can give
+	// the planner one. FedPeerRedCheck binds the stamp to a value
+	// (`fed_link_id=?`), so ts is the second key column and both bounds count:
+	// a plan that dropped ts>=? (or ts<? on a calendar window) would fold rows
+	// outside the window into a request-path cap.
 	if p := plan(t, d, queryFedPeerRedCheck, int64(1), since); !planMentions(p, "ts>?") {
 		t.Errorf("FedPeerRedCheck: plan does not use the ts bound; plan = %v", p)
+	}
+	if p := plan(t, d, queryFedPeerRedCheckMonth, int64(1), since, until); !planMentions(p, "ts<?") {
+		t.Errorf("FedPeerRedCheck month window: plan drops the upper ts bound; plan = %v", p)
+	}
+	// FedPeerTotals is the accepted opposite case, and it is pinned as one.
+	// `fed_peer_id IS NOT NULL` is the only bound the fold puts on the index's
+	// leading column, so SQLite takes the whole partial index and `ts` is NOT
+	// an index constraint: the served fold costs a walk over the stamped
+	// history the box retains whatever window it asks for (measured and
+	// documented in docs/workflows/usage-and-retention.md). It is still an
+	// order of magnitude faster than the window scan it replaces at the
+	// month-scale windows the panel asks for (migration header: 139.8 → 11.2 ms
+	// at 30 d), because it reads only stamped rows. If a future SQLite or
+	// query rewrite starts using the ts bound, this fails and the doc gets
+	// re-read instead of quietly drifting.
+	if p := plan(t, d, queryFedPeerTotals, since); planMentions(p, "ts>?") {
+		t.Errorf("FedPeerTotals: plan unexpectedly claims a ts bound; the served fold is documented "+
+			"as walking every retained stamped row — re-check the doc before changing this pin; plan = %v", p)
 	}
 }
 
@@ -231,22 +265,43 @@ func TestMigrate0047PartialPredicateDoesNotLie(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A local-only read (the shape that asks for unstamped rows) keeps its own
-	// plan and its own answer: the new indexes neither capture NULLs nor steal
-	// a query that must see them.
-	q := `SELECT COUNT(*) FROM usage_log WHERE fed_link_id IS NULL AND ts>=?`
-	if p := plan(t, d, q, "2026-12-01T00:00:00Z"); planMentions(p, "idx_usage_link_ts") {
-		t.Errorf("an IS NULL read must not use a partial index that excludes NULLs; plan = %v", p)
-	}
-	var got, want int
-	if err := d.QueryRow(q, "2026-12-01T00:00:00Z").Scan(&got); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.QueryRow(`SELECT COUNT(*) FROM usage_log WHERE fed_link_id IS NULL`).Scan(&want); err != nil {
-		t.Fatal(err)
-	}
-	if got != want {
-		t.Errorf("unstamped rows: got %d, want %d", got, want)
+	since := "2026-12-01T00:00:00Z"
+	// Two readers that ask for the ABSENT stamp: the one production actually
+	// runs (queryFedPeerAbsentStamp — store.FedUserTotals' hub-hardware credit
+	// pass, which credits this box's own hardware for rows with no peer) and
+	// the same shape on the link column. Neither may read the partial index
+	// that excludes those rows, and both must still count what they counted
+	// before 0047: the new indexes neither capture NULLs nor steal a query that
+	// has to see them.
+	for _, tc := range []struct{ name, q, wantQ, index string }{
+		{
+			name:  "fed_peer_id IS NULL (the real reader)",
+			q:     queryFedPeerAbsentStamp,
+			wantQ: `SELECT COUNT(*) FROM usage_log u WHERE u.fed_direction != '' AND u.fed_peer_id IS NULL`,
+			index: "idx_usage_peer_ts",
+		},
+		{
+			name:  "fed_link_id IS NULL",
+			q:     `SELECT COUNT(*) FROM usage_log WHERE fed_link_id IS NULL AND ts>=?`,
+			wantQ: `SELECT COUNT(*) FROM usage_log WHERE fed_link_id IS NULL`,
+			index: "idx_usage_link_ts",
+		},
+	} {
+		if p := plan(t, d, tc.q, since); planMentions(p, tc.index) {
+			t.Errorf("%s: an IS NULL read must not use a partial index that excludes NULLs; plan = %v", tc.name, p)
+		}
+		var got, want int
+		if err := d.QueryRow(tc.q, since).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		// Every seeded row is inside the window, so dropping the window bound
+		// must not change the answer.
+		if err := d.QueryRow(tc.wantQ).Scan(&want); err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("%s: unstamped rows: got %d, want %d", tc.name, got, want)
+		}
 	}
 }
 
