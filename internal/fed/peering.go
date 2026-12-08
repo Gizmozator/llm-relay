@@ -421,7 +421,13 @@ func (m *Manager) peerAccept(ws *websocket.Conn, cs *tls.ConnectionState) error 
 // matches IS the link (constant-time per candidate). No link id travels on
 // the wire — the proof identifies the link.
 func (m *Manager) matchPeerLink(hello *PeerHello, bind []byte) (*store.PeerLink, error) {
-	links, err := store.ListPeerLinks(m.db)
+	// #187: no request to hang a ctx on — this runs inside the handshake
+	// accept path, before the peer is even authenticated, so there is no
+	// reader who could navigate away. context.Background() is the honest
+	// answer here, not a placeholder: the read is one indexed list of the
+	// links this side has, and cancelling it would fail a handshake nobody
+	// asked to cancel.
+	links, err := store.ListPeerLinks(context.Background(), m.db)
 	if err != nil {
 		// This reason goes on the wire to an UNAUTHENTICATED peer (the proof
 		// has not verified yet), so raw driver/SQL text must never ride it —

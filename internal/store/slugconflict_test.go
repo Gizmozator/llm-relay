@@ -9,6 +9,7 @@
 package store_test
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"strings"
@@ -131,7 +132,7 @@ func TestSlugConflictConnUpdateReDerive(t *testing.T) {
 		t.Errorf("error %q must name the colliding slug", err)
 	}
 	// The refused PATCH committed nothing: label and slug untouched.
-	live, err := store.HubConnectionByID(d, conn.ID)
+	live, err := store.HubConnectionByID(context.Background(), d, conn.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +223,7 @@ func TestSlugConflictLegacyPrimaryReDeriveExistingRow(t *testing.T) {
 	}
 	// Row unchanged: the refused re-derivation wrote neither the slug nor
 	// the dial triple, and the settings tx rolled back whole (role hub).
-	live, err := store.HubConnectionByID(d, conn.ID)
+	live, err := store.HubConnectionByID(context.Background(), d, conn.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -54,7 +54,7 @@ func TestPeerLinkCreateHashesOwnToken(t *testing.T) {
 		t.Fatalf("peer_token = %q, want verbatim storage (needed to present)", peerTok)
 	}
 	// The public view never carries either secret.
-	got, err := store.PeerLinkByID(d, link.ID)
+	got, err := store.PeerLinkByID(context.Background(), d, link.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +195,7 @@ func TestPeerLinkRotateAndEdit(t *testing.T) {
 	if _, err := store.UpdatePeerLink(d, urlless.ID, store.PeerLinkPatch{Direction: ptr(store.PeerDirDialer)}); !errors.Is(err, store.ErrPeerLinkConfig) {
 		t.Fatalf("direction-only flip to dialer err = %v, want ErrPeerLinkConfig", err)
 	}
-	if cur, err := store.PeerLinkByID(d, urlless.ID); err != nil || cur.Direction != store.PeerDirListener || cur.PartnerURL != "" {
+	if cur, err := store.PeerLinkByID(context.Background(), d, urlless.ID); err != nil || cur.Direction != store.PeerDirListener || cur.PartnerURL != "" {
 		t.Fatalf("refused flip mutated the row: %+v (err %v)", cur, err)
 	}
 	// The legal path: direction and a valid URL arrive together.

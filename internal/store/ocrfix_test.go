@@ -4,6 +4,7 @@
 package store_test
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -50,10 +51,10 @@ func TestUpdateHubConnectionRepointClearsName(t *testing.T) {
 	if err := store.SetHubConnectionName(d, c.ID, "old-hub"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.EnsureConnectionSlugs(d); err != nil {
+	if err := store.EnsureConnectionSlugs(context.Background(), d); err != nil {
 		t.Fatal(err)
 	}
-	before, err := store.HubConnectionByID(d, c.ID)
+	before, err := store.HubConnectionByID(context.Background(), d, c.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,10 +164,10 @@ func TestEnsureConnectionSlugsStableAcrossSiblingDelete(t *testing.T) {
 	if err := store.DeleteHubConnection(d, a.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.EnsureConnectionSlugs(d); err != nil {
+	if err := store.EnsureConnectionSlugs(context.Background(), d); err != nil {
 		t.Fatal(err)
 	}
-	got, err := store.HubConnectionByID(d, b.ID)
+	got, err := store.HubConnectionByID(context.Background(), d, b.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,10 +179,10 @@ func TestEnsureConnectionSlugsStableAcrossSiblingDelete(t *testing.T) {
 	if err := store.SetHubConnectionName(d, b.ID, "real-hub"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.EnsureConnectionSlugs(d); err != nil {
+	if err := store.EnsureConnectionSlugs(context.Background(), d); err != nil {
 		t.Fatal(err)
 	}
-	got, _ = store.HubConnectionByID(d, b.ID)
+	got, _ = store.HubConnectionByID(context.Background(), d, b.ID)
 	if got.Slug != "real-hub" {
 		t.Errorf("slug after hub reported its name = %q, want real-hub", got.Slug)
 	}

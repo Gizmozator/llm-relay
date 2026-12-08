@@ -310,7 +310,9 @@ func (m *Manager) Reload() error {
 		// Re-derive every connection's slug from its current identity inputs
 		// (a hub that gained a federation name gets its slug without an admin
 		// round-trip), then run one dialer per ENABLED connection.
-		if err := store.EnsureConnectionSlugs(m.db); err != nil {
+		// #187: reconcile time, not request time — Reload runs the dialer
+		// set and belongs to no reader, so there is nothing to cancel.
+		if err := store.EnsureConnectionSlugs(context.Background(), m.db); err != nil {
 			return fmt.Errorf("fed: reconcile connection slugs: %w", err)
 		}
 		if conns, err = store.ListDialableHubConnections(m.db); err != nil {

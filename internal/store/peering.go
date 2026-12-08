@@ -295,7 +295,22 @@ func peerLinkByIDQ(q interface {
 	return l, err
 }
 
-func PeerLinkByID(db *sql.DB, id int64) (*PeerLink, error) { return peerLinkByIDQ(db, id) }
+// PeerLinkByID reads one link row by id — the read the peering handlers
+// check before they answer.
+//
+// ctx (#187): every caller is an HTTP handler or the fed transit path, so
+// this is a read a reader can walk away from. It shares its column list and
+// scanner with peerLinkByIDQ above, which the write paths keep: that one
+// runs inside a transaction, which already owns its connection, so a ctx
+// there would cancel nothing but the shape of the call.
+func PeerLinkByID(ctx context.Context, db *sql.DB, id int64) (*PeerLink, error) {
+	l, err := scanPeerLink(db.QueryRowContext(ctx,
+		`SELECT `+peerLinkCols+` FROM peering_links p WHERE p.id=?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return l, err
+}
 
 // PeerLinkOwnHash reads the stored own digest (the handshake verifier's
 // HMAC key). Never part of the public view.
@@ -320,8 +335,13 @@ func PeerLinkPeerToken(db *sql.DB, id int64) (string, error) {
 	return t, err
 }
 
-func ListPeerLinks(db *sql.DB) ([]PeerLink, error) {
-	rows, err := db.Query(`SELECT ` + peerLinkCols + `, ` + peerLinkShareCounts + `
+// ctx (#187): this is a federation read on a request path — the admin link
+// list (GET /api/admin/peering/links) — so it must stop with the reader
+// instead of finishing on a pooled connection nobody waits for. The other
+// caller is the peering handshake matcher, which has no request to hang a
+// ctx on and passes context.Background() (see internal/fed/peering.go).
+func ListPeerLinks(ctx context.Context, db *sql.DB) ([]PeerLink, error) {
+	rows, err := db.QueryContext(ctx, `SELECT `+peerLinkCols+`, `+peerLinkShareCounts+`
 		FROM peering_links p ORDER BY p.name, p.id`)
 	if err != nil {
 		return nil, err

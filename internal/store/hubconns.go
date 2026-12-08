@@ -89,8 +89,13 @@ func (c *HubConnection) Token() string { return c.token }
 // ListHubConnections lists every connection in id order — the first row is
 // the legacy "primary" one (the auto-migrated single-hub config), which the
 // legacy settings view keeps mirroring.
-func ListHubConnections(db *sql.DB) ([]HubConnection, error) {
-	rows, err := db.Query(`SELECT ` + hubConnCols + ` FROM hub_connections ORDER BY id`)
+//
+// ctx (#187): the connection list is an admin read on the request path
+// (GET /api/admin/federation/connections), so a viewer who navigates away
+// mid-load releases its pooled connection instead of holding it through a
+// scan of a table the page will never render.
+func ListHubConnections(ctx context.Context, db *sql.DB) ([]HubConnection, error) {
+	rows, err := db.QueryContext(ctx, `SELECT `+hubConnCols+` FROM hub_connections ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -127,8 +132,11 @@ func ListDialableHubConnections(db *sql.DB) ([]HubConnection, error) {
 	return out, rows.Err()
 }
 
-func HubConnectionByID(db *sql.DB, id int64) (*HubConnection, error) {
-	c, err := scanHubConn(db.QueryRow(`SELECT `+hubConnCols+` FROM hub_connections WHERE id=?`, id))
+// ctx (#187): one indexed row, but it is read from an HTTP handler
+// (GET/PUT /api/admin/federation/connections/{id}) and from the dialer, so
+// it takes the caller's ctx like every other read on this path.
+func HubConnectionByID(ctx context.Context, db *sql.DB, id int64) (*HubConnection, error) {
+	c, err := scanHubConn(db.QueryRowContext(ctx, `SELECT `+hubConnCols+` FROM hub_connections WHERE id=?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -501,9 +509,15 @@ func PrimaryHubConnectionID(db *sql.DB) (int64, bool) {
 // GetHubFedName returns the primary connection's last-known hub federation
 // name ("" when there is no connection or it never reported one). A read
 // failure reads as "no name": the value only decorates a label.
-func GetHubFedName(db *sql.DB) string {
+//
+// ctx (#187): this decorates a label inside AdminFedStats' spoke branch,
+// between two ctx-aware reads — an uncancellable row read there still holds
+// the pooled connection of a reader who has already gone. The error
+// contract is unchanged: a failed read (cancellation included) reads as
+// "no name", because the value only decorates a label.
+func GetHubFedName(ctx context.Context, db *sql.DB) string {
 	var v string
-	err := db.QueryRow(`SELECT COALESCE(hub_name,'') FROM hub_connections ORDER BY id LIMIT 1`).Scan(&v)
+	err := db.QueryRowContext(ctx, `SELECT COALESCE(hub_name,'') FROM hub_connections ORDER BY id LIMIT 1`).Scan(&v)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return ""
 	}
@@ -733,8 +747,12 @@ func slugIsOwnVariant(slug, base string) bool {
 // the honest admin door. The guarded doors are create/PATCH
 // (insertHubConnection / UpdateHubConnection); the handshake-name residual
 // is documented in peering.md.
-func EnsureConnectionSlugs(db *sql.DB) error {
-	conns, err := ListHubConnections(db)
+//
+// ctx (#187): the ctx bounds the connection list this helper reads before it
+// writes anything; the callers are the dialer (its own lifecycle ctx) and
+// the manager's reconcile (no request to hang one on).
+func EnsureConnectionSlugs(ctx context.Context, db *sql.DB) error {
+	conns, err := ListHubConnections(ctx, db)
 	if err != nil {
 		return err
 	}

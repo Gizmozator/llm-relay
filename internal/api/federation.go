@@ -687,7 +687,7 @@ func (s *Server) reloadFedErr() error {
 // AdminListHubConnections serves GET /api/admin/federation/connections: every
 // connection with its live channel state. Tokens are never included.
 func (s *Server) AdminListHubConnections(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
-	conns, err := store.ListHubConnections(s.DB)
+	conns, err := store.ListHubConnections(r.Context(), s.DB)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
@@ -801,7 +801,7 @@ func (s *Server) AdminDeleteHubConnection(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, "bad id")
 		return
 	}
-	conn, err := store.HubConnectionByID(s.DB, id)
+	conn, err := store.HubConnectionByID(r.Context(), s.DB, id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "connection not found")
 		return
@@ -1031,7 +1031,7 @@ func (s *Server) AdminFedStats(w http.ResponseWriter, r *http.Request, c *auth.C
 		// federation name when it has reported one (hello_ack fed_name,
 		// persisted by the dialer); plain "Federation" otherwise. The
 		// store keeps its constant — this is a display relabel only.
-		if name := store.GetHubFedName(s.DB); name != "" {
+		if name := store.GetHubFedName(r.Context(), s.DB); name != "" {
 			for i := range users {
 				if users[i].UserID == store.FedVirtualUserID {
 					users[i].User = store.FedVirtualUser + " - " + name

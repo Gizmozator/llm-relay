@@ -5,6 +5,7 @@
 package store_test
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -124,7 +125,7 @@ func TestLegacyHubPutReEnablesPrimary(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	conns, err := store.ListHubConnections(d)
+	conns, err := store.ListHubConnections(context.Background(), d)
 	if err != nil || len(conns) != 1 {
 		t.Fatalf("conns = %+v err = %v", conns, err)
 	}
@@ -138,7 +139,7 @@ func TestLegacyHubPutReEnablesPrimary(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	conns, err = store.ListHubConnections(d)
+	conns, err = store.ListHubConnections(context.Background(), d)
 	if err != nil || len(conns) != 1 {
 		t.Fatalf("conns = %+v err = %v", conns, err)
 	}

@@ -116,7 +116,7 @@ func newPeerPair(t *testing.T) (a, b *relay, linkA, linkB *store.PeerLink) {
 	waitUntil(t, "both sides connected", func() bool {
 		return a.mgr.PeerLinkOnline(linkA.ID) && b.mgr.PeerLinkOnline(linkB.ID)
 	})
-	if l, err := store.PeerLinkByID(a.db, linkA.ID); err != nil || l.State != store.PeerLinkConnected || l.PartnerName != "relay-b" {
+	if l, err := store.PeerLinkByID(context.Background(), a.db, linkA.ID); err != nil || l.State != store.PeerLinkConnected || l.PartnerName != "relay-b" {
 		t.Fatalf("A link row = %+v err=%v, want connected with partner relay-b", l, err)
 	}
 	return
@@ -176,7 +176,7 @@ func TestPeerLinkUpShareAndRevoke(t *testing.T) {
 	}
 	a.mgr.KickPeerLink(linkA.ID, "test revoke")
 	waitUntil(t, "B link offline after revoke", func() bool {
-		l, err := store.PeerLinkByID(b.db, linkB.ID)
+		l, err := store.PeerLinkByID(context.Background(), b.db, linkB.ID)
 		return err == nil && l.State == store.PeerLinkOffline && !b.mgr.PeerLinkOnline(linkB.ID)
 	})
 	// The learned rows stay (id stability) but the backend is disabled.
