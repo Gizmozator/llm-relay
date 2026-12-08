@@ -656,6 +656,13 @@ const benchChunk = `{"id":"chatcmpl-1","object":"chat.completion.chunk","created
 
 const benchBody = `{"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"%s","choices":[{"index":0,"message":{"role":"assistant","content":"hello there"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":8}}`
 
+// benchFinalChunk is the last chunk of an OpenAI stream: the delta is an empty
+// object and only finish_reason is left. benchChunk's delta carries content, so
+// none of the shapes above measured it — and an empty object is a shape the
+// scanner had to learn to accept, or every stream's final chunk paid for a full
+// re-encode instead of a splice.
+const benchFinalChunk = `{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,"model":"%s","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`
+
 const (
 	benchRelayName    = "member-x"      // what the relay stamps
 	benchUpstreamName = "upstream-qwen" // what the engine echoes
@@ -678,6 +685,31 @@ func BenchmarkRewriteSSEModelNoOp(b *testing.B) {
 
 func BenchmarkRewriteSSEModelRewrite(b *testing.B) {
 	line := benchSSELine(benchUpstreamName)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if out := rewriteSSEModel(line, benchRelayName); len(out) == 0 {
+			b.Fatal("empty")
+		}
+	}
+}
+
+// BenchmarkRewriteSSEModel*FinalChunk measures the chunk every stream ends with
+// (benchFinalChunk): the rewrite case is a stale upstream name on the last chunk,
+// the no-op case a stream whose engine already echoes the relay name.
+func BenchmarkRewriteSSEModelRewriteFinalChunk(b *testing.B) {
+	line := []byte("data: " + fmt.Sprintf(benchFinalChunk, benchUpstreamName) + "\n")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if out := rewriteSSEModel(line, benchRelayName); len(out) == 0 {
+			b.Fatal("empty")
+		}
+	}
+}
+
+func BenchmarkRewriteSSEModelNoOpFinalChunk(b *testing.B) {
+	line := []byte("data: " + fmt.Sprintf(benchFinalChunk, benchRelayName) + "\n")
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

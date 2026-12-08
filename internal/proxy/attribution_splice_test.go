@@ -809,6 +809,7 @@ func TestSpliceRefusesMalformedPayload(t *testing.T) {
 		`{"model":"up","s":"a	b"}`,
 		`{"model":tru}`,
 		`{"model":"up",,"x":1}`,
+		`{,}`,
 		`[{"model":"up"}]`,
 		`{"model":"up"} {"model":"up"}`,
 		``,
@@ -852,6 +853,33 @@ func TestSpliceSSEFraming(t *testing.T) {
 	}
 }
 
+// The last chunk of an OpenAI stream spells its delta as an empty object:
+// {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}. An object with no
+// members was the one shape the scanner refused while everything around it was
+// fine, which sent every stream's final chunk down the map round-trip. The pin
+// sits at the entry point, not only on the result code: the fallback sorts keys
+// and compacts whitespace, so a golden that matches the upstream bytes proves the
+// splice actually ran.
+func TestSpliceEmptyDeltaChunkTakesTheSplicePath(t *testing.T) {
+	const in = `{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,"model":"upstream-qwen","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`
+	const want = `{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,"model":"member-x","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`
+
+	if _, res := spliceModel([]byte(in), "member-x"); res != spliceDone {
+		t.Errorf("the standard final chunk was not spliced, result %v: the scanner must accept an empty object", res)
+	}
+	if got := string(rewriteRespModel([]byte(in), "member-x")); got != want {
+		t.Errorf("final buffered chunk took the map path (keys sorted, whitespace compacted):\n in   %q\n got   %q\n want %q", in, got, want)
+	}
+	if got := string(rewriteSSEModel([]byte("data: "+in+"\n"), "member-x")); got != "data: "+want+"\n" {
+		t.Errorf("final SSE chunk took the map path:\n got  %q\n want %q", got, "data: "+want+"\n")
+	}
+	// An empty object with whitespace inside is the same shape: the empty-object
+	// case skips whitespace exactly as the array case does.
+	if _, res := spliceModel([]byte(`{"model":"up","x":{ }}`), "member-x"); res != spliceDone {
+		t.Errorf("{ } was not spliced, result %v", res)
+	}
+}
+
 // The splice must actually take the shapes that matter: a scanner tightened until
 // it refuses real chunks would pass every correctness test while doing nothing.
 func TestSpliceTakesTheFastPathOnRealShapes(t *testing.T) {
@@ -868,6 +896,9 @@ func TestSpliceTakesTheFastPathOnRealShapes(t *testing.T) {
 		{"duplicate at a stamped key", `{"model":"evil","model":"member-x"}`, spliceDuplicate},
 		{"escaped-key duplicate", `{"model":"evil","mo\u0064el":"member-x"}`, spliceDuplicate},
 		{"usage-only chunk is not attribution business", `{"choices":[{"delta":{"content":"hi"}}],"usage":{"total_tokens":9}}`, spliceUnchanged},
+		{"final chunk of a stream (empty delta)", `{"id":"c1","model":"upstream-qwen","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`, spliceDone},
+		{"empty object with whitespace inside", `{"model":"up","x":{ }}`, spliceDone},
+		{"empty object has nothing to stamp", `{}`, spliceUnchanged},
 	} {
 		t.Run(tc.label, func(t *testing.T) {
 			if _, got := spliceModel([]byte(tc.payload), "member-x"); got != tc.want {

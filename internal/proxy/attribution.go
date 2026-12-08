@@ -98,9 +98,15 @@ func rewriteRespModel(body []byte, name string) []byte {
 		if json.Valid(out) {
 			return out
 		}
-		// Cannot happen with a correct scan, and is not worth a comment beyond
-		// this: the belt means a scanner bug costs the slow path, never a
-		// malformed body to the client.
+		// Defence in depth, with no observable effect on a correct scanner: the
+		// scan walks the whole document, so out is valid JSON whenever the scan is
+		// right and this branch is never taken — which is also why no black-box test
+		// can pin it. It exists to bound the blast radius of a future scanner bug:
+		// a wrong span would then cost the slow path instead of putting malformed
+		// bytes on the wire, so deleting this line has to be a deliberate act, not
+		// a redundancy sweep. It is structural only: json.Valid does not reject
+		// invalid UTF-8, and the map path it guards forwarded raw invalid bytes
+		// identically, so nothing here catches an encoding problem either.
 	case spliceUnchanged:
 		return body
 	case spliceDuplicate:
@@ -161,6 +167,7 @@ func rewriteSSEModel(line []byte, name string) []byte {
 		if json.Valid(out) {
 			return append(append([]byte("data: "), out...), '\n')
 		}
+		// the same belt as in rewriteRespModel: deliberate, unobservable, keep it
 	case spliceUnchanged:
 		return line
 	case spliceDuplicate:
@@ -372,6 +379,10 @@ func (s *modelScan) object(b []byte, i, depth, slot int, top bool) (int, bool) {
 		return 0, false
 	}
 	i++ // '{'
+	i = skipWS(b, i)
+	if i < len(b) && b[i] == '}' {
+		return i + 1, true // empty object — the shape of a final chunk's "delta":{}
+	}
 	for {
 		i = skipWS(b, i)
 		if i >= len(b) || b[i] != '"' {
