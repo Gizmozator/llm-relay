@@ -303,7 +303,9 @@ const servedBackendLocalU = `(b.base_url IS NULL OR NOT (` + syntheticWhereB + `
 // is CREDITED by the owner pass (it resolves through the identity) while the
 // raw predicate finds no m_self and calls it unowned — so the exclusion never
 // fires and the #151 rule silently stops applying. The LEFT JOIN shape is what
-// keeps every pre-#169 NULL model_uid row falling back to u.model_id.
+// keeps every pre-#169 NULL model_uid row falling back to u.model_id. (That is
+// agreement about RESOLUTION; #195 below is the shape where nothing is left to
+// resolve, and resolution cannot save it.)
 //
 // #173 widens the same term to the write-time stamp — the backend lookup stays
 // a LEFT join in MEANING (`COALESCE(b_self.owner_user_id, u.served_owner_user_id)`)
@@ -311,6 +313,37 @@ const servedBackendLocalU = `(b.base_url IS NULL OR NOT (` + syntheticWhereB + `
 // hard-deleted is CREDITED from the stamp, so calling it "unowned" here would
 // drop the incoming half alone and move one gross column without its partner —
 // the failure mode this rule exists to avoid, arriving from the other side.
+//
+// #195: the pass asks for a VALUE, this term asked for a ROW, and one shape
+// separates them. A served row whose `models` row was hard-deleted and whose
+// identity re-linked to nothing has no `m_self` row to find, so EXISTS is false
+// however strong the stamp is — while the owner pass credits exactly that row,
+// because `COALESCE(b.owner_user_id, stamp) IS NOT NULL` is true on zero joined
+// rows. The pair moved apart and #151 silently stopped applying: the spoke booked
+// its owner as a net contributor and the connection account as a net consumer for
+// traffic that was one person serving themselves. So the term ORs in the stamp:
+//
+//	stamp IS NOT NULL OR EXISTS (… COALESCE(backend owner, stamp) IS NOT NULL)
+//
+// which is the owner pass's `servedOwnerU IS NOT NULL` read a second way, not a
+// loosening: a stamped row is credited by that pass whether or not any row
+// survives to be joined, and an unstamped row is credited only when the join
+// reaches an owned backend, which is what the EXISTS still asks for. The stamp is
+// sound evidence that SOME owned local backend served the row because every
+// writer refuses to write one otherwise — store.ServedOwnerOf returns nil for an
+// unowned (#47) or synthetic (#136) backend, the federation metering never stamps
+// at all, the #165 mirror clears it, and migration 0046's back-fill repeats the
+// same two refusals in SQL. It is NOT evidence of WHOSE self-use the row is (a
+// re-pointed backend makes the live join win, as it must): this term only asks
+// whether the pass credits the row at all, and the name term above is what
+// decides whose self-use it is. A stamped row consumed by a DIFFERENT hub account
+// therefore still books both halves — pinned by
+// TestFedUserTotalsSpokeSelfUseDeadModelOtherConsumerCounts.
+//
+// The stamp test comes FIRST so SQLite short-circuits before the subquery for
+// stamped rows; both operands are non-NULL booleans, so the order is a
+// performance choice, not a truth table. The unstamped rows that still need the
+// lookup keep the PK seek (#178).
 //
 // #178: the identity and backend lookups are SCALAR SUBQUERIES (the same idiom
 // `servedOwnerPass1` uses), not joins, and that is a performance law rather than
@@ -343,11 +376,12 @@ const spokeSelfUseWhereU = `NOT (u.fed_direction = 'served' AND u.fed_user != ''
 			WHERE hc.id = u.fed_conn_id
 				AND COALESCE(hc.hub_owner_name,'') != ''
 				AND hc.hub_owner_name = u.fed_user)
-		AND EXISTS (SELECT 1 FROM models m_self
-			WHERE m_self.id = COALESCE((SELECT mi_self.model_id FROM model_identity mi_self
-					WHERE mi_self.uid = u.model_uid), u.model_id)
-				AND COALESCE((SELECT b_self.owner_user_id FROM backends b_self
-					WHERE b_self.id = m_self.backend_id), u.served_owner_user_id) IS NOT NULL))`
+		AND (u.served_owner_user_id IS NOT NULL
+			OR EXISTS (SELECT 1 FROM models m_self
+				WHERE m_self.id = COALESCE((SELECT mi_self.model_id FROM model_identity mi_self
+						WHERE mi_self.uid = u.model_uid), u.model_id)
+					AND COALESCE((SELECT b_self.owner_user_id FROM backends b_self
+						WHERE b_self.id = m_self.backend_id), u.served_owner_user_id) IS NOT NULL)))`
 
 // addFedCounts folds one aggregated bucket into another. The rollups
 // accumulate per key so a key seen in several rows (or re-touched across
