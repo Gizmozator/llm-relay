@@ -16,22 +16,29 @@
 // The property is unchanged: an arm must not outlive the guard that was supposed
 // to stop it. What changed in #197 is who enforces it. The guard used to be
 // folded into the React `key` so the button remounted when the guard landed;
-// now ConfirmButton labels the arm with the identity it was armed for and
-// renders armed only while that label matches the `identity` prop, so the guard
-// rides the identity and the arm goes inert the moment it changes — no remount
-// required, and no dependence on a call site remembering to key anything. These
+// now ConfirmButton labels the arm with the identity it was armed for, renders
+// armed only while that label matches the `identity` prop, and CLEARS the record
+// when the identity changes — so the guard rides the identity and the arm is
+// destroyed the moment it changes, not merely hidden until it comes back. No
+// remount is required, and no call site has to remember to key anything. These
 // pins moved from `key={…}` to `identity={…}` with it, and each still evaluates
 // the real expression under both guard states: a guard-blind identity fails
 // exactly as a guard-blind key did.
 //
-// Same seam as fedRowGuard181.test.ts (the runner has no DOM).
+// Same seam as fedRowGuard181.test.ts (the runner has no DOM), plus one step up:
+// the round-trip pin below runs ConfirmButton's OWN arm state machine — the
+// statements between its `useState` and its `armed` derivation, read out of
+// ui.tsx and evaluated against a fake `useState` — because "inert while the
+// guard is down" and "gone once the guard lifts" are the same thing to a test
+// that only ever renders one guard state.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { armFor, confirmKey, isArmed } from './components/confirm.ts';
+import { armFor, confirmKey, IDLE_ARM, isArmed, type ArmRecord } from './components/confirm.ts';
 
 const src = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
 const fed = src('./pages/AdminFederation.tsx');
+const ui = src('./components/ui.tsx');
 
 // The Servers row's actions cell, anchored on the rotate call itself so the
 // hub-connection cell above it (which also has an actions cell) cannot answer
@@ -105,12 +112,14 @@ test('#181 an arm cannot outlive the row guard: both identities change when the 
 });
 
 test('#181 an arm made while idle is inert once the guard lands', () => {
-  // The property as the component sees it: arm under the idle identity, the
-  // guard lands, the same button renders with the busy identity and is not
-  // armed — even though React reused its fiber (the cell does not change
-  // shape, so it does). This is the assertion the old "the guard transition
-  // remounts both buttons" pin stood in for; the remount is gone, the guarantee
-  // is not.
+  // The weaker half of the property, stated as what it actually proves: arm
+  // under the idle identity, the guard lands, the same button renders with the
+  // busy identity and is not armed — even though React reused its fiber (the
+  // cell does not change shape, so it does). This is only INERTNESS WHILE THE
+  // GUARD IS DOWN: it says nothing about what the button shows once the guard
+  // lifts, and an arm that is merely hidden passes it. The round-trip pin below
+  // is the one that stands in for the old "the guard transition remounts both
+  // buttons" guarantee.
   for (const label of LABELS) {
     const expr = identityExpr(label);
     const armed = armFor(evalIdentity(expr, false));
@@ -121,6 +130,132 @@ test('#181 an arm made while idle is inert once the guard lands', () => {
     );
     // …and arming under the guard does not fit the button once the guard lifts.
     assert.equal(isArmed(armFor(evalIdentity(expr, true)), evalIdentity(expr, false)), false);
+  }
+});
+
+// --- the component's own arm state machine -----------------------------------
+
+/**
+ * ConfirmButton's arm logic between its `useState` and its `armed` derivation,
+ * read out of ui.tsx and evaluated rather than restated: the arm record, the
+ * render-phase reset, and the derivation, run against a fake `useState` so a
+ * test can render the same fiber several times with different identities. A
+ * component that drops the reset, or moves it into an effect (which lands after
+ * paint and so leaves the window open), dies here instead of in a hand-written
+ * model of what the component is assumed to do.
+ *
+ * The auto-disarm effect is deliberately NOT run: no timer expires inside a
+ * simulated render, which is exactly the #181 case — the PATCH lands well under
+ * ARM_WINDOW_MS. The timer's own behaviour is pinned in confirmIdentity197.test.ts.
+ */
+const armMachine = (): (() => Fibre) => {
+  const start = ui.indexOf('const [arm, setArm] = useState<ArmRecord>(IDLE_ARM);');
+  assert.ok(
+    start > 0,
+    'ConfirmButton still keeps its arm in an ArmRecord useState — the extraction that runs the real arm logic (#197)',
+  );
+  const derived = ui.indexOf('const armed = ', start);
+  assert.ok(derived > start, 'ConfirmButton still derives `armed` in its body (#197)');
+  const end = ui.indexOf(';', derived);
+  // The only TypeScript left in the slice is the useState type argument.
+  const body = ui.slice(start, end + 1).replace('useState<ArmRecord>', 'useState');
+  assert.ok(
+    /setArm\(armFor\(identity\)\);/.test(ui),
+    'arming still labels the record with the identity being rendered (#197)',
+  );
+  let run: (
+    useState: (init: unknown) => [unknown, (next: unknown) => void],
+    identity: string,
+    idle: ArmRecord,
+    derive: (arm: ArmRecord, identity: string) => boolean,
+    toast: () => unknown,
+  ) => boolean;
+  try {
+    run = new Function(
+      'useState',
+      'identity',
+      'IDLE_ARM',
+      'isArmed',
+      'useToast',
+      `${body}\nreturn armed;`,
+    ) as typeof run;
+  } catch (e) {
+    return assert.fail(`ConfirmButton's arm state is no longer plain JS between its useState and its derivation: ${String(e)}`) as never;
+  }
+  const armOnClick = new Function('setArm', 'identity', 'armFor', 'setArm(armFor(identity));') as (
+    setArm: (next: unknown) => void,
+    identity: string,
+    armFor: (identity: string) => ArmRecord,
+  ) => void;
+
+  return () => {
+    const slots: unknown[] = [];
+    let cursor = 0;
+    let renderPhase = false;
+    let setArm = (_next: unknown): void => assert.fail('no render has run yet');
+    const useState = (init: unknown): [unknown, (next: unknown) => void] => {
+      if (cursor >= slots.length) slots.push(init);
+      const slot = cursor;
+      cursor += 1;
+      const set = (next: unknown): void => {
+        slots[slot] = next;
+        renderPhase = true;
+      };
+      if (slot === 0) setArm = set;
+      return [slots[slot], set];
+    };
+    const fibre: Fibre = {
+      render(identity: string): boolean {
+        for (let pass = 0; pass < 8; pass++) {
+          renderPhase = false;
+          cursor = 0;
+          const armed = run(useState, identity, IDLE_ARM, isArmed, () => ({ push: () => {} }));
+          if (!renderPhase) return armed;
+        }
+        throw new Error('ConfirmButton never settles: its render-phase update re-renders forever');
+      },
+      click(identity: string): void {
+        // The arming branch of the real onClick (the button is unarmed here, so
+        // the confirming branch — setArm(IDLE_ARM) — is not the one under test).
+        armOnClick(setArm, identity, armFor);
+      },
+    };
+    return fibre;
+  };
+};
+
+interface Fibre {
+  /** One render with `identity`; returns what the component computed for `armed`. */
+  render(identity: string): boolean;
+  /** The first click, which arms the button for `identity`. */
+  click(identity: string): void;
+}
+
+test('#181 an arm made while idle is GONE when the guard lifts, not merely hidden', () => {
+  // The full #181 sequence, rendered: arm Rotate while the row is idle → the
+  // enable Toggle lands the guard (the button renders unarmed and disabled) →
+  // the PATCH finishes inside the 3 s window → the guard lifts and the identity
+  // is the same string it was before. If the arm was only made inert by the
+  // derivation, the record is still in the fiber and comes back with the
+  // identity — "Confirm?" with no second click spent, one click from minting a
+  // token. The old remount-on-guard-transition closed this by destroying the
+  // fiber; the component now has to destroy the arm, so this renders the round
+  // trip idle → busy → idle and requires the button to be unarmed at the end.
+  const armFibre = armMachine();
+  for (const label of LABELS) {
+    const expr = identityExpr(label);
+    const idle = evalIdentity(expr, false);
+    const busy = evalIdentity(expr, true);
+    const fibre = armFibre();
+    assert.equal(fibre.render(idle), false, `${label} starts unarmed`);
+    fibre.click(idle);
+    assert.equal(fibre.render(idle), true, `${label} arms on the first click`);
+    assert.equal(fibre.render(busy), false, `${label} is inert while the guard is down`);
+    assert.equal(
+      fibre.render(idle),
+      false,
+      `RESURRECTION: ${label} is armed again after idle → busy → idle — the arm made before the guard landed is still in the fiber, so one click now fires it (#181)`,
+    );
   }
 });
 

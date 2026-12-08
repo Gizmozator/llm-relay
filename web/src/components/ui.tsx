@@ -226,7 +226,9 @@ export function Toggle({
  * (`armFor(identity)`) and `armed` is derived by comparing that label to the
  * `identity` prop at render time. A reused fiber can then only ever be armed
  * for the action it was armed for, whatever the call site forgot — which is why
- * this lives in the component and not in each caller.
+ * this lives in the component and not in each caller. Deriving is not the whole
+ * of it: an identity change also clears the record in the render phase, because
+ * a hidden arm is only one identity-change-back from firing (#181).
  *
  * The mechanism that made it load-bearing (#148): Revoke and Delete share one
  * cell and exactly one of them renders, so a live→revoked reload hands React
@@ -236,7 +238,9 @@ export function Toggle({
  * key per action fixed that cell and left the rule invisible at every other
  * call site: a caller that passes no key reopens the hole the day someone
  * writes the pair as one slot (`{live ? <Revoke/> : <Delete/>}`), where React
- * matches the two by index with no key to tell them apart. `confirmKey` (in
+ * matches the two by index with no key to tell them apart — or the day the cell
+ * starts rendering its buttons out of a filtered array, which hands off with
+ * neither a shared key nor a shared slot. `confirmKey` (in
  * ./confirm.ts, beside this file) builds the identity from the action plus
  * whatever must invalidate it — the in-flight guard, because `disabled` gates
  * the click and nothing else, so an arm made before a guard landed would
@@ -269,10 +273,23 @@ export function ConfirmButton({
   title?: string;
 }) {
   const [arm, setArm] = useState<ArmRecord>(IDLE_ARM);
+  // React's documented "adjust state when a prop changes" form: an identity
+  // change DESTROYS the arm instead of merely hiding it. Deriving `armed` alone
+  // is not enough — the record stays in the fiber, so an identity that comes
+  // back brings the arm with it, which is #181 again: arm Rotate, the row guard
+  // lands (the button renders unarmed but `arm.for` is still `rotate-idle`),
+  // the PATCH finishes inside the auto-disarm window, the guard lifts, the
+  // identity is `rotate-idle` again and the button is live showing "Confirm?" —
+  // one click from firing. The reset must happen in the render phase: an effect
+  // lands after paint, so the window would only be narrower, not closed.
+  const [seenIdentity, setSeenIdentity] = useState(identity);
+  if (seenIdentity !== identity) {
+    setSeenIdentity(identity);
+    setArm(IDLE_ARM);
+  }
   const toast = useToast();
-  // Derived at render time rather than stored: an identity change disarms the
-  // button on the render that changes it — no effect to run, so nothing can arm
-  // after the transition, and a fiber React reused cannot re-arm it either.
+  // Derived at render time rather than stored: a fiber React reused cannot arm a
+  // different action with its stale record, and there is no effect to run first.
   const armed = isArmed(arm, identity);
 
   useEffect(() => {

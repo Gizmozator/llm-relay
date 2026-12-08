@@ -19,9 +19,13 @@
  * React `[Revoke, -, -]` and asks for `[-, Delete, -]`. When both buttons
  * carried the same key, that transition reused the armed Revoke fiber and the
  * row offered an already-armed **Delete** — one click from a permanent purge,
- * bounded only by the auto-disarm window below. The same fiber reuse happens
- * with no key at all when one slot renders a different action (`{live ?
- * <Revoke/> : <Delete/>}`), and it happens for the *same* button every time an
+ * bounded only by the auto-disarm window below. The same reuse happens with no
+ * key at all when one slot renders a different action (`{live ? <Revoke/> :
+ * <Delete/>}`), and it happens with neither a shared key nor a shared slot when
+ * the cell's children come from a filtered array: `[Revoke, Delete]` →
+ * `[Delete]` moves Delete up to index 0, where the walk matches it to the fiber
+ * that was Revoke's. So no call-site discipline about keys and slots closes
+ * this — and it happens for the *same* button every time an
  * in-flight guard lands, which is why the guard belongs in the identity too
  * (#181): `disabled` gates the click and nothing else, so an arm made before
  * the guard arrived would still be armed when it lifted.
