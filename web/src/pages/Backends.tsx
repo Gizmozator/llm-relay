@@ -769,23 +769,31 @@ function BackendDrawer({
       ) : (
         <div className="danger-zone">
           <span className="drawer-row-label">Danger zone</span>
-          <ConfirmButton
-            // The identity names the backend, not just the action: the drawer
-            // stays mounted when another row is clicked, so an arm made here
-            // would otherwise be waiting on the next backend's Delete (#197).
-            // Every reason the click cannot run is folded in — the token lock and
-            // this row's own in-flight delete (#202) — for the same reason
-            // `disabled` cannot do it alone: it gates the click, not the arm.
-            identity={confirmKey('delete', deleteBlocked ? `${b.id}-busy` : b.id)}
-            label="Delete backend"
-            // Deleting the row mid-rotation would destroy the one-time token
-            // with the drawer (same hazard the modal's dismissal lock pins), and
-            // re-confirming mid-delete would fire a second DELETE at a row the
-            // first one already removed (#202).
-            disabled={deleteBlocked}
-            title={deleteBlockedWhy}
-            onConfirm={() => onDelete(b.id)}
-          />
+          {/* The explanation rides a wrapping <span>, not the button: a disabled
+              control shows no `title` tooltip in Chromium/WebKit, so a title on
+              the button is invisible in exactly the greyed state it explains —
+              the same #44 finding the Usage/History filter hints already follow
+              and MyServers' delete already fixes. The button stays `disabled`,
+              so it is still genuinely inert while the delete is in flight; only
+              the hover text moves to the span that still receives the hover. */}
+          <span title={deleteBlockedWhy}>
+            <ConfirmButton
+              // The identity names the backend, not just the action: the drawer
+              // stays mounted when another row is clicked, so an arm made here
+              // would otherwise be waiting on the next backend's Delete (#197).
+              // Every reason the click cannot run is folded in — the token lock and
+              // this row's own in-flight delete (#202) — for the same reason
+              // `disabled` cannot do it alone: it gates the click, not the arm.
+              identity={confirmKey('delete', deleteBlocked ? `${b.id}-busy` : b.id)}
+              label="Delete backend"
+              // Deleting the row mid-rotation would destroy the one-time token
+              // with the drawer (same hazard the modal's dismissal lock pins), and
+              // re-confirming mid-delete would fire a second DELETE at a row the
+              // first one already removed (#202).
+              disabled={deleteBlocked}
+              onConfirm={() => onDelete(b.id)}
+            />
+          </span>
           <p className="drawer-help">
             Removes the backend and its catalog rows. The engine keeps serving; a re-sync can add
             the models back.
