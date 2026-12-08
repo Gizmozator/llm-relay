@@ -108,7 +108,9 @@ func primaryDial(db *sql.DB) (hubURL, token, pin string, ok bool, err error) {
 // Validation rules (#90): role=hub REQUIRES a non-empty fed_name (the
 // federation identity every spoke/peer sees); role=spoke is savable with
 // ZERO connections — a standby spoke that adds hubs afterwards through the
-// connection endpoints.
+// connection endpoints. And since #217, role=spoke is REFUSED while any
+// local (federated=0) group holds a non-local member: refuse, never clear
+// or mutate — see assertSpokeMembershipLegal.
 //
 // The dial triple is the PRIMARY connection's view: a spoke PUT that carries
 // a hub_url upserts that row (creating it when the spoke has none yet), which
@@ -154,6 +156,17 @@ func PutFederationSettings(db *sql.DB, in FederationSettings) error {
 	}
 	defer tx.Rollback()
 	if in.Role == FedRoleSpoke {
+		// #217: becoming a spoke is refused while any LOCAL (federated=0)
+		// group holds a non-local (borrowed) member — refuse, never clear
+		// or mutate. Destination role only: hub→standalone and
+		// standalone→hub leave local groups perfectly legal, so they
+		// pass; federated=1 groups are exempt (the frame path governs
+		// them). The check runs INSIDE the settings tx, before any write,
+		// in the same door-validation style as the unnamed hub above — a
+		// refused switch cannot half-write.
+		if err := assertSpokeMembershipLegal(tx); err != nil {
+			return err
+		}
 		if strings.TrimSpace(in.HubURL) != "" {
 			token, pin := in.HubToken, in.HubPin
 			if strings.TrimSpace(token) == "" {
@@ -210,6 +223,64 @@ func PutFederationSettings(db *sql.DB, in FederationSettings) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// assertSpokeMembershipLegal is #217's door: a node may not BECOME a spoke
+// while any local (federated=0) group holds a non-local (borrowed,
+// synthetic peer://…/hub://…) member. On a spoke a group pools THIS box's
+// own machines (#24 isolation); a borrowed member makes the group
+// unshareable — the publish fold holds it whole and reports the offenders
+// — and the membership write that created it would be refused on a spoke
+// today. The door therefore REFUSES the transition and never clears or
+// mutates: the error names every offending group and member and says what
+// to do (remove the member or re-point its backend, then retry), and the
+// operator keeps agency over their own configuration.
+//
+// Population: EVERY local group, enabled or not — the join guard polices
+// membership writes with no enabled qualifier, and the door judges the
+// same membership legality (the publish report's narrower enabled-only
+// population is a reporting surface choice, not a second definition).
+// federated=1 groups never appear: materialized hub groups are pruned /
+// re-materialized by frames on role change (migration 0012's machinery) —
+// they are not the operator's local configuration.
+//
+// The non-local predicate is the ONE definition both #217 doors share
+// (localGroupNonLocalHoldings, read off the live resolved backend row —
+// #201's shape), so the door and the publish fold can never disagree
+// about what counts as non-local. ErrFedConfig (→400) is the same
+// sentinel the unnamed-hub rule uses: this is a validation failure on the
+// settings save, not a clash with another row.
+func assertSpokeMembershipLegal(q dbExec) error {
+	holds, err := localGroupNonLocalHoldings(q)
+	if err != nil {
+		return err
+	}
+	if len(holds) == 0 {
+		return nil
+	}
+	// The holdings arrive ordered by group name, membership position, model
+	// id — fold them into one deterministic clause per group.
+	order := []int64{}
+	names := map[int64]string{}
+	members := map[int64][]string{}
+	for _, h := range holds {
+		if _, ok := members[h.GroupID]; !ok {
+			order = append(order, h.GroupID)
+			names[h.GroupID] = h.GroupName
+		}
+		members[h.GroupID] = append(members[h.GroupID], h.ModelName)
+	}
+	parts := make([]string, 0, len(order))
+	for _, gid := range order {
+		quoted := make([]string, 0, len(members[gid]))
+		for _, m := range members[gid] {
+			quoted = append(quoted, fmt.Sprintf("%q", m))
+		}
+		parts = append(parts, fmt.Sprintf("group %q holds non-local member(s) %s",
+			names[gid], strings.Join(quoted, ", ")))
+	}
+	return fmt.Errorf("%w: cannot become a spoke while local groups hold non-local members: %s — remove the members or re-point their backends to local engines, then retry",
+		ErrFedConfig, strings.Join(parts, "; "))
 }
 
 // normHubDialURL mirrors validateHubDial's URL normalization (trim, strip

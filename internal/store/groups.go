@@ -36,6 +36,71 @@ var ErrSpokeFedMember = fmt.Errorf("%w: federated models cannot be group members
 // it to 409.
 var ErrPriceSourceNotMember = fmt.Errorf("%w: price source is not a group member", ErrConflict)
 
+// nonLocalHolding is one member of a LOCAL (federated=0) group riding a
+// NON-LOCAL backend — a synthetic peer://…/hub://… row host, i.e. a
+// borrowed model (#217). GroupEnabled mirrors g.enabled so each caller
+// picks its own population from the one list: the publish report holds
+// ENABLED groups only (the frame's population — a disabled group
+// publishes nothing, so its misconfiguration stays lifecycle-silent),
+// while the role-switch door judges EVERY local group, because membership
+// legality itself is what #24's guard polices, enabled or not.
+type nonLocalHolding struct {
+	GroupID      int64
+	GroupName    string
+	GroupEnabled bool
+	ModelID      int64
+	ModelName    string
+}
+
+// localGroupNonLocalHoldings lists every member of every LOCAL group
+// (federated=0) whose backend is NON-LOCAL — the ONE definition of
+// "non-local" both #217 doors share: the publish fold's whole-or-not-at-
+// all hold (spokepublish.go) and PutFederationSettings' refusal to become
+// a spoke (federation.go). Because both call THIS function, they cannot
+// disagree about what counts as non-local.
+//
+// #201's shape: the predicate reads the LIVE resolved backend row
+// (models JOIN backends), never a stamp's provenance — a re-pointed
+// backend is judged by where its models live NOW. The definition itself
+// is the package's shared SQL fragment syntheticWhereB, and the LIKE
+// pair won over Go's ParseSynthetic because the consumer that must not
+// diverge is the publish fold's own per-member WHERE, which asks the
+// LIKE question: a hand-made peer://garbage backend is synthetic to the
+// fold, so it must be synthetic here too — otherwise the fold would
+// silently drop a member this list never flags, which is exactly the
+// silent-shrink defect #217 exists to kill. (The membership join
+// guard's Go parse keeps its documented pre-existing disagreement on
+// malformed URLs; that direction is fail-closed here, where calling
+// something non-local costs a hold or a refusal, never a published lie.)
+//
+// Rows come ordered by group name, membership position, then model id, so
+// both callers render deterministic offender lists. q accepts *sql.DB or
+// an open tx (dbExec): the door judges inside its settings transaction.
+func localGroupNonLocalHoldings(q dbExec) ([]nonLocalHolding, error) {
+	rows, err := q.Query(`SELECT g.id, g.name, g.enabled, m.id, m.name
+		FROM model_groups g
+		JOIN model_group_members gm ON gm.group_id=g.id
+		JOIN models m ON m.id=gm.model_id
+		JOIN backends b ON b.id=m.backend_id
+		WHERE g.federated=0 AND (` + syntheticWhereB + `)
+		ORDER BY g.name, gm.position, m.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []nonLocalHolding
+	for rows.Next() {
+		var h nonLocalHolding
+		var en int
+		if err := rows.Scan(&h.GroupID, &h.GroupName, &en, &h.ModelID, &h.ModelName); err != nil {
+			return nil, err
+		}
+		h.GroupEnabled = en != 0
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
 // GroupOption is an optional UpdateGroup input. Variadic so every existing
 // call site keeps its signature.
 type GroupOption func(*groupOpts)

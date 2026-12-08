@@ -2,7 +2,7 @@
 // built in one place so the catalog push, the Federation page and the
 // admin group views can never disagree about what is shared.
 //
-// Two rules shape it:
+// Three rules shape it:
 //
 //   - A spoke group publishes as ONE entry under the group name — the hub
 //     materializes a plain federated model row and never learns that a
@@ -24,6 +24,20 @@
 //     published, with an actionable problem line instead (checked here, at
 //     the federation boundary — spoke-local groups may mix prices freely).
 //
+//   - A group holding ANY non-local (borrowed, synthetic peer://…/
+//     hub://…) member is NOT SHAREABLE at all — whole or not at all
+//     (#217). It publishes NOTHING and reports one actionable line naming
+//     the group and the offending member(s), through the same
+//     problems/GroupPublishState mechanism as every other hold. Before
+//     #217 the fold's per-member WHERE simply dropped the borrowed member
+//     row-by-row and the group published as a silent PARTIAL merge of
+//     its remaining locals — advertising capacity and modalities the
+//     group does not have, with no word to the operator. The hold is
+//     checked BEFORE the fold, on the same predicate the fold's WHERE
+//     asks (store.localGroupNonLocalHoldings — one definition shared
+//     with the role-switch door), so no member the fold could drop
+//     escapes the report.
+//
 //   - Names must be unique in the shareable set. models.name is only
 //     UNIQUE(backend_id, name), so two rows on different backends may
 //     legitimately share a name — but the federation addresses by NAME,
@@ -43,6 +57,7 @@ import (
 	"fmt"
 	"llm-relay/internal/admission"
 	"sort"
+	"strings"
 )
 
 // spokePublishEntry is one candidate entry with the provenance the
@@ -76,9 +91,14 @@ type PublishReport struct {
 	Problems []string
 	// Groups covers every enabled local group with at least one eligible
 	// member (enabled model, enabled local backend, non-synthetic):
-	// published, or held with its line. A group with no eligible member
-	// (empty, or all members down) is ABSENT — a transient serving state,
-	// not a hold (the lifecycle rule keeps that silence).
+	// published, or held with its line. It also covers every enabled local
+	// group holding a NON-LOCAL member (#217) — held whole, its line
+	// naming the group and the offending member(s), whether or not any
+	// member was shareable. A group with no eligible member (empty, or all
+	// members down) is ABSENT — a transient serving state, not a hold (the
+	// lifecycle rule keeps that silence); a DISABLED group is absent too,
+	// even holding a borrowed member — it publishes nothing, so there is
+	// nothing to report.
 	Groups map[int64]GroupPublishState
 }
 
@@ -133,7 +153,48 @@ func SpokePublishReport(db *sql.DB, online func(backendID int64) bool) (*Publish
 	folded := make(map[int64]bool, len(groups))
 	var problems []string
 	state := make(map[int64]GroupPublishState, len(groups))
+
+	// #217: whole or not at all. A group holding ANY non-local member is
+	// not shareable — report it (group and offenders named) and publish
+	// NOTHING for it. The hold runs BEFORE the fold, on the same predicate
+	// the fold's per-member WHERE asks (one definition:
+	// localGroupNonLocalHoldings — shared with the role-switch door), so
+	// no member the fold could drop escapes the report: the silent partial
+	// merge is gone by construction, not by patching the fold. Disabled
+	// local groups are skipped (they publish nothing — lifecycle silence);
+	// the fold loop below skips the held groups too, and marking them
+	// folded keeps #145's opt-in-wall line from double-reporting a group
+	// whose real defect is already named.
+	holds, err := localGroupNonLocalHoldings(tx)
+	if err != nil {
+		return nil, err
+	}
+	heldOrder := []int64{}
+	heldNames := map[int64]string{}
+	heldMembers := map[int64][]string{}
+	for _, h := range holds {
+		if !h.GroupEnabled {
+			continue
+		}
+		if _, ok := heldMembers[h.GroupID]; !ok {
+			heldOrder = append(heldOrder, h.GroupID)
+			heldNames[h.GroupID] = h.GroupName
+		}
+		heldMembers[h.GroupID] = append(heldMembers[h.GroupID], h.ModelName)
+	}
+	for _, gid := range heldOrder {
+		line := fmt.Sprintf(
+			"Group %s is not shareable: non-local member(s) %s — remove them or re-point their backends to local engines",
+			heldNames[gid], strings.Join(heldMembers[gid], ", "))
+		problems = append(problems, line)
+		state[gid] = GroupPublishState{Problem: line}
+		folded[gid] = true
+	}
+
 	for _, g := range groups {
+		if _, held := heldMembers[g.id]; held {
+			continue // #217: held whole above — publishes nothing
+		}
 		folded[g.id] = true
 		priceIn, priceOut, cacheRe, cacheWr := g.priceIn, g.priceOut, g.priceCacheRe, g.priceCacheWr
 		if src, ok := sources[g.id]; ok {
@@ -366,6 +427,14 @@ type spokeShareableGroup struct {
 // disabled drops out with them (the same "advertised ⇔ resolvable" rule
 // ListPublicCatalog applies locally). Takes dbExec so SpokePublishReport
 // can read it on its snapshot tx (#136).
+//
+// The per-member `NOT (syntheticWhereB)` exclusion is no longer a silent
+// shrink (#217): SpokePublishReport runs the whole-or-not-at-all hold
+// BEFORE this fold, on the same predicate over the same live rows
+// (localGroupNonLocalHoldings), so every group whose members this WHERE
+// would drop is already held and reported. The filter stays as the
+// isolation belt-and-braces — a merged entry can never carry a borrowed
+// member's capacity even if the hold pass were ever edited away.
 //
 // `online` (#172) gates which members contribute to the modality union; nil
 // counts every member. Since #216 it also gates the published capacity sum
