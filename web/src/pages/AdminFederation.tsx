@@ -20,7 +20,8 @@ import { suggestFedName } from '../fedNameSuggest';
 import { useFedRole } from '../fedrole';
 import { useLoad } from '../useLoad';
 import type { LoadState } from '../useLoad';
-import { useToast } from '../components/Toast';
+import { useToast, staleRefresh } from '../components/Toast';
+import { confirmKey } from './keyRows';
 import {
   Banner,
   ConfirmButton,
@@ -365,11 +366,31 @@ export default function AdminFederationPage() {
     }
   };
 
+  // Both row actions await their refresh INSIDE the guarded action (#181 sweep).
+  // `reload()` only bumps a nonce in useLoad and returns synchronously, so a
+  // fire-and-forget refetch let withPending release the guard while the re-read
+  // was still in flight: the row stayed on screen, re-enabled, for a peer the
+  // server had already changed or deleted, and the enable PATCH could land on it
+  // and toast over a gone peer — the exact hazard this guard exists to close, and
+  // one the lock cannot cover on its own either, because the three tags
+  // (`peer-<id>`, `-rotate`, `-delete`) do not exclude each other at the lock
+  // level and rest on the `disabled` affordance alone. Awaiting reloadAsync makes
+  // the guard span mutation + refresh: the fresh list and the released guard
+  // arrive in the same render, so there is no window of live controls over a dead
+  // row. A failed re-read is a REFRESH failure, not a failed mutation, so it goes
+  // to the shared staleRefresh helper instead of being discarded — the Keys page's
+  // revoke / purgeKey / deletePeer contract.
   const rotate = async (p: FedPeer) => {
     try {
       const r = await api.adminRotatePeer(p.id);
+      // The token is shown once, so it is handed over as soon as it is minted —
+      // the awaited refresh below must not delay it behind a round-trip.
       setRotateToken({ name: p.name, token: r.token });
-      peers.reload();
+      try {
+        await peers.reloadAsync();
+      } catch (e: unknown) {
+        staleRefresh(toast, `Server “${p.name}” token rotated`, e);
+      }
     } catch (e: unknown) {
       toast.push('error', errMsg(e));
     }
@@ -378,9 +399,16 @@ export default function AdminFederationPage() {
   const remove = async (p: FedPeer) => {
     try {
       await api.adminDeletePeer(p.id);
-      toast.push('success', `Server “${p.name}” removed.`);
-      peers.reload();
+      // The stats panel is a different list: it stays fire-and-forget, but it is
+      // fired as soon as the delete has landed, so a failed peers re-read below
+      // cannot strand the counts of a peer that is already gone.
       stats.reload();
+      try {
+        await peers.reloadAsync();
+        toast.push('success', `Server “${p.name}” removed.`);
+      } catch (e: unknown) {
+        staleRefresh(toast, `Server “${p.name}” removed`, e);
+      }
     } catch (e: unknown) {
       toast.push('error', errMsg(e));
     }
@@ -768,18 +796,21 @@ export default function AdminFederationPage() {
                             tunnel drops the moment the token changes and it
                             cannot dial back in until its owner pastes the new
                             one — so one click must not do it. Same shape as
-                            the peering drawer's Rotate. ConfirmButton keeps
-                            its arm in its own fiber and a fiber is reused by
-                            key. The row's own key (<Fragment key={p.id}>)
-                            already matches rotate→rotate and delete→delete by
-                            index across a poll, so no arm crosses rows here
-                            today. The action namespace on each button key is
-                            defensive: it keeps the two arms disjoint so a
-                            conditional sibling added to this cell later cannot
-                            hand one button's arm to the other — the #148 shape
-                            on the Keys page, where Revoke and Delete share a
-                            cell and the live→revoked swap handed an armed
-                            Revoke to the Delete button.
+                            the peering drawer's Rotate. ConfirmButton keeps its
+                            arm in its own fiber and a fiber is reused by key,
+                            so the key is the ONLY thing that can drop an arm:
+                            `disabled` gates the click and nothing else — the
+                            button's 3 s auto-disarm timer keeps running while
+                            it is disabled — so an arm made before the row guard
+                            landed would still be armed when the guard lifts,
+                            and the next single click would fire the action with
+                            no second confirm. The key therefore carries the
+                            guard state (confirmKey is the Keys page's helper
+                            for exactly this: "disabled clears the button, not
+                            the arm"), so the button remounts unarmed the moment
+                            the guard lands. The action prefix keeps the two arms
+                            disjoint — a Rotate arm must never surface as an
+                            armed Delete, the #148 shape from the Keys page.
                             #181 sweep: the two-step gate stops an accidental
                             click, not a second confirm while the first request
                             is still running, so both actions also run inside
@@ -788,14 +819,14 @@ export default function AdminFederationPage() {
                             shown once and make the first one unrecoverable; a
                             second delete only toasts over a gone peer. */}
                         <ConfirmButton
-                          key={`peer-${p.id}-rotate`}
+                          key={confirmKey('rotate', peerBusy(p.id) ? 'busy' : undefined)}
                           label="Rotate token"
                           title="Rotate this server's token? Its tunnel drops now and it cannot reconnect until its owner pastes the new token."
                           disabled={peerBusy(p.id)}
                           onConfirm={() => withPending(`peer-${p.id}-rotate`, () => rotate(p))}
                         />
                         <ConfirmButton
-                          key={`peer-${p.id}-delete`}
+                          key={confirmKey('delete', peerBusy(p.id) ? 'busy' : undefined)}
                           label="Delete"
                           disabled={peerBusy(p.id)}
                           onConfirm={() => withPending(`peer-${p.id}-delete`, () => remove(p))}

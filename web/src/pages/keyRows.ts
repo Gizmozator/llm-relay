@@ -59,7 +59,15 @@ export function keyDeletable(k: ApiKey): boolean {
  *  The servers cell has that same shape with a different pair (#180): Rotate
  *  token became a ConfirmButton, so 'rotate' joins the union — one cell, both
  *  buttons armable, and a Rotate arm must not survive onto Delete any more than
- *  a Revoke arm survives onto Delete above. */
+ *  a Revoke arm survives onto Delete above.
+ *
+ *  The admin Federation page's servers row is the same cell again (#181 sweep)
+ *  and calls this helper with its own guard vocabulary: its row guard is one
+ *  boolean over three pending tags rather than a per-action map, so it passes
+ *  'busy' where Keys.tsx passes the in-flight action's name. Only the guard's
+ *  spelling differs — the rule is the same, and it is the half of the pattern an
+ *  earlier pass of #181 left behind when it copied the Keys page: the guard was
+ *  wired to `disabled` but not into the key, so the arm outlived it. */
 export function confirmKey(
   action: 'revoke' | 'delete' | 'rotate',
   guard: string | undefined,

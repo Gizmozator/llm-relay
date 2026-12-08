@@ -58,19 +58,28 @@ test('#181 the arm explains what rotating costs the peer', () => {
   assert.match(title, /new token/i, 'names what ends the lockout');
 });
 
-test('#181 the two arms are namespaced per action (defensive against #148)', () => {
-  // ConfirmButton keeps its arm in its own fiber, and a fiber is reused by
-  // key. The Servers rows are keyed by peer id (<Fragment key={p.id}>), and
-  // both buttons render unconditionally in a fixed order, so React matches
-  // rotate→rotate and delete→delete by index: a poll cannot hand one row's arm
-  // to another row today, with or without these keys. The action namespace is
-  // defensive — it keeps the two arms disjoint so a conditional sibling added
-  // to this cell later cannot hand Rotate's arm to Delete, the #148 shape from
-  // the Keys page (keyRows.ts: Revoke and Delete share one cell and exactly one
-  // renders, so the live→revoked swap handed an armed Revoke to Delete).
+test('#181 the two arms are namespaced per action and die when the guard lands', () => {
+  // ConfirmButton keeps its arm in its own fiber, and a fiber is reused by key.
+  // The Servers rows are keyed by peer id (<Fragment key={p.id}>), so a poll
+  // cannot hand one row's arm to another row, and the action prefix keeps the two
+  // arms in one cell disjoint — the #148 shape from the Keys page (Revoke and
+  // Delete share one cell and the live→revoked swap handed an armed Revoke to the
+  // Delete button). The guard state is in the key too: `disabled` gates the click
+  // but leaves an existing arm armed, so a static key let one click fire the
+  // action after the guard lifted. The property itself (keys differ per guard
+  // state, evaluated) is pinned in fedArmGuard181.test.ts; this pin keeps the
+  // shape visible next to the gate it protects.
   const cell = actionsCell();
-  assert.match(cell, /key=\{`peer-\$\{p\.id\}-rotate`\}/, 'the rotate arm key carries the row id and its own action');
-  assert.match(cell, /key=\{`peer-\$\{p\.id\}-delete`\}/, 'the delete arm key is namespaced so the two arms stay disjoint');
+  assert.match(
+    cell,
+    /key=\{confirmKey\('rotate', peerBusy\(p\.id\) \? 'busy' : undefined\)\}/,
+    'the rotate arm key carries its own action and the row guard',
+  );
+  assert.match(
+    cell,
+    /key=\{confirmKey\('delete', peerBusy\(p\.id\) \? 'busy' : undefined\)\}/,
+    'the delete arm key is namespaced so the two arms stay disjoint',
+  );
 });
 
 test('#181 confirming still does exactly what the old click did', () => {
