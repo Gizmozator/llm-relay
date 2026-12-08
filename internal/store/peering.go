@@ -1053,11 +1053,11 @@ const fedPeerLinkModels = `SELECT m.id FROM models m JOIN backends b ON b.id=m.b
 //     is the floor: a bare COUNT(*) over the same window costs 160 ms.
 //
 // UNION ALL, not UNION. The arms are disjoint by construction — a row's
-// fed_direction is either ” or 'served', never both — so no row is counted
-// twice, while each arm returns exactly ONE aggregate row that a UNION would
-// de-duplicate whenever the two arms agree digit for digit, silently dropping
-// one side of the credit. TestFedPeerRedCheckServedArmsAreDisjoint pins both
-// halves of that.
+// fed_direction is either the empty string or 'served', never both — so no row is
+// counted twice, while each arm returns exactly ONE aggregate row that a UNION
+// would de-duplicate whenever the two arms agree digit for digit, silently
+// dropping one side of the credit. TestFedPeerRedCheckServedArmsAreDisjoint pins
+// both halves of that.
 //
 // Arm 1's model test is the old COALESCE rewritten as set membership. Writing S
 // for the link's model set, the old predicate kept a row when

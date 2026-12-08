@@ -217,7 +217,7 @@ func TestFedPeerRedCheckServedFoldMatchesJoinForm(t *testing.T) {
 //
 // Half 2 says a naive UNION ALL would be wrong if the arms could overlap: it
 // builds the row that satisfies both shapes as far as its columns allow. They are
-// disjoint only because arm 1 insists on fed_direction=” — drop that and this
+// disjoint only because arm 1 insists on an empty fed_direction — drop that and this
 // row is counted twice, buying the partner back capacity this box never gave them.
 func TestFedPeerRedCheckServedArmsAreDisjoint(t *testing.T) {
 	s := newFoldSeed(t)
