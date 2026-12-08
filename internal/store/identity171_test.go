@@ -21,6 +21,7 @@
 package store_test
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -93,7 +94,7 @@ func TestForeignIdentityClaimIsRefused(t *testing.T) {
 	}
 
 	// And the attribution follows: alice's 77 prompts are still hers.
-	after, err := store.FedConsumedSlice(d, ago(30*24*time.Hour), "", 0)
+	after, err := store.FedConsumedSlice(context.Background(), d, ago(30*24*time.Hour), "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

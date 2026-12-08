@@ -6,6 +6,7 @@
 package store_test
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -48,7 +49,7 @@ func TestFedOwnUsageSpokeDroppedSyntheticRow(t *testing.T) {
 	if _, err := d.Exec(`DELETE FROM backends WHERE id=?`, hubBe.ID); err != nil {
 		t.Fatal(err)
 	}
-	all, err := store.FedOwnUsageSpoke(d, ago(24*time.Hour), "", 0)
+	all, err := store.FedOwnUsageSpoke(context.Background(), d, ago(24*time.Hour), "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +77,7 @@ func TestFedUserTotalsOwnerSyntheticServed(t *testing.T) {
 	// shape the old owner pass happily credited).
 	insertFed(t, d, &store.UsageEvent{UserID: 0, ModelID: mHub.ID,
 		FedDirection: "served", FedUser: "hub-alice", Prompt: 50})
-	all, err := store.FedUserTotals(d, ago(24*time.Hour), "", 0)
+	all, err := store.FedUserTotals(context.Background(), d, ago(24*time.Hour), "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +111,7 @@ func TestFedConsumedSliceSkipsStamped(t *testing.T) {
 	peerID := int64(7)
 	insertFed(t, d, &store.UsageEvent{UserID: a, ModelID: mPeer.ID,
 		FedDirection: "consumed", FedPeerID: &peerID, Prompt: 500})
-	all, err := store.FedConsumedSlice(d, ago(24*time.Hour), "", 0)
+	all, err := store.FedConsumedSlice(context.Background(), d, ago(24*time.Hour), "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

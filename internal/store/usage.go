@@ -760,7 +760,7 @@ func summarizeByUser(ctx context.Context, db *sql.DB, f *UsageFilter) ([]UsageGr
 	// a NULL bucket key scanned into a string fails the whole query (#136).
 	// Warmed BEFORE the cursor opens — this loop labels while the cursor is
 	// open, and a lazy name load would query the same *sql.DB (NewCursorLabeler).
-	labels := NewCursorLabeler(db)
+	labels := NewCursorLabeler(ctx, db)
 	rows, err := db.QueryContext(ctx, `SELECT COALESCE(u.user_id,0) AS uid, COALESCE(us.username,''), `+usageAggs+`
 		FROM usage_log u
 		LEFT JOIN users us ON us.id = u.user_id`+where+`
@@ -1192,7 +1192,7 @@ func UsageDetail(ctx context.Context, db *sql.DB, f *UsageFilter, page, pageSize
 	// Warmed before the cursor opens: scanUsageRow labels inside the loop
 	// below, and a lazy name load would query the same *sql.DB while this
 	// cursor holds a connection (NewCursorLabeler).
-	labels := NewCursorLabeler(db)
+	labels := NewCursorLabeler(ctx, db)
 	rows, err := db.QueryContext(ctx, usageRowSelect+where+
 		` ORDER BY u.id DESC LIMIT ? OFFSET ?`, append(args, pageSize, (page-1)*pageSize)...)
 	if err != nil {
@@ -1256,7 +1256,7 @@ func UsageRequests(ctx context.Context, db *sql.DB, f *UsageFilter, page, pageSi
 	}
 	where, args := f.where()
 	// Warmed before the cursor opens — see UsageDetail.
-	labels := NewCursorLabeler(db)
+	labels := NewCursorLabeler(ctx, db)
 	rows, err := db.QueryContext(ctx, usageRowSelect+where+
 		` ORDER BY u.id DESC LIMIT ? OFFSET ?`, append(args, pageSize, (page-1)*pageSize)...)
 	if err != nil {
@@ -1297,7 +1297,7 @@ func StreamUsageRequests(ctx context.Context, db *sql.DB, f *UsageFilter, limit 
 		args = append(args, limit)
 	}
 	// Warmed before the cursor opens — see UsageDetail.
-	labels := NewCursorLabeler(db)
+	labels := NewCursorLabeler(ctx, db)
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return 0, err

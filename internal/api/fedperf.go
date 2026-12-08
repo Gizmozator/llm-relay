@@ -14,6 +14,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"log"
 	"math"
@@ -100,7 +101,7 @@ func (s *Server) AdminFedPerf(w http.ResponseWriter, r *http.Request, c *auth.Cl
 			bucketMinutes, bucket = 60, "hour"
 		}
 	}
-	data, err := store.FedPerf(s.DB, since, until, bucketMinutes)
+	data, err := store.FedPerf(r.Context(), s.DB, since, until, bucketMinutes)
 	if err != nil {
 		// The window-too-large guards are client-caused (ocr round): say
 		// so with an actionable 400 instead of an opaque silent 500 — a
@@ -108,6 +109,24 @@ func (s *Server) AdminFedPerf(w http.ResponseWriter, r *http.Request, c *auth.Cl
 		// blank page and nothing in the log.
 		if errors.Is(err, store.ErrFedPerfWindow) {
 			writeErr(w, http.StatusBadRequest, "fed perf window too large — narrow the time range")
+			return
+		}
+		// #187: this is the one call site that must tell a cancellation
+		// apart, because it is the one that talks to the operator. A
+		// cancelled ctx here means the viewer navigated away mid-
+		// reconstruction — nothing failed, the ledger is intact, and a log
+		// line per departure would bury real failures in noise. The other
+		// federation stats handlers have no log line, so their generic 500
+		// (unread by a disconnected client) is already the whole story.
+		//
+		// Writing nothing means an untouched ResponseWriter, i.e. an empty
+		// 200 to whoever is left holding the connection. Today the only way
+		// to get here is the disconnect itself, so nobody reads it. If this
+		// handler ever grows a server-side deadline (or shutdown starts
+		// cancelling in-flight requests), this branch must split again: a
+		// cancellation that is NOT the client leaving is a real failure and
+		// owes a 5xx and a log line, not silence.
+		if errors.Is(err, context.Canceled) {
 			return
 		}
 		log.Printf("api: fed perf reconstruction failed: %v", err)

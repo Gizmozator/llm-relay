@@ -6,6 +6,7 @@
 package store_test
 
 import (
+	"context"
 	"testing"
 
 	"llm-relay/internal/auth"
@@ -80,7 +81,7 @@ func TestFedPerfReconstruction(t *testing.T) {
 	seed("2026-11-28T13:59:00Z", 60_000, peerA.ID, 999, 999, "served") // before since
 	seed("2026-11-28T15:00:00Z", 60_000, peerA.ID, 999, 999, "served") // at until (exclusive)
 
-	data, err := store.FedPerf(d, since, until, 1)
+	data, err := store.FedPerf(context.Background(), d, since, until, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +197,7 @@ func TestFedPerfP95KnownDistribution(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	data, err := store.FedPerf(d, "2026-11-28T14:00:00Z", "2026-11-28T14:01:00Z", 1)
+	data, err := store.FedPerf(context.Background(), d, "2026-11-28T14:00:00Z", "2026-11-28T14:01:00Z", 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,7 +243,7 @@ func TestFedPerfDayBuckets(t *testing.T) {
 	seed("2026-11-28T12:00:00Z", 90_000)  // day 28, starts on day 28
 	seed("2026-11-29T00:00:30Z", 120_000) // day 29, busy window reaches back into day 28
 
-	data, err := store.FedPerf(d, "2026-11-26T00:00:00Z", "2026-11-30T00:00:00Z", 1440)
+	data, err := store.FedPerf(context.Background(), d, "2026-11-26T00:00:00Z", "2026-11-30T00:00:00Z", 1440)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +277,7 @@ func TestFedPerfEmptyWindow(t *testing.T) {
 	}
 	defer d.Close()
 
-	data, err := store.FedPerf(d, "2026-11-28T14:00:00Z", "2026-11-28T15:00:00Z", 1)
+	data, err := store.FedPerf(context.Background(), d, "2026-11-28T14:00:00Z", "2026-11-28T15:00:00Z", 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -323,7 +324,7 @@ func TestFedPerfLocalP95KnownDistribution(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	data, err := store.FedPerf(d, "2026-11-28T14:00:00Z", "2026-11-28T14:01:00Z", 1)
+	data, err := store.FedPerf(context.Background(), d, "2026-11-28T14:00:00Z", "2026-11-28T14:01:00Z", 1)
 	if err != nil {
 		t.Fatal(err)
 	}

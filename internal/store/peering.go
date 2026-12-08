@@ -19,6 +19,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -294,7 +295,22 @@ func peerLinkByIDQ(q interface {
 	return l, err
 }
 
-func PeerLinkByID(db *sql.DB, id int64) (*PeerLink, error) { return peerLinkByIDQ(db, id) }
+// PeerLinkByID reads one link row by id — the read the peering handlers
+// check before they answer.
+//
+// ctx (#187): every caller is an HTTP handler or the fed transit path, so
+// this is a read a reader can walk away from. It shares its column list and
+// scanner with peerLinkByIDQ above, which the write paths keep: that one
+// runs inside a transaction, which already owns its connection, so a ctx
+// there would cancel nothing but the shape of the call.
+func PeerLinkByID(ctx context.Context, db *sql.DB, id int64) (*PeerLink, error) {
+	l, err := scanPeerLink(db.QueryRowContext(ctx,
+		`SELECT `+peerLinkCols+` FROM peering_links p WHERE p.id=?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return l, err
+}
 
 // PeerLinkOwnHash reads the stored own digest (the handshake verifier's
 // HMAC key). Never part of the public view.
@@ -319,8 +335,13 @@ func PeerLinkPeerToken(db *sql.DB, id int64) (string, error) {
 	return t, err
 }
 
-func ListPeerLinks(db *sql.DB) ([]PeerLink, error) {
-	rows, err := db.Query(`SELECT ` + peerLinkCols + `, ` + peerLinkShareCounts + `
+// ctx (#187): this is a federation read on a request path — the admin link
+// list (GET /api/admin/peering/links) — so it must stop with the reader
+// instead of finishing on a pooled connection nobody waits for. The other
+// caller is the peering handshake matcher, which has no request to hang a
+// ctx on and passes context.Background() (see internal/fed/peering.go).
+func ListPeerLinks(ctx context.Context, db *sql.DB) ([]PeerLink, error) {
+	rows, err := db.QueryContext(ctx, `SELECT `+peerLinkCols+`, `+peerLinkShareCounts+`
 		FROM peering_links p ORDER BY p.name, p.id`)
 	if err != nil {
 		return nil, err
@@ -755,8 +776,11 @@ func dedupeIDs(ids []int64) []int64 {
 }
 
 // PeerLinkShare reads the link's share list (model ids, group ids).
-func PeerLinkShare(db *sql.DB, linkID int64) (modelIDs, groupIDs []int64, err error) {
-	mrows, err := db.Query(`SELECT model_id FROM peering_share_models WHERE link_id=? ORDER BY model_id`, linkID)
+//
+// ctx (#187): the share editor is an admin read on the request path, so
+// it stops with the reader instead of finishing on a pooled connection.
+func PeerLinkShare(ctx context.Context, db *sql.DB, linkID int64) (modelIDs, groupIDs []int64, err error) {
+	mrows, err := db.QueryContext(ctx, `SELECT model_id FROM peering_share_models WHERE link_id=? ORDER BY model_id`, linkID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -771,7 +795,7 @@ func PeerLinkShare(db *sql.DB, linkID int64) (modelIDs, groupIDs []int64, err er
 	if err := mrows.Err(); err != nil {
 		return nil, nil, err
 	}
-	grows, err := db.Query(`SELECT group_id FROM peering_share_groups WHERE link_id=? ORDER BY group_id`, linkID)
+	grows, err := db.QueryContext(ctx, `SELECT group_id FROM peering_share_groups WHERE link_id=? ORDER BY group_id`, linkID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -799,10 +823,10 @@ type ShareCandidate struct {
 // (non-synthetic) models and local (non-federated) groups — the same
 // local-only rule SetPeerLinkShare enforces at the write door, so the
 // editor can never offer a row the save would refuse.
-func PeerLinkShareCandidates(db *sql.DB) (models, groups []ShareCandidate, err error) {
-	mrows, err := db.Query(`SELECT m.id, m.name, m.enabled FROM models m
+func PeerLinkShareCandidates(ctx context.Context, db *sql.DB) (models, groups []ShareCandidate, err error) {
+	mrows, err := db.QueryContext(ctx, `SELECT m.id, m.name, m.enabled FROM models m
 		JOIN backends b ON b.id=m.backend_id
-		WHERE NOT (` + syntheticWhereB + `) ORDER BY m.name`)
+		WHERE NOT (`+syntheticWhereB+`) ORDER BY m.name`)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -819,7 +843,7 @@ func PeerLinkShareCandidates(db *sql.DB) (models, groups []ShareCandidate, err e
 	if err := mrows.Err(); err != nil {
 		return nil, nil, err
 	}
-	grows, err := db.Query(`SELECT id, name, enabled FROM model_groups
+	grows, err := db.QueryContext(ctx, `SELECT id, name, enabled FROM model_groups
 		WHERE federated=0 ORDER BY name`)
 	if err != nil {
 		return nil, nil, err
@@ -842,8 +866,8 @@ func PeerLinkShareCandidates(db *sql.DB) (models, groups []ShareCandidate, err e
 // names them). Rows deleted out from under the list simply vanish — the FK
 // cascade makes that impossible through this API, but a hand-edited DB must
 // not 500 the editor.
-func PeerLinkSharedRows(db *sql.DB, linkID int64) (models, groups []ShareCandidate, err error) {
-	mrows, err := db.Query(`SELECT m.id, m.name, m.enabled FROM models m
+func PeerLinkSharedRows(ctx context.Context, db *sql.DB, linkID int64) (models, groups []ShareCandidate, err error) {
+	mrows, err := db.QueryContext(ctx, `SELECT m.id, m.name, m.enabled FROM models m
 		JOIN peering_share_models s ON s.model_id=m.id WHERE s.link_id=? ORDER BY m.name`, linkID)
 	if err != nil {
 		return nil, nil, err
@@ -861,7 +885,7 @@ func PeerLinkSharedRows(db *sql.DB, linkID int64) (models, groups []ShareCandida
 	if err := mrows.Err(); err != nil {
 		return nil, nil, err
 	}
-	grows, err := db.Query(`SELECT g.id, g.name, g.enabled FROM model_groups g
+	grows, err := db.QueryContext(ctx, `SELECT g.id, g.name, g.enabled FROM model_groups g
 		JOIN peering_share_groups s ON s.group_id=g.id WHERE s.link_id=? ORDER BY g.name`, linkID)
 	if err != nil {
 		return nil, nil, err
@@ -992,8 +1016,11 @@ func PeerLinkVirtualUser(name string) string { return peerLabelPrefix + name }
 
 // PeerLinkNames maps link id → display name (partner name when the
 // handshake reported one, else the admin's link label).
-func PeerLinkNames(db *sql.DB) (map[int64]string, error) {
-	rows, err := db.Query(`SELECT id, name, partner_name FROM peering_links`)
+//
+// ctx (#187): same reason as HubConnectionNames — it is one of the two
+// reads the ledger's labeler warms itself with, on the stats path.
+func PeerLinkNames(ctx context.Context, db *sql.DB) (map[int64]string, error) {
+	rows, err := db.QueryContext(ctx, `SELECT id, name, partner_name FROM peering_links`)
 	if err != nil {
 		return nil, err
 	}

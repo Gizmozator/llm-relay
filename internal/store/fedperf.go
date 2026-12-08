@@ -41,6 +41,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"sort"
@@ -148,7 +149,14 @@ type fedPerfPeerAcc struct {
 // FedPerf reconstructs the per-peer performance series over [since, until).
 // bucketMinutes is the bucket width in minutes (≥1). An empty window yields
 // empty slices, not nil — the UI renders that as "no fed traffic".
-func FedPerf(db *sql.DB, since, until string, bucketMinutes int) (*FedPerfData, error) {
+//
+// ctx bounds both passes (#187): the fed pass is a range scan and the local
+// overlay is a window-function pass over every plain row in the window —
+// the heaviest read on this page. A viewer who navigates away must release
+// the pooled connection instead of finishing a reconstruction nobody
+// reads, and the handler's window-too-large guards keep their meaning: a
+// cancelled ctx surfaces as `context.Canceled`, never as ErrFedPerfWindow.
+func FedPerf(ctx context.Context, db *sql.DB, since, until string, bucketMinutes int) (*FedPerfData, error) {
 	if bucketMinutes < 1 {
 		bucketMinutes = 1
 	}
@@ -184,7 +192,7 @@ func FedPerf(db *sql.DB, since, until string, bucketMinutes int) (*FedPerfData, 
 	uClause, uArgs := untilBound("u.ts", until)
 	where += uClause
 	args = append(args, uArgs...)
-	rows, err := db.Query(`SELECT u.ts, u.latency_ms, u.fed_peer_id, COALESCE(p.name,'(deleted peer)'),
+	rows, err := db.QueryContext(ctx, `SELECT u.ts, u.latency_ms, u.fed_peer_id, COALESCE(p.name,'(deleted peer)'),
 			u.prompt_tokens + u.completion_tokens
 		FROM usage_log u LEFT JOIN peers p ON p.id = u.fed_peer_id
 		WHERE `+where+` ORDER BY u.fed_peer_id, u.ts`, args...)
@@ -243,7 +251,7 @@ func FedPerf(db *sql.DB, since, until string, bucketMinutes int) (*FedPerfData, 
 	luClause, luArgs := untilBound("ts", until)
 	lWhere += luClause
 	lArgs = append(lArgs, luArgs...)
-	lrows, err := db.Query(`
+	lrows, err := db.QueryContext(ctx, `
 		WITH l AS (
 			SELECT (unixepoch(ts) / ?) AS bucket,
 			       CASE WHEN latency_ms < 0 THEN 0 ELSE latency_ms END AS lat

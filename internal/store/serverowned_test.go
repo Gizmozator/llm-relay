@@ -7,6 +7,7 @@
 package store_test
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -257,7 +258,7 @@ func TestFedUserTotalsServerOwnedExemption(t *testing.T) {
 	insertFed(t, d, &store.UsageEvent{UserID: alice, ModelID: mLocal.ID, Prompt: 5, Completion: 2, CostTotal: 50})
 
 	since := ago(30 * 24 * time.Hour)
-	all, err := store.FedUserTotals(d, since, "", 0)
+	all, err := store.FedUserTotals(context.Background(), d, since, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +294,7 @@ func TestFedUserTotalsServerOwnedExemption(t *testing.T) {
 
 	// The consumed slice (the fairness page's consumed view) agrees with the
 	// ledger: the free hub row is out, the paid hub row and the peer row stay.
-	slice, err := store.FedConsumedSlice(d, since, "", 0)
+	slice, err := store.FedConsumedSlice(context.Background(), d, since, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

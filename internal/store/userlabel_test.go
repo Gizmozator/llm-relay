@@ -100,7 +100,7 @@ func wantLabels() map[string]int64 {
 func TestUserLabelerBands(t *testing.T) {
 	d := migratedDB(t)
 	id := labelSeed(t, d)
-	l := store.NewUserLabeler(d)
+	l := store.NewUserLabeler(context.Background(), d)
 	cases := []struct {
 		userID   int64
 		username string
@@ -325,10 +325,12 @@ func TestReservedUserLabel(t *testing.T) {
 // hangs — across every entry point that labels under a cursor.
 //
 // Fail-first: put NewUserLabeler back at any of these sites and the matching
-// case stops completing. HubConnectionNames/PeerLinkNames use db.Query, which
-// takes no ctx, so the wait cannot be cancelled — the case times out instead of
-// erroring, and the handle is deliberately left open on that path because
-// sql.DB.Close waits for in-flight queries and would block forever.
+// case stops completing. The two name loads are ctx-aware now (#187), but this
+// test hands every entry point context.Background() on purpose — it pins
+// hold-and-wait under an open cursor, not cancellation — so a regression here
+// still shows up as a timeout rather than a context.Canceled, and the handle is
+// deliberately left open on that path because sql.DB.Close waits for in-flight
+// queries and would block forever.
 func TestCursorLabelingNeverQueriesUnderAnOpenCursor(t *testing.T) {
 	d, err := db.Open(t.TempDir() + "/cursor.db")
 	if err != nil {
@@ -367,7 +369,7 @@ func TestCursorLabelingNeverQueriesUnderAnOpenCursor(t *testing.T) {
 			return err
 		}},
 		{"FedUserTotals", func() error {
-			_, err := store.FedUserTotals(d, "2026-11-01T00:00:00Z", "", 0)
+			_, err := store.FedUserTotals(context.Background(), d, "2026-11-01T00:00:00Z", "", 0)
 			return err
 		}},
 	}

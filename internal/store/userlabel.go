@@ -23,6 +23,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"strings"
 )
@@ -76,7 +77,14 @@ func ReservedUserLabel(name string) bool {
 // tables it needs are read lazily — on the first non-user id the query
 // actually shows — so an all-local page view costs nothing extra over the
 // plain username join it replaces.
+//
+// The ctx is the READ's own context (#187), stored because the lazy load can
+// fire at any point in the row loop: those two name queries take a pooled
+// connection like any other, and a reader who has gone away must not be
+// holding one. A labeler therefore lives exactly as long as the read that
+// built it — never longer, and never shared across requests.
 type UserLabeler struct {
+	ctx         context.Context
 	db          *sql.DB
 	connNames   map[int64]string
 	linkNames   map[int64]string
@@ -89,7 +97,9 @@ type UserLabeler struct {
 // Use this only where NO row cursor is open when Label runs (a one-off row, or
 // a fold over an already-closed result set). A query that labels rows WHILE
 // its own cursor is open must use NewCursorLabeler instead.
-func NewUserLabeler(db *sql.DB) *UserLabeler { return &UserLabeler{db: db} }
+func NewUserLabeler(ctx context.Context, db *sql.DB) *UserLabeler {
+	return &UserLabeler{ctx: ctx, db: db}
+}
 
 // NewCursorLabeler returns a labeler whose two name tables are ALREADY
 // loaded, for a query whose rows are labelled while the row cursor is open.
@@ -105,8 +115,8 @@ func NewUserLabeler(db *sql.DB) *UserLabeler { return &UserLabeler{db: db} }
 //
 // It costs two small reads of hub_connections / peering_links per query,
 // which is why the lazy form still exists for callers with no cursor open.
-func NewCursorLabeler(db *sql.DB) *UserLabeler {
-	l := &UserLabeler{db: db}
+func NewCursorLabeler(ctx context.Context, db *sql.DB) *UserLabeler {
+	l := &UserLabeler{ctx: ctx, db: db}
 	l.loadNames()
 	return l
 }
@@ -144,16 +154,19 @@ func (l *UserLabeler) Label(userID int64, username string) string {
 
 // loadNames reads the two small name tables once. A read failure only costs
 // the decoration — the label falls back to the id-shaped "hub N"/"link N",
-// the same rule GetHubFedName follows (a label must never fail a query).
+// the same rule GetHubFedName follows (a label must never fail a query). A
+// cancelled ctx is the same kind of non-event: the read that built this
+// labeler is already going away, and the decoration is not what it was
+// waiting for (#187).
 func (l *UserLabeler) loadNames() {
 	if l.namesLoaded {
 		return
 	}
 	l.namesLoaded = true
-	if m, err := HubConnectionNames(l.db); err == nil {
+	if m, err := HubConnectionNames(l.ctx, l.db); err == nil {
 		l.connNames = m
 	}
-	if m, err := PeerLinkNames(l.db); err == nil {
+	if m, err := PeerLinkNames(l.ctx, l.db); err == nil {
 		l.linkNames = m
 	}
 }
@@ -161,6 +174,6 @@ func (l *UserLabeler) loadNames() {
 // UserLabel is the one-off form of UserLabeler.Label for a caller with a
 // single row to label. A query over many rows must build one labeler instead
 // so the name tables are read once.
-func UserLabel(db *sql.DB, userID int64, username string) string {
-	return NewUserLabeler(db).Label(userID, username)
+func UserLabel(ctx context.Context, db *sql.DB, userID int64, username string) string {
+	return NewUserLabeler(ctx, db).Label(userID, username)
 }

@@ -99,7 +99,7 @@ stays refused (proof matches no enabled link).
 | `GET /links/{id}/share` | current share list + candidate inventory (local models/groups only) |
 | `PUT /links/{id}/share` `{model_ids?, group_ids?}` | wholesale replace (omitted half keeps its stored list); pushed to the partner immediately |
 
-Audited as `peering.create/update/rotate/delete/kick/share`.
+Audited as `peering.create/update/rotate/delete/kick/share`. Every read behind these routes (the link list, the status row, the share editor's three reads) runs on the request's context (#187): a peering page that is navigated away from stops mid-read and hands its pooled connection back instead of finishing a query nobody will read. The handshake and dialer paths have no request to hang a ctx on and pass `context.Background()` with the reason at the call.
 
 ## Serving & ledger
 

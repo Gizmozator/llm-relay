@@ -98,7 +98,7 @@ func probePeerURL(raw string) (hard error, soft error) {
 
 // AdminListPeerLinks serves GET /api/admin/peering/links.
 func (s *Server) AdminListPeerLinks(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
-	links, err := store.ListPeerLinks(s.DB)
+	links, err := store.ListPeerLinks(r.Context(), s.DB)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "peering link list failed")
 		return
@@ -274,7 +274,7 @@ func (s *Server) AdminRotatePeerLinkToken(w http.ResponseWriter, r *http.Request
 		return
 	}
 	name := ""
-	if l, err := store.PeerLinkByID(s.DB, id); err == nil {
+	if l, err := store.PeerLinkByID(r.Context(), s.DB, id); err == nil {
 		name = l.Name
 	}
 	s.audit(c, "peering.rotate", name, "token rotated (old token revoked)")
@@ -309,7 +309,7 @@ func (s *Server) AdminDeletePeerLink(w http.ResponseWriter, r *http.Request, c *
 		writeErr(w, http.StatusBadRequest, "bad id")
 		return
 	}
-	link, err := store.PeerLinkByID(s.DB, id)
+	link, err := store.PeerLinkByID(r.Context(), s.DB, id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "peering link not found")
 		return
@@ -356,7 +356,7 @@ func (s *Server) AdminPeerLinkStatus(w http.ResponseWriter, r *http.Request, c *
 		writeErr(w, http.StatusBadRequest, "bad id")
 		return
 	}
-	link, err := store.PeerLinkByID(s.DB, id)
+	link, err := store.PeerLinkByID(r.Context(), s.DB, id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "peering link not found")
 		return
@@ -385,7 +385,7 @@ func (s *Server) AdminKickPeerLink(w http.ResponseWriter, r *http.Request, c *au
 		writeErr(w, http.StatusBadRequest, "bad id")
 		return
 	}
-	link, err := store.PeerLinkByID(s.DB, id)
+	link, err := store.PeerLinkByID(r.Context(), s.DB, id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "peering link not found")
 		return
@@ -411,26 +411,26 @@ func (s *Server) AdminGetPeerLinkShare(w http.ResponseWriter, r *http.Request, c
 		writeErr(w, http.StatusBadRequest, "bad id")
 		return
 	}
-	if _, err := store.PeerLinkByID(s.DB, id); errors.Is(err, store.ErrNotFound) {
+	if _, err := store.PeerLinkByID(r.Context(), s.DB, id); errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "peering link not found")
 		return
 	} else if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	modelIDs, groupIDs, err := store.PeerLinkShare(s.DB, id)
+	modelIDs, groupIDs, err := store.PeerLinkShare(r.Context(), s.DB, id)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "share list read failed")
 		return
 	}
-	candModels, candGroups, err := store.PeerLinkShareCandidates(s.DB)
+	candModels, candGroups, err := store.PeerLinkShareCandidates(r.Context(), s.DB)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "share inventory read failed")
 		return
 	}
 	// The shared rows with their names (the editor shows what is ON, not
 	// just which ids).
-	sharedModels, sharedGroups, err := store.PeerLinkSharedRows(s.DB, id)
+	sharedModels, sharedGroups, err := store.PeerLinkSharedRows(r.Context(), s.DB, id)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "share list read failed")
 		return
@@ -474,7 +474,7 @@ func (s *Server) AdminSetPeerLinkShare(w http.ResponseWriter, r *http.Request, c
 		peerLinkErr(w, err, "share list update failed")
 		return
 	}
-	link, _ := store.PeerLinkByID(s.DB, id)
+	link, _ := store.PeerLinkByID(r.Context(), s.DB, id)
 	name := ""
 	if link != nil {
 		name = link.Name

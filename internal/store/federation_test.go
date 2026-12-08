@@ -4,6 +4,7 @@
 package store_test
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -224,21 +225,21 @@ func TestHubFedNameSpokeState(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got := store.GetHubFedName(d); got != "" {
+	if got := store.GetHubFedName(context.Background(), d); got != "" {
 		t.Errorf("fresh DB = %q, want empty", got)
 	}
 	if _, err := store.CreateHubConnection(d, "Home", "https://hub.example.fi", "fed-x", "", true); err != nil {
 		t.Fatal(err)
 	}
 	setName("Home Federation")
-	if got := store.GetHubFedName(d); got != "Home Federation" {
+	if got := store.GetHubFedName(context.Background(), d); got != "Home Federation" {
 		t.Errorf("stored = %q, want the set value", got)
 	}
 	// An over-bound name is truncated to the same 64-rune bound the hub
 	// enforces on its own writes — a hostile hub must not stuff the
 	// settings table through the handshake.
 	setName(strings.Repeat("x", 65))
-	if got := store.GetHubFedName(d); got != strings.Repeat("x", 64) {
+	if got := store.GetHubFedName(context.Background(), d); got != strings.Repeat("x", 64) {
 		t.Errorf("over-bound name stored verbatim: %q", got)
 	}
 	// Re-saving spoke settings must not wipe the name: while the role
@@ -248,7 +249,7 @@ func TestHubFedNameSpokeState(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := store.GetHubFedName(d); got != strings.Repeat("x", 64) {
+	if got := store.GetHubFedName(context.Background(), d); got != strings.Repeat("x", 64) {
 		t.Errorf("spoke re-save wiped the last-known hub name: %q", got)
 	}
 	// Re-pointing at a DIFFERENT hub invalidates the last-known name:
@@ -260,7 +261,7 @@ func TestHubFedNameSpokeState(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := store.GetHubFedName(d); got != "" {
+	if got := store.GetHubFedName(context.Background(), d); got != "" {
 		t.Errorf("re-point kept the old hub's name: %q", got)
 	}
 	// Same URL with a fresh token (a re-pair, not a re-point) keeps it.
@@ -270,7 +271,7 @@ func TestHubFedNameSpokeState(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := store.GetHubFedName(d); got != "Second Hub" {
+	if got := store.GetHubFedName(context.Background(), d); got != "Second Hub" {
 		t.Errorf("token re-pair wiped the name: %q", got)
 	}
 	// Leaving spoke mode drops the whole dial-in list, names included.
@@ -282,7 +283,7 @@ func TestHubFedNameSpokeState(t *testing.T) {
 		if err := store.PutFederationSettings(d, in); err != nil {
 			t.Fatal(err)
 		}
-		if got := store.GetHubFedName(d); got != "" {
+		if got := store.GetHubFedName(context.Background(), d); got != "" {
 			t.Errorf("role %s left a stale hub name: %q", role, got)
 		}
 		if n, err := store.HubConnectionCount(d); err != nil {
@@ -297,7 +298,7 @@ func TestHubFedNameSpokeState(t *testing.T) {
 	}
 	// Empty clears (the hub reported no name on the last handshake).
 	setName("")
-	if got := store.GetHubFedName(d); got != "" {
+	if got := store.GetHubFedName(context.Background(), d); got != "" {
 		t.Errorf("empty set did not clear: %q", got)
 	}
 }
@@ -806,7 +807,7 @@ func TestPutFederationSettingsSlugStability(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	conns, err := store.ListHubConnections(d)
+	conns, err := store.ListHubConnections(context.Background(), d)
 	if err != nil {
 		t.Fatal(err)
 	}

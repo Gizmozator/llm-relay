@@ -14,6 +14,7 @@
 package store_test
 
 import (
+	"context"
 	"database/sql"
 	"testing"
 	"time"
@@ -75,7 +76,7 @@ func TestReAttributionAfterRowDeath(t *testing.T) {
 	// State 1: the row lives — a usage row against it, stamped with the
 	// identity, is attributed.
 	insertFed(t, d, &store.UsageEvent{UserID: a, ModelID: idX, ModelUID: uid, Prompt: 77})
-	before, err := store.FedConsumedSlice(d, ago(30*24*time.Hour), "", 0)
+	before, err := store.FedConsumedSlice(context.Background(), d, ago(30*24*time.Hour), "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +100,7 @@ func TestReAttributionAfterRowDeath(t *testing.T) {
 	// State 2: billed-but-invisible. The identity still points at the dead
 	// X, so COALESCE(mi.model_id, u.model_id) = X and the INNER JOIN drops
 	// the usage row — the #169 regression.
-	mid, err := store.FedConsumedSlice(d, ago(30*24*time.Hour), "", 0)
+	mid, err := store.FedConsumedSlice(context.Background(), d, ago(30*24*time.Hour), "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +130,7 @@ func TestReAttributionAfterRowDeath(t *testing.T) {
 
 	// State 3 — THE PIN: the OLD usage row (model_id=X, dead) is now
 	// attributed to alice through COALESCE(mi.model_id, u.model_id) = Y.
-	after, err := store.FedConsumedSlice(d, ago(30*24*time.Hour), "", 0)
+	after, err := store.FedConsumedSlice(context.Background(), d, ago(30*24*time.Hour), "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +171,7 @@ func TestReAttributionPre169RowFallsBackToModelID(t *testing.T) {
 
 	// A usage row with no stamp (model_uid NULL): attributed via model_id.
 	insertFed(t, d, &store.UsageEvent{UserID: a, ModelID: idX, Prompt: 42})
-	got, err := store.FedConsumedSlice(d, ago(30*24*time.Hour), "", 0)
+	got, err := store.FedConsumedSlice(context.Background(), d, ago(30*24*time.Hour), "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

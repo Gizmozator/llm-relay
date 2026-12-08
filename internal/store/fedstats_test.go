@@ -4,6 +4,7 @@
 package store_test
 
 import (
+	"context"
 	"database/sql"
 	"strconv"
 	"testing"
@@ -97,7 +98,7 @@ func TestFedUserTotals(t *testing.T) {
 	insertFed(t, d, &store.UsageEvent{UserID: 997, FedDirection: "served", Prompt: 5})
 
 	since := ago(30 * 24 * time.Hour)
-	all, err := store.FedUserTotals(d, since, "", 0)
+	all, err := store.FedUserTotals(context.Background(), d, since, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +127,7 @@ func TestFedUserTotals(t *testing.T) {
 		d2.Served.Prompt != 0 {
 		t.Errorf("deleted 998 = %+v, want consumed 5p/2req only", d2)
 	}
-	one, err := store.FedUserTotals(d, since, "", b)
+	one, err := store.FedUserTotals(context.Background(), d, since, "", b)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +169,7 @@ func TestFedPeerTotals(t *testing.T) {
 	// A served row with NULL peer (a spoke's own shape) must not appear.
 	insertFed(t, d, &store.UsageEvent{UserID: a, FedDirection: "served", Prompt: 99})
 
-	out, err := store.FedPeerTotals(d, ago(30*24*time.Hour), "")
+	out, err := store.FedPeerTotals(context.Background(), d, ago(30*24*time.Hour), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +204,7 @@ func TestFedServedBySource(t *testing.T) {
 	insertFed(t, d, &store.UsageEvent{FedDirection: "served", FedUser: "hub-bob", Prompt: 4})
 	insertFed(t, d, &store.UsageEvent{FedDirection: "consumed", FedUser: "hub-alice", Prompt: 100})
 
-	all, truncated, err := store.FedServedBySource(d, ago(30*24*time.Hour), "", "")
+	all, truncated, err := store.FedServedBySource(context.Background(), d, ago(30*24*time.Hour), "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +215,7 @@ func TestFedServedBySource(t *testing.T) {
 		all[0].Counts.Prompt != 11 || all[1].FedUser != "hub-bob" {
 		t.Errorf("all = %+v", all)
 	}
-	one, oneTruncated, err := store.FedServedBySource(d, ago(30*24*time.Hour), "", "hub-bob")
+	one, oneTruncated, err := store.FedServedBySource(context.Background(), d, ago(30*24*time.Hour), "", "hub-bob")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +250,7 @@ func TestFedConsumedSlice(t *testing.T) {
 	insertFed(t, d, &store.UsageEvent{UserID: a, ModelID: localM, Prompt: 999})
 	insertFed(t, d, &store.UsageEvent{UserID: b, ModelID: hubM, Prompt: 1})
 
-	all, err := store.FedConsumedSlice(d, ago(30*24*time.Hour), "", 0)
+	all, err := store.FedConsumedSlice(context.Background(), d, ago(30*24*time.Hour), "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +259,7 @@ func TestFedConsumedSlice(t *testing.T) {
 		all[0].Counts.Prompt != 15 || all[1].User != "bob" || all[1].UserID != b {
 		t.Errorf("all = %+v (local-model must be excluded)", all)
 	}
-	one, err := store.FedConsumedSlice(d, ago(30*24*time.Hour), "", b)
+	one, err := store.FedConsumedSlice(context.Background(), d, ago(30*24*time.Hour), "", b)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +319,7 @@ func TestFedUserTotalsHubOwner(t *testing.T) {
 	insertFed(t, d, &store.UsageEvent{UserID: spokeOwner, ModelID: m.ID,
 		FedDirection: "consumed", Prompt: 10, Completion: 5, CostTotal: 100})
 
-	all, err := store.FedUserTotals(d, ago(30*24*time.Hour), "", 0)
+	all, err := store.FedUserTotals(context.Background(), d, ago(30*24*time.Hour), "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -355,7 +356,7 @@ func TestFedUserTotalsNoOwnerUnchanged(t *testing.T) {
 	insertFed(t, d, &store.UsageEvent{UserID: spokeOwner, ModelID: m.ID,
 		FedDirection: "consumed", Prompt: 10, Completion: 5, CostTotal: 100})
 
-	all, err := store.FedUserTotals(d, ago(30*24*time.Hour), "", 0)
+	all, err := store.FedUserTotals(context.Background(), d, ago(30*24*time.Hour), "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -387,7 +388,7 @@ func TestFedUserTotalsOwnerNotDoubleCounted(t *testing.T) {
 	insertFed(t, d, &store.UsageEvent{UserID: owner, ModelID: m.ID,
 		FedDirection: "served", FedPeerID: &peerID, Prompt: 4})
 
-	all, err := store.FedUserTotals(d, ago(30*24*time.Hour), "", 0)
+	all, err := store.FedUserTotals(context.Background(), d, ago(30*24*time.Hour), "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -415,7 +416,7 @@ func TestFedUserTotalsTokenTotals(t *testing.T) {
 	insertFed(t, d, &store.UsageEvent{UserID: alice, FedDirection: "served", FedPeerID: &peerID,
 		Prompt: 20, Completion: 3, Cached: 5, CacheWrite: 1, CostTotal: 60})
 
-	all, err := store.FedUserTotals(d, ago(30*24*time.Hour), "", alice)
+	all, err := store.FedUserTotals(context.Background(), d, ago(30*24*time.Hour), "", alice)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -477,7 +478,7 @@ func TestFedUserTotalsLocalCrossUser(t *testing.T) {
 	insertFed(t, d, &store.UsageEvent{UserID: spender, ModelID: mOwned.ID,
 		TS: ago(40 * 24 * time.Hour), Prompt: 999})
 
-	all, err := store.FedUserTotals(d, ago(30*24*time.Hour), "", 0)
+	all, err := store.FedUserTotals(context.Background(), d, ago(30*24*time.Hour), "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -502,14 +503,14 @@ func TestFedUserTotalsLocalCrossUser(t *testing.T) {
 
 	// Scoped both ways: the host sees their served credit, the spender
 	// their consumed debit; neither entry carries the counterparty.
-	one, err := store.FedUserTotals(d, ago(30*24*time.Hour), "", host)
+	one, err := store.FedUserTotals(context.Background(), d, ago(30*24*time.Hour), "", host)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(one) != 1 || one[0].UserID != host || one[0].Served.Prompt != 21 {
 		t.Errorf("scoped host = %+v, want only host served 21p", one)
 	}
-	one, err = store.FedUserTotals(d, ago(30*24*time.Hour), "", spender)
+	one, err = store.FedUserTotals(context.Background(), d, ago(30*24*time.Hour), "", spender)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -519,7 +520,7 @@ func TestFedUserTotalsLocalCrossUser(t *testing.T) {
 
 	// The `until` bound (calendar-month windows): [30d ago, 10d ago) keeps
 	// only the mid-window row — the "now" rows are past the upper bound.
-	bounded, err := store.FedUserTotals(d, ago(30*24*time.Hour), ago(10*24*time.Hour), 0)
+	bounded, err := store.FedUserTotals(context.Background(), d, ago(30*24*time.Hour), ago(10*24*time.Hour), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -565,14 +566,14 @@ func TestFedLedgerDropsLedgerMembers(t *testing.T) {
 
 	since := ago(30 * 24 * time.Hour)
 	// The raw query alone would list all three (all local, none fed).
-	raw, err := store.FedLocalOnlyUsers(d, since, "", 0)
+	raw, err := store.FedLocalOnlyUsers(context.Background(), d, since, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(raw) != 3 {
 		t.Fatalf("raw local-only = %+v, want all three before the ledger filter", raw)
 	}
-	users, local, err := store.FedLedger(d, since, "", 0)
+	users, local, err := store.FedLedger(context.Background(), d, since, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -583,7 +584,7 @@ func TestFedLedgerDropsLedgerMembers(t *testing.T) {
 		t.Errorf("local_only = %+v, want only quiet", local)
 	}
 	// Scoped: the spender's own pair agrees with the admin view.
-	oneUsers, oneLocal, err := store.FedLedger(d, since, "", spender)
+	oneUsers, oneLocal, err := store.FedLedger(context.Background(), d, since, "", spender)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -622,7 +623,7 @@ func TestFedLocalOnlyUsers(t *testing.T) {
 		TS: ago(40 * 24 * time.Hour), Prompt: 9})
 
 	since := ago(30 * 24 * time.Hour)
-	got, err := store.FedLocalOnlyUsers(d, since, "", 0)
+	got, err := store.FedLocalOnlyUsers(context.Background(), d, since, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -655,14 +656,14 @@ func TestFedLocalOnlyUsers(t *testing.T) {
 
 	// Scoped: the local-only user's own query finds them; the mixed user's
 	// finds nobody (their local row does not make them ledger-invisible).
-	one, err := store.FedLocalOnlyUsers(d, since, "", local)
+	one, err := store.FedLocalOnlyUsers(context.Background(), d, since, "", local)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(one) != 1 || one[0].User != "local-only" {
 		t.Errorf("scoped local-only = %+v, want the one entry", one)
 	}
-	one, err = store.FedLocalOnlyUsers(d, since, "", mixed)
+	one, err = store.FedLocalOnlyUsers(context.Background(), d, since, "", mixed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -673,7 +674,7 @@ func TestFedLocalOnlyUsers(t *testing.T) {
 	// The ledger itself stays honest: the local-only user has NO phantom
 	// zero row in FedUserTotals — the no-federation state is absence from
 	// the ledger plus presence in this list, never a fake entry.
-	totals, err := store.FedUserTotals(d, since, "", 0)
+	totals, err := store.FedUserTotals(context.Background(), d, since, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -735,7 +736,7 @@ func TestFedUserTotalsSpokeFairness(t *testing.T) {
 	insertFed(t, d, &store.UsageEvent{UserID: alice, ModelID: mPlain.ID, Prompt: 777})
 
 	since := ago(30 * 24 * time.Hour)
-	all, err := store.FedUserTotals(d, since, "", 0)
+	all, err := store.FedUserTotals(context.Background(), d, since, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -777,14 +778,14 @@ func TestFedUserTotalsSpokeFairness(t *testing.T) {
 
 	// Scoped views: only the caller's own side, never the box-level
 	// Federation entry.
-	aliceView, err := store.FedUserTotals(d, since, "", alice)
+	aliceView, err := store.FedUserTotals(context.Background(), d, since, "", alice)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(aliceView) != 1 || aliceView[0].User != "alice" || aliceView[0].Consumed.Prompt != 30 {
 		t.Errorf("scoped alice = %+v", aliceView)
 	}
-	hostView, err := store.FedUserTotals(d, since, "", host)
+	hostView, err := store.FedUserTotals(context.Background(), d, since, "", host)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -812,7 +813,7 @@ func TestFedUserTotalsOwnedSyntheticBackend(t *testing.T) {
 	}
 	insertFed(t, d, &store.UsageEvent{UserID: alice, ModelID: mHub.ID, Prompt: 30})
 
-	all, err := store.FedUserTotals(d, ago(30*24*time.Hour), "", 0)
+	all, err := store.FedUserTotals(context.Background(), d, ago(30*24*time.Hour), "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -855,7 +856,7 @@ func TestFedUserTotalsPerConnection(t *testing.T) {
 	insertFed(t, d, &store.UsageEvent{FedDirection: "served", FedConnID: &c2id, Prompt: 7})
 	insertFed(t, d, &store.UsageEvent{FedDirection: "served", Prompt: 3}) // legacy: no stamp
 
-	all, err := store.FedUserTotals(d, ago(24*time.Hour), "", 0)
+	all, err := store.FedUserTotals(context.Background(), d, ago(24*time.Hour), "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -927,7 +928,7 @@ func TestFedUserTotalsPeerLabelMatchesUsage(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	all, err := store.FedUserTotals(d, ago(24*time.Hour), "", 0)
+	all, err := store.FedUserTotals(context.Background(), d, ago(24*time.Hour), "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -955,7 +956,7 @@ func TestFedUserTotalsPeerLabelMatchesUsage(t *testing.T) {
 		}
 		// The Go resolver the Usage pages use must say the same thing —
 		// that equivalence is the whole point of the fix.
-		if got := store.UserLabel(d, vid, ""); got != w {
+		if got := store.UserLabel(context.Background(), d, vid, ""); got != w {
 			t.Errorf("UserLabel(%d) = %q, want %q (the two paths must not drift)", vid, got, w)
 		}
 		if e.Consumed.Prompt != 10 {

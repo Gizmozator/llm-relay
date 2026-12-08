@@ -6,6 +6,7 @@
 package store
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -51,7 +52,7 @@ func TestFedPerfRowGuardAborts(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_, err = FedPerf(d, "2026-11-28T00:00:00Z", "2026-11-29T00:00:00Z", 1440)
+	_, err = FedPerf(context.Background(), d, "2026-11-28T00:00:00Z", "2026-11-29T00:00:00Z", 1440)
 	if err == nil || !strings.Contains(err.Error(), "too large") {
 		t.Fatalf("6 rows past a 5-row guard = %v, want the window-too-large error", err)
 	}
@@ -90,7 +91,7 @@ func TestFedPerfLabelsRoundTripThroughExportedLayout(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	data, err := FedPerf(d, "2026-11-28T00:00:00Z", "2026-11-29T00:00:00Z", 60)
+	data, err := FedPerf(context.Background(), d, "2026-11-28T00:00:00Z", "2026-11-29T00:00:00Z", 60)
 	if err != nil {
 		t.Fatal(err)
 	}

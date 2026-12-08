@@ -33,9 +33,18 @@
 // exclusive `until` upper bound ("" = open-ended; the calendar-month
 // presets set one) — same convention as UsageFilter.Since: ts is stored
 // as UTC RFC3339 text, so lexicographic >= / < are exact.
+//
+// Every read here takes a caller ctx and runs its queries with it (#187),
+// the same contract usage.go's reads carry: a hung-up client must release
+// the pooled connection (the pool is 4, internal/db/db.go) instead of
+// holding it through a 25–550 ms aggregate nobody waits for any more.
+// Cancellation surfaces as an ordinary error — `context.Canceled` from the
+// query — and a caller must read it as "the reader went away", never as
+// lost data: a read that stopped early changes nothing in the ledger.
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"sort"
@@ -460,7 +469,12 @@ type FedUserTotal struct {
 // (the Federation virtual account is box-level and never appears scoped).
 // UserID is the aggregation key: deleted users share the '(deleted user)'
 // label but stay distinct entries (consumers disambiguate by id).
-func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTotal, error) {
+//
+// ctx bounds all five passes (#187): the fairness page polls this and each
+// pass is a range scan over the window, so a reader who navigates away
+// must release the pooled connection instead of finishing an aggregate for
+// a page that no longer exists.
+func FedUserTotals(ctx context.Context, db *sql.DB, since, until string, userID int64) ([]FedUserTotal, error) {
 	// Rows with no local user (user_id 0/NULL) are the spoke's incoming
 	// served rows — box-level traffic handled by the incoming pass below,
 	// not a user's. Folding them here would mint a "(deleted user)" entry
@@ -533,8 +547,8 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 	// Warmed before the cursor opens: the fold below labels while the cursor
 	// is open, and a lazy name load would query the same *sql.DB
 	// (NewCursorLabeler).
-	labels := NewCursorLabeler(db)
-	rows, err := db.Query(`SELECT u.user_id, COALESCE(us.username,''), u.fed_direction, `+fedCountAggs+`
+	labels := NewCursorLabeler(ctx, db)
+	rows, err := db.QueryContext(ctx, `SELECT u.user_id, COALESCE(us.username,''), u.fed_direction, `+fedCountAggs+`
 		FROM usage_log u
 		LEFT JOIN users us ON us.id = u.user_id
 		WHERE `+where+`
@@ -601,7 +615,7 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 		ownerWhere += ` AND ` + servedOwnerU + ` = ?`
 		ownerArgs = append(ownerArgs, userID)
 	}
-	own, err := db.Query(`SELECT `+servedOwnerU+`, COALESCE(us.username,'(deleted user)'), `+fedCountAggs+`
+	own, err := db.QueryContext(ctx, `SELECT `+servedOwnerU+`, COALESCE(us.username,'(deleted user)'), `+fedCountAggs+`
 		FROM usage_log u
 		LEFT JOIN model_identity mi ON mi.uid = u.model_uid
 		LEFT JOIN models m ON m.id = COALESCE(mi.model_id, u.model_id)
@@ -666,7 +680,7 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 		localWhere += ` AND (` + servedOwnerU + ` = ? OR u.user_id = ?)`
 		localArgs = append(localArgs, userID, userID)
 	}
-	loc, err := db.Query(`SELECT `+servedOwnerU+`, COALESCE(us.username,'(deleted user)'),
+	loc, err := db.QueryContext(ctx, `SELECT `+servedOwnerU+`, COALESCE(us.username,'(deleted user)'),
 			u.user_id, COALESCE(uc.username,'(deleted user)'), `+fedCountAggs+`
 		FROM usage_log u
 		LEFT JOIN model_identity mi ON mi.uid = u.model_uid
@@ -751,7 +765,7 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 	// connNames), so a personal-scope query skips both table scans.
 	var connNames, linkNames map[int64]string
 	if userID == 0 {
-		connNames, err = HubConnectionNames(db)
+		connNames, err = HubConnectionNames(ctx, db)
 		if err != nil {
 			return nil, err
 		}
@@ -761,7 +775,7 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 		// entry lands on that link's virtual account, the exact mirror of the
 		// stamped rows the partner's consumption writes on this box. That
 		// pairing is what makes contribute-to-consume work across orgs.
-		linkNames, err = PeerLinkNames(db)
+		linkNames, err = PeerLinkNames(ctx, db)
 		if err != nil {
 			return nil, err
 		}
@@ -786,7 +800,7 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 		}
 		return FedConnVirtualID(ref.ConnID), FedConnVirtualUser(connLabel(connNames, ref.ConnID))
 	}
-	fcn, err := db.Query(`SELECT u.user_id, COALESCE(us.username,'(deleted user)'), b.base_url, `+fedCountAggs+`
+	fcn, err := db.QueryContext(ctx, `SELECT u.user_id, COALESCE(us.username,'(deleted user)'), b.base_url, `+fedCountAggs+`
 		FROM usage_log u
 		LEFT JOIN model_identity mi ON mi.uid = u.model_uid
 		JOIN models m ON m.id = COALESCE(mi.model_id, u.model_id)
@@ -840,7 +854,7 @@ func FedUserTotals(db *sql.DB, since, until string, userID int64) ([]FedUserTota
 		iuClause, iuArgs := untilBound("u.ts", until)
 		inWhere += iuClause
 		inArgs = append(inArgs, iuArgs...)
-		in, err := db.Query(`SELECT COALESCE(u.fed_conn_id, 0), `+fedCountAggs+`
+		in, err := db.QueryContext(ctx, `SELECT COALESCE(u.fed_conn_id, 0), `+fedCountAggs+`
 			FROM usage_log u WHERE `+inWhere+` GROUP BY COALESCE(u.fed_conn_id, 0)`, inArgs...)
 		if err != nil {
 			return nil, err
@@ -921,7 +935,9 @@ type FedLocalOnlyEntry struct {
 // a user with no usage at all — the caller tells "no fairness activity"
 // apart from "no data at all" by whether this list or the ledger has
 // entries. userID 0 = every user; otherwise only that user's entry.
-func FedLocalOnlyUsers(db *sql.DB, since, until string, userID int64) ([]FedLocalOnlyEntry, error) {
+//
+// ctx bounds the pass (#187) — see FedUserTotals for the contract.
+func FedLocalOnlyUsers(ctx context.Context, db *sql.DB, since, until string, userID int64) ([]FedLocalOnlyEntry, error) {
 	// One pass over the window, grouped by account, keeping accounts that
 	// have local (unstamped) usage but NO federation rows. The "has local /
 	// has fed" decision is made inside the GROUP BY with conditional
@@ -965,7 +981,7 @@ func FedLocalOnlyUsers(db *sql.DB, since, until string, userID int64) ([]FedLoca
 		where += ` AND u.user_id = ?`
 		args = append(args, userID)
 	}
-	rows, err := db.Query(`SELECT COALESCE(u.user_id,0), COALESCE(us.username,'(deleted user)'),
+	rows, err := db.QueryContext(ctx, `SELECT COALESCE(u.user_id,0), COALESCE(us.username,'(deleted user)'),
 			SUM(CASE WHEN u.fed_direction = '' THEN 1 ELSE 0 END),
 			COALESCE(SUM(CASE WHEN u.fed_direction = '' THEN prompt_tokens END),0),
 			COALESCE(SUM(CASE WHEN u.fed_direction = '' THEN completion_tokens END),0),
@@ -1003,12 +1019,15 @@ func FedLocalOnlyUsers(db *sql.DB, since, until string, userID int64) ([]FedLoca
 // already has, and the raw FedLocalOnlyUsers query cannot see the
 // host-side ledger membership (it groups by the consumer, not the
 // backend owner).
-func FedLedger(db *sql.DB, since, until string, userID int64) ([]FedUserTotal, []FedLocalOnlyEntry, error) {
-	users, err := FedUserTotals(db, since, until, userID)
+//
+// ctx bounds both halves (#187): the two reads are one page's worth of work,
+// so a reader who goes away mid-page releases the connection for both.
+func FedLedger(ctx context.Context, db *sql.DB, since, until string, userID int64) ([]FedUserTotal, []FedLocalOnlyEntry, error) {
+	users, err := FedUserTotals(ctx, db, since, until, userID)
 	if err != nil {
 		return nil, nil, err
 	}
-	local, err := FedLocalOnlyUsers(db, since, until, userID)
+	local, err := FedLocalOnlyUsers(ctx, db, since, until, userID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1044,13 +1063,15 @@ type FedPeerTotal struct {
 // owner running several peers carries the same consumed total under each
 // of them — the ledger attributes spending to accounts, not to the
 // identity a person happens to run.
-func FedPeerTotals(db *sql.DB, since, until string) ([]FedPeerTotal, error) {
+//
+// ctx bounds both folds (#187) — see FedUserTotals for the contract.
+func FedPeerTotals(ctx context.Context, db *sql.DB, since, until string) ([]FedPeerTotal, error) {
 	byPeer := map[int64]*FedPeerTotal{}
 	suClause, suArgs := untilBound("u.ts", until)
 	cuClause, cuArgs := untilBound("u.ts", until)
 	servedArgs := append([]any{since}, suArgs...)
 	consumedArgs := append([]any{since}, cuArgs...)
-	served, err := db.Query(`SELECT u.fed_peer_id, COALESCE(p.name,'(deleted peer)'), `+fedCountAggs+`
+	served, err := db.QueryContext(ctx, `SELECT u.fed_peer_id, COALESCE(p.name,'(deleted peer)'), `+fedCountAggs+`
 		FROM usage_log u LEFT JOIN peers p ON p.id = u.fed_peer_id
 		WHERE u.fed_direction = 'served' AND u.fed_peer_id IS NOT NULL AND u.ts >= ?`+suClause+`
 		GROUP BY u.fed_peer_id, p.name`, servedArgs...)
@@ -1076,7 +1097,7 @@ func FedPeerTotals(db *sql.DB, since, until string) ([]FedPeerTotal, error) {
 	if err := served.Err(); err != nil {
 		return nil, err
 	}
-	consumed, err := db.Query(`SELECT p.id, p.name, `+fedCountAggs+`
+	consumed, err := db.QueryContext(ctx, `SELECT p.id, p.name, `+fedCountAggs+`
 		FROM usage_log u JOIN peers p ON p.owner_user_id = u.user_id
 		WHERE u.fed_direction = 'consumed' AND u.ts >= ?`+cuClause+`
 		GROUP BY p.id, p.name`, consumedArgs...)
@@ -1184,9 +1205,11 @@ func fedServedBySourceQuery(since, until, fedUser string) (string, []any) {
 // fixture can observe GROUP BY's output order, and SQL does not promise it), and
 // the probe row and the loop bound by the boundary reads at exactly and just
 // past the cap.
-func FedServedBySource(db *sql.DB, since, until, fedUser string) ([]FedSourceTotals, bool, error) {
+//
+// ctx bounds the read (#187) — see FedUserTotals for the contract.
+func FedServedBySource(ctx context.Context, db *sql.DB, since, until, fedUser string) ([]FedSourceTotals, bool, error) {
 	query, args := fedServedBySourceQuery(since, until, fedUser)
-	rows, err := db.Query(query, args...)
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1245,7 +1268,9 @@ type FedConsumedEntry struct {
 // what the ticket says it means. Same reachability dependency as
 // FedLocalOnlyUsers: if an unstamped band-id row ever becomes possible,
 // bound user_id here instead of trusting the writers.
-func FedConsumedSlice(db *sql.DB, since, until string, userID int64) ([]FedConsumedEntry, error) {
+//
+// ctx bounds the read (#187) — see FedUserTotals for the contract.
+func FedConsumedSlice(ctx context.Context, db *sql.DB, since, until string, userID int64) ([]FedConsumedEntry, error) {
 	where := `u.fed_direction = '' AND (` + syntheticWhereB + `) AND ` + serverOwnedFreeWhereB + ` AND u.ts >= ?`
 	args := []any{since}
 	uClause, uArgs := untilBound("u.ts", until)
@@ -1255,7 +1280,7 @@ func FedConsumedSlice(db *sql.DB, since, until string, userID int64) ([]FedConsu
 		where += ` AND u.user_id = ?`
 		args = append(args, userID)
 	}
-	rows, err := db.Query(`SELECT u.user_id, COALESCE(us.username,'(deleted user)'), `+fedCountAggs+`
+	rows, err := db.QueryContext(ctx, `SELECT u.user_id, COALESCE(us.username,'(deleted user)'), `+fedCountAggs+`
 		FROM usage_log u
 		LEFT JOIN model_identity mi ON mi.uid = u.model_uid
 		JOIN models m ON m.id = COALESCE(mi.model_id, u.model_id)

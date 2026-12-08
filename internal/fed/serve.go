@@ -181,7 +181,7 @@ func (m *Manager) peerLinkPartner(linkID int64) string {
 }
 
 func (m *Manager) peerLinkLabel(linkID int64) string {
-	if l, err := store.PeerLinkByID(m.db, linkID); err == nil {
+	if l, err := store.PeerLinkByID(context.Background(), m.db, linkID); err == nil { // #187: transit path, no reader
 		return l.Name
 	}
 	return strconv.FormatInt(linkID, 10)

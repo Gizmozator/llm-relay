@@ -19,6 +19,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"os"
 	"strings"
@@ -68,7 +69,7 @@ func TestFedServedBySourceUnderCap(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rows, truncated, err := FedServedBySource(d, "2026-01-01T00:00:00Z", "", "")
+	rows, truncated, err := FedServedBySource(context.Background(), d, "2026-01-01T00:00:00Z", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +113,7 @@ func TestFedServedBySourceExactlyAtCap(t *testing.T) {
 		servedAs(t, d, n, 5)
 	}
 
-	rows, truncated, err := FedServedBySource(d, "2026-01-01T00:00:00Z", "", "")
+	rows, truncated, err := FedServedBySource(context.Background(), d, "2026-01-01T00:00:00Z", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +156,7 @@ func TestFedServedBySourceOverCap(t *testing.T) {
 		servedAs(t, d, u.name, u.prompt) // two rows each: every bucket sums 2
 	}
 
-	rows, truncated, err := FedServedBySource(d, "2026-01-01T00:00:00Z", "", "")
+	rows, truncated, err := FedServedBySource(context.Background(), d, "2026-01-01T00:00:00Z", "", "")
 	if err != nil {
 		t.Fatalf("the cap must not fail the read (the panel still needs the rows it can show): %v", err)
 	}
@@ -202,7 +203,7 @@ func TestFedServedBySourceCapOrderIsDeterministic(t *testing.T) {
 
 	var first []string
 	for pass := 0; pass < 3; pass++ {
-		rows, truncated, err := FedServedBySource(d, "2026-01-01T00:00:00Z", "", "")
+		rows, truncated, err := FedServedBySource(context.Background(), d, "2026-01-01T00:00:00Z", "", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -254,7 +255,7 @@ func TestFedServedBySourceScopedReadNeverTruncates(t *testing.T) {
 
 	// hub-carl is beyond the unscoped cut (cap 2 → alice, bob) but a scoped
 	// read must still find it: the cap bounds the LIST, not who exists.
-	rows, truncated, err := FedServedBySource(d, "2026-01-01T00:00:00Z", "", "hub-carl")
+	rows, truncated, err := FedServedBySource(context.Background(), d, "2026-01-01T00:00:00Z", "", "hub-carl")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,7 +267,7 @@ func TestFedServedBySourceScopedReadNeverTruncates(t *testing.T) {
 	}
 
 	// An identity with no rows: empty, and not truncated.
-	rows, truncated, err = FedServedBySource(d, "2026-01-01T00:00:00Z", "", "hub-zoe")
+	rows, truncated, err = FedServedBySource(context.Background(), d, "2026-01-01T00:00:00Z", "", "hub-zoe")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -223,7 +223,7 @@ func waitHubFedName(t *testing.T, db *sql.DB, want string) {
 	t.Helper()
 	deadline := time.Now().Add(fedWaitTimeout)
 	for {
-		got := store.GetHubFedName(db)
+		got := store.GetHubFedName(context.Background(), db)
 		if got == want {
 			return
 		}

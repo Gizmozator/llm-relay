@@ -253,9 +253,9 @@ func TestFairnessDocIdentityFamiliesMatchTheSQL(t *testing.T) {
 		backends   string // the backends join the same family says
 		stampAware bool   // the owner must still be read through servedOwnerU
 	}{
-		{"own, err := db.Query(", leftModelsJoin, leftBackendsJoin, true},
-		{"loc, err := db.Query(", leftModelsJoin, leftBackendsJoin, true},
-		{"fcn, err := db.Query(", innerModelsJoin, innerBackendsJoin, false},
+		{"own, err := db.QueryContext(", leftModelsJoin, leftBackendsJoin, true},
+		{"loc, err := db.QueryContext(", leftModelsJoin, leftBackendsJoin, true},
+		{"fcn, err := db.QueryContext(", innerModelsJoin, innerBackendsJoin, false},
 	} {
 		body := sliceGo(t, stats, m.start, "GROUP BY", "the fedstats.go query at "+m.start)
 		if !strings.Contains(body, m.want) {

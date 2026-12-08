@@ -19,6 +19,7 @@
 package store_test
 
 import (
+	"context"
 	"database/sql"
 	"testing"
 	"time"
@@ -66,7 +67,7 @@ func TestFedOwnUsageHubSurvivesBackendDeletion(t *testing.T) {
 	d := migratedDB(t)
 	host, backendID, modelID := ownFixture(t, d)
 
-	before, err := store.FedOwnUsageHub(d, ownSince, "", 0)
+	before, err := store.FedOwnUsageHub(context.Background(), d, ownSince, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +85,7 @@ func TestFedOwnUsageHubSurvivesBackendDeletion(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	after, err := store.FedOwnUsageHub(d, ownSince, "", 0)
+	after, err := store.FedOwnUsageHub(context.Background(), d, ownSince, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +121,7 @@ func TestFedOwnUsageHubUnprovableRowStillDropped(t *testing.T) {
 	if err := store.DeleteBackend(d, b.ID); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := store.FedOwnUsageHub(d, ownSince, "", 0)
+	rows, err := store.FedOwnUsageHub(context.Background(), d, ownSince, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +141,7 @@ func TestFedOwnUsageHubJoinOutranksStamp(t *testing.T) {
 	if _, err := store.SetBackendOwner(d, backendID, &newOwner); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := store.FedOwnUsageHub(d, ownSince, "", 0)
+	rows, err := store.FedOwnUsageHub(context.Background(), d, ownSince, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +162,7 @@ func TestFedOwnUsageSpokeStillDropsDeletedBackend(t *testing.T) {
 	d := migratedDB(t)
 	host, backendID, modelID := ownFixture(t, d)
 
-	before, err := store.FedOwnUsageSpoke(d, ownSince, "", 0)
+	before, err := store.FedOwnUsageSpoke(context.Background(), d, ownSince, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +175,7 @@ func TestFedOwnUsageSpokeStillDropsDeletedBackend(t *testing.T) {
 	if err := store.DeleteBackend(d, backendID); err != nil {
 		t.Fatal(err)
 	}
-	after, err := store.FedOwnUsageSpoke(d, ownSince, "", 0)
+	after, err := store.FedOwnUsageSpoke(context.Background(), d, ownSince, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

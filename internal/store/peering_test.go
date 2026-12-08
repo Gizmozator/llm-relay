@@ -5,6 +5,7 @@
 package store_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"regexp"
@@ -53,7 +54,7 @@ func TestPeerLinkCreateHashesOwnToken(t *testing.T) {
 		t.Fatalf("peer_token = %q, want verbatim storage (needed to present)", peerTok)
 	}
 	// The public view never carries either secret.
-	got, err := store.PeerLinkByID(d, link.ID)
+	got, err := store.PeerLinkByID(context.Background(), d, link.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +195,7 @@ func TestPeerLinkRotateAndEdit(t *testing.T) {
 	if _, err := store.UpdatePeerLink(d, urlless.ID, store.PeerLinkPatch{Direction: ptr(store.PeerDirDialer)}); !errors.Is(err, store.ErrPeerLinkConfig) {
 		t.Fatalf("direction-only flip to dialer err = %v, want ErrPeerLinkConfig", err)
 	}
-	if cur, err := store.PeerLinkByID(d, urlless.ID); err != nil || cur.Direction != store.PeerDirListener || cur.PartnerURL != "" {
+	if cur, err := store.PeerLinkByID(context.Background(), d, urlless.ID); err != nil || cur.Direction != store.PeerDirListener || cur.PartnerURL != "" {
 		t.Fatalf("refused flip mutated the row: %+v (err %v)", cur, err)
 	}
 	// The legal path: direction and a valid URL arrive together.
@@ -258,7 +259,7 @@ func TestPeerLinkShareListLocalOnly(t *testing.T) {
 		t.Fatalf("sharing a synthetic model err = %v, want refusal", err)
 	}
 	// Nothing half-written by the refused call.
-	mids, gids, err := store.PeerLinkShare(d, link.ID)
+	mids, gids, err := store.PeerLinkShare(context.Background(), d, link.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -412,7 +413,7 @@ func TestFedPeerRedCheckOrgCap(t *testing.T) {
 	// FedUserTotals: the Peer account shows BOTH sides — consumed from the
 	// stamped rows (pass 1 band), served from the local-consumption fold
 	// (pass 4 link identity).
-	totals, err := store.FedUserTotals(d, "2000-01-01T00:00:00Z", "", 0)
+	totals, err := store.FedUserTotals(context.Background(), d, "2000-01-01T00:00:00Z", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -489,7 +490,7 @@ func TestFedIdentRelayedLinkNoCollision(t *testing.T) {
 	}
 	ins(1)
 	ins(2)
-	totals, err := store.FedUserTotals(d, "2000-01-01T00:00:00Z", "", 0)
+	totals, err := store.FedUserTotals(context.Background(), d, "2000-01-01T00:00:00Z", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -531,7 +532,7 @@ func TestSetPeerLinkShareDedupes(t *testing.T) {
 	if err := store.SetPeerLinkShare(d, link.ID, []int64{m.ID, m.ID, m.ID}, nil); err != nil {
 		t.Fatalf("duplicate model ids err = %v, want deduped success", err)
 	}
-	mIDs, _, err := store.PeerLinkShare(d, link.ID)
+	mIDs, _, err := store.PeerLinkShare(context.Background(), d, link.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -644,7 +645,7 @@ func TestSetPeerLinkSharePatch(t *testing.T) {
 	if len(mRes) != 0 || len(gRes) != 1 || gRes[0] != g.ID {
 		t.Fatalf("patch returned %v/%v, want []/[%d]", mRes, gRes, g.ID)
 	}
-	mids, gids, err := store.PeerLinkShare(d, link.ID)
+	mids, gids, err := store.PeerLinkShare(context.Background(), d, link.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -656,7 +657,7 @@ func TestSetPeerLinkSharePatch(t *testing.T) {
 	if _, _, err := store.SetPeerLinkSharePatch(d, link.ID, nil, &groups); err != nil {
 		t.Fatal(err)
 	}
-	if mids, gids, err = store.PeerLinkShare(d, link.ID); err != nil || len(mids) != 0 || len(gids) != 0 {
+	if mids, gids, err = store.PeerLinkShare(context.Background(), d, link.ID); err != nil || len(mids) != 0 || len(gids) != 0 {
 		t.Fatalf("after empty group patch = %v/%v (%v)", mids, gids, err)
 	}
 	// Unknown link: ErrNotFound (the handler's 404 door).

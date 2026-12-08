@@ -225,11 +225,11 @@ func (d *dialer) dialOnce() error {
 	// attempt too (scan-2 #34): the asymmetry (log-only here, fatal below)
 	// meant proceeding under a stale namespace — benign today, but the
 	// redial is one backoff cycle and the next attempt reads the truth.
-	if err := store.EnsureConnectionSlugs(d.db); err != nil {
+	if err := store.EnsureConnectionSlugs(d.ctx, d.db); err != nil {
 		_ = ws.Close(websocket.StatusInternalError, "slug refresh failed")
 		return fmt.Errorf("refresh connection slug (conn %d): %w", d.connID, err)
 	}
-	hc, err := store.HubConnectionByID(d.db, d.connID)
+	hc, err := store.HubConnectionByID(d.ctx, d.db, d.connID) // #187: the dialer's own ctx
 	if err != nil {
 		_ = ws.Close(websocket.StatusInternalError, "slug lookup failed")
 		return fmt.Errorf("read connection slug (conn %d): %w", d.connID, err)

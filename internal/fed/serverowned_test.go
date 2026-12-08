@@ -8,6 +8,7 @@
 package fed_test
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -165,7 +166,7 @@ func TestServerOwnedFreeAcrossTheFamily(t *testing.T) {
 	if cost == 0 {
 		t.Error("free-model usage row lost its nominal cost: usage rows keep it as info (#47 lean)")
 	}
-	totals, err := store.FedUserTotals(spoke.db, time.Now().UTC().Add(-time.Hour).Format(time.RFC3339), "", spoke.uid)
+	totals, err := store.FedUserTotals(context.Background(), spoke.db, time.Now().UTC().Add(-time.Hour).Format(time.RFC3339), "", spoke.uid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +192,7 @@ func TestServerOwnedFreeAcrossTheFamily(t *testing.T) {
 		t.Fatalf("chat hubpaid = %d %s", resp.StatusCode, body)
 	}
 	poll(t, "spoke charges the paid hub model", func() bool {
-		totals, err := store.FedUserTotals(spoke.db, time.Now().UTC().Add(-time.Hour).Format(time.RFC3339), "", spoke.uid)
+		totals, err := store.FedUserTotals(context.Background(), spoke.db, time.Now().UTC().Add(-time.Hour).Format(time.RFC3339), "", spoke.uid)
 		if err != nil {
 			return false
 		}

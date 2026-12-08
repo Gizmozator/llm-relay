@@ -16,6 +16,7 @@
 package store_test
 
 import (
+	"context"
 	"database/sql"
 	"testing"
 
@@ -40,7 +41,7 @@ func ownedModel(t *testing.T, d *sql.DB, name string, owner int64) int64 {
 // totals reads the whole ledger and returns it keyed by user id.
 func totals(t *testing.T, d *sql.DB) map[int64]store.FedUserTotal {
 	t.Helper()
-	rows, err := store.FedUserTotals(d, "0000-01-01T00:00:00Z", "", 0)
+	rows, err := store.FedUserTotals(context.Background(), d, "0000-01-01T00:00:00Z", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -113,7 +113,7 @@ func FedUserSpend(ctx context.Context, db *sql.DB, since, until string, userID i
 	if err != nil {
 		return nil, false, err
 	}
-	labels := NewUserLabeler(db)
+	labels := NewUserLabeler(ctx, db)
 	out := make([]FedSpendEntry, 0, len(groups))
 	for _, g := range groups {
 		id, perr := strconv.ParseInt(g.Key, 10, 64)

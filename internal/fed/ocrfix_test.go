@@ -6,6 +6,7 @@
 package fed_test
 
 import (
+	"context"
 	"testing"
 
 	"llm-relay/internal/store"
@@ -206,7 +207,7 @@ func TestLiveSlugFollowsLabelEdit(t *testing.T) {
 		t.Fatal("spoke has no primary connection")
 	}
 	slug1 := func() string {
-		c, err := store.HubConnectionByID(spoke.db, id)
+		c, err := store.HubConnectionByID(context.Background(), spoke.db, id)
 		if err != nil {
 			t.Fatal(err)
 		}
