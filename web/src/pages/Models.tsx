@@ -33,7 +33,13 @@ function sortNum(
 ): number | null {
   if (m.kind === 'group') {
     if (!range || m.ranges?.count === 0 || (!zeroIsValue && range.max === 0)) return null;
-    return range.min === 0 ? range.max : range.min;
+    // The `min === 0 → max` fallback is for the SPEED columns only: there a 0
+    // low end means "some members unbenchmarked" (no figure recorded), so the
+    // low end is not a real number and the row sorts at the `≤ max` it shows.
+    // For prices 0 IS a real price (free), so the low end is the sort value —
+    // a 0–500 000 range sorts at 0, not at 500 000 behind a uniform 0.40 pool.
+    if (!zeroIsValue && range.min === 0) return range.max;
+    return range.min;
   }
   if (zeroIsValue) return flat;
   return flat ? flat : null;
