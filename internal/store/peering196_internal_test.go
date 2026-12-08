@@ -14,7 +14,8 @@
 //
 //   - the answer is the SAME set of rows (differential pin against the old text,
 //     across every identity shape the COALESCE could resolve and both window
-//     edges);
+//     edges, compared as the exact multiset of usage_log.id values and as the six
+//     aggregates the red limit actually reads);
 //   - the arms neither double-count nor collapse (UNION ALL, not UNION);
 //   - the plan actually changed — a plan pin, plus the same checks run against the
 //     old text so the pin cannot rot into a tautology.
@@ -23,6 +24,7 @@ package store
 import (
 	"database/sql"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -54,9 +56,11 @@ type foldSeed struct {
 	user          int64
 	localModel    int64 // a model on this box's own engine
 	linkModel     int64 // a model on the link's synthetic backend
+	disabledModel int64 // on the link's backend with enabled=0 — the fold does not filter on enabled
 	deadModel     int64 // its model row was hard-deleted; identities may still point at it
 	uidToLink     string
 	uidToLocal    string
+	uidToDisabled string // identity pointing at the disabled link model
 	uidDead       string // identity whose model_id is 0 — the row is gone
 	uidNoIdentity string // a uid stamped on rows that has no identity row
 }
@@ -64,9 +68,9 @@ type foldSeed struct {
 func newFoldSeed(t *testing.T) *foldSeed {
 	t.Helper()
 	s := &foldSeed{t: t, d: migratedForPlan(t), linkID: 7, user: 1,
-		localModel: 10, linkModel: 20, deadModel: 30,
-		uidToLink: "uid-link", uidToLocal: "uid-local", uidDead: "uid-dead",
-		uidNoIdentity: "uid-orphan"}
+		localModel: 10, linkModel: 20, disabledModel: 40, deadModel: 30,
+		uidToLink: "uid-link", uidToLocal: "uid-local", uidToDisabled: "uid-off",
+		uidDead: "uid-dead", uidNoIdentity: "uid-orphan"}
 	must := func(q string, args ...any) {
 		t.Helper()
 		if _, err := s.d.Exec(q, args...); err != nil {
@@ -86,6 +90,14 @@ func newFoldSeed(t *testing.T) *foldSeed {
 	// the exact shape #169 re-attribution exists for, and the shape the fold's
 	// COALESCE resolves differently from a plain model_id read.
 	must(`DELETE FROM models WHERE id=30`)
+	// A DISABLED model on the link's backend. Neither the old join nor the new
+	// membership test ever looked at models.enabled, so rows served by it still
+	// credit the partner. That is invisible without a row of this shape: adding
+	// `AND m.enabled=1` to fedPeerLinkModels reads like a tidy-up but stops those
+	// rows buying the cap back — a behaviour change, not a refactor.
+	// TestFedPeerRedCheckServedFoldIgnoresModelEnabled is the behavioural pin.
+	must(`INSERT INTO models(id,backend_id,upstream_model,name,enabled) VALUES(40,2,'up-off','model-off',0)`)
+	must(`INSERT INTO model_identity(uid,model_id,created_at) VALUES('uid-off',40,'t')`)
 	return s
 }
 
@@ -126,12 +138,70 @@ func foldCounts(t *testing.T, d *sql.DB, query string, args ...any) FedCounts {
 	return out
 }
 
+// foldRowIDs returns the sorted ids of the usage rows a served-fold statement
+// qualifies. It runs the PRODUCTION statement with its aggregate select list
+// swapped for `u.id`, so the WHERE clauses under test stay byte-identical: arm 1's
+// membership test and arm 2's stamp test are the same text the fold executes, and
+// the compound SELECT keeps its UNION ALL.
+//
+// This is the stronger half of the differential. Six integers can agree while the
+// row sets differ — one row wrongly in and one wrongly out, with equal tokens and
+// cost, cancels exactly. Ids cannot cancel. As a side effect they also pin that the
+// old LEFT JOINs never fan a row out (a second identity row for one uid would show
+// up as a repeated id here long before it moved the red limit).
+//
+// wantArms is how many copies of the aggregate list the statement must hold (two
+// for the fold, one for the old single query): a statement that stopped looking
+// like the fold fails loudly instead of quietly comparing something else.
+func foldRowIDs(t *testing.T, d *sql.DB, wantArms int, query string, args ...any) []int64 {
+	t.Helper()
+	if n := strings.Count(query, fedCountAggs); n != wantArms {
+		t.Fatalf("statement holds %d copies of the aggregate select list, want %d — this helper no "+
+			"longer knows what it is rewriting", n, wantArms)
+	}
+	rows, err := d.Query(strings.ReplaceAll(query, fedCountAggs, "u.id"), args...)
+	if err != nil {
+		t.Fatalf("served fold (id form): %v", err)
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// idDiff splits two sorted id lists into what only one of them has, for an error
+// message that names the rows instead of two long lists.
+func idDiff(oldIDs, newIDs []int64) (onlyOld, onlyNew []int64) {
+	for _, id := range oldIDs {
+		if !slices.Contains(newIDs, id) {
+			onlyOld = append(onlyOld, id)
+		}
+	}
+	for _, id := range newIDs {
+		if !slices.Contains(oldIDs, id) {
+			onlyNew = append(onlyNew, id)
+		}
+	}
+	return onlyOld, onlyNew
+}
+
 func ptr[T any](v T) *T { return &v }
 
 // TestFedPeerRedCheckServedFoldMatchesJoinForm is the differential pin: on a
 // fixture holding every shape the fold can meet, the two-arm statement must fold
-// EXACTLY the rows the old OR-ed join folded. The red limit's verdict is a
-// function of these six numbers, so a changed bucket set is a changed decision.
+// EXACTLY the rows the old OR-ed join folded — checked as the exact multiset of
+// usage_log.id values and as the six aggregates, because the red limit's verdict
+// is a function of those numbers and a changed bucket set is a changed decision.
 func TestFedPeerRedCheckServedFoldMatchesJoinForm(t *testing.T) {
 	s := newFoldSeed(t)
 	cases := []struct {
@@ -160,6 +230,12 @@ func TestFedPeerRedCheckServedFoldMatchesJoinForm(t *testing.T) {
 		{"uid stamped, no identity row, local model", foldSince, "", s.user, s.localModel, ptr("uid-orphan"), nil, nil, false},
 		{"no model row at all, identity names the link", foldSince, "", s.user, 0, ptr("uid-link"), nil, nil, true},
 		{"no model row and no identity", foldSince, "", s.user, 0, nil, nil, nil, false},
+		// models.enabled is not a filter. A disabled model still sitting on the
+		// link's backend did serve the traffic, and the old join never read the
+		// column, so neither may this one: dropping those rows would quietly cut the
+		// partner's credit back.
+		{"disabled model on the link backend still counts", foldSince, "", s.user, s.disabledModel, nil, nil, ptr(s.linkID), true},
+		{"identity re-attributes onto a disabled link model", foldSince, "", s.user, s.localModel, ptr(s.uidToDisabled), nil, nil, true},
 		// Window edges, one pair per arm: `ts>=since` is inclusive, `ts<until` is
 		// not, and the fold's edges are the red limit's window — they are pinned
 		// here and nowhere else in this family.
@@ -190,6 +266,20 @@ func TestFedPeerRedCheckServedFoldMatchesJoinForm(t *testing.T) {
 	if old != got {
 		t.Errorf("the two shapes disagree:\n  old (OR over three LEFT JOINs): %+v\n  new (UNION ALL of two arms):  %+v", old, got)
 	}
+	// The same comparison one level down: the exact multiset of qualifying rows.
+	// Agreement on six integers is not agreement on rows — a row wrongly in and a
+	// row wrongly out, with equal tokens and cost, cancels in the totals and is
+	// invisible there. Ids cannot cancel. The old form's ids also show its LEFT
+	// JOINs fan no row out (a second identity row for one uid would repeat an id).
+	newIDs := foldRowIDs(t, s.d, 2, q, args...)
+	oldIDs := foldRowIDs(t, s.d, 1, oldServedFoldJoin+` AND u.ts<?`,
+		foldSince, PeerBackendURLLink(s.linkID), s.linkID, foldUntil)
+	if onlyOld, onlyNew := idDiff(oldIDs, newIDs); len(onlyOld) > 0 || len(onlyNew) > 0 {
+		t.Errorf("the two shapes qualify different usage rows — old only %v, new only %v", onlyOld, onlyNew)
+	}
+	if len(newIDs) != want {
+		t.Errorf("the fold qualified %d rows %v, the fixture expects %d", len(newIDs), newIDs, want)
+	}
 	// The open-window preset (FedRedWindowAll leaves `until` empty) must agree too:
 	// that arm-Arm shape drops the ts bound, so it is a different plan.
 	qAll, argsAll := fedPeerServedFold(s.linkID, "0000-01-01T00:00:00Z", "")
@@ -197,6 +287,11 @@ func TestFedPeerRedCheckServedFoldMatchesJoinForm(t *testing.T) {
 	oldAll := foldCounts(t, s.d, oldServedFoldJoin, "0000-01-01T00:00:00Z", PeerBackendURLLink(s.linkID), s.linkID)
 	if oldAll != gotAll {
 		t.Errorf("open-window fold disagrees:\n  old: %+v\n  new: %+v", oldAll, gotAll)
+	}
+	if onlyOld, onlyNew := idDiff(
+		foldRowIDs(t, s.d, 1, oldServedFoldJoin, "0000-01-01T00:00:00Z", PeerBackendURLLink(s.linkID), s.linkID),
+		foldRowIDs(t, s.d, 2, qAll, argsAll...)); len(onlyOld) > 0 || len(onlyNew) > 0 {
+		t.Errorf("open window qualifies different usage rows — old only %v, new only %v", onlyOld, onlyNew)
 	}
 	// Four fixture rows sit outside the bounded window (one pair per arm); the
 	// open preset must fold them back in.
@@ -244,6 +339,34 @@ func TestFedPeerRedCheckServedArmsAreDisjoint(t *testing.T) {
 	}
 }
 
+// TestFedPeerRedCheckServedFoldIgnoresModelEnabled pins the one catalog column the
+// fold deliberately does not read. models.enabled decides whether a model is
+// routable from now on; it does not decide whose capacity a usage row already
+// consumed. The pre-#196 join never looked at enabled, so neither does the
+// membership form: a disabled model still sitting on the link's backend did serve
+// the traffic, and its rows keep crediting the partner.
+//
+// This is a behaviour pin, not a style one. Adding `AND m.enabled=1` to
+// fedPeerLinkModels reads like a tidy-up and changes the answer — those rows stop
+// buying the cap back, so the partner is cut off for traffic that credited them —
+// and nothing else in the family would notice.
+func TestFedPeerRedCheckServedFoldIgnoresModelEnabled(t *testing.T) {
+	s := newFoldSeed(t)
+	s.row(foldSince, "", s.user, s.disabledModel, nil, nil, ptr(s.linkID), 700)
+	s.row(foldSince, "", s.user, s.localModel, ptr(s.uidToDisabled), nil, nil, 701)
+	q, args := fedPeerServedFold(s.linkID, foldSince, foldUntil)
+	got := foldCounts(t, s.d, q, args...)
+	if got.Requests != 2 || got.CostMicro != 1401 {
+		t.Errorf("rows served by the link's DISABLED model folded as %d rows / %d micro, want 2 / 1401 — "+
+			"models.enabled is not a filter on this fold; the old join never read it (#196)",
+			got.Requests, got.CostMicro)
+	}
+	if old := foldCounts(t, s.d, oldServedFoldJoin+` AND u.ts<?`,
+		foldSince, PeerBackendURLLink(s.linkID), s.linkID, foldUntil); old != got {
+		t.Errorf("the disabled-model rows resolve differently between the shapes:\n  old: %+v\n  new: %+v", old, got)
+	}
+}
+
 // TestFedPeerRedCheckServedFoldWindowEdges pins the window edges on their own,
 // without the differential fixture around them: `since` is inclusive, `until` is
 // not, and both arms must agree on it — the red limit's window is the same for the
@@ -285,6 +408,12 @@ func TestFedPeerRedCheckServedFoldWindowEdges(t *testing.T) {
 // idx_usage_user_ts (every row has a user, no row has a ts worth filtering), and a
 // plan pin that measured an empty table would pin a plan no box ever runs — the
 // same reason #179's plan test seeds before it EXPLAINs.
+//
+// Note where the rows land: every one of them is BEFORE `since`, so almost nothing
+// is inside the fold's window. That keeps this fixture's plan stable, and the pin
+// deliberately does not depend on it — a real box whose window holds most of its
+// ledger plans `SCAN u` for the plain arm, and that is a legal plan (see
+// assertServedFoldPlan).
 func seedFoldVolume(t *testing.T, d *sql.DB, rows int) {
 	t.Helper()
 	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
@@ -354,10 +483,29 @@ func planNamesIndex(lines []string, index string) bool {
 //     fed_link_id test buried inside an OR does not imply the partial index's
 //     predicate (0047's own header says so, and the teeth-check below proves the
 //     planner really does refuse it);
-//   - neither arm resolves the serving model by joining the catalog per usage
-//     row: no LEFT-JOIN anywhere in the plan, and no per-row rowid seek of
-//     models/backends;
-//   - with a window bound, neither arm walks usage_log unbounded (`SCAN u`).
+//   - neither arm resolves the serving model by joining the catalog per usage row:
+//     no LEFT-JOIN anywhere in the plan.
+//
+// Two signatures an earlier draft of this pin also banned are deliberately NOT
+// banned. Each was shown to appear in a LEGAL plan for the shipped SQL, so banning
+// them makes the test red on a planner change that has nothing to do with the
+// defect — the same reason it refuses the index coin-flip below:
+//
+//   - `USING INTEGER PRIMARY KEY`. Both of the old plan's per-row rowid seeks are
+//     `… LEFT-JOIN` lines, so the ban above already kills a revert to the old text
+//     — and TestFedPeerRedCheckServedFoldPlanRejectsJoinForm checks that instead of
+//     trusting it. Banning the phrase outright also banned the catalog subquery's
+//     own join order: over a large backends table the shipped statement legitimately
+//     plans `SCAN m USING COVERING INDEX … / SEARCH b USING INTEGER PRIMARY KEY
+//     (rowid=?)` inside each LIST SUBQUERY (reproduced at 2 000 backends / 20 models
+//     and 5 000 / 50 with ANALYZE statistics) — cheaper than scanning every backend
+//     for base_url, and nothing about it is the pre-#196 shape.
+//   - `SCAN u` when the window has an upper bound. Once the window holds most of
+//     the ledger, walking usage_log is cheaper than seeking it and the planner says
+//     so (reproduced with ANALYZE at 500 rows, all inside the window). This fixture
+//     hides that only because seedFoldVolume writes its rows BEFORE `since`, so
+//     nearly nothing is in the window. It is the same walk the pin refuses to pin
+//     one bullet down, chosen by the same estimate.
 //
 // What the pin deliberately does NOT claim:
 //
@@ -369,11 +517,12 @@ func planNamesIndex(lines []string, index string) bool {
 //     the walk either way, which is the honest limit of what #196 buys. Pinning
 //     the coin-flip would make the test fail on a small box for a reason that has
 //     nothing to do with the defect.
-//   - that no catalog table is ever scanned. The link's model set is materialised
-//     ONCE per statement (`SCAN mi` / `SCAN b` under a LIST SUBQUERY, a bloom
-//     filter built once), which is the opposite of the per-row walk this is
-//     about: #178's law is per-row, not per-statement.
-func assertServedFoldPlan(t *testing.T, joined []string, what string, bounded bool) {
+//   - that no catalog table is ever scanned. Each copy of the link's model set is
+//     its own LIST SUBQUERY (`SCAN b` under it plus a CREATE BLOOM FILTER), and the
+//     first disjunct's uid set is a `SCAN mi` of the identity table — all of them
+//     once per statement rather than once per row, which is the opposite of the
+//     per-row walk this pin is about: #178's law is per-row, not per-statement.
+func assertServedFoldPlan(t *testing.T, joined []string, what string) {
 	t.Helper()
 	text := strings.Join(joined, "\n")
 	linkSeek := false
@@ -387,16 +536,10 @@ func assertServedFoldPlan(t *testing.T, joined []string, what string, bounded bo
 		t.Errorf("%s: the served fold's stamped arm does not seek idx_usage_link_ts on (fed_link_id, ts) — "+
 			"that seek is the whole point of splitting the fold (#196). Plan:\n%s", what, text)
 	}
-	for _, bad := range []string{"LEFT-JOIN", "USING INTEGER PRIMARY KEY"} {
-		if strings.Contains(text, bad) {
-			t.Errorf("%s: the served fold's plan contains %q — that is the pre-#196 shape, which walked the "+
-				"window and resolved every row's serving model with a per-row catalog seek (#196). Plan:\n%s",
-				what, bad, text)
-		}
-	}
-	if bounded && strings.Contains(text, "SCAN u") {
-		t.Errorf("%s: the served fold full-scans usage_log even though the window has a bound. Plan:\n%s",
-			what, text)
+	if strings.Contains(text, "LEFT-JOIN") {
+		t.Errorf("%s: the served fold's plan contains \"LEFT-JOIN\" — that is the pre-#196 shape, which "+
+			"walked the window and resolved every row's serving model with a per-row catalog seek (#196). "+
+			"Plan:\n%s", what, text)
 	}
 }
 
@@ -411,13 +554,19 @@ func TestFedPeerRedCheckServedFoldPlan(t *testing.T) {
 		{"calendar month", foldSince, foldUntil},
 	} {
 		q, args := fedPeerServedFold(s.linkID, w.since, w.until)
-		assertServedFoldPlan(t, servedFoldPlan(t, s.d, q, args...), w.name, true)
+		assertServedFoldPlan(t, servedFoldPlan(t, s.d, q, args...), w.name)
 	}
 }
 
 // TestFedPeerRedCheckServedFoldPlanRejectsJoinForm is the teeth-check: the same
 // assertions, run against the pre-#196 statement, must FAIL. A plan pin that
 // passed both ways would be pinning nothing.
+//
+// It also checks the one thing the pin's doc claims about being narrower than the
+// draft it replaced: that the old plan's per-row rowid seeks ride its LEFT-JOIN
+// lines, so banning LEFT-JOIN alone still separates the two shapes. If that ever
+// stops holding, the pin needs a rowid-seek check back — scoped to the arms, not to
+// the catalog subquery.
 func TestFedPeerRedCheckServedFoldPlanRejectsJoinForm(t *testing.T) {
 	s := newFoldSeed(t)
 	seedFoldVolume(t, s.d, 4000)
@@ -428,15 +577,25 @@ func TestFedPeerRedCheckServedFoldPlanRejectsJoinForm(t *testing.T) {
 		t.Errorf("the old OR-ed shape now picks idx_usage_link_ts — the #196 premise (a stamp test buried "+
 			"in an OR cannot use the partial index) no longer holds, re-read the pin before trusting it.\nPlan:\n%s", text)
 	}
-	teeth := 0
-	for _, bad := range []string{"LEFT-JOIN", "USING INTEGER PRIMARY KEY"} {
-		if strings.Contains(text, bad) {
-			teeth++
+	if !strings.Contains(text, "LEFT-JOIN") {
+		t.Errorf("the old shape's plan shows no LEFT-JOIN — the #196 plan pin would no longer distinguish the "+
+			"two shapes and is pinning nothing.\nPlan:\n%s", text)
+	}
+	seeks := 0
+	for _, l := range plan {
+		if !strings.Contains(l, "USING INTEGER PRIMARY KEY") {
+			continue
+		}
+		seeks++
+		if !strings.Contains(l, "LEFT-JOIN") {
+			t.Errorf("the old plan has a per-row rowid seek that is NOT a LEFT-JOIN line (%q): the LEFT-JOIN "+
+				"ban alone no longer separates the two shapes, so the pin needs a scoped rowid-seek check back.\n"+
+				"Plan:\n%s", l, text)
 		}
 	}
-	if teeth == 0 {
-		t.Errorf("the old shape's plan shows neither per-row catalog signature (%s / %s) — the #196 plan pin "+
-			"would no longer distinguish the two shapes and is pinning nothing.\nPlan:\n%s",
-			"LEFT-JOIN", "USING INTEGER PRIMARY KEY", text)
+	if seeks == 0 {
+		t.Errorf("the old shape's plan shows no per-row rowid seek of models/backends — the #196 premise that "+
+			"the old shape resolved each row's serving model through the catalog no longer shows up in the plan.\n"+
+			"Plan:\n%s", text)
 	}
 }

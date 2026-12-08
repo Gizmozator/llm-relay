@@ -124,8 +124,13 @@ walked every row of the window and resolved each row's serving model with three 
 the arm that needed them — 270 ms at a month window on a 300 k-row ledger, and no index could help,
 because 0047's `idx_usage_link_ts` is not pickable when the `fed_link_id` test is buried in an `OR`.
 Split, the stamped arm seeks that index (1.3 ms) and the plain arm keeps its window walk but stops
-paying a catalog walk per row: 160 ms, which is the floor — a bare `COUNT(*)` over the same window
-costs 160 ms, because nothing indexes `usage_log.model_id` and the rows it wants carry no stamp.
+paying a catalog walk per row: the link's model set is evaluated once per copy of the set in the
+statement (three `LIST SUBQUERY`s, each with its own bloom filter) rather than per row, the identity
+table is seeked per row only for rows whose own model is already on the link, and one extra one-off
+`SCAN mi` builds the uid set the first disjunct wants. 173 ms at a month window, and that is the
+floor: the bare window walk — a `COUNT(*)` over the same window, nothing else — measures ~130–165 ms
+and the fold lands ~20–40 ms above it, because nothing indexes `usage_log.model_id` and the rows that
+arm wants carry no stamp.
 `UNION ALL`, not `UNION`: the arms are disjoint (a row's `fed_direction` is one value), while each
 arm returns one aggregate row that a `UNION` would collapse whenever the two agree digit for digit.
 The verdict must not move when the shape does, so the fold is pinned three ways:

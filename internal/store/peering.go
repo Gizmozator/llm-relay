@@ -1046,11 +1046,19 @@ const fedPeerLinkModels = `SELECT m.id FROM models m JOIN backends b ON b.id=m.b
 //     1.3 ms, and the stamped rows no longer walk the window at all;
 //   - arm 1 still walks the window — nothing indexes usage_log.model_id and its
 //     rows carry no federation stamp, so no index can find them — but it stops
-//     paying a catalog walk per row: the link's model set is materialised ONCE
-//     per statement as a bloom filter and tested against two columns of the row,
-//     and model_identity is seeked only for the handful of rows whose own
-//     model_id is already on the link. 270 → 160 ms at a month window, and that
-//     is the floor: a bare COUNT(*) over the same window costs 160 ms.
+//     paying a catalog walk per row. The link's model set is evaluated once per
+//     COPY OF THE SET, not once per row: the text below spells the set out three
+//     times, and EXPLAIN QUERY PLAN shows three LIST SUBQUERYs, each building its
+//     own index and bloom filter (`CREATE BLOOM FILTER`) before the walk starts, so
+//     a row is tested against a ready filter instead of joining the catalog. The
+//     per-row identity seek survives only for the handful of rows whose own
+//     model_id is already on the link (the correlated NOT EXISTS); the first
+//     disjunct's uid set is a separate one-off `SCAN mi` of the whole identity
+//     table (~6 ms at 60 k identity rows), not a seek. 270 → 173 ms at a month
+//     window, and that is the floor: the bare window walk (a COUNT(*) over the
+//     same window, nothing else) measured ~130–165 ms across two independent runs
+//     and the fold lands ~20–40 ms above it, so what is left is the walk, not the
+//     fold's own work.
 //
 // UNION ALL, not UNION. The arms are disjoint by construction — a row's
 // fed_direction is either the empty string or 'served', never both — so no row is
@@ -1071,8 +1079,26 @@ const fedPeerLinkModels = `SELECT m.id FROM models m JOIN backends b ON b.id=m.b
 //
 // Row for row: an identity that exists always wins — including one pointing at a
 // dead row (model_id 0, which is in no S) — and the row's own model_id is only
-// consulted when no identity outranks it. That is also why the identity seek is
-// off the hot path: it only runs for rows already on the link.
+// consulted when no identity outranks it. That is also why the CORRELATED identity
+// seek is off the hot path: it runs only for rows already on the link. (The first
+// disjunct's `SCAN mi` is a per-statement build of the uid set, not a per-row seek
+// — see the cost note above.)
+//
+// Two schema facts hold this equivalence up, both from 0045:
+//
+//   - `model_identity.model_id` is NOT NULL, so the COALESCE falls back to the
+//     row's own model_id exactly when there is no identity row — which is what the
+//     two disjuncts assume;
+//   - `model_identity.uid` is the table's PRIMARY KEY, i.e. UNIQUE, so a usage row
+//     joins to AT MOST ONE identity row. That is what makes the old `COUNT(*)` a
+//     count of usage rows at all — the same argument that keeps the two UNION ALL
+//     arms from double-counting. If uid ever became non-unique, one row could match
+//     two identities and the old join would count it twice while this membership
+//     still counted it once — silently, and the number feeds the red limit. A
+//     schema change there must revisit this fold; the old-form differential in
+//     TestFedPeerRedCheckServedFoldMatchesJoinForm is where such a change would
+//     first disagree.
+//
 // TestFedPeerRedCheckServedFoldMatchesJoinForm is the differential pin.
 func fedPeerServedFold(linkID int64, since, until string) (string, []any) {
 	upper, upperArgs := untilBound("u.ts", until)
