@@ -399,17 +399,22 @@ func keyPaths(b []byte) (paths []string, err error) {
 // the pre-change entry points, as the differential's fixed target
 // ---------------------------------------------------------------------------
 
-// oldRewriteRespModel is the pre-#198 buffered entry point: the prefilter plus
-// the map round-trip, which is all there was.
+// oldRewriteRespModel is the buffered map round-trip behind today's admission:
+// the prefilter plus rewriteRespModelMap, which is all there was before #198.
+// Its gate is the entry point's gate (#203 widened both from the bare marker
+// to admitsScan) on purpose: the differential compares the splice
+// against the map path on the SAME eligibility, and a target that refused
+// payloads the entry point admits would compare nothing on exactly the class
+// #203 adds.
 func oldRewriteRespModel(body []byte, name string) []byte {
-	if !bytes.Contains(body, modelKeyMarker) {
+	if !admitsScan(body) {
 		return body
 	}
 	return rewriteRespModelMap(body, name)
 }
 
-// oldRewriteSSEModel is the pre-#198 SSE entry point: rewriteSSEModelMap is that
-// function verbatim, prefilter included.
+// oldRewriteSSEModel is the SSE map entry point: rewriteSSEModelMap carries
+// the same widened admission its caller does (#203).
 func oldRewriteSSEModel(line []byte, name string) []byte {
 	return rewriteSSEModelMap(line, name)
 }
@@ -424,15 +429,16 @@ func TestSplicePropertyOutputIsJSONAndOnlyModelChanged(t *testing.T) {
 		out := rewriteRespModel(in, tc.name)
 		sse := rewriteSSEModel([]byte(tc.line), tc.name)
 
-		if !bytes.Contains(in, modelKeyMarker) {
-			// The prefilter never looks at this payload, so nothing may change —
-			// including a payload whose model key is spelled with an escape
-			// ("mo\u0064el"), which the marker cannot see and the relay therefore
-			// does not rewrite at all. That is a pre-existing limit of the
-			// prefilter, not of the rewrite: closing it would mean parsing every
-			// body, binary ones included.
+		if !admitsScan(in) {
+			// The prefilter never looks at this payload — it carries neither the
+			// literal marker nor an escape in the band where every letter of
+			// "model" lives — so nothing may change. Before #203 this branch also
+			// swallowed payloads whose model key was spelled with a unicode
+			// escape ("mo\u0064el"), which the marker cannot see; the escaped-key
+			// probe admits those now, and they are checked by the properties
+			// below like any other admitted payload.
 			if !bytes.Equal(out, in) || !bytes.Equal(sse, []byte(tc.line)) {
-				t.Fatalf("case %d: payload without the marker was modified\n in  %q\n out %q\n sse %q",
+				t.Fatalf("case %d: payload the prefilter does not admit was modified\n in  %q\n out %q\n sse %q",
 					tc.index, tc.payload, out, sse)
 			}
 			continue
@@ -483,7 +489,11 @@ func TestSplicePropertyOutputIsJSONAndOnlyModelChanged(t *testing.T) {
 // from the map round-trip the splice replaces must be reported, and the only
 // divergence class the ticket allows is the one it names — key order and
 // insignificant whitespace, which the splice stops normalising. A divergence in
-// any VALUE is a bug.
+// any VALUE is a bug. Since #203 the admitted set also carries escaped-key
+// spellings, which widens the allowed canonicalisation by one spelling: the map
+// re-encodes, so a key the upstream escaped arrives literal and sorted, while the
+// splice keeps the upstream's own bytes — the decoded VALUES still have to agree,
+// and that is the invariant this test enforces.
 func TestSpliceDifferentialAgainstMapPath(t *testing.T) {
 	var identical, canonicalOnly, reEncoded int
 	var samples []string
