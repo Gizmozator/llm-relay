@@ -172,7 +172,7 @@ func TestMeterTransitDoesNotBlockOnWriteLock(t *testing.T) {
 // requester while the lock is still held.
 func TestTransitPumpForwardsResEndUnderHeldLock(t *testing.T) {
 	d := scanDB(t)
-	m, rec, fromPeerID, targetPeerID := meteredFixture(t, d)
+	m, _, fromPeerID, targetPeerID := meteredFixture(t, d)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -228,5 +228,4 @@ func TestTransitPumpForwardsResEndUnderHeldLock(t *testing.T) {
 			return // forwarded before the lock cleared
 		}
 	}
-	_ = rec // recorder drained by the fixture's cleanup
 }
