@@ -110,14 +110,19 @@ export function sortRows<T>(
     if (bm) return -1;
     // Numbers compare as numbers (9 before 10); names compare with
     // localeCompare, so "alpha" precedes "Beta" and model-2 precedes
-    // model-10 instead of falling back to code-point order.
+    // model-10 instead of falling back to code-point order. The locale is
+    // pinned to 'en' rather than left `undefined`: an undefined locale collates
+    // against each visitor's browser default, so the same catalog sorted `ä`
+    // after `z` in a `sv`/`fi` browser and with `a` in `de`/`en` — two operators
+    // saw two orders for one column. 'en' is the conventional collation for these
+    // ASCII technical names and is stable across every browser and ICU build.
     const base = numeric
       ? (() => {
           const x = asNumber(av);
           const y = asNumber(bv);
           return x < y ? -1 : x > y ? 1 : 0;
         })()
-      : String(av).localeCompare(String(bv), undefined, { numeric: true, sensitivity: 'base' });
+      : String(av).localeCompare(String(bv), 'en', { numeric: true, sensitivity: 'base' });
     if (base !== 0) return sign * base;
     return cmpId(a, b);
   };
