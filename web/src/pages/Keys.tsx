@@ -54,10 +54,13 @@ export default function KeysPage() {
   // dialling in — both sat frozen at mount (#180's tooltip was the apology,
   // #188 fixes the cause). One hook for the pair, so a tab focus costs one
   // burst rather than two, and the token leg only fires when that table is
-  // actually on screen. The cadence matches every other list page: both
-  // endpoints are one indexed per-user SELECT — no aggregate, no upstream
-  // probe — so 10 s costs the box nothing. `info` (currency) and `fedRole`
-  // (role) are deliberately NOT polled: nothing they feed ages.
+  // actually on screen. The cadence matches every other list page, and the
+  // cost is bounded: /api/keys is one indexed per-user SELECT, and /api/peers
+  // adds three catalog counts per token row (shared models, visible models,
+  // served models) — a per-row count over the local catalog, no upstream
+  // probe and no cross-box fan-out, so 10 s is cheap rather than free.
+  // `info` (currency) and `fedRole` (role) are deliberately NOT polled:
+  // nothing they feed ages.
   usePoll(
     () => Promise.allSettled([
       keys.reloadAsync(),

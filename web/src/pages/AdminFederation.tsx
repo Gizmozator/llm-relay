@@ -220,6 +220,13 @@ export default function AdminFederationPage() {
   // allSettled (not all) so the in-flight guard spans every leg and one
   // failing endpoint neither cuts the tick short nor escapes as an
   // unhandled rejection: each useLoad has already recorded its own error.
+  // The shared guard is a deliberate coupling: while any leg is in flight the
+  // whole next tick is skipped, so a slow stats (the 30-day rollup) also
+  // holds settings, conns and peers until it settles. That is the point —
+  // four independent fire-and-forget reloads piled overlapping aggregates on
+  // each other and let them land out of order — but it means one slow leg
+  // throttles the group, which reads like a stalled panel if you do not know
+  // to look for it.
   usePoll(
     () => Promise.allSettled([
       settings.reloadAsync(),
