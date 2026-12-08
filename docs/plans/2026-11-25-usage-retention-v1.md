@@ -101,3 +101,11 @@ background jobs exist in the relay process today; startup is
   synchronous pass (20 batches) rather than the async pass first sketched
   — deterministic for tests and gives the operator immediate feedback.
   Reviewer gate: see commit. Deployed with the next `:latest` image.
+- 2026-12-08: #186 — the Goal line above calls `usage_log` "the only table
+  that grows without bound". It is the only table **retention** bounds;
+  `audit_log` is append-only by design and is not pruned — it is the
+  tamper-evidence trail, so a delete path is precisely what must not exist,
+  and the maintainer settled it in #186. Plan history is not rewritten: the
+  corrected claim lives in `docs/workflows/usage-and-retention.md` and
+  `docs/userguide/retention.md`, the decision in
+  `docs/workflows/audit-log.md` → Growth and query cost.
