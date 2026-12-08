@@ -60,7 +60,10 @@ hears what the line says. The summary is computed from the same data the line is
 drawn from, so it cannot disagree with the axis, and it is deliberately a
 summary: the individual points are still not keyboard-reachable. Every table on
 these pages names itself and marks its header cells as columns, so a row reads as
-"Latency, 12 480 ms" rather than "12 480 ms"; on the Federation page's
+"Latency, 12 480 ms" rather than "12 480 ms"; a column of row buttons says what
+it holds instead of announcing nothing, a sortable header's hover explanation
+sits on the button a keyboard can actually focus, and a hidden caption repeats
+what the subtitle beside it already promises (#211). On the Federation page's
 **Per server** table, whose header spans two rows, each cell says whether it
 labels one column or a group of four.
 

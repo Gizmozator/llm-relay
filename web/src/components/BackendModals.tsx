@@ -485,7 +485,10 @@ export function BackendSyncModal({
                 <caption className="visually-hidden">Models discovered by this probe</caption>
                 <thead>
                   <tr>
-                    <th scope="col"></th>
+                    {/* #211: a blank header made a reader announce "column 1,
+                        blank" before every checkbox. Named, and hidden, so the
+                        column keeps the width of the box it holds. */}
+                    <th scope="col"><span className="visually-hidden">Select</span></th>
                     <th scope="col">Upstream model id</th>
                     <th scope="col">Status</th>
                     <th scope="col">Engine meta</th>

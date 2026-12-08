@@ -182,7 +182,10 @@ function LinkPanel({
               <th scope="col">Partner</th>
               <th scope="col">Last seen</th>
               <th scope="col">Shares</th>
-              <th scope="col"></th>
+              {/* #211: Share / Edit / Rotate / Disconnect sat under a header
+                  that announced nothing. Hidden name: the column keeps the
+                  width of its buttons. */}
+              <th scope="col"><span className="visually-hidden">Actions</span></th>
             </tr>
           </thead>
           <tbody>
