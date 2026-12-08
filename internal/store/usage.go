@@ -193,14 +193,15 @@ func InsertUsage(db *sql.DB, e *UsageEvent) error {
 	return InsertUsageContext(context.Background(), db, e)
 }
 
-// usageExec is the slice of database/sql one usage insert needs: both *sql.DB
-// (autocommit, a single leg) and *sql.Tx (the #167 pair) satisfy it, so the
-// INSERT exists exactly once and the pair cannot drift from the single row.
-type usageExec interface {
+// UsageExec is the slice of database/sql one usage write needs: both *sql.DB
+// (autocommit, a single leg) and *sql.Tx (the #167 pair, and the #193 batch)
+// satisfy it, so the INSERT exists exactly once and a batched or paired write
+// cannot drift from the single-row one.
+type UsageExec interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
 
-func insertUsage(ctx context.Context, ex usageExec, e *UsageEvent) error {
+func insertUsage(ctx context.Context, ex UsageExec, e *UsageEvent) error {
 	_, err := ex.ExecContext(ctx, `INSERT INTO usage_log(ts, user_id, api_key_id, key_name, client_ip, session_id, endpoint,
 			model_id, model_requested, model_upstream, model_uid, served_owner_user_id,
 			prompt_tokens, completion_tokens, cached_tokens, cache_write_tokens,
@@ -227,6 +228,15 @@ func insertUsage(ctx context.Context, ex usageExec, e *UsageEvent) error {
 // wedged one. With a ctx the writer gives up on one insert and moves on.
 func InsertUsageContext(ctx context.Context, db *sql.DB, e *UsageEvent) error {
 	return insertUsage(ctx, db, e)
+}
+
+// InsertUsageExec writes one usage row through a caller-supplied executor
+// (#193). InsertUsageContext is the autocommit form; the recorder's batched
+// drain hands this the *sql.Tx that carries a whole batch — and both legs of a
+// #167 pair inside it — as one commit, with the INSERT still defined exactly
+// once.
+func InsertUsageExec(ctx context.Context, ex UsageExec, e *UsageEvent) error {
+	return insertUsage(ctx, ex, e)
 }
 
 // InsertUsagePair writes a federation double entry — the primary leg and its

@@ -37,14 +37,18 @@ func Open(path string) (*sql.DB, error) {
 	//
 	// synchronous(NORMAL): WAL's standard pairing, and the one durability
 	// trade this relay makes on purpose. SQLite's default is FULL, which
-	// fsyncs the WAL at every commit that wrote anything, and the usage
-	// recorder commits twice per proxied request (the usage row, then the
-	// key touch) — so that fsync is the ceiling on sustained write
-	// throughput. What _txlock=immediate does and does not cost: a tx that
-	// writes nothing writes no WAL frames and pays no fsync (measured: a
-	// read-only tx costs the same under FULL and NORMAL), so the forced
-	// BEGIN IMMEDIATE is not itself the bill. It matters because it makes
-	// every guard-checked WRITE tx a write tx from the start, so those
+	// fsyncs the WAL at every commit that wrote anything, and until #193 the
+	// usage recorder committed twice per proxied request (the usage row, then
+	// the key touch) — so that fsync was the ceiling on sustained write
+	// throughput. It now commits once per batch of up to 64 events, and
+	// measured against this DSN FULL and OFF cost the same on this box
+	// (usage-and-retention.md → What the batching is worth), which is the
+	// point of the trade rather than a contradiction of it: NORMAL is what
+	// makes the remaining commits cheap. What _txlock=immediate does and does
+	// not cost: a tx that writes nothing writes no WAL frames and pays no
+	// fsync (measured: a read-only tx costs the same under FULL and NORMAL), so
+	// the forced BEGIN IMMEDIATE is not itself the bill. It matters because it
+	// makes every guard-checked WRITE tx a write tx from the start, so those
 	// commits pay the fsync instead of only the ones that got as far as a
 	// write. NORMAL fsyncs only at checkpoints: nothing is lost on a process
 	// crash or a clean restart (the OS still has the bytes), and the

@@ -721,7 +721,16 @@ func PurgeKey(db *sql.DB, id, userID int64) error {
 // the recorder — the only writer of last_used_at — always runs bounded,
 // and an exported unbounded form only invited the wedge this retires.
 func TouchKeyContext(ctx context.Context, db *sql.DB, id int64, ts string) error {
-	_, err := db.ExecContext(ctx, `UPDATE api_keys SET last_used_at=? WHERE id=?`, ts, id)
+	return TouchKeyExec(ctx, db, id, ts)
+}
+
+// TouchKeyExec stamps last_used_at through a caller-supplied executor (#193),
+// so the recorder's batch transaction carries each key's touch beside the
+// rows that earned it. Best-effort in both forms: an UPDATE that matches no
+// row is not an error (a purged key), and a failing touch must never cost a
+// usage row — the recorder's salvage path lands the rows and logs the touch.
+func TouchKeyExec(ctx context.Context, ex UsageExec, id int64, ts string) error {
+	_, err := ex.ExecContext(ctx, `UPDATE api_keys SET last_used_at=? WHERE id=?`, ts, id)
 	return err
 }
 
