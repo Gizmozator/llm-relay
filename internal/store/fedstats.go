@@ -1048,7 +1048,39 @@ type FedSourceTotals struct {
 
 // FedServedBySource is the spoke view over its served rows. fedUser "" =
 // every source; otherwise only that identity's entry.
-func FedServedBySource(db *sql.DB, since, until, fedUser string) ([]FedSourceTotals, error) {
+//
+// The bucket list is capped (ticket #185), with `usageGroupCap` and the honest
+// `truncated` flag taken from `usageGroups` (scan2 #74) rather than a parallel
+// invention. `fed_user` is a HUB-SUPPLIED string, not a local id, so nothing on
+// this box bounds how many distinct identities a peer can stamp onto served
+// rows — this was the last grouping on a client-influenced dimension without a
+// cap. The severity is honestly bounded: the bucket count is the hub's user
+// count and the hub is a semi-trusted peer, so this is the convention being made
+// uniform, not a live slowdown.
+//
+// ORDERING IS LOAD-BEARING HERE, and unlike a bare `LIMIT` added to an unordered
+// read this query already had it: `ORDER BY fed_user` is the grouping key, so
+// the capped list is the deterministic ALPHABETICAL PREFIX of the identities
+// this box served. That is the same choice `usageGroups` makes (`GROUP BY gk
+// ORDER BY gk LIMIT ?` — bucket-key order, not cost order), and it is the right
+// one for a panel whose rows are identities: the set shown does not churn every
+// time traffic shifts, and re-reading gives byte-identical rows. An unordered
+// LIMIT would return an arbitrary subset that LOOKS stable — worse than no cap.
+// Pinned by TestFedServedBySourceCapOrderIsDeterministic.
+//
+// WHAT THE CAP DOES NOT TOUCH: the LIMIT cuts whole buckets, never part of one,
+// so every identity that IS listed carries its complete aggregate (contrast
+// summarizeByUser, whose cap bounds the id key and can therefore split a
+// label fold across the cut). And this payload has no grand total to go stale:
+// FedSourceTotals is one row per hub identity and the panel sums nothing, so
+// capping the list cannot make a displayed figure lie — it can only make the
+// list incomplete, which is exactly what `truncated` says. That is why this read
+// ships a PARTIAL list where store.FedUserSpend ships an EMPTY one (#146):
+// FedUserSpend answers one figure per account that a missing row would
+// under-report, while a missing hub identity here loses the operator a row they
+// can be told about, not a digit. A scoped read (fedUser != "") is one bucket
+// and can never truncate — the cap bounds the list, not who exists.
+func FedServedBySource(db *sql.DB, since, until, fedUser string) ([]FedSourceTotals, bool, error) {
 	where := `fed_direction = 'served' AND ts >= ?`
 	args := []any{since}
 	uClause, uArgs := untilBound("ts", until)
@@ -1059,21 +1091,30 @@ func FedServedBySource(db *sql.DB, since, until, fedUser string) ([]FedSourceTot
 		args = append(args, fedUser)
 	}
 	rows, err := db.Query(`SELECT fed_user, `+fedCountAggs+`
-		FROM usage_log WHERE `+where+` GROUP BY fed_user ORDER BY fed_user`, args...)
+		FROM usage_log WHERE `+where+` GROUP BY fed_user ORDER BY fed_user LIMIT ?`,
+		append(args, usageGroupCap+1)...)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
 	out := []FedSourceTotals{}
+	truncated := false
 	for rows.Next() {
+		if len(out) == usageGroupCap {
+			// The probe row exists: at least one more hub identity sits beyond
+			// the cap. Stop materializing, say so honestly — the caller's panel
+			// must not read a short list as "everyone we served".
+			truncated = true
+			break
+		}
 		var e FedSourceTotals
 		if err := rows.Scan(&e.FedUser, &e.Counts.Requests, &e.Counts.Prompt, &e.Counts.Completion,
 			&e.Counts.Cached, &e.Counts.CacheWrite, &e.Counts.CostMicro); err != nil {
-			return nil, err
+			return out, truncated, err
 		}
 		out = append(out, e)
 	}
-	return out, rows.Err()
+	return out, truncated, rows.Err()
 }
 
 // FedConsumedEntry is one local user's consumption of federated models.

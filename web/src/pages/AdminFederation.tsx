@@ -1432,6 +1432,7 @@ function Ledger({
               currency={currency}
             />
           )}
+          {stats.data.served_by_source_truncated && <ServedSourceTruncatedNote />}
         </section>
 
         <section className="panel">
@@ -1454,6 +1455,25 @@ function Ledger({
   // Unreachable: the union is hub | spoke | standalone and all three are
   // answered above. An empty panel beats a lie about the window.
   return null;
+}
+
+/** The honest note under the spoke's "Served to hub users" table (#185): the
+ *  store caps that list at one pass's worth of hub identities, because
+ *  `fed_user` is a hub-supplied string and nothing local bounds how many a hub
+ *  can stamp onto its served rows. What the cap drops is whole identities, never
+ *  part of one, so every row shown is exact and what is missing is the LIST —
+ *  the note says that out loud instead of letting a short table read as
+ *  "everyone we served". Worded like the fairness panel's own truncation note
+ *  (#146): name the limit, then name what is unaffected. */
+function ServedSourceTruncatedNote() {
+  return (
+    <p className="dim footnote">
+      <b>This list is incomplete:</b> more hub users were served in this window than the panel
+      lists in one pass, so the rows above are the first of them by name. Every row shown is
+      exact — the cap drops whole identities, never part of one — but others are missing. The
+      fairness ledger above is unaffected.
+    </p>
+  );
 }
 
 /** One served/consumed rollup table, shared by the spoke ledger panels (both

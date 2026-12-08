@@ -836,7 +836,12 @@ export interface FedPeerTotals {
   consumed: FedCounts;
 }
 
-/** Spoke: what this box served to one hub-stamped identity. */
+/** Spoke: what this box served to one hub-stamped identity. The LIST of these
+ *  is capped server-side — `fed_user` is hub-supplied, so nothing local bounds
+ *  how many identities a hub can stamp (#185). When `served_by_source_truncated`
+ *  is set, every row shown is complete but the list is not everyone this box
+ *  served; the panel says so instead of letting a short list read as the whole
+ *  story. */
 export interface FedSourceEntry {
   fed_user: string;
   counts: FedCounts;
@@ -896,7 +901,7 @@ export interface FedSpendEntry {
 
 export type FedAdminStats =
   | { role: 'hub'; anchor: 'utc'; since: string; until: string; users: FedUserTotals[]; peers: FedPeerTotals[]; local_only: FedLocalOnlyEntry[]; own: FedOwnUsageEntry[]; local: FedLocalUsageEntry[]; spend: FedSpendEntry[]; spend_truncated: boolean }
-  | { role: 'spoke'; anchor: 'utc'; since: string; until: string; users: FedUserTotals[]; local_only: FedLocalOnlyEntry[]; served_by_source: FedSourceEntry[]; consumed: FedConsumedEntry[]; own: FedOwnUsageEntry[]; local: FedLocalUsageEntry[]; spend: FedSpendEntry[]; spend_truncated: boolean }
+  | { role: 'spoke'; anchor: 'utc'; since: string; until: string; users: FedUserTotals[]; local_only: FedLocalOnlyEntry[]; served_by_source: FedSourceEntry[]; served_by_source_truncated: boolean; consumed: FedConsumedEntry[]; own: FedOwnUsageEntry[]; local: FedLocalUsageEntry[]; spend: FedSpendEntry[]; spend_truncated: boolean }
   | { role: 'standalone' };
 
 /** One bucket's latency distribution on the fed performance page (ticket

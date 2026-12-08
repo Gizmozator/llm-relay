@@ -174,6 +174,17 @@ Summed over the table, served equals consumed: the ledger
 balances exactly when every serving backend has a fairness owner — server-owned
 backends keep the balance by being free on both sides inside their own family.
 
+**The `Served to hub users` list is capped (#185)**: the panel beside that table
+lists which hub accounts this box served, grouped by the name the hub stamped on
+each row. That name arrives from the hub, so nothing on this box bounds how many
+different ones can appear, and the list is bounded to one pass's worth of
+identities — the same bound the Usage page's grouped totals use. When it bites,
+the panel says **this list is incomplete** rather than letting a short table read
+as "everyone we served": every row it does show is exact (the cap drops whole
+identities, never part of one) and the fairness ledger above is unaffected.
+Reaching it takes a hub with tens of thousands of distinct accounts sending you
+traffic, so most spokes never see the note.
+
 **Your own traffic through the hub is not fairness (#151)**: if you host models
 on a spoke and reach them by connecting to the hub (the hub is the address you
 can reach while travelling), the hub already charges your account for that

@@ -203,17 +203,23 @@ func TestFedServedBySource(t *testing.T) {
 	insertFed(t, d, &store.UsageEvent{FedDirection: "served", FedUser: "hub-bob", Prompt: 4})
 	insertFed(t, d, &store.UsageEvent{FedDirection: "consumed", FedUser: "hub-alice", Prompt: 100})
 
-	all, err := store.FedServedBySource(d, ago(30*24*time.Hour), "", "")
+	all, truncated, err := store.FedServedBySource(d, ago(30*24*time.Hour), "", "")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if truncated {
+		t.Errorf("truncated = true for a two-identity window under the cap")
 	}
 	if len(all) != 2 || all[0].FedUser != "hub-alice" || all[0].Counts.Requests != 2 ||
 		all[0].Counts.Prompt != 11 || all[1].FedUser != "hub-bob" {
 		t.Errorf("all = %+v", all)
 	}
-	one, err := store.FedServedBySource(d, ago(30*24*time.Hour), "", "hub-bob")
+	one, oneTruncated, err := store.FedServedBySource(d, ago(30*24*time.Hour), "", "hub-bob")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if oneTruncated {
+		t.Errorf("truncated = true for a read scoped to one identity")
 	}
 	if len(one) != 1 || one[0].Counts.Prompt != 4 {
 		t.Errorf("scoped = %+v", one)
