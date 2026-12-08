@@ -19,7 +19,9 @@
 // allows — no HTML escaping (marshalNoEscape keeps <, > and & verbatim),
 // and payloads that cannot carry a model field are not even parsed
 // (modelKeyMarker). A payload whose model fields already spell the member
-// name is not re-encoded at all: it is forwarded as it arrived (#183).
+// name is not re-encoded at all: it is forwarded as it arrived (#183) — unless
+// the payload spells "model" more often than the rewrite located fields, which
+// means a duplicate key is in there and the re-encode runs instead (#183).
 package proxy
 
 import (
@@ -71,8 +73,12 @@ func rewriteRespModel(body []byte, name string) []byte {
 	if json.Unmarshal(body, &m) != nil || m == nil {
 		return body
 	}
-	if !setModelFields(m, name) {
-		return body
+	changed, located := setModelFields(m, name)
+	if !changed {
+		if !hasUnlocatedModelKey(body, located) {
+			return body
+		}
+		collapseNestedModelKeys(m)
 	}
 	out, err := marshalNoEscape(m)
 	if err != nil {
@@ -98,8 +104,12 @@ func rewriteSSEModel(line []byte, name string) []byte {
 	if json.Unmarshal(payload, &m) != nil || m == nil {
 		return line
 	}
-	if !setModelFields(m, name) {
-		return line
+	changed, located := setModelFields(m, name)
+	if !changed {
+		if !hasUnlocatedModelKey(payload, located) {
+			return line
+		}
+		collapseNestedModelKeys(m)
 	}
 	out, err := marshalNoEscape(m)
 	if err != nil {
@@ -117,29 +127,39 @@ func rewriteSSEModel(line []byte, name string) []byte {
 // a string or any other non-object falls through unchanged. A field that
 // already holds the name is left alone and does not count as a change, so a
 // chunk that needs no rewriting is reported unchanged and the caller forwards
-// the upstream bytes untouched (#183). Reports whether anything changed.
+// the upstream bytes untouched (#183). Returns whether anything changed and
+// how many model fields the parse located — a "model" key at the top level or
+// inside message/response, whatever its value — which is what lets the caller
+// spot a duplicate "model" key without a second parse.
 //
 // Because a skipped field means UPSTREAM bytes are forwarded, a payload that
-// repeats the "model" key inside the SAME object keeps both copies: the map
-// round-trip used to collapse {"model":"evil","model":"member-x"} to the last
-// value alone, and now both keys reach the client. The relay relies on
-// consumers resolving duplicate keys last-wins, as every mainstream JSON
-// parser does (Go, JSON.parse, Python); a first-wins reader would act on the
-// upstream's earlier value. Detecting the duplicate by counting "model"
-// occurrences in the payload is NOT an option: a legitimate Anthropic or
+// repeats the "model" key inside the SAME object would deliver BOTH copies:
+// the map round-trip collapses {"model":"evil","model":"member-x"} to the last
+// value alone, but a skip never touches the bytes, and a first-wins reader
+// would act on the upstream's earlier value. So the caller refuses the skip
+// when the payload spells "model" more often than this function located a
+// field (hasUnlocatedModelKey) and re-encodes instead, which collapses the
+// duplicate to the value the decoder resolved. The comparison MUST stay against
+// the located count, never a fixed threshold: a legitimate Anthropic or
 // Responses chunk carries two model fields BY DESIGN (top-level plus
-// message.model / response.model), so a count would disable the fast path for
-// exactly the shapes this skip exists to speed up. Pinned by
-// TestRewriteDuplicateModelKeyForwardsBothKeys.
-func setModelFields(m map[string]json.RawMessage, name string) bool {
+// message.model / response.model), so "> 1" would disable the fast path for
+// exactly the shapes this skip exists to speed up. A false positive (a model
+// key in a position the relay does not stamp) costs the slower correct path,
+// never a wrong attribution. The check is lexical, so a duplicate whose earlier
+// key spells "model" with a unicode escape inside the key is not caught;
+// closing that would need a token-level scan of the payload. Pinned by
+// TestRewriteDuplicateModelKeyIsCollapsed.
+func setModelFields(m map[string]json.RawMessage, name string) (changed bool, located int) {
 	quoted, err := marshalNoEscape(name)
 	if err != nil {
-		return false
+		return false, 0
 	}
-	changed := false
-	if raw, ok := m["model"]; ok && isJSONString(raw) && !modelAlreadySet(raw, quoted) {
-		m["model"] = json.RawMessage(quoted)
-		changed = true
+	if raw, ok := m["model"]; ok {
+		located++
+		if isJSONString(raw) && !modelAlreadySet(raw, quoted) {
+			m["model"] = json.RawMessage(quoted)
+			changed = true
+		}
 	}
 	for _, key := range []string{"message", "response"} {
 		raw, ok := m[key]
@@ -150,7 +170,12 @@ func setModelFields(m map[string]json.RawMessage, name string) bool {
 		if json.Unmarshal(raw, &sub) != nil || sub == nil {
 			continue
 		}
-		if mr, ok := sub["model"]; !ok || !isJSONString(mr) || modelAlreadySet(mr, quoted) {
+		mr, ok := sub["model"]
+		if !ok {
+			continue
+		}
+		located++
+		if !isJSONString(mr) || modelAlreadySet(mr, quoted) {
 			continue
 		}
 		sub["model"] = json.RawMessage(quoted)
@@ -159,7 +184,52 @@ func setModelFields(m map[string]json.RawMessage, name string) bool {
 			changed = true
 		}
 	}
-	return changed
+	return changed, located
+}
+
+// hasUnlocatedModelKey reports whether a payload spells the "model" key more
+// often than setModelFields located a model field, which is the signature of a
+// duplicate "model" key inside one object: the decoder folds the duplicates
+// into a single map entry, so the located count cannot see past the last one.
+// Callers consult it ONLY on the no-op branch — the rewrite path re-encodes
+// anyway and would pay the scan for nothing — and treat true as "do not skip":
+// re-encoding collapses the duplicate to the value the decoder resolved
+// (last-wins, like every mainstream parser) instead of forwarding both keys.
+//
+// The count is deliberately generous rather than exact: it matches the marker
+// anywhere in the payload, so a "model" key in a position the relay does not
+// stamp (inside a choices entry, say) also refuses the skip. That costs the
+// slower correct path, never correctness — the attribution it produces is the
+// same one the skip would have asserted. Content cannot trip it: a quote inside
+// a JSON string is always escaped, so a completion that spells a model field in
+// its own text never matches the marker.
+func hasUnlocatedModelKey(payload []byte, located int) bool {
+	return bytes.Count(payload, modelKeyMarker) > located
+}
+
+// collapseNestedModelKeys folds the "message" and "response" objects back
+// through the decoder so a duplicate "model" key inside one of them collapses
+// to the resolved value. setModelFields only re-encodes those objects when it
+// changes a field, so on the guarded no-op branch they would still be the raw
+// bytes upstream sent, duplicates included: re-encoding the top-level map
+// alone fixes a top-level duplicate and leaves a nested one exactly as it
+// arrived. This is what the always-re-encode code did before #183, and it runs
+// only where hasUnlocatedModelKey already refused the skip, so the fast path
+// pays nothing.
+func collapseNestedModelKeys(m map[string]json.RawMessage) {
+	for _, key := range []string{"message", "response"} {
+		raw, ok := m[key]
+		if !ok {
+			continue
+		}
+		var sub map[string]json.RawMessage
+		if json.Unmarshal(raw, &sub) != nil || sub == nil {
+			continue
+		}
+		if out, err := marshalNoEscape(sub); err == nil {
+			m[key] = out
+		}
+	}
 }
 
 // modelAlreadySet reports whether a raw model value is ALREADY the bytes the
