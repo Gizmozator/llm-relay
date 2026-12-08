@@ -1,6 +1,6 @@
 # Usage recording & retention
 
-Two coupled loops: buffered write path (`internal/usage/recorder.go`) and retention purge (`internal/store/retention.go`). `usage_log` is the only unbounded table.
+Two coupled loops: buffered write path (`internal/usage/recorder.go`) and retention purge (`internal/store/retention.go`). `usage_log` is the only table retention bounds — `audit_log` is append-only by design and grows forever → [audit-log.md](audit-log.md).
 
 ## Recorder
 
