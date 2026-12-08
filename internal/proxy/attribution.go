@@ -45,6 +45,11 @@ var attributionParses atomic.Int64
 // parsed and rewritten like any other JSON reply (#137 comment fix).
 var modelKeyMarker = []byte(`"model"`)
 
+// modelDataPrefix is the SSE data-line prefix ssePayload splits on. copyStream
+// recognises the same prefix before it calls the rewriter; the rewriter checks it
+// again so it can never slice a non-data line out of range.
+var modelDataPrefix = []byte("data:")
+
 // marshalNoEscape re-encodes without the default HTML escaping: json.Marshal
 // turns <, > and & into \u003c, \u003e and \u0026 — inside re-emitted
 // RawMessage values that would corrupt completion content that merely
@@ -71,6 +76,16 @@ func rewriteRespModel(body []byte, name string) []byte {
 		return body
 	}
 	attributionParses.Add(1)
+	return rewriteRespModelMap(body, name)
+}
+
+// rewriteRespModelMap is the map round-trip: parse the whole body into
+// map[string]json.RawMessage, stamp the name, re-encode. It is the only path
+// there was before #198 and it stays as the fallback the splice drops to for any
+// payload it cannot prove safe to splice, so it is kept byte-exact (the
+// differential in attribution_splice_test.go compares against it). The caller
+// has already run the modelKeyMarker prefilter.
+func rewriteRespModelMap(body []byte, name string) []byte {
 	var m map[string]json.RawMessage
 	if json.Unmarshal(body, &m) != nil || m == nil {
 		return body
@@ -97,12 +112,37 @@ func rewriteRespModel(body []byte, name string) []byte {
 // single leading space as part of the framing, so consumers see no
 // difference.
 func rewriteSSEModel(line []byte, name string) []byte {
-	trimmed := bytes.TrimSpace(line)
-	payload := bytes.TrimSpace(trimmed[len("data:"):])
-	if !bytes.Contains(payload, modelKeyMarker) {
+	payload, ok := ssePayload(line)
+	if !ok || !bytes.Contains(payload, modelKeyMarker) {
 		return line
 	}
 	attributionParses.Add(1)
+	return rewriteSSEModelMap(line, name)
+}
+
+// ssePayload splits one SSE line into the JSON payload behind its `data:`
+// prefix, with the framing whitespace trimmed (the line keeps its trailing
+// newline, as copyStream writes it). ok=false for anything that is not a data
+// line: copyStream only calls the rewriter on lines it has already recognised,
+// and a line that is too short to carry the prefix is forwarded untouched rather
+// than sliced out of range.
+func ssePayload(line []byte) ([]byte, bool) {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) < len("data:") || !bytes.HasPrefix(trimmed, modelDataPrefix) {
+		return nil, false
+	}
+	return bytes.TrimSpace(trimmed[len("data:"):]), true
+}
+
+// rewriteSSEModelMap is the map round-trip for one SSE data line (see
+// rewriteRespModelMap): it re-encodes the payload and rebuilds the line with the
+// canonical "data: " spacing. Kept byte-exact as the splice's fallback and as the
+// differential's fixed target.
+func rewriteSSEModelMap(line []byte, name string) []byte {
+	payload, ok := ssePayload(line)
+	if !ok || !bytes.Contains(payload, modelKeyMarker) {
+		return line
+	}
 	var m map[string]json.RawMessage
 	if json.Unmarshal(payload, &m) != nil || m == nil {
 		return line
