@@ -682,15 +682,26 @@ func TestSpokePublishSetLifecycle(t *testing.T) {
 	}
 }
 
-func TestSpokePublishSetIgnoresSyntheticMembers(t *testing.T) {
+// TestSpokePublishSetHoldsGroupWithNonLocalMember is this file's
+// TestSpokePublishSetIgnoresSyntheticMembers, retargeted by #217: it used
+// to PIN the partial-merge behaviour — the fixture's group published its
+// merged entry from the local member alone (context 8192, the borrowed
+// member's 1024 dropped row-by-row) with `want none` for problems, i.e.
+// the silent shrink the ticket exists to kill. The isolation intent
+// ("a borrowed row must never be part of what THIS spoke shares — not even
+// through the merged entry") is kept and strengthened: the group now
+// publishes NOTHING and the hold is reported, group and offender named
+// (whole or not at all). Scope edges — synthetic-only groups, disabled
+// groups, federated=1 groups — are pinned in nonlocalshare217_test.go.
+func TestSpokePublishSetHoldsGroupWithNonLocalMember(t *testing.T) {
 	d := migratedDB(t)
 	b1, err := store.CreateBackend(d, "node-a", "http://127.0.0.1:1", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	// A borrowed (materialized) row on a synthetic backend: it may join a
-	// spoke-local group, but it must never be part of what THIS spoke
-	// shares (isolation point 1) — not even through the merged entry.
+	// spoke-local group only as hub-era legacy — on a spoke it makes the
+	// WHOLE group unshareable (#217), never merely excluded from the fold.
 	sb, err := store.CreateBackend(d, "federation: peer 7", "peer://7", "")
 	if err != nil {
 		t.Fatal(err)
@@ -711,19 +722,21 @@ func TestSpokePublishSetIgnoresSyntheticMembers(t *testing.T) {
 	if err := store.UpdateModelMeta(d, borrowed.ID, ptr(int64(1024)), nil, nil, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	newGroup(t, d, "mixpool", local.ID, borrowed.ID)
+	gid := newGroup(t, d, "mixpool", local.ID, borrowed.ID)
 
 	models, problems := publishSet(t, d)
-	if len(problems) != 0 {
-		t.Fatalf("problems = %v, want none", problems)
+	if len(models) != 0 {
+		t.Fatalf("published = %v, want nothing — a group with a non-local member publishes whole or not at all", names(models))
 	}
-	if strings.Join(names(models), ",") != "mixpool" {
-		t.Fatalf("published = %v, want mixpool", names(models))
+	if len(problems) != 1 || !hasStr(problems, "mixpool") || !hasStr(problems, "borrowed") {
+		t.Fatalf("problems = %v, want exactly one line naming mixpool and borrowed", problems)
 	}
-	for _, m := range models {
-		if m.Name == "mixpool" && m.ContextLength != 8192 {
-			t.Errorf("merged context = %d, want 8192 (the synthetic member's 1024 must not count)", m.ContextLength)
-		}
+	rep, err := store.SpokePublishReport(d, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := rep.Groups[gid]; st.Published || st.Problem != problems[0] {
+		t.Errorf("mixpool verdict = %+v, want held with the report's line", st)
 	}
 }
 
