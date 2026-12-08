@@ -1,10 +1,10 @@
-// Source pins for the #181 follow-up (sweep 3). #181's second pass made the
-// Servers row's Rotate token and Delete buttons `disabled={peerBusy(p.id)}`,
-// which reads as "the row guard owns the buttons" but only gates the CLICK:
-// ConfirmButton wires `disabled` to the <button disabled> attribute and nothing
-// else, and its 3 s auto-disarm timer keeps running while the button is
-// disabled. With a static key the fiber survives the guard landing, so the arm
-// survives with it:
+// Source pins for the #181 follow-up (sweep 3), re-pointed at #197's mechanism.
+// #181's second pass made the Servers row's Rotate token and Delete buttons
+// `disabled={peerBusy(p.id)}`, which reads as "the row guard owns the buttons"
+// but only gates the CLICK: ConfirmButton wires `disabled` to the <button
+// disabled> attribute and nothing else, and its 3 s auto-disarm timer keeps
+// running while the button is disabled. With a static key the fiber survives the
+// guard landing, so the arm survives with it:
 //
 //   arm Rotate → click the row's enable Toggle (nothing pending yet, so it
 //   passes) → peerBusy flips true, Rotate renders disabled but STILL ARMED →
@@ -13,19 +13,32 @@
 //   gate #181 exists for. Delete was one click from permanently removing the
 //   peer the same way.
 //
-// The fix folds the guard state into the key (confirmKey, the Keys page's helper
-// for exactly this — "disabled clears the button, not the arm"), so the button
-// remounts unarmed when the guard lands. Pinned as a property, not a string: the
-// key expressions are read out of the source and EVALUATED under both guard
-// states, so a key that merely mentions the guard but ignores it fails too.
-// Same seam as fedRowGuard181.test.ts (the runner has no DOM).
+// The property is unchanged: an arm must not outlive the guard that was supposed
+// to stop it. What changed in #197 is who enforces it. The guard used to be
+// folded into the React `key` so the button remounted when the guard landed;
+// now ConfirmButton labels the arm with the identity it was armed for, renders
+// armed only while that label matches the `identity` prop, and CLEARS the record
+// when the identity changes — so the guard rides the identity and the arm is
+// destroyed the moment it changes, not merely hidden until it comes back. No
+// remount is required, and no call site has to remember to key anything. These
+// pins moved from `key={…}` to `identity={…}` with it, and each still evaluates
+// the real expression under both guard states: a guard-blind identity fails
+// exactly as a guard-blind key did.
+//
+// Same seam as fedRowGuard181.test.ts (the runner has no DOM), plus one step up:
+// the round-trip pin below runs ConfirmButton's OWN arm state machine — the
+// statements between its `useState` and its `armed` derivation, read out of
+// ui.tsx and evaluated against a fake `useState` — because "inert while the
+// guard is down" and "gone once the guard lifts" are the same thing to a test
+// that only ever renders one guard state.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { confirmKey } from './pages/keyRows.ts';
+import { armFor, confirmKey, IDLE_ARM, isArmed, type ArmRecord } from './components/confirm.ts';
 
 const src = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
 const fed = src('./pages/AdminFederation.tsx');
+const ui = src('./components/ui.tsx');
 
 // The Servers row's actions cell, anchored on the rotate call itself so the
 // hub-connection cell above it (which also has an actions cell) cannot answer
@@ -49,30 +62,34 @@ const buttonTag = (label: string): string => {
   return cell.slice(start, end);
 };
 
-/** The `key={...}` expression of one button, brace-matched so a template
+/** The `identity={...}` expression of one button, brace-matched so a template
  *  literal inside the expression (`${p.id}`) does not end the capture early. */
-const keyExpr = (label: string): string => {
+const identityExpr = (label: string): string => {
   const tag = buttonTag(label);
-  const at = tag.indexOf('key={');
-  assert.ok(at >= 0, `the ${label} button still carries a key expression`);
+  const at = tag.indexOf('identity={');
+  assert.ok(
+    at >= 0,
+    `the ${label} button still carries an identity expression (#197: the identity is what an arm is labelled with)`,
+  );
   let depth = 0;
-  for (let i = at + 4; i < tag.length; i++) {
+  for (let i = at + 9; i < tag.length; i++) {
     if (tag[i] === '{') depth += 1;
     else if (tag[i] === '}') {
       depth -= 1;
-      if (depth === 0) return tag.slice(at + 5, i);
+      if (depth === 0) return tag.slice(at + 10, i);
     }
   }
-  return assert.fail(`the ${label} button's key expression is balanced`) as never;
+  return assert.fail(`the ${label} button's identity expression is balanced`) as never;
 };
 
 /**
- * Evaluate one button's key expression the way the render would: `confirmKey`
- * is the real helper, `peerBusy` is the row guard stubbed to one state, `p` is a
- * stand-in peer. A key that does not depend on the guard returns the same string
- * for both states — which is the bug, not a limitation of the harness.
+ * Evaluate one button's identity expression the way the render would:
+ * `confirmKey` is the real helper, `peerBusy` is the row guard stubbed to one
+ * state, `p` is a stand-in peer. An identity that does not depend on the guard
+ * returns the same string for both states — which is the bug, not a limitation
+ * of the harness.
  */
-const evalKey = (expr: string, busy: boolean): string =>
+const evalIdentity = (expr: string, busy: boolean): string =>
   new Function('confirmKey', 'peerBusy', 'p', `return (${expr});`)(
     confirmKey,
     () => busy,
@@ -81,33 +98,163 @@ const evalKey = (expr: string, busy: boolean): string =>
 
 const LABELS = ['Rotate token', 'Delete'];
 
-test('#181 an arm cannot outlive the row guard: both keys change when the guard lands', () => {
-  // React reuses a fiber when the key and the component type match, and the arm
-  // lives in that fiber. A key that is the same string before and after the
-  // guard lands keeps the arm; a key that changes remounts the button and the
-  // arm starts false. That is the whole property, and it is what the static
-  // `peer-<id>-rotate` / `peer-<id>-delete` keys did not have.
+test('#181 an arm cannot outlive the row guard: both identities change when the guard lands', () => {
+  // The arm is labelled with the identity of the render that armed it, so an
+  // identity that is the same string before and after the guard lands keeps the
+  // arm; one that changes makes the arm inert. That is the whole property, and
+  // it is what a static identity would not have.
   for (const label of LABELS) {
-    const expr = keyExpr(label);
-    const idle = evalKey(expr, false);
-    const busy = evalKey(expr, true);
-    assert.notEqual(idle, busy, `${label}: key ${idle} in both guard states — an arm made while idle survives the guard landing`);
+    const expr = identityExpr(label);
+    const idle = evalIdentity(expr, false);
+    const busy = evalIdentity(expr, true);
+    assert.notEqual(idle, busy, `${label}: identity ${idle} in both guard states — an arm made while idle survives the guard landing`);
   }
 });
 
-test('#181 the guard transition remounts both buttons (no fiber survives)', () => {
-  // React's keyed-child rule, modelled: a new child reuses an old fiber only
-  // when the key matches (every child here is a ConfirmButton, so the type
-  // always matches). Both buttons render unconditionally, so the transition the
-  // guard causes is idle→busy over the same two children.
-  const oldChildren = LABELS.map((label) => ({ label, key: evalKey(keyExpr(label), false) }));
-  const newChildren = LABELS.map((label) => ({ label, key: evalKey(keyExpr(label), true) }));
-  const prior = new Map(oldChildren.map((c) => [c.key, c.label]));
-  for (const child of newChildren) {
+test('#181 an arm made while idle is inert once the guard lands', () => {
+  // The weaker half of the property, stated as what it actually proves: arm
+  // under the idle identity, the guard lands, the same button renders with the
+  // busy identity and is not armed — even though React reused its fiber (the
+  // cell does not change shape, so it does). This is only INERTNESS WHILE THE
+  // GUARD IS DOWN: it says nothing about what the button shows once the guard
+  // lifts, and an arm that is merely hidden passes it. The round-trip pin below
+  // is the one that stands in for the old "the guard transition remounts both
+  // buttons" guarantee.
+  for (const label of LABELS) {
+    const expr = identityExpr(label);
+    const armed = armFor(evalIdentity(expr, false));
     assert.equal(
-      prior.get(child.key),
-      undefined,
-      `${child.label} reused the fiber of ${String(prior.get(child.key))} when the guard landed — its arm survived`,
+      isArmed(armed, evalIdentity(expr, true)),
+      false,
+      `${label} was still armed after the guard landed — one click from firing it with no second confirm`,
+    );
+    // …and arming under the guard does not fit the button once the guard lifts.
+    assert.equal(isArmed(armFor(evalIdentity(expr, true)), evalIdentity(expr, false)), false);
+  }
+});
+
+// --- the component's own arm state machine -----------------------------------
+
+/**
+ * ConfirmButton's arm logic between its `useState` and its `armed` derivation,
+ * read out of ui.tsx and evaluated rather than restated: the arm record, the
+ * render-phase reset, and the derivation, run against a fake `useState` so a
+ * test can render the same fiber several times with different identities. A
+ * component that drops the reset, or moves it into an effect (which lands after
+ * paint and so leaves the window open), dies here instead of in a hand-written
+ * model of what the component is assumed to do.
+ *
+ * The auto-disarm effect is deliberately NOT run: no timer expires inside a
+ * simulated render, which is exactly the #181 case — the PATCH lands well under
+ * ARM_WINDOW_MS. The timer's own behaviour is pinned in confirmIdentity197.test.ts.
+ */
+const armMachine = (): (() => Fibre) => {
+  const start = ui.indexOf('const [arm, setArm] = useState<ArmRecord>(IDLE_ARM);');
+  assert.ok(
+    start > 0,
+    'ConfirmButton still keeps its arm in an ArmRecord useState — the extraction that runs the real arm logic (#197)',
+  );
+  const derived = ui.indexOf('const armed = ', start);
+  assert.ok(derived > start, 'ConfirmButton still derives `armed` in its body (#197)');
+  const end = ui.indexOf(';', derived);
+  // The only TypeScript left in the slice is the useState type argument.
+  const body = ui.slice(start, end + 1).replace('useState<ArmRecord>', 'useState');
+  assert.ok(
+    /setArm\(armFor\(identity\)\);/.test(ui),
+    'arming still labels the record with the identity being rendered (#197)',
+  );
+  let run: (
+    useState: (init: unknown) => [unknown, (next: unknown) => void],
+    identity: string,
+    idle: ArmRecord,
+    derive: (arm: ArmRecord, identity: string) => boolean,
+    toast: () => unknown,
+  ) => boolean;
+  try {
+    run = new Function(
+      'useState',
+      'identity',
+      'IDLE_ARM',
+      'isArmed',
+      'useToast',
+      `${body}\nreturn armed;`,
+    ) as typeof run;
+  } catch (e) {
+    return assert.fail(`ConfirmButton's arm state is no longer plain JS between its useState and its derivation: ${String(e)}`) as never;
+  }
+  const armOnClick = new Function('setArm', 'identity', 'armFor', 'setArm(armFor(identity));') as (
+    setArm: (next: unknown) => void,
+    identity: string,
+    armFor: (identity: string) => ArmRecord,
+  ) => void;
+
+  return () => {
+    const slots: unknown[] = [];
+    let cursor = 0;
+    let renderPhase = false;
+    let setArm = (_next: unknown): void => assert.fail('no render has run yet');
+    const useState = (init: unknown): [unknown, (next: unknown) => void] => {
+      if (cursor >= slots.length) slots.push(init);
+      const slot = cursor;
+      cursor += 1;
+      const set = (next: unknown): void => {
+        slots[slot] = next;
+        renderPhase = true;
+      };
+      if (slot === 0) setArm = set;
+      return [slots[slot], set];
+    };
+    const fibre: Fibre = {
+      render(identity: string): boolean {
+        for (let pass = 0; pass < 8; pass++) {
+          renderPhase = false;
+          cursor = 0;
+          const armed = run(useState, identity, IDLE_ARM, isArmed, () => ({ push: () => {} }));
+          if (!renderPhase) return armed;
+        }
+        throw new Error('ConfirmButton never settles: its render-phase update re-renders forever');
+      },
+      click(identity: string): void {
+        // The arming branch of the real onClick (the button is unarmed here, so
+        // the confirming branch — setArm(IDLE_ARM) — is not the one under test).
+        armOnClick(setArm, identity, armFor);
+      },
+    };
+    return fibre;
+  };
+};
+
+interface Fibre {
+  /** One render with `identity`; returns what the component computed for `armed`. */
+  render(identity: string): boolean;
+  /** The first click, which arms the button for `identity`. */
+  click(identity: string): void;
+}
+
+test('#181 an arm made while idle is GONE when the guard lifts, not merely hidden', () => {
+  // The full #181 sequence, rendered: arm Rotate while the row is idle → the
+  // enable Toggle lands the guard (the button renders unarmed and disabled) →
+  // the PATCH finishes inside the 3 s window → the guard lifts and the identity
+  // is the same string it was before. If the arm was only made inert by the
+  // derivation, the record is still in the fiber and comes back with the
+  // identity — "Confirm?" with no second click spent, one click from minting a
+  // token. The old remount-on-guard-transition closed this by destroying the
+  // fiber; the component now has to destroy the arm, so this renders the round
+  // trip idle → busy → idle and requires the button to be unarmed at the end.
+  const armFibre = armMachine();
+  for (const label of LABELS) {
+    const expr = identityExpr(label);
+    const idle = evalIdentity(expr, false);
+    const busy = evalIdentity(expr, true);
+    const fibre = armFibre();
+    assert.equal(fibre.render(idle), false, `${label} starts unarmed`);
+    fibre.click(idle);
+    assert.equal(fibre.render(idle), true, `${label} arms on the first click`);
+    assert.equal(fibre.render(busy), false, `${label} is inert while the guard is down`);
+    assert.equal(
+      fibre.render(idle),
+      false,
+      `RESURRECTION: ${label} is armed again after idle → busy → idle — the arm made before the guard landed is still in the fiber, so one click now fires it (#181)`,
     );
   }
 });
@@ -116,48 +263,58 @@ test('#181 the two arms stay disjoint in every guard state', () => {
   // The action prefix's job, unchanged by the guard fold: Rotate's arm must
   // never surface as an armed Delete (the #148 shape on the Keys page, where the
   // live→revoked swap handed an armed Revoke to Delete). Checked across the
-  // cross-product so a guard-blind key cannot slip through either.
+  // cross-product so a guard-blind identity cannot slip through either.
   for (const before of [false, true]) {
     for (const after of [false, true]) {
-      const rotate = evalKey(keyExpr('Rotate token'), before);
-      const del = evalKey(keyExpr('Delete'), after);
+      const rotate = evalIdentity(identityExpr('Rotate token'), before);
+      const del = evalIdentity(identityExpr('Delete'), after);
       assert.notEqual(rotate, del, `rotate(${before}) and delete(${after}) collide on ${rotate}`);
     }
   }
 });
 
-test('#181 the key reads the SAME guard the affordance reads', () => {
-  // A key that changes on some other signal would remount at the wrong moment
-  // and the hole would reopen quietly: the guard is `peerBusy(p.id)`, and the
-  // same expression gates the click. If `disabled` is dropped, the affordance
-  // disappears and this pin goes with it.
+test('#181 the identity reads the SAME guard the affordance reads', () => {
+  // An identity that changed on some other signal would disarm at the wrong
+  // moment and the hole would reopen quietly: the guard is `peerBusy(p.id)`, and
+  // the same expression gates the click. If `disabled` is dropped, the
+  // affordance disappears and this pin goes with it.
   for (const label of LABELS) {
     const tag = buttonTag(label);
     assert.match(tag, /disabled=\{peerBusy\(p\.id\)\}/, `${label} is still gated by the row guard`);
     assert.match(
-      keyExpr(label),
+      identityExpr(label),
       /peerBusy\(p\.id\)/,
-      `${label}'s key is derived from the row guard, not from a constant`,
+      `${label}'s identity is derived from the row guard, not from a constant`,
     );
   }
 });
 
 test('#181 the guard fold goes through the shared confirmKey helper', () => {
-  // One home for the rule (keyRows.ts): the Keys page and this row must not grow
-  // two spellings of "arm dies with the guard", or only one of them gets fixed.
+  // One home for the rule (components/confirm.ts, beside ConfirmButton since
+  // #197): this row and the Keys page must not grow two spellings of "arm dies
+  // with the guard", or only one of them gets fixed.
   for (const [label, action] of [
     ['Rotate token', 'rotate'],
     ['Delete', 'delete'],
   ] as const) {
     assert.match(
-      keyExpr(label),
+      identityExpr(label),
       new RegExp(`^confirmKey\\('${action}',`),
-      `${label} keys itself through confirmKey('${action}, <guard>)`,
+      `${label} identifies itself through confirmKey('${action}, <guard>)`,
     );
   }
   assert.equal(
-    (fed.match(/confirmKey\(/g) ?? []).length,
+    (actionsCell().match(/confirmKey\(/g) ?? []).length,
     2,
-    'exactly the two armable buttons in this cell derive their key from confirmKey',
+    'exactly the two armable buttons in this cell derive their identity from confirmKey — nothing else in the cell may hand-roll one',
+  );
+  // The hub-connection row's Delete joined the helper in #197 (it names its
+  // connection in its identity), so the file's total is three: two here, one
+  // there. A fourth confirmKey( means a new armable button — fine; a hand-rolled
+  // identity string next to these is what this pin is guarding against.
+  assert.equal(
+    (fed.match(/confirmKey\(/g) ?? []).length,
+    3,
+    'the Servers cell pair plus the hub-connection Delete are the only confirmKey users on this page',
   );
 });

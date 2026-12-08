@@ -22,6 +22,7 @@ import { useLoad } from '../useLoad';
 import type { LoadState } from '../useLoad';
 import { useToast, staleRefresh } from './Toast';
 import { Banner, ConfirmButton, CopyField, Empty, Field, Loading, Modal } from './ui';
+import { confirmKey } from './confirm';
 
 export default function PeeringSection() {
   const toast = useToast();
@@ -219,12 +220,14 @@ function LinkPanel({
                       Edit
                     </button>
                     <ConfirmButton
+                      identity={confirmKey('rotate', busy[l.id] ? 'busy' : undefined)}
                       label="Rotate"
                       title="Rotate this link's token? The partner must adopt the new token or its proofs stop verifying."
                       disabled={busy[l.id]}
                       onConfirm={() => onRotate(l)}
                     />
                     <ConfirmButton
+                      identity={confirmKey('kick', busy[l.id] ? 'busy' : undefined)}
                       label="Kick"
                       title="Drop the live channel now? The partner reconnects immediately unless the link is disabled."
                       disabled={busy[l.id] || !l.connected}
@@ -244,6 +247,7 @@ function LinkPanel({
                       {l.enabled ? 'Disable' : 'Enable'}
                     </button>
                     <ConfirmButton
+                      identity={confirmKey('delete', busy[l.id] ? 'busy' : undefined)}
                       label="Delete"
                       title="Delete this link? Its shared models vanish from the partner and the partner's rows are removed here."
                       disabled={busy[l.id]}

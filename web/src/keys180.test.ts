@@ -107,9 +107,10 @@ test('#180 Rotate token arms before it invalidates the live credential', () => {
   );
   assert.match(block, /disabled=\{pending\[`peer-\$\{p\.id\}`\] !== undefined\}/);
   assert.match(block, /onConfirm=\{\(\) => rotatePeer\(p\.id, p\.name\)\}/);
-  // Arm must not survive the row guard landing (the #148 remount rule), and the
-  // namespace is per action so no other button can inherit the arm.
-  assert.match(block, /key=\{confirmKey\('rotate', pending\[`peer-\$\{p\.id\}`\]\)\}/);
+  // Arm must not survive the row guard landing (the guard rides the arm's
+  // identity — #181 through #197), and the namespace is per action so no other
+  // button can inherit the arm.
+  assert.match(block, /identity=\{confirmKey\('rotate', pending\[`peer-\$\{p\.id\}`\]\)\}/);
 });
 
 test('#180 the rotate confirm names the blast radius', () => {

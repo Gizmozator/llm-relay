@@ -5,7 +5,8 @@ import { Link } from 'react-router-dom';
 import { api, errMsg } from '../api';
 import { fmtAgo, fmtDateTime } from '../format';
 import { apiBaseUrl } from '../relayurl';
-import { confirmKey, keyDeletable, keyListView } from './keyRows';
+import { keyDeletable, keyListView } from './keyRows';
+import { confirmKey } from '../components/confirm';
 import { useLoad } from '../useLoad';
 import { useToast, staleRefresh } from '../components/Toast';
 import {
@@ -357,14 +358,14 @@ export default function KeysPage() {
                       </td>
                       <td className="actions">
                         {!k.revoked_at && (
-                          // key: remount on guard-state change clears a stale
-                          // arm — an armed Revoke that went disabled mid-arm
-                          // must not come back armed when the guard lifts. The
-                          // action prefix keeps this key namespace disjoint from
-                          // Delete's below, so a live→revoked transition cannot
-                          // hand its armed fiber to the Delete button (#148).
+                          // identity: the arm is labelled with what it was armed
+                          // for, so an armed Revoke cannot surface as an armed
+                          // Delete when the live→revoked swap reuses the fiber
+                          // (#148), and folding the row guard in drops an arm
+                          // made before that guard landed (#181: disabled clears
+                          // the button, not the arm).
                           <ConfirmButton
-                            key={confirmKey('revoke', pending[`key-${k.id}`])}
+                            identity={confirmKey('revoke', pending[`key-${k.id}`])}
                             label="Revoke"
                             disabled={pending[`key-${k.id}`] !== undefined}
                             onConfirm={() => revoke(k.id)}
@@ -372,14 +373,14 @@ export default function KeysPage() {
                         )}
                         {keyDeletable(k) && (
                           // Same row guard tag as Revoke above: one action per
-                          // row at a time (#55), and the same remount-on-guard-
-                          // change key so an arm made before the guard landed
-                          // cannot survive it. The `delete-` prefix is what makes
-                          // that key disjoint from Revoke's: without it both
-                          // buttons read 'idle' and React reuses the Revoke fiber
-                          // across the live→revoked swap, armed state included.
+                          // row at a time (#55), and the same guard in the
+                          // identity so an arm made before the guard landed
+                          // cannot survive it. The `delete-` prefix is what
+                          // keeps this identity disjoint from Revoke's: without
+                          // it the two collide and a reused fiber hands one
+                          // action's arm to the other (#148).
                           <ConfirmButton
-                            key={confirmKey('delete', pending[`key-${k.id}`])}
+                            identity={confirmKey('delete', pending[`key-${k.id}`])}
                             label="Delete"
                             title="Remove this revoked key for good — it cannot be recovered."
                             disabled={pending[`key-${k.id}`] !== undefined}
@@ -480,24 +481,24 @@ export default function KeysPage() {
                           {/* One row-level guard covers both actions: while
                               either holds the row, both buttons go inert and
                               begin() refuses the other (#55). Both ConfirmButtons
-                              remount on guard change (key): an arm made before the
-                              guard landed must not survive it (scan2 ocr round —
-                              disabled clears the button, not the arm), and the
-                              per-action namespace keeps the two arms disjoint, so
-                              Rotate cannot inherit Delete's arm when the row
-                              re-renders (#148 rule). Rotate is armed for the same
-                              reason Delete is (#180): it invalidates a live
-                              credential, and the blast radius is the peer's
+                              label their arm with the guard (identity), so an arm
+                              made before the guard landed does not survive it
+                              (scan2 ocr round — disabled clears the button, not
+                              the arm), and the per-action namespace keeps the two
+                              arms disjoint, so Rotate cannot inherit Delete's arm
+                              when the row re-renders (#148 rule). Rotate is armed
+                              for the same reason Delete is (#180): it invalidates
+                              a live credential, and the blast radius is the peer's
                               tunnel, not this browser. */}
                           <ConfirmButton
-                            key={confirmKey('rotate', pending[`peer-${p.id}`])}
+                            identity={confirmKey('rotate', pending[`peer-${p.id}`])}
                             label={pending[`peer-${p.id}`] === 'rotate' ? 'Rotating…' : 'Rotate token'}
                             title="Rotating invalidates the current token immediately — the spoke's tunnel drops and it cannot reconnect until its owner is given the new token."
                             disabled={pending[`peer-${p.id}`] !== undefined}
                             onConfirm={() => rotatePeer(p.id, p.name)}
                           />
                           <ConfirmButton
-                            key={confirmKey('delete', pending[`peer-${p.id}`])}
+                            identity={confirmKey('delete', pending[`peer-${p.id}`])}
                             label={pending[`peer-${p.id}`] === 'delete' ? 'Deleting…' : 'Delete'}
                             disabled={pending[`peer-${p.id}`] !== undefined}
                             onConfirm={() => deletePeer(p.id)}

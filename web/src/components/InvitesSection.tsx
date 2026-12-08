@@ -6,6 +6,7 @@ import { DISPLAY_NAME_MAX_BYTES, fmtDateTime, utf8ByteLen } from '../format';
 import { useLoad } from '../useLoad';
 import { useToast } from './Toast';
 import { Banner, ConfirmButton, CopyField, Empty, Field, Loading, Modal } from './ui';
+import { confirmKey } from './confirm';
 
 /** Status → badge class (same visual language as the Users page: ok =
  *  live, err = dead-by-hand, warn = dead-by-clock; used is a plain chip —
@@ -111,6 +112,7 @@ export default function InvitesSection() {
                     <td className="actions">
                       {inv.status === 'unused' && (
                         <ConfirmButton
+                          identity={confirmKey('revoke', revoking[inv.id] ? 'busy' : undefined)}
                           label="Revoke"
                           disabled={Boolean(revoking[inv.id])}
                           onConfirm={() => revoke(inv)}

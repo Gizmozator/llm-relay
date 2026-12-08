@@ -59,26 +59,28 @@ test('#181 the arm explains what rotating costs the peer', () => {
 });
 
 test('#181 the two arms are namespaced per action and die when the guard lands', () => {
-  // ConfirmButton keeps its arm in its own fiber, and a fiber is reused by key.
+  // ConfirmButton keeps its arm in its own fiber, and a fiber is reused by key
+  // or by index, so since #197 the arm carries the identity it was armed for.
   // The Servers rows are keyed by peer id (<Fragment key={p.id}>), so a poll
   // cannot hand one row's arm to another row, and the action prefix keeps the two
   // arms in one cell disjoint — the #148 shape from the Keys page (Revoke and
   // Delete share one cell and the live→revoked swap handed an armed Revoke to the
-  // Delete button). The guard state is in the key too: `disabled` gates the click
-  // but leaves an existing arm armed, so a static key let one click fire the
-  // action after the guard lifted. The property itself (keys differ per guard
-  // state, evaluated) is pinned in fedArmGuard181.test.ts; this pin keeps the
-  // shape visible next to the gate it protects.
+  // Delete button). The guard state rides the identity too: `disabled` gates the
+  // click but leaves an existing arm armed, so an identity that ignored the
+  // guard let one click fire the action after the guard lifted. The property
+  // itself (identities differ per guard state, evaluated) is pinned in
+  // fedArmGuard181.test.ts; this pin keeps the shape visible next to the gate it
+  // protects.
   const cell = actionsCell();
   assert.match(
     cell,
-    /key=\{confirmKey\('rotate', peerBusy\(p\.id\) \? 'busy' : undefined\)\}/,
-    'the rotate arm key carries its own action and the row guard',
+    /identity=\{confirmKey\('rotate', peerBusy\(p\.id\) \? 'busy' : undefined\)\}/,
+    'the rotate arm identity carries its own action and the row guard',
   );
   assert.match(
     cell,
-    /key=\{confirmKey\('delete', peerBusy\(p\.id\) \? 'busy' : undefined\)\}/,
-    'the delete arm key is namespaced so the two arms stay disjoint',
+    /identity=\{confirmKey\('delete', peerBusy\(p\.id\) \? 'busy' : undefined\)\}/,
+    'the delete arm identity is namespaced so the two arms stay disjoint',
   );
 });
 
@@ -92,8 +94,19 @@ test('#181 confirming still does exactly what the old click did', () => {
 test('#181 both admin rotate doors now ask', () => {
   // The peering drawer already did this; the federation registry was the one
   // left behind. If either regresses to one click, say so.
+  //
+  // The pattern has to require the COMPONENT, not the words: `label="Rotate"`
+  // and a `title` are what a plain one-click `<button>` can copy verbatim, and a
+  // relaxed `label="Rotate"\s+title="` stayed green when the drawer's Rotate was
+  // demoted to exactly that. `[^>]*` cannot step out of the tag, so the label
+  // and the title must belong to this `<ConfirmButton>` — and the bound keeps a
+  // far-away ConfirmButton from answering for a nearby button.
   const peering = src('./components/PeeringSection.tsx');
-  assert.match(peering, /<ConfirmButton\s+label="Rotate"\s+title="/, 'peering Rotate still confirms');
+  assert.match(
+    peering,
+    /<ConfirmButton\b[^>]*\blabel="Rotate"[^>]*\btitle="[^"]{10,}"/,
+    'peering Rotate is still a ConfirmButton that confirms and explains itself',
+  );
   assert.match(
     rotateTag(),
     /^<ConfirmButton[\s\S]*\btitle="/,

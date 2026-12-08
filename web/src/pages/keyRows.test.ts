@@ -6,7 +6,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { confirmKey, keyDeletable, keyListView } from './keyRows.ts';
+import { armFor, confirmKey, isArmed } from '../components/confirm.ts';
+import { keyDeletable, keyListView } from './keyRows.ts';
 import type { ApiKey } from '../api';
 
 const key = (id: number, over: { revoked_at?: string | null; has_usage?: boolean } = {}) => ({
@@ -124,22 +125,21 @@ test('the delete refresh is awaited before the success toast (#141)', () => {
   assert.match(purge, /await keys\.reloadAsync\(\);\s*\n\s*toast\.push\('success'/);
 });
 
-// --- the ConfirmButton key namespace (#148 review) ---------------------------
+// --- the ConfirmButton identity namespace (#148 review, #197 mechanism) ------
 // Revoke and Delete live in the same cell and exactly one of them renders, so a
-// live→revoked transition hands React `[Revoke, -, -]` and asks for `[-, Delete, -]`.
-// React matches children of the same array by key, and a key match with the same
-// component type makes it REUSE the old fiber rather than mount a new one — so a
-// shared key namespace carries the Revoke's `armed` state onto the Delete button.
-// That is one click from a permanent purge, and it is reachable without the user
-// touching Delete: arm Revoke, then let a concurrent reload (another tab, or the
-// fire-and-forget keys.reload() after a create) bring the row back revoked.
+// live→revoked transition hands React `[Revoke, -, -]` and asks for
+// `[-, Delete, -]`. Whatever React reuses there, the arm must not come along,
+// and since #197 it cannot be the React key that decides: ConfirmButton labels
+// the arm with the identity it was armed for and renders armed only while that
+// label matches the identity it is now rendered with. So the identities of the
+// buttons in one cell must be disjoint, and an identity must change when the row
+// guard lands (#181: `disabled` gates the click, nothing else — an arm made
+// before the guard arrived would otherwise still be armed when it lifted).
 //
-// The tests below pin the invariant the fix rests on. There is no DOM harness in
-// this suite (node --test only, same seam as MyServers.test.ts), so the
-// reconciliation itself is modelled by the small matcher under
-// `fiberSurvivesTransition` — it encodes the rule above, and the mutation proof
-// in the ticket report shows the assertion is load-bearing: give confirmKey back
-// its old action-blind body and the model reports the fiber as reused.
+// Pinned as pure logic here, the same seam as the list policy above (no DOM
+// harness); confirmIdentity197.test.ts checks the component's own derivation
+// against a fiber React actually reused. Mutating confirmKey back to its old
+// action-blind body kills the tests below, and so does a guard-blind one.
 
 /** Every guard value the row's pending map can hold for a key row. */
 const GUARDS = [undefined, 'create', 'revoke', 'rotate', 'delete'];
@@ -148,9 +148,9 @@ const GUARDS = [undefined, 'create', 'revoke', 'rotate', 'delete'];
  *  gained 'rotate' in #180, so the disjointness rule has to cover it too. */
 const ACTIONS = ['revoke', 'delete', 'rotate'] as const;
 
-test('Revoke and Delete can never be handed the same React key', () => {
+test('Revoke and Delete can never be handed the same identity', () => {
   // The whole fix in one line: for every guard state, the two actions in the
-  // cell must produce different keys — otherwise React may match them.
+  // cell must produce different identities — otherwise one arm fits both.
   for (const guard of GUARDS) {
     assert.notEqual(
       confirmKey('revoke', guard),
@@ -160,26 +160,26 @@ test('Revoke and Delete can never be handed the same React key', () => {
   }
 });
 
-test('the key namespace is injective over (action, guard)', () => {
-  // Stronger than pairwise: no two distinct (action, guard) pairs share a key,
-  // so a fiber can never be handed to a different action OR survive a change of
-  // guard — which is the remount the key was added for in the first place.
+test('the identity namespace is injective over (action, guard)', () => {
+  // Stronger than pairwise: no two distinct (action, guard) pairs share an
+  // identity, so an arm can never fit a different action OR survive a change of
+  // guard — which is the #181 half of the rule.
   const seen = new Map<string, string>();
   for (const action of ACTIONS) {
     for (const guard of GUARDS) {
-      const key = confirmKey(action, guard);
+      const identity = confirmKey(action, guard);
       const owner = `${action}/${String(guard)}`;
-      const prior = seen.get(key);
-      assert.equal(prior, undefined, `${key} claimed by ${prior} and ${owner}`);
-      seen.set(key, owner);
+      const prior = seen.get(identity);
+      assert.equal(prior, undefined, `${identity} claimed by ${prior} and ${owner}`);
+      seen.set(identity, owner);
     }
   }
-  assert.equal(seen.size, ACTIONS.length * GUARDS.length, 'every pair produced its own key');
+  assert.equal(seen.size, ACTIONS.length * GUARDS.length, 'every pair produced its own identity');
 });
 
-test('a guard that lands mid-arm still remounts the button', () => {
-  // The original purpose of the key, kept intact by the prefix: an arm made
-  // before the row guard arrived must not survive it.
+test('a guard that lands mid-arm changes the identity the arm is labelled with', () => {
+  // The original purpose of the guard fold, kept intact by the prefix: an arm
+  // made before the row guard arrived must not survive it.
   for (const action of ACTIONS) {
     assert.notEqual(confirmKey(action, undefined), confirmKey(action, 'revoke'));
     assert.notEqual(confirmKey(action, undefined), confirmKey(action, 'delete'));
@@ -188,19 +188,19 @@ test('a guard that lands mid-arm still remounts the button', () => {
 
 /**
  * React's keyed-array rule for this shape: a new child reuses an existing fiber
- * only when the key matches and the component type matches. Returns the label of
- * the old button whose fiber survived the transition, or null when nothing was
- * reused (a fresh mount, so `armed` starts false).
+ * when the key matches and the component type matches — and since #197 the cell
+ * passes no key at all, so an unkeyed child reuses the fiber at its own index.
+ * Returns the label of the old button whose fiber survived, or null when nothing
+ * was reused. Either way the arm now has to survive on its own merits.
  */
 function fiberSurvivesTransition(
-  oldChildren: { label: string; key: string }[],
-  newChildren: { label: string; key: string }[],
+  oldChildren: { label: string; identity: string; key: string | null; index: number }[],
+  newChildren: { label: string; identity: string; key: string | null; index: number }[],
 ): string | null {
-  const byKey = new Map(oldChildren.map((c) => [c.key, c]));
   for (const child of newChildren) {
-    const prior = byKey.get(child.key);
-    // Same type here means the same component: every cell child is a
-    // ConfirmButton, so a key match is a reuse.
+    const prior = oldChildren.find((c) =>
+      child.key === null ? c.index === child.index : c.key === child.key,
+    );
     if (prior) return prior.label;
   }
   return null;
@@ -210,14 +210,15 @@ function fiberSurvivesTransition(
  *  Revoke only while the key is live, Delete only when `keyDeletable` says so.
  *  (The cell's third child is a plain span — it holds no arm, so it is out of
  *  scope here.) */
-function cellButtons(k: ApiKey, guard: string | undefined): { label: string; key: string }[] {
-  const out: { label: string; key: string }[] = [];
-  if (!k.revoked_at) out.push({ label: 'Revoke', key: confirmKey('revoke', guard) });
-  if (keyDeletable(k)) out.push({ label: 'Delete', key: confirmKey('delete', guard) });
+function cellButtons(k: ApiKey, guard: string | undefined) {
+  const out: { label: string; identity: string; key: string | null; index: number }[] = [];
+  // Index positions of the cell's three children, holes included.
+  if (!k.revoked_at) out.push({ label: 'Revoke', identity: confirmKey('revoke', guard), key: null, index: 0 });
+  if (keyDeletable(k)) out.push({ label: 'Delete', identity: confirmKey('delete', guard), key: null, index: 1 });
   return out;
 }
 
-test('a live→revoked transition does not hand the armed Revoke fiber to Delete', () => {
+test('a live→revoked transition does not hand the armed Revoke to Delete', () => {
   const guard = undefined; // nothing in flight: the arm is purely local state
   const before = cellButtons(key(1), guard);
   // The very same key comes back revoked and unused (another tab revoked it, or
@@ -233,32 +234,46 @@ test('a live→revoked transition does not hand the armed Revoke fiber to Delete
     ['Delete'],
     'the same row, now revoked, offers Delete only',
   );
+  // Arm the Revoke, then let the transition land. React mounts a fresh button
+  // here (the hole shift breaks index matching — see confirmFiber197.test.ts),
+  // but the guarantee must not depend on that: whatever React does with the
+  // fiber, the arm it carries is labelled for Revoke, so Delete renders armed
+  // only if the two identities collide. Give confirmKey back its old
+  // action-blind body and they do, and this dies with an armed Delete.
   assert.equal(
     fiberSurvivesTransition(before, after),
     null,
-    'React reused the Revoke fiber: Delete would render already armed',
+    'the hole shift was expected to break index matching here',
+  );
+  const carried = armFor(before[0].identity);
+  assert.equal(
+    isArmed(carried, after[0].identity),
+    false,
+    'Delete inherited the Revoke arm: it would render "Confirm?" one click from a permanent purge',
   );
 });
 
 // --- source pins on the page itself -----------------------------------------
 
-test('both key-row ConfirmButtons derive their key from confirmKey, per action', () => {
+test('both key-row ConfirmButtons derive their identity from confirmKey, per action', () => {
   assert.match(
     page,
-    /key=\{confirmKey\('revoke', pending\[`key-\$\{k\.id\}`\]\)\}/,
-    'Revoke keys off its own action namespace',
+    /identity=\{confirmKey\('revoke', pending\[`key-\$\{k\.id\}`\]\)\}/,
+    'Revoke identifies itself with its own action namespace',
   );
   assert.match(
     page,
-    /key=\{confirmKey\('delete', pending\[`key-\$\{k\.id\}`\]\)\}/,
-    'Delete keys off its own action namespace',
+    /identity=\{confirmKey\('delete', pending\[`key-\$\{k\.id\}`\]\)\}/,
+    'Delete identifies itself with its own action namespace',
   );
-  // The bare guard value as a key is what made the two collide; no ConfirmButton
-  // in this page may go back to it, in this cell or the servers' one.
+  // The bare guard value as an identity is what made the two collide; no
+  // ConfirmButton in this page may go back to it, in this cell or the servers'
+  // one. (#197: the React `key` is gone from these cells — the identity prop is
+  // what keeps the arms apart now, so the check moved with it.)
   assert.doesNotMatch(
     page,
-    /key=\{pending\[/,
-    'no ConfirmButton keys off the bare guard value',
+    /identity=\{pending\[/,
+    'no ConfirmButton identifies itself with the bare guard value',
   );
 });
 

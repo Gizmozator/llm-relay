@@ -17,6 +17,7 @@ import { fmtDateTime } from '../format';
 import { useLoad } from '../useLoad';
 import { useToast } from '../components/Toast';
 import { Banner, ConfirmButton, Empty, Loading, Toggle } from '../components/ui';
+import { confirmKey } from '../components/confirm';
 import { addModelsToastText, BackendFormModal, BackendSyncModal, RemoteRenameModal } from '../components/BackendModals';
 import { OwnedModelTable } from '../components/OwnedModelTable';
 import { fedShareTitle } from '../components/ModelCells';
@@ -329,7 +330,16 @@ export default function MyServersPage() {
                               : undefined
                           }
                         >
-                          <ConfirmButton label="Delete" onConfirm={() => remove(b.id)} disabled={b.model_count > 0} />
+                          <ConfirmButton
+                            // The block is in the identity, not only in
+                            // `disabled`: an arm made while the delete was
+                            // allowed must not survive the poll that adds a
+                            // model and blocks it (#197).
+                            identity={confirmKey('delete', b.model_count > 0 ? 'blocked' : undefined)}
+                            label="Delete"
+                            onConfirm={() => remove(b.id)}
+                            disabled={b.model_count > 0}
+                          />
                         </span>
                       </td>
                     </tr>

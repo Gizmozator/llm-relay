@@ -8,6 +8,7 @@ import type { LoadState } from '../useLoad';
 import { expirySubmitValue, expiryUnreadable } from '../notices';
 import { useToast, staleRefresh } from '../components/Toast';
 import { Banner, ConfirmButton, Empty, Field, Loading, Modal } from '../components/ui';
+import { confirmKey } from '../components/confirm';
 
 const SEVERITY_CLASS: Record<Notice['severity'], string> = {
   info: 'badge',
@@ -151,6 +152,7 @@ function NoticePanel({
                     Edit
                   </button>
                   <ConfirmButton
+                    identity={confirmKey('delete', deleting[n.id] ? 'busy' : undefined)}
                     label="Delete"
                     disabled={Boolean(deleting[n.id])}
                     onConfirm={() => onDelete(n)}

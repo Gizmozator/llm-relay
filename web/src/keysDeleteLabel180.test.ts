@@ -2,7 +2,8 @@
 // ConfirmButton gave it an in-flight label ('Rotating…') but left the sibling
 // Delete with a static label="Delete". A disabled ConfirmButton renders its
 // label verbatim (components/ui.tsx: {armed ? 'Confirm?' : label}, and the arm
-// resets when the row guard remounts it), so during a delete round-trip BOTH
+// goes inert when the row guard lands because the guard rides the arm's
+// identity — #181 through #197), so during a delete round-trip BOTH
 // buttons sat greyed with idle labels and the operator could not tell which
 // action held the row — even though the guard map already records it, and the
 // row-guard comment says the map exists "for button labels". The Delete label
@@ -41,10 +42,11 @@ test('#180 the servers-row Delete shows an in-flight label while the delete runs
   );
 });
 
-test('#180 the guard-derived Delete label keeps the row guard and the arm key', () => {
+test('#180 the guard-derived Delete label keeps the row guard and the arm identity', () => {
   // The label change must not disturb the two things that make the row safe:
-  // one action per row (disabled) and a per-action arm key (#55 / #148).
+  // one action per row (disabled) and a per-action arm identity (#55 / #148,
+  // #197: the identity is what the arm is labelled with now).
   const block = peerDeleteBlock();
   assert.match(block, /disabled=\{pending\[`peer-\$\{p\.id\}`\] !== undefined\}/);
-  assert.match(block, /key=\{confirmKey\('delete', pending\[`peer-\$\{p\.id\}`\]\)\}/);
+  assert.match(block, /identity=\{confirmKey\('delete', pending\[`peer-\$\{p\.id\}`\]\)\}/);
 });

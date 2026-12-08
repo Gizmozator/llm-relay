@@ -17,6 +17,7 @@ import { ROUTES } from '../routes';
 import { useLoad } from '../useLoad';
 import { useToast } from '../components/Toast';
 import { Banner, ConfirmButton, EditableText, Empty, Field, Loading, Modal, Toggle } from '../components/ui';
+import { confirmKey } from '../components/confirm';
 import { Drawer, DrawerRow } from '../components/Drawer';
 import {
   addModelsToastText,
@@ -692,6 +693,12 @@ function BackendDrawer({
         <div className="danger-zone">
           <span className="drawer-row-label">Danger zone</span>
           <ConfirmButton
+            // The identity names the backend, not just the action: the drawer
+            // stays mounted when another row is clicked, so an arm made here
+            // would otherwise be waiting on the next backend's Delete (#197).
+            // The token lock is folded in for the same reason `disabled` cannot
+            // do it alone — it gates the click, not the arm.
+            identity={confirmKey('delete', tokenPending ? `${b.id}-busy` : b.id)}
             label="Delete backend"
             // Deleting the row mid-rotation would destroy the one-time token
             // with the drawer (same hazard the modal's dismissal lock pins).

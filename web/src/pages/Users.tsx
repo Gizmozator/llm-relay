@@ -7,6 +7,7 @@ import { fmtDateTime, DISPLAY_NAME_MAX_BYTES, utf8ByteLen } from '../format';
 import { useLoad } from '../useLoad';
 import { useToast } from '../components/Toast';
 import { Banner, ConfirmButton, EditableNumber, EditableText, Empty, Field, Loading, Modal } from '../components/ui';
+import { confirmKey } from '../components/confirm';
 import { useAuth } from '../auth';
 import { Drawer } from '../components/Drawer';
 import { ErrorBoundary } from '../components/ErrorBoundary';
@@ -374,6 +375,7 @@ export default function UsersPage() {
                           )}
                           {!isSelf && (
                             <ConfirmButton
+                              identity={confirmKey('delete', pending[`del-${u.id}`] ? 'busy' : undefined)}
                               label={pending[`del-${u.id}`] ? 'Deleting…' : 'Delete'}
                               disabled={Boolean(pending[`del-${u.id}`])}
                               onConfirm={() => remove(u)}
