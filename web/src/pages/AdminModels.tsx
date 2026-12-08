@@ -25,7 +25,7 @@ import { parsePriceFields, posNumInput } from '../numinput';
 import { memberPatchMembers, memberWeightError, seedMembers } from '../groupMembers';
 import type { MemberDraft } from '../groupMembers';
 import { useLoad } from '../useLoad';
-import { usePoll } from '../usePoll';
+import { HEALTH_POLL_MS, usePoll } from '../usePoll';
 import { useSort } from '../useSort';
 import type { SortColumn } from '../useSort';
 import { catalogCountLine, filterCatalog } from '../catalogFilter';
@@ -205,7 +205,7 @@ export default function AdminModelsPage() {
   // while it can see the request is still running, and `reload()` returns
   // before the request even starts (#188). Its rejection is the hook's to
   // swallow: useLoad has already recorded the error the banner shows.
-  usePoll(() => models.reloadAsync(), 10_000);
+  usePoll(() => models.reloadAsync(), HEALTH_POLL_MS);
   // The #190 filter and the #189 order, both over the MERGED rows.
   //
   // Order matters and is the whole point: `rows` is the list the render-phase

@@ -25,6 +25,23 @@ export interface PollOptions {
 }
 
 /**
+ * The health-poll period the list pages share (#206).
+ *
+ * The pages that show a status badge read the server's LAST-KNOWN health, so
+ * the badge is only as fresh as the poll that re-reads it; how often that
+ * happens is a property of the poll, not of any one page. It lives next to
+ * `usePoll` for the same reason the scheduling rules do: one knob retunes every
+ * page that polls, and a page that hand-copies `10_000` silently opts out of
+ * the retune (four of them had, until #206).
+ *
+ * A page whose cadence is genuinely its own keeps its own named value instead
+ * of being swept in here: `Dashboard`'s 5 s live view is a different read with
+ * a different reason (and its own caption on screen), and `MyServers` slows to
+ * 60 s while its feature is disabled. Those are not copies of this number.
+ */
+export const HEALTH_POLL_MS = 10_000;
+
+/**
  * Poll `fn` every `ms` while the tab is visible (#188), with the three
  * behaviours `Dashboard` used to hand-roll and the other pages never had:
  *

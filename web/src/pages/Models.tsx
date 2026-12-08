@@ -3,7 +3,7 @@ import type { MemberRange, PublicModel } from '../api';
 import { fmtDateTime, fmtInt, fmtMoney } from '../format';
 import { groupSpeedLabel, spanLabel } from '../groupSpeed';
 import { useLoad } from '../useLoad';
-import { usePoll } from '../usePoll';
+import { HEALTH_POLL_MS, usePoll } from '../usePoll';
 import { useSort } from '../useSort';
 import type { SortColumn } from '../useSort';
 import { Banner, Empty, Loading } from '../components/ui';
@@ -108,7 +108,7 @@ export default function ModelsPage() {
   // `reloadAsync` gives the hook a promise to hold the in-flight guard on
   // (#188); the rejection it rethrows is swallowed there, after useLoad has
   // already recorded the error this page's banner shows.
-  usePoll(() => models.reloadAsync(), 10_000);
+  usePoll(() => models.reloadAsync(), HEALTH_POLL_MS);
 
   // The operator's chosen order (#189), applied to the feed the page renders.
   // It lives in state, so the 10 s poll that replaces `models.data` wholesale

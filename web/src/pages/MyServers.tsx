@@ -15,7 +15,7 @@ import { api, ApiError, errMsg, isRemoteBackendUrl } from '../api';
 import type { Backend, CatalogModel, UserModelPatch } from '../api';
 import { fmtDateTime } from '../format';
 import { useLoad } from '../useLoad';
-import { usePoll } from '../usePoll';
+import { HEALTH_POLL_MS, usePoll } from '../usePoll';
 import { useToast, staleRefresh } from '../components/Toast';
 import { Banner, ConfirmButton, Empty, Loading, Toggle } from '../components/ui';
 import { confirmKey } from '../components/confirm';
@@ -60,7 +60,7 @@ export default function MyServersPage() {
   // navigation away and back (#140). So the cadence is a value the hook
   // re-arms on, never an `enabled` gate: slowing down is fine, stopping is
   // what made the state terminal (#188).
-  usePoll(() => backends.reloadAsync(), disabled ? 60_000 : 10_000);
+  usePoll(() => backends.reloadAsync(), disabled ? 60_000 : HEALTH_POLL_MS);
 
   const [showAdd, setShowAdd] = useState(false);
   const [editTarget, setEditTarget] = useState<Backend | null>(null);
