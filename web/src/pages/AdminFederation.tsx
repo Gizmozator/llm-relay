@@ -750,10 +750,33 @@ export default function AdminFederationPage() {
                         />
                       </td>
                       <td className="actions">
-                        <button className="btn small" onClick={() => rotate(p)}>
-                          Rotate token
-                        </button>
-                        <ConfirmButton label="Delete" onConfirm={() => remove(p)} />
+                        {/* #181: rotating is a credential kill — the peer's
+                            tunnel drops the moment the token changes and it
+                            cannot dial back in until its owner pastes the new
+                            one — so one click must not do it. Same shape as
+                            the peering drawer's Rotate. ConfirmButton keeps
+                            its arm in its own fiber and a fiber is reused by
+                            key. The row's own key (<Fragment key={p.id}>)
+                            already matches rotate→rotate and delete→delete by
+                            index across a poll, so no arm crosses rows here
+                            today. The action namespace on each button key is
+                            defensive: it keeps the two arms disjoint so a
+                            conditional sibling added to this cell later cannot
+                            hand one button's arm to the other — the #148 shape
+                            on the Keys page, where Revoke and Delete share a
+                            cell and the live→revoked swap handed an armed
+                            Revoke to the Delete button. */}
+                        <ConfirmButton
+                          key={`peer-${p.id}-rotate`}
+                          label="Rotate token"
+                          title="Rotate this server's token? Its tunnel drops now and it cannot reconnect until its owner pastes the new token."
+                          onConfirm={() => rotate(p)}
+                        />
+                        <ConfirmButton
+                          key={`peer-${p.id}-delete`}
+                          label="Delete"
+                          onConfirm={() => remove(p)}
+                        />
                       </td>
                     </tr>
                     {expanded === p.id && (
@@ -1212,7 +1235,10 @@ function catalogPlaceholder(
  * failure keeps the last good payload on screen (useLoad retains data on error).
  * The hub fairness panel distinguishes three states (ticket #13): ledger
  * rows, "nothing to attribute" (only unattributable local usage exists —
- * named, so the gap reads as design, not a bug), and "no data at all".
+ * named, so the gap reads as design, not a bug), and "no data at all". A
+ * failed poll over a retained payload says so above the figures (#181) —
+ * every panel names the interval of the payload it renders, so without the
+ * note a frozen ledger would read as live.
  */
 function Ledger({
   stats,
@@ -1237,11 +1263,27 @@ function Ledger({
       </section>
     );
   }
+  // #181: the page polls stats.reload() every 10 s, and useLoad keeps the last
+  // good payload when a poll fails — so during an outage the ledger stays on
+  // screen labelled with the RETAINED payload's own since/until and reads as
+  // live. That is the UI stating something untrue, so say what happened, and
+  // say it ABOVE the figures the note describes (a note below them points at
+  // nothing — the AdminFedPerf rule). Gated on error AND data: an in-flight
+  // refetch is not a failure (#115 — background refreshes stay silent), and
+  // with no data there is nothing stale to explain (the Banner above covers
+  // that case on its own). Built once, rendered by both role branches.
+  const staleBanner =
+    stats.error && stats.data ? (
+      <Banner>
+        Refresh failed — the ledger below is from the last successful load. {stats.error}
+      </Banner>
+    ) : null;
   const resolved = { since: stats.data.since, until: stats.data.until };
   const winLabel = utcWindowLabel(resolved);
   if (stats.data.role === 'hub') {
     return (
       <>
+        {staleBanner}
         <FairnessPanel
           users={stats.data.users}
           localOnly={stats.data.local_only}
@@ -1310,6 +1352,7 @@ function Ledger({
   if (stats.data.role === 'spoke') {
     return (
       <>
+        {staleBanner}
         <FairnessPanel
           users={stats.data.users}
           localOnly={stats.data.local_only}

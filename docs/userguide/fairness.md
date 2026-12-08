@@ -55,7 +55,11 @@ exact interval it is bounding and its anchor (the fairness panel ends in
 which interval a number came from; compare the pages over a UTC month or week
 preset, where both use the same interval. The ledger stays UTC-anchored because
 it is reconciled across boxes and read for audit — it must not change depending
-on who is looking (#154). And one request
+on who is looking (#154). A failed refresh is named where it shows: the admin
+ledger polls every 10 s, and when a poll fails the panel keeps the last good
+payload on screen and puts a **Refresh failed** note above the figures saying
+they come from the last successful load — a frozen ledger never gets to read as
+live (#181). And one request
 that leaves one of your spokes and lands on another spoke of **the same owner**
 writes two rows both credited to you (your consumption plus the host credit the
 hub mirrors), so Total reads double for that request. It is the same pair the
