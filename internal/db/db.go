@@ -37,16 +37,22 @@ func Open(path string) (*sql.DB, error) {
 	//
 	// synchronous(NORMAL): WAL's standard pairing, and the one durability
 	// trade this relay makes on purpose. SQLite's default is FULL, which
-	// fsyncs the WAL at EVERY commit — including the read-side BEGIN
-	// IMMEDIATE that _txlock forces — and the usage recorder commits twice
-	// per proxied request (the usage row, then the key touch), so that
-	// fsync is the ceiling on sustained write throughput. NORMAL fsyncs only
-	// at checkpoints: nothing is lost on a process crash or a clean restart
-	// (the OS still has the bytes), and the database cannot corrupt — only an
-	// OS crash or power loss can drop the transactions since the last WAL
-	// checkpoint. Those would be billing and fairness rows, and the operator
-	// who loses them loses less than the relay that pays an fsync per commit.
-	// Deliberate, not an oversight: see docs/userguide/deployment.md.
+	// fsyncs the WAL at every commit that wrote anything, and the usage
+	// recorder commits twice per proxied request (the usage row, then the
+	// key touch) — so that fsync is the ceiling on sustained write
+	// throughput. What _txlock=immediate does and does not cost: a tx that
+	// writes nothing writes no WAL frames and pays no fsync (measured: a
+	// read-only tx costs the same under FULL and NORMAL), so the forced
+	// BEGIN IMMEDIATE is not itself the bill. It matters because it makes
+	// every guard-checked WRITE tx a write tx from the start, so those
+	// commits pay the fsync instead of only the ones that got as far as a
+	// write. NORMAL fsyncs only at checkpoints: nothing is lost on a process
+	// crash or a clean restart (the OS still has the bytes), and the
+	// database cannot corrupt — only an OS crash or power loss can drop the
+	// transactions since the last WAL checkpoint. Those would be billing and
+	// fairness rows, and the operator who loses them loses less than the
+	// relay that pays an fsync per commit. Deliberate, not an oversight: see
+	// docs/userguide/deployment.md.
 	dsn := path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_txlock=immediate"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {

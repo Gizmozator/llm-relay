@@ -3,9 +3,12 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"testing"
+
+	"modernc.org/sqlite"
 )
 
 // wantDSNPragmas is the DSN's contract as SQLite itself reports it. A DSN
@@ -17,7 +20,14 @@ import (
 // `synchronous` was never set, so the relay ran WAL at FULL for its whole life
 // and nothing in the code said so.
 var wantDSNPragmas = map[string]string{
-	"journal_mode": "wal",  // not the "delete" default
+	// journal_mode is the one pragma here that is NOT per-connection state:
+	// WAL is recorded in the database file, so opening an existing WAL
+	// database reads back "wal" even if the DSN stopped asking for it — the
+	// "open existing" and OpenAndMigrate cases below would pass on a file
+	// that merely inherited WAL. The pin still holds because the FRESH-CREATE
+	// case runs first, on a file with no WAL to inherit, where a dropped
+	// parameter reads back "delete". Do not delete that case as redundant.
+	"journal_mode": "wal",
 	"busy_timeout": "5000", // the wait _txlock=immediate depends on
 	"foreign_keys": "1",    // SQLite leaves FK enforcement off
 	"synchronous":  "1",    // NORMAL; 2 (FULL) is the SQLite default
@@ -99,6 +109,19 @@ func TestDSNPragmasAreEffective(t *testing.T) {
 	checkDSNPragmas(t, boot, "OpenAndMigrate")
 }
 
+// isBusyErr reports whether err is SQLite's "database is locked" code: the
+// primary 5 (SQLITE_BUSY) or an extended variant of it — the driver reports
+// extended codes, so a write shut out by another connection's read snapshot
+// arrives as 515 (SQLITE_BUSY_SNAPSHOT). Both mean the same thing to the pin
+// below: somebody else held the write lock. A generic error is NOT enough —
+// even one whose message says "database is locked" — because the pin exists to
+// prove _txlock took the write lock at Begin(), and only the driver's own
+// result code proves that.
+func isBusyErr(err error) bool {
+	var serr *sqlite.Error
+	return errors.As(err, &serr) && serr.Code()&0xff == 5 // SQLITE_BUSY family
+}
+
 // TestTxlockImmediateTakesTheWriteLockAtBegin pins _txlock=immediate
 // deterministically, as a complement to TestWriteTxSerializeUnderConcurrentCommits
 // (which can only show the bug when the interleaving happens to land). With
@@ -108,7 +131,8 @@ func TestDSNPragmasAreEffective(t *testing.T) {
 // nobody out — the second handle writes freely, and that is exactly the state
 // that later fails the first tx's write with SQLITE_BUSY_SNAPSHOT. The second
 // handle drops its own busy_timeout to 0 so contention fails at once instead
-// of waiting out the DSN's 5000 ms.
+// of waiting out the DSN's 5000 ms, and the failure must be SQLITE_BUSY — not
+// merely "some error" — so the pin can only pass for the reason it exists.
 func TestTxlockImmediateTakesTheWriteLockAtBegin(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "txlock.db")
 	d, err := Open(path)
@@ -145,9 +169,18 @@ func TestTxlockImmediateTakesTheWriteLockAtBegin(t *testing.T) {
 	if _, err := c.ExecContext(ctx, `PRAGMA busy_timeout=0`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES('txlock','x')`); err == nil {
+	_, err = c.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES('txlock','x')`)
+	if err == nil {
 		t.Fatal("a second handle wrote while an open tx held the database: " +
 			"_txlock=immediate is not in effect, Begin() took no write lock")
+	}
+	// Failing is not enough — the failure has to BE the lock. A bare
+	// err != nil would also be satisfied by a constraint violation, a schema
+	// change or a closed handle, and the pin would go vacuous the day the
+	// INSERT stops working for an unrelated reason.
+	if !isBusyErr(err) {
+		t.Fatalf("the second handle failed with %v, want SQLITE_BUSY: the write was shut "+
+			"out for a reason other than the lock, which proves nothing about _txlock", err)
 	}
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
