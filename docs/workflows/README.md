@@ -23,7 +23,7 @@ Concept / operations runbooks (code-derived; read the one your task touches):
 | [model-groups.md](model-groups.md) | group schema, name ownership, resolution, HRW/least-loaded selection |
 | [modality-detection.md](modality-detection.md) | how discovery detects a model's modalities, and how to add a new engine shape |
 | [usage-and-retention.md](usage-and-retention.md) | usage recorder, retention purge, settings API |
-| [audit-log.md](audit-log.md) | audit contract, action catalog, read API |
+| [audit-log.md](audit-log.md) | audit contract, action catalog, read API, why the table is never pruned |
 
 ## The invariant
 

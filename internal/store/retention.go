@@ -6,10 +6,12 @@
 // for seconds and starve the small connection pool (the 504 lesson from
 // the fed-stats query), which is exactly what batching avoids.
 //
-// Known unbounded sibling (#136): audit_log is append-only too — inserts
-// only, no prune path anywhere — so this setting does not bound total DB
-// growth; an operator reading "retention" as the whole-database cap would
-// be wrong.
+// Deliberate unbounded sibling (#136, decision recorded #186): audit_log is
+// append-only too — inserts only, and no prune path BY DESIGN: the log is
+// the tamper-evidence trail, so a delete path is precisely what must never
+// exist, and pruning the compliance trail to reclaim disk would defeat the
+// property it exists for. This setting bounds usage_log alone; an operator
+// reading "retention" as the whole-database cap would be wrong.
 package store
 
 import (

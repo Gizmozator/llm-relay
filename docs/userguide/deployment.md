@@ -90,8 +90,8 @@ hop upstream hung up — an app, a tunnel and a proxy all look the same).
 The relay applies pending SQL migrations at startup, in filename order, one
 transaction each, and only then opens its listeners — so a migration that
 rewrites or indexes a large table is a **startup lock**, not a background job.
-`usage_log` is the only unbounded table (retention caps it), so the size of your
-ledger is what a schema change there costs: migration 0047's two partial
+`usage_log` is the table that grows with traffic (retention caps it), so the size of
+your ledger is what a schema change there costs: migration 0047's two partial
 federation indexes built in 41 + 47 ms at 300 000 rows and 144 + 169 ms at
 1 000 000, adding 1.1 MiB and 3.7 MiB (an un-partialled pair would have added
 ~17 MiB and ~57 MiB and paid on every insert). Startup logs one line per
@@ -103,7 +103,10 @@ but its patience is bounded by the DSN's `busy_timeout(5000)`
 (`internal/db/db.go`): a migration that holds the write lock past five seconds
 makes the other process's writes fail with `SQLITE_BUSY` rather than merely
 wait. The builds above are nowhere near that ceiling; a ledger hundreds of
-times larger could be.
+times larger could be. `audit_log` is the other table that never shrinks — it is
+append-only by design, the tamper-evidence trail
+([audit-log.md](../workflows/audit-log.md)) — but it records one row per state
+change, not one per request, so it never dominates a migration.
 
 ## SQLite durability
 
