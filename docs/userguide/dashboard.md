@@ -78,6 +78,14 @@ page both say so when it truncates). History reads the same `usage_log` as
 the aggregate Usage pages, so it obeys the usage retention window: rows a
 retention pass has purged are gone from History too.
 
+Any sortable column header reorders the table (#189) — **Latency** for the
+slowest request of the range, **Cost** for the dearest, **Time** to flip the
+page oldest-first. History is paged by the server, so a sort orders the 100 rows
+on screen and the page says exactly that beside the table; the CSV export keeps
+the server's newest-first order whatever the table is showing. The same headers
+work on the **Backends** page (name, URL, Enabled, model count) and on the
+**Model catalog** and **Models** pages ([models.md](models.md)).
+
 ![llm-relay history — every request with tokens, latency and cost](../screenshots/history.png)
 
 ### Who a usage row is credited to

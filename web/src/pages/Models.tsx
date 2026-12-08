@@ -1,14 +1,68 @@
 import { api } from '../api';
-import type { MemberRange } from '../api';
+import type { MemberRange, PublicModel } from '../api';
 import { fmtDateTime, fmtInt, fmtMoney } from '../format';
 import { groupSpeedLabel, spanLabel } from '../groupSpeed';
 import { useLoad } from '../useLoad';
 import { usePoll } from '../usePoll';
+import { useSort } from '../useSort';
+import type { SortColumn } from '../useSort';
 import { Banner, Empty, Loading } from '../components/ui';
+import { SortHeader } from '../components/SortHeader';
 // The same list the shared cells use: a fifth price column is added once
 // (#50 ocr — this page used to hand-copy it). The status badges are shared
 // with the dashboard for the same reason (#112) — one badge, one semantics.
 import { PRICE_FIELDS, ModelStatusBadges, PoolStatusCell } from '../components/ModelCells';
+
+// The sortable columns (#189). Module-level so the array identity is stable
+// across renders and across poll ticks.
+type PriceKey = 'price_in' | 'price_out' | 'price_cache_read' | 'price_cache_write';
+
+/** The number a sort column reads — the number the CELL prints, so the order
+ *  matches what the operator is looking at instead of a hidden field: a group
+ *  row sorts by the low end of the range the server folds over its healthy
+ *  members (nothing counted, or nothing benchmarked → no value; a
+ *  half-benchmarked pool sorts at the `≤ max` figure it shows), and a model
+ *  row's unset 0 for context/speeds/streams is the em dash the cell shows,
+ *  not a cheap/fast/zero value. Prices are the exception: 0 is a real price
+ *  (free), so it sorts as 0. */
+function sortNum(
+  m: PublicModel,
+  flat: number,
+  range: MemberRange | undefined,
+  zeroIsValue = false,
+): number | null {
+  if (m.kind === 'group') {
+    if (!range || m.ranges?.count === 0 || (!zeroIsValue && range.max === 0)) return null;
+    return range.min === 0 ? range.max : range.min;
+  }
+  if (zeroIsValue) return flat;
+  return flat ? flat : null;
+}
+
+// PRICE_FIELDS keys are PatchableKey (the PATCH body's key union); the four
+// price columns are exactly the price keys of both the row and its ranges.
+const asPrice = (key: string) => key as PriceKey;
+
+const MODEL_COLUMNS: SortColumn<PublicModel>[] = [
+  { key: 'name', type: 'text', value: (m) => m.name },
+  ...PRICE_FIELDS.map((p) => ({
+    key: p.key as string,
+    type: 'number' as const,
+    value: (m: PublicModel) => sortNum(m, m[asPrice(p.key)], m.ranges?.[asPrice(p.key)], true),
+  })),
+  { key: 'context', type: 'number', value: (m) => sortNum(m, m.context_length, undefined) },
+  {
+    key: 'tg',
+    type: 'number',
+    value: (m) => sortNum(m, m.bench_tok_per_s, m.ranges?.bench_tok_per_s),
+  },
+  {
+    key: 'pp',
+    type: 'number',
+    value: (m) => sortNum(m, m.bench_pp_tok_per_s, m.ranges?.bench_pp_tok_per_s),
+  },
+  { key: 'parallel', type: 'number', value: (m) => sortNum(m, m.concurrency_limit, undefined) },
+];
 
 // ModalityBadges (#119): the small chips beside a model name. A chip per
 // NON-text declared modality, prefixed by direction (in:image, out:audio);
@@ -52,6 +106,11 @@ export default function ModelsPage() {
   // already recorded the error this page's banner shows.
   usePoll(() => models.reloadAsync(), 10_000);
 
+  // The operator's chosen order (#189), applied to the feed the page renders.
+  // It lives in state, so the 10 s poll that replaces `models.data` wholesale
+  // re-sorts the fresh rows instead of resetting the table to server order.
+  const sort = useSort(models.data ?? [], 'name', MODEL_COLUMNS, (m) => m.name);
+
   return (
     <div className="page">
       <div className="page-head">
@@ -91,26 +150,39 @@ export default function ModelsPage() {
             <table>
               <thead>
                 <tr>
-                  <th>Model</th>
+                  <SortHeader sort={sort} colKey="name" label="Model" />
                   <th>Status</th>
                   {PRICE_FIELDS.map((p) => (
-                    <th className="num" key={p.key}>
-                      {p.label}
+                    <SortHeader
+                      key={p.key}
+                      sort={sort}
+                      colKey={p.key}
+                      label={p.label}
+                      className="num"
+                    >
                       <div className="th-sub">per 1M tokens</div>
-                    </th>
+                    </SortHeader>
                   ))}
-                  <th className="num">Context</th>
-                  <th className="num" title="Token generation speed">
-                    TG
-                  </th>
-                  <th className="num" title="Prompt-processing speed">
-                    PP
-                  </th>
-                  <th className="num">Parallel</th>
+                  <SortHeader sort={sort} colKey="context" label="Context" className="num" />
+                  <SortHeader
+                    sort={sort}
+                    colKey="tg"
+                    label="TG"
+                    className="num"
+                    title="Token generation speed"
+                  />
+                  <SortHeader
+                    sort={sort}
+                    colKey="pp"
+                    label="PP"
+                    className="num"
+                    title="Prompt-processing speed"
+                  />
+                  <SortHeader sort={sort} colKey="parallel" label="Parallel" className="num" />
                 </tr>
               </thead>
               <tbody>
-                {models.data.map((m) => {
+                {sort.rows.map((m) => {
                   // A group row pools several machines under one name; it
                   // carries no single price/speed of its own — billing and
                   // speed follow the member that serves the session. The

@@ -6,9 +6,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { collectErrors, diffErrorFeed } from '../errorFeed';
 import { api, downloadUsageRequestsCsv, errMsg } from '../api';
-import type { AdminUser, UsageDetail, UsageRequestQuery } from '../api';
+import type { AdminUser, UsageDetail, UsageRequestQuery, UsageRow } from '../api';
 import { daysAgoISO, fmtDateTime, fmtInt, fmtMoney, inNewTokens } from '../format';
 import { useLoad } from '../useLoad';
+import { useSort } from '../useSort';
+import type { SortColumn } from '../useSort';
 import { debounce } from '../debounce';
 import { clampPage, pageCount } from '../pagination';
 import { dateRangeBanner, dateRangeProblem } from '../dateRange';
@@ -23,8 +25,27 @@ import { UserCell } from './usageCell';
 import { loadKeyOptions } from './keyOptions';
 import { useToast } from '../components/Toast';
 import { Banner, Empty, Loading } from '../components/ui';
+import { SortHeader } from '../components/SortHeader';
 
 const PAGE_SIZE = 100;
+
+// The sortable columns (#189). History is paged by the server (100 rows per
+// page, newest first), so a sort reorders the rows ON SCREEN — the note under
+// the panel head says so instead of letting "sorted by latency" read as
+// "slowest request in the whole range". `ts` starts reversed so the untouched
+// table keeps the newest-first order the server sends.
+const HISTORY_COLUMNS: SortColumn<UsageRow>[] = [
+  { key: 'ts', type: 'number', defaultDir: 'desc', value: (r) => Date.parse(r.ts) },
+  { key: 'model', type: 'text', value: (r) => r.model_requested },
+  { key: 'key', type: 'text', value: (r) => r.key_name },
+  { key: 'in_new', type: 'number', value: (r) => inNewTokens(r) },
+  { key: 'cached', type: 'number', value: (r) => r.cached_tokens },
+  { key: 'cache_write', type: 'number', value: (r) => r.cache_write_tokens },
+  { key: 'out', type: 'number', value: (r) => r.completion_tokens },
+  { key: 'cost', type: 'number', value: (r) => r.cost_micro },
+  { key: 'status', type: 'number', value: (r) => r.status_code },
+  { key: 'latency', type: 'number', value: (r) => r.latency_ms },
+];
 
 /** Typing pause after which the free-text Session box commits its filter
  *  (same rule AdminAudit set in #41: one request per keystroke hammers the
@@ -186,6 +207,14 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
   }, [auxErrors, push]);
 
   const totalPages = rows.data ? pageCount(rows.data.total, PAGE_SIZE) : 1;
+  // The operator's order over the rows of THIS page (#189). The choice lives
+  // in state, so a refetch of the same page re-sorts it instead of snapping
+  // back to newest-first under the operator's hands.
+  const sort = useSort(rows.data?.rows ?? [], 'ts', HISTORY_COLUMNS, (r) => r.id);
+  // Honest only while it is not the newest-first default the server sends:
+  // then the client sort changed nothing visible and says nothing.
+  const sortNote = sort.key !== 'ts' || sort.dir !== 'desc';
+
   // Shared clamp rule (../pagination, #41 ocr round): no per-page drift.
   useEffect(() => {
     if (!rows.data) return;
@@ -393,6 +422,12 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
             </div>
           )}
         </div>
+        {sortNote && !!rows.data && rows.data.rows.length > 0 && (
+          <p className="dim history-sort-note" role="status">
+            Sorted on this page — the server pages newest-first, so this orders the rows shown,
+            not every row in the range.
+          </p>
+        )}
         {rows.loading && !rows.data ? (
           <Loading />
         ) : rows.error && !rows.data ? (
@@ -420,34 +455,35 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
             <table>
               <thead>
                 <tr>
-                  <th>Time</th>
+                  <SortHeader sort={sort} colKey="ts" label="Time" />
                   {admin && <th>User</th>}
-                  <th>Key</th>
-                  <th>Model</th>
+                  <SortHeader sort={sort} colKey="key" label="Key" />
+                  <SortHeader sort={sort} colKey="model" label="Model" />
                   <th>Endpoint</th>
                   <th>IP</th>
                   <th>Session</th>
-                  <th className="num">In new</th>
-                  <th className="num">Cached</th>
-                  <th className="num">Cache write</th>
-                  <th className="num">Out</th>
-                  <th
+                  <SortHeader sort={sort} colKey="in_new" label="In new" className="num" />
+                  <SortHeader sort={sort} colKey="cached" label="Cached" className="num" />
+                  <SortHeader sort={sort} colKey="cache_write" label="Cache write" className="num" />
+                  <SortHeader sort={sort} colKey="out" label="Out" className="num" />
+                  <SortHeader
+                    sort={sort}
+                    colKey="cost"
+                    label={`Cost${modelSummary.error && !currency ? ' (unit unknown)' : ''}`}
                     className="num"
                     // The currency rides the model-summary feed, which can
                     // fail while the rows feed succeeds — then fmtMoney drops
                     // the unit and the column is unlabeled numbers; say why
                     // beside the header (#141).
                     title={modelSummary.error ? `Currency unknown — model summary failed: ${modelSummary.error}` : undefined}
-                  >
-                    Cost{modelSummary.error && !currency ? ' (unit unknown)' : ''}
-                  </th>
-                  <th className="num">Status</th>
-                  <th className="num">Latency</th>
+                  />
+                  <SortHeader sort={sort} colKey="status" label="Status" className="num" />
+                  <SortHeader sort={sort} colKey="latency" label="Latency" className="num" />
                   <th>Flags</th>
                 </tr>
               </thead>
               <tbody>
-                {rows.data.rows.map((r) => (
+                {sort.rows.map((r) => (
                   <tr key={r.id}>
                     <td className="nowrap">{fmtDateTime(r.ts)}</td>
                     {admin && (

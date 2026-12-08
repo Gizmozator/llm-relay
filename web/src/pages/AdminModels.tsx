@@ -26,8 +26,11 @@ import { memberPatchMembers, memberWeightError, seedMembers } from '../groupMemb
 import type { MemberDraft } from '../groupMembers';
 import { useLoad } from '../useLoad';
 import { usePoll } from '../usePoll';
+import { useSort } from '../useSort';
+import type { SortColumn } from '../useSort';
 import { usePriceGate } from '../pricegate';
 import { useToast } from '../components/Toast';
+import { SortHeader } from '../components/SortHeader';
 import {
   Banner,
   ConfirmButton,
@@ -58,6 +61,16 @@ import type { PendingEdit } from '../pendingPatches';
 
 // The fixed modality enum (#119) — same closed set the server gates on.
 const MODALITIES = ['text', 'image', 'video', 'audio'] as const;
+
+// The sortable columns of the catalog table (#189). The Backend and Status
+// headers keep their plain markup on purpose — #144/#112 pin those headers
+// verbatim — and the #190 filter already searches backend and upstream, so
+// what gains a sort control here is the name (the column every operator
+// scans for) and Enabled (find the rows that are off).
+const CATALOG_COLUMNS: SortColumn<CatalogModel>[] = [
+  { key: 'name', type: 'text', value: (m) => m.name },
+  { key: 'enabled', type: 'number', value: (m) => (m.enabled ? 1 : 0) },
+];
 
 // nextModality toggles one value in a modality list (sorted, like the
 // server stores them): the drawer chip commit builds the whole array from
@@ -188,6 +201,12 @@ export default function AdminModelsPage() {
   // before the request even starts (#188). Its rejection is the hook's to
   // swallow: useLoad has already recorded the error the banner shows.
   usePoll(() => models.reloadAsync(), 10_000);
+  // The operator's order (#189), applied to the MERGED rows: `rows` is the
+  // list the render-phase reconcile above produced (fresh server list + the
+  // confirmed PATCHes still held), and the order lives in state, so a poll
+  // landing a differently ordered list re-sorts it instead of resetting the
+  // operator's choice.
+  const sort = useSort(rows ?? [], 'name', CATALOG_COLUMNS, (m) => m.id);
   // Id of the model whose benchmark is in flight; the server serializes
   // benchmarks, so while one runs the others would only get a 409.
   const [benching, setBenching] = useState<number | null>(null);
@@ -608,7 +627,7 @@ export default function AdminModelsPage() {
             <table>
               <thead>
                 <tr>
-                  <th>Model</th>
+                  <SortHeader sort={sort} colKey="name" label="Model" />
                   <th
                     className="col-owner"
                     title="The backend serving this model (federation rows name the peer) and the user who owns it — ownership rides the backend; model rows have no owner of their own"
@@ -623,7 +642,7 @@ export default function AdminModelsPage() {
                   >
                     Status
                   </th>
-                  <th>Enabled</th>
+                  <SortHeader sort={sort} colKey="enabled" label="Enabled" />
                   <th
                     className="col-access"
                     title="Read-only at a glance — visibility (who can see it here) and share (who can use it in the federation). Both are edited in the drawer."
@@ -634,7 +653,7 @@ export default function AdminModelsPage() {
                 </tr>
               </thead>
               <tbody>
-                {rows.map((m) => (
+                {sort.rows.map((m) => (
                   // Whole-row click opens the drawer. Keyboard/AT access
                   // stays on the name button (a focusable <tr> with role
                   // games inside a data table is worse for screen readers

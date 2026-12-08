@@ -29,6 +29,32 @@ the claims cannot drift). The column used to read **Owner** while showing
 the backend, which sent admins looking for a user that was never there
 (#144).
 
+## Sorting the tables
+
+Every column that holds a plain value on the **Models** page and the admin
+**Model catalog** is sortable: click the header and the table re-reads itself in
+that order (#189). On the user-facing Models page that is **Model**, the four
+price columns, **Context**, **TG**, **PP** and **Parallel** — so "which model is
+cheapest per 1M" and "which decodes fastest" are one click instead of a scan. A
+group row sorts by the number its cell actually shows: the low end of the range
+the server folds over its healthy members, and a pool with nothing healthy (or
+nothing benchmarked) has no value to sort by.
+
+Clicking a header once sorts ascending, clicking it again reverses, and a third
+click returns to ascending — there is no third state that quietly re-sorts to
+something else. The active header announces its direction to a screen reader
+(`aria-sort`) and the arrow beside the label is that direction made visible.
+Rows with no value in the column — an unbenchmarked speed, an unset context
+window — sort **last in both directions**, so reversing the order never moves
+the empty cells to the top of the table.
+
+The order you picked survives the 10 s refresh: these pages re-read their list
+while the tab is in the foreground, and the fresh rows are put back into the
+order you chose rather than the order the server sent.
+
+The admin catalog sorts by **Model** and **Enabled**; its Backend and Status
+columns are covered by the catalog filter below.
+
 ## Benchmark
 
 For self-hosted engines, the admin Models page has a **Benchmark** button per model:
