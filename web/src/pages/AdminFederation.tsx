@@ -19,7 +19,7 @@ import { lazyPage } from '../lazyPage';
 import { suggestFedName } from '../fedNameSuggest';
 import { useFedRole } from '../fedrole';
 import { useLoad } from '../useLoad';
-import { usePoll } from '../usePoll';
+import { usePoll, HEALTH_POLL_MS, FED_STATS_POLL_MS } from '../usePoll';
 import type { LoadState } from '../useLoad';
 import { useToast, staleRefresh } from '../components/Toast';
 import { confirmKey } from '../components/confirm';
@@ -245,10 +245,10 @@ export default function AdminFederationPage() {
         conns.reloadAsync(),
         peers.reloadAsync(),
       ]),
-    10_000,
+    HEALTH_POLL_MS,
     { enabled: curRole !== 'standalone' },
   );
-  usePoll(() => stats.reloadAsync(), 60_000, { enabled: curRole !== 'standalone' });
+  usePoll(() => stats.reloadAsync(), FED_STATS_POLL_MS, { enabled: curRole !== 'standalone' });
 
   const save = async (e: FormEvent) => {
     e.preventDefault();

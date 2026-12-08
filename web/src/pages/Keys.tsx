@@ -8,7 +8,7 @@ import { apiBaseUrl } from '../relayurl';
 import { keyDeletable, keyListView } from './keyRows';
 import { confirmKey } from '../components/confirm';
 import { useLoad } from '../useLoad';
-import { usePoll } from '../usePoll';
+import { usePoll, HEALTH_POLL_MS } from '../usePoll';
 import { useToast, staleRefresh } from '../components/Toast';
 import {
   Banner,
@@ -66,7 +66,7 @@ export default function KeysPage() {
       keys.reloadAsync(),
       ...(showServers ? [peers.reloadAsync()] : []),
     ]),
-    10_000,
+    HEALTH_POLL_MS,
   );
 
   const [credType, setCredType] = useState<CredType>('key');

@@ -25,6 +25,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+// #210: the page's poll statements now NAME their cadences, so the harness
+// below injects the real constants into the executed source — the statements
+// run with the shipped values, and a rename at the call site changes what
+// actually executes.
+import { HEALTH_POLL_MS, FED_STATS_POLL_MS } from './usePoll.ts';
 
 const src = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
 const hookSrc = src('./usePoll.ts');
@@ -247,6 +252,8 @@ const mount = (role = 'hub'): Page => {
     'peers',
     'stats',
     'curRole',
+    'HEALTH_POLL_MS',
+    'FED_STATS_POLL_MS',
     statements.join('\n'),
   ) as (
     usePoll: typeof usePoll,
@@ -255,12 +262,14 @@ const mount = (role = 'hub'): Page => {
     peers: Leg,
     stats: Leg,
     curRole: string,
+    healthPollMs: number,
+    fedStatsPollMs: number,
   ) => void;
 
   // One render: the statements declare their effects, then React runs them.
   cursor = 0;
   declared = [];
-  pagePolls(usePoll, settings, conns, peers, stats, role);
+  pagePolls(usePoll, settings, conns, peers, stats, role, HEALTH_POLL_MS, FED_STATS_POLL_MS);
   for (let i = 0; i < declared.length; i++) {
     const next = declared[i];
     const prev = effects[i];
@@ -412,9 +421,39 @@ test('#188 both ticks are gated on the role, and the cadences are the shipped on
   for (const c of calls) {
     assert.match(c, /enabled: curRole !== 'standalone'/, 'a tick group lost its role gate');
   }
-  assert.ok(fed.includes('10_000'), 'the cheap group lost its 10 s cadence');
-  assert.ok(fed.includes('60_000'), 'the stats tick lost its cadence');
+  // #210: the cadences are NAMED, and the pin reads the period SLOT rather
+  // than matching digits anywhere in the file — `fed.includes('10_000')`
+  // passed a page that hand-copied the number locally while still importing
+  // the constant for someone else. Slot-parsing (the shape #206 settled on)
+  // is what makes a regression here die.
+  const periods = calls.map((c) => periodSlot(c));
+  assert.deepEqual(
+    [...periods].sort(),
+    ['FED_STATS_POLL_MS', 'HEALTH_POLL_MS'],
+    `the page no longer polls at the named cadences; found ${JSON.stringify(periods)}`,
+  );
 });
+
+/** The period argument of one `usePoll(...)` statement: strip the call
+ *  wrapper, split on top-level commas (a nested call's commas belong to the
+ *  call), take slot 1. */
+function periodSlot(statement: string): string {
+  const args = statement.replace(/^usePoll\(/, '').replace(/;$/, '');
+  const out: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < args.length; i++) {
+    const c = args[i];
+    if (c === '(' || c === '[' || c === '{') depth += 1;
+    else if (c === ')' || c === ']' || c === '}') depth -= 1;
+    else if (c === ',' && depth === 0) {
+      out.push(args.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  out.push(args.slice(start).trim());
+  return out[1] ?? '';
+}
 
 test('#188 the comment tells the real reason the legs are separated', () => {
   // The old comment sold the coupling as deliberate ("land out of order"). That
