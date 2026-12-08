@@ -28,6 +28,7 @@ import { useLoad } from '../useLoad';
 import { usePoll } from '../usePoll';
 import { useSort } from '../useSort';
 import type { SortColumn } from '../useSort';
+import { catalogCountLine, filterCatalog } from '../catalogFilter';
 import { usePriceGate } from '../pricegate';
 import { useToast } from '../components/Toast';
 import { SortHeader } from '../components/SortHeader';
@@ -201,12 +202,21 @@ export default function AdminModelsPage() {
   // before the request even starts (#188). Its rejection is the hook's to
   // swallow: useLoad has already recorded the error the banner shows.
   usePoll(() => models.reloadAsync(), 10_000);
-  // The operator's order (#189), applied to the MERGED rows: `rows` is the
-  // list the render-phase reconcile above produced (fresh server list + the
-  // confirmed PATCHes still held), and the order lives in state, so a poll
-  // landing a differently ordered list re-sorts it instead of resetting the
-  // operator's choice.
-  const sort = useSort(rows ?? [], 'name', CATALOG_COLUMNS, (m) => m.id);
+  // The #190 filter and the #189 order, both over the MERGED rows.
+  //
+  // Order matters and is the whole point: `rows` is the list the render-phase
+  // reconcile above produced (fresh server list + the confirmed PATCHes still
+  // held). mergePendingPatches retires a held edit whose row is missing from
+  // the list it is given, so filtering BEFORE the merge would read "the
+  // operator hid this row" as "the row left the catalog" and drop the edit —
+  // the next poll would revert the value they just set. Filtering AFTER it
+  // only hides: the edit stays held, the drawer keeps reading the live row,
+  // and clearing the filter shows the value that was set.
+  const [query, setQuery] = useState('');
+  const visible = useMemo(() => filterCatalog(rows ?? [], query), [rows, query]);
+  // The order lives in state (useSort), so a poll landing a differently
+  // ordered list re-sorts it instead of resetting the operator's choice.
+  const sort = useSort(visible, 'name', CATALOG_COLUMNS, (m) => m.id);
   // Id of the model whose benchmark is in flight; the server serializes
   // benchmarks, so while one runs the others would only get a 409.
   const [benching, setBenching] = useState<number | null>(null);
@@ -615,6 +625,39 @@ export default function AdminModelsPage() {
               in the model’s drawer.
             </Banner>
           )}
+          {/* #190: the filter and the row count sit in the panel head, above
+              the table — on a hub that materializes a peer model per row the
+              catalog is a scroll-and-scan page, so the count says how many of
+              what is on screen the filter kept. The count is derived from the
+              merged rows on every render, so a poll that changes M changes
+              the line with it. */}
+          <div className="panel-head catalog-head">
+            <div className="catalog-filter">
+              <label className="field">
+                <span className="field-label">Filter</span>
+                <input
+                  className="input"
+                  type="search"
+                  value={query}
+                  placeholder="name, alias, backend or upstream"
+                  aria-label="Filter the model catalog by name, alias, backend or upstream model"
+                  onChange={(e) => setQuery(e.target.value)}
+                />
+              </label>
+              {query !== '' && (
+                <button
+                  className="btn small"
+                  onClick={() => setQuery('')}
+                  title="clear the catalog filter"
+                >
+                  Clear filter
+                </button>
+              )}
+            </div>
+            <p className="dim catalog-count" role="status">
+              {catalogCountLine(visible.length, (rows ?? []).length, query)}
+            </p>
+          </div>
           {/* Scan layer (#53): one row per model, constant height — nothing
               expands here. Owner rounds: the whole row opens the drawer
               (interactive cells stopPropagation) and the name itself is

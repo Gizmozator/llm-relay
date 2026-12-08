@@ -78,8 +78,8 @@ test('#189 Models sorts the catalog it renders, by the row name', () => {
   assert.match(models, /<th>Status<\/th>/);
 });
 
-test('#189 AdminModels sorts the catalog by the model id', () => {
-  assert.match(admin, /const sort = useSort\(rows \?\? \[\], 'name', CATALOG_COLUMNS, \(m\) => m\.id\);/);
+test('#189 AdminModels sorts the filtered catalog by the model id', () => {
+  assert.match(admin, /const sort = useSort\(visible, 'name', CATALOG_COLUMNS, \(m\) => m\.id\);/);
   assert.match(admin, /\{sort\.rows\.map\(\(m\) => \(/, 'the table body is not the sorted list');
   assert.ok(!/\{rows\.map\(/.test(admin), 'the table still renders the unfiltered rows');
   assert.ok(admin.includes('colKey="name"'), 'the Model column has no sort control');

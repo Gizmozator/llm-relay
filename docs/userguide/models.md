@@ -55,6 +55,35 @@ order you chose rather than the order the server sent.
 The admin catalog sorts by **Model** and **Enabled**; its Backend and Status
 columns are covered by the catalog filter below.
 
+## Filtering the catalog
+
+The admin **Model catalog** has a **Filter** box above the table (#190). It is a
+client-side search over the rows already loaded — the public **name**, the
+**alias**, the **backend** (a federation row names the peer there) and the
+**upstream** model id the engine actually serves — so on a hub that materializes
+a row per peer model you can type `peer-a` or an upstream id and read just those
+rows. It is case-insensitive, ignores stray whitespace, and every word you type
+must match somewhere (`qwen gpu1` narrows to rows whose name or alias contains
+`qwen` and whose backend is `gpu1`). Clearing the box — or the **Clear filter**
+button beside it — brings every row back.
+
+Beside the panel head the page states what it is showing: `Showing all 42
+models`, `Showing 3 of 42 models`, or, when nothing matches, `No model matches
+“xyz” — the catalog still has 42 models`. That last one is the point of the line:
+an empty table under a filter is not an empty catalog, and the count follows the
+10 s refresh, so M is the catalog's real size whenever the page re-reads it.
+
+Filtering changes nothing about what the page fetches or when, and it does not
+disturb an edit in flight: it runs over the merged rows (the fresh list plus any
+confirmed change the page is still holding against a racing poll), so hiding a
+row never drops a change you just made — clear the filter and the value you set
+is still there. A drawer you opened before filtering stays open on its live row
+even when the filter hides that row.
+
+The filter and the sort compose: the filter decides which rows are on screen,
+the sort decides the order they are read in, and narrowing or widening the
+filter keeps the order you picked.
+
 ## Benchmark
 
 For self-hosted engines, the admin Models page has a **Benchmark** button per model:

@@ -679,6 +679,24 @@ th .th-sort:hover {
   opacity: 0.45;
 }
 
+/* Admin catalog (#190): the filter box and the "showing N of M" line share the
+   panel head, so the count sits beside the table it counts. */
+.catalog-head {
+  margin-bottom: 12px;
+}
+
+.catalog-filter {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.catalog-count {
+  margin: 0;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
 /* History (#189): says a client-side sort ordered the rows on this page, not
    the whole server-paged range. */
 .history-sort-note {
