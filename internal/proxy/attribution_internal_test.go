@@ -1,11 +1,13 @@
 // Attribution rewrite internals (package proxy): the no-HTML-escape rule
-// (#31 review 4), the nested dialect shapes (#5) and the parse-skipping
-// pre-filter (#6).
+// (#31 review 4), the nested dialect shapes (#5), the parse-skipping
+// pre-filter (#6) and the already-correct-name fast path (#183).
 package proxy
 
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"reflect"
 	"testing"
 )
 
@@ -130,6 +132,250 @@ func TestRewriteNestedNonObjectsFallThrough(t *testing.T) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// #183 — a chunk that already carries the right name must not be re-encoded.
+// ---------------------------------------------------------------------------
+
+// parseModelMap parses a payload the way the rewriter does, so a test can look
+// at (and mutate) the raw values setModelFields is handed.
+func parseModelMap(t *testing.T, in string) map[string]json.RawMessage {
+	t.Helper()
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(in), &m); err != nil {
+		t.Fatalf("input is not a JSON object: %s", in)
+	}
+	return m
+}
+
+// rawSnapshot is the raw JSON bytes a parsed map holds per key: two snapshots
+// are equal only if nothing in the map was touched.
+func rawSnapshot(t *testing.T, m map[string]json.RawMessage) map[string]string {
+	t.Helper()
+	s := make(map[string]string, len(m))
+	for k, v := range m {
+		s[k] = string(v)
+	}
+	return s
+}
+
+// The no-op decision is made by setModelFields itself: every model field
+// already holds exactly the encoded name, so it must report "not changed" and
+// leave every raw value untouched (the caller then forwards the original bytes).
+func TestSetModelFieldsNoOpReportsUnchanged(t *testing.T) {
+	for _, tc := range []struct{ name, in string }{
+		{"top-level", `{"id":"c1","model":"member-x","choices":[{"delta":{"content":"hi"}}]}`},
+		{"anthropic message", `{"type":"message_start","message":{"model":"member-x","role":"assistant"}}`},
+		{"responses event", `{"type":"response.completed","response":{"model":"member-x","status":"completed"}}`},
+		{"all three shapes", `{"model":"member-x","message":{"model":"member-x"},"response":{"model":"member-x"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := parseModelMap(t, tc.in)
+			before := rawSnapshot(t, m)
+			if setModelFields(m, "member-x") {
+				t.Errorf("no-op rewrite reported changed for %s", tc.in)
+			}
+			if after := rawSnapshot(t, m); !reflect.DeepEqual(before, after) {
+				t.Errorf("setModelFields touched the map for %s:\n before %v\n after  %v", tc.in, before, after)
+			}
+		})
+	}
+}
+
+// A payload that already carries the name must be forwarded byte-for-byte: no
+// re-encode, which means no key reordering and no whitespace churn. The inputs
+// are deliberately NOT in the re-encoder's canonical form (unsorted keys,
+// extra spacing), so a needless re-encode shows up in the bytes.
+func TestRewriteNoOpIsByteIdentical(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{"chat chunk", `{"id":"c1","model":"member-x","choices":[{"index":0,"delta":{"content":"hi"}}]}`},
+		{"anthropic body", `{"type":"message_start","message":{"model":"member-x","role":"assistant"},"usage":{"input_tokens":3}}`},
+		{"responses body", `{"type":"response.completed","response":{"model":"member-x","status":"completed"},"id":"resp_1"}`},
+		{"all three shapes", `{"model":"member-x","message":{"model":"member-x"},"response":{"model":"member-x"}}`},
+		{"spacing kept", `{"model" : "member-x", "id": 1}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := []byte(tc.body)
+			if out := rewriteRespModel(in, "member-x"); !bytes.Equal(out, in) {
+				t.Errorf("no-op buffered rewrite re-encoded:\n in  %s\n out %s", in, out)
+			}
+			line := append([]byte("data: "), append(bytes.Clone(in), '\n')...)
+			if out := rewriteSSEModel(line, "member-x"); !bytes.Equal(out, line) {
+				t.Errorf("no-op SSE rewrite re-encoded:\n in  %s\n out %s", line, out)
+			}
+		})
+	}
+}
+
+// The other side of the same coin: a chunk carrying a DIFFERENT name is still
+// rewritten, and the bytes it comes back with are exactly what the map
+// round-trip produced before this fast path existed (goldens taken off the
+// pre-#183 code: keys sorted, compact, RawMessage values verbatim).
+func TestRewriteWrongNameOutputUnchanged(t *testing.T) {
+	for _, tc := range []struct{ name, in, want string }{
+		{"chat chunk",
+			`{"id":"c1","model":"upstream-qwen","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}`,
+			`{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}],"id":"c1","model":"member-x"}`},
+		{"usage body",
+			`{"id":"c1","model":"upstream-qwen","usage":{"prompt_tokens":5,"completion_tokens":2}}`,
+			`{"id":"c1","model":"member-x","usage":{"prompt_tokens":5,"completion_tokens":2}}`},
+		{"anthropic message",
+			`{"type":"message_start","message":{"model":"claude-x","role":"assistant"},"usage":{"input_tokens":3}}`,
+			`{"message":{"model":"member-x","role":"assistant"},"type":"message_start","usage":{"input_tokens":3}}`},
+		{"responses event",
+			`{"type":"response.completed","response":{"model":"resp-x","status":"completed"},"id":"resp_1"}`,
+			`{"id":"resp_1","response":{"model":"member-x","status":"completed"},"type":"response.completed"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if out := string(rewriteRespModel([]byte(tc.in), "member-x")); out != tc.want {
+				t.Errorf("rewrite changed its output:\n in   %s\n out  %s\n want %s", tc.in, out, tc.want)
+			}
+		})
+	}
+	line := `data: {"id":"c1","model":"upstream-qwen","choices":[{"index":0,"delta":{"content":"hi"}}]}` + "\n"
+	want := `data: {"choices":[{"index":0,"delta":{"content":"hi"}}],"id":"c1","model":"member-x"}` + "\n"
+	if out := string(rewriteSSEModel([]byte(line), "member-x")); out != want {
+		t.Errorf("SSE rewrite changed its output:\n in   %s\n out  %s\n want %s", line, out, want)
+	}
+}
+
+// Mixed payloads: one position already correct, another not. The payload must
+// still be rewritten everywhere it needs it (the skip is per field, never an
+// early return for the whole chunk).
+func TestRewriteMixedPositionsStillRewritten(t *testing.T) {
+	for _, tc := range []struct{ name, in string }{
+		{"top correct, nested stale", `{"model":"member-x","message":{"model":"claude-x","role":"assistant"}}`},
+		{"nested correct, top stale", `{"model":"upstream-qwen","message":{"model":"member-x"}}`},
+		{"top stale, response correct", `{"model":"upstream-qwen","response":{"model":"member-x"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := rewriteRespModel([]byte(tc.in), "member-x")
+			top, msg, resp := decodeModelFields(t, out)
+			for _, f := range []struct{ where, got string }{{"top", top}, {"message", msg}, {"response", resp}} {
+				if f.got != "" && f.got != "member-x" {
+					t.Errorf("%s not rewritten in %s: %q (%s)", f.where, tc.in, f.got, out)
+				}
+			}
+			if top == "" && msg == "" && resp == "" {
+				t.Errorf("nothing to rewrite in %s", tc.in)
+			}
+		})
+	}
+}
+
+// A non-string model value is not the fast path's business: it must stay
+// exactly as it arrived (and must not make the chunk look "changed").
+func TestRewriteNonStringModelUntouched(t *testing.T) {
+	for _, in := range []string{
+		`{"model":5,"id":"c1"}`,
+		`{"model":null,"id":"c1"}`,
+		`{"model":true,"id":"c1"}`,
+		`{"model":{"name":"member-x"},"id":"c1"}`,
+		`{"message":{"model":null},"id":"c1"}`,
+		`{"message":{"model":7},"id":"c1"}`,
+		`{"response":{"model":[1]},"id":"c1"}`,
+	} {
+		m := parseModelMap(t, in)
+		before := rawSnapshot(t, m)
+		if setModelFields(m, "member-x") {
+			t.Errorf("non-string model reported changed for %s", in)
+		}
+		if after := rawSnapshot(t, m); !reflect.DeepEqual(before, after) {
+			t.Errorf("non-string model touched for %s:\n before %v\n after  %v", in, before, after)
+		}
+		if out := rewriteRespModel([]byte(in), "member-x"); !bytes.Equal(out, []byte(in)) {
+			t.Errorf("non-string model body changed: %s -> %s", in, out)
+		}
+	}
+}
+
+// The dangerous case (#183): the skip compares ENCODED bytes, so a stored
+// value that merely DECODES to the name must still be rewritten — the bytes
+// the old code emitted were the encoder's spelling, and an escaped solidus,
+// escaped non-ASCII, escaped HTML character or escaped plain ASCII all decode
+// to the name while spelling it with bytes the encoder would not produce.
+func TestRewriteEncodedFormMismatchStillRewritten(t *testing.T) {
+	for _, tc := range []struct{ label, name, in, want string }{
+		{"escaped solidus", "a/b", `{"model":"a\/b","id":"c1"}`, `{"id":"c1","model":"a/b"}`},
+		{"escaped non-ascii", "m\u00f6del", `{"model":"m\u00f6del","id":"c1"}`, `{"id":"c1","model":"mödel"}`},
+		{"escaped html chars", "<b>", `{"model":"\u003cb\u003e","id":"c1"}`, `{"id":"c1","model":"<b>"}`},
+		{"escaped plain ascii", "A", `{"model":"\u0041","id":"c1"}`, `{"id":"c1","model":"A"}`},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			if out := string(rewriteRespModel([]byte(tc.in), tc.name)); out != tc.want {
+				t.Errorf("stored spelling was skipped:\n in   %s\n out  %s\n want %s", tc.in, out, tc.want)
+			}
+		})
+	}
+	// The mirror case pins the same rule from the other side: a name the
+	// encoder escapes ITSELF (U+2028, a quote, a backslash) already arrives in
+	// the escaped spelling the encoder would emit, so that chunk really is a
+	// no-op and stays byte-identical.
+	for _, tc := range []struct{ label, name, body string }{
+		{"line separator", "x\u2028y", `{"id":"c1","model":"x\u2028y"}`},
+		{"quote in name", `a"b`, `{"id":"c1","model":"a\"b"}`},
+		{"backslash in name", `a\b`, `{"id":"c1","model":"a\\b"}`},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			in := []byte(tc.body)
+			if out := rewriteRespModel(in, tc.name); !bytes.Equal(out, in) {
+				t.Errorf("encoder-escaped name was re-encoded anyway: %s -> %s", in, out)
+			}
+		})
+	}
+}
+
+// A duplicate "model" key inside the SAME object. This documents a deliberate
+// reliance, not an endorsement: encoding/json keeps the LAST duplicate key in
+// a map, so {"model":"evil","model":"member-x"} parses to the right name, the
+// #183 skip fires, and the upstream bytes — BOTH keys — are forwarded. Before
+// #183 the re-encode collapsed the duplicate to the single last value. Every
+// mainstream parser (Go, JSON.parse, Python) reads such an object last-wins,
+// and the relay relies on consumers doing the same; a first-wins reader would
+// act on the upstream's earlier value.
+func TestRewriteDuplicateModelKeyForwardsBothKeys(t *testing.T) {
+	// The mechanism the behaviour follows from: the map holds the last
+	// duplicate, and that is the value the skip decision is made on.
+	m := parseModelMap(t, `{"model":"evil","model":"member-x"}`)
+	if got := string(m["model"]); got != `"member-x"` {
+		t.Errorf("duplicate key did not resolve last-wins in the map: got %s", got)
+	}
+	if setModelFields(m, "member-x") {
+		t.Error("duplicate key whose last value is correct reported changed")
+	}
+
+	// Correct name last: nothing is rewritten, so both keys survive verbatim.
+	for _, tc := range []struct{ label, body string }{
+		{"correct last", `{"model":"evil","model":"member-x"}`},
+		{"correct last, spacing kept", `{"model":"evil","model":"member-x","z": 1}`},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			in := []byte(tc.body)
+			if out := rewriteRespModel(in, "member-x"); !bytes.Equal(out, in) {
+				t.Errorf("duplicate model key not forwarded verbatim:\n in  %s\n out %s", in, out)
+			}
+			line := append([]byte("data: "), append(bytes.Clone(in), '\n')...)
+			if out := rewriteSSEModel(line, "member-x"); !bytes.Equal(out, line) {
+				t.Errorf("duplicate model key in SSE not forwarded verbatim:\n in  %s\n out %s", line, out)
+			}
+		})
+	}
+
+	// Wrong name last: the map value does not match, the payload is rewritten,
+	// and the re-encode collapses the duplicate — last-wins decides the
+	// comparison in both orders, it is not a way to smuggle a second name past
+	// a rewrite.
+	for _, tc := range []struct{ label, in, want string }{
+		{"wrong last", `{"model":"member-x","model":"evil"}`, `{"model":"member-x"}`},
+		{"wrong last, extra keys", `{"model":"member-x","model":"evil","z":1}`, `{"model":"member-x","z":1}`},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			if out := string(rewriteRespModel([]byte(tc.in), "member-x")); out != tc.want {
+				t.Errorf("duplicate model key rewrite:\n in   %s\n out  %s\n want %s", tc.in, out, tc.want)
+			}
+		})
+	}
+}
+
 // The pre-filter must skip the parse entirely for payloads that cannot
 // carry a model field: byte-identical output AND zero parse work.
 func TestRewritePrefilterSkipsParse(t *testing.T) {
@@ -148,4 +394,105 @@ func TestRewritePrefilterSkipsParse(t *testing.T) {
 	if n := attributionParses.Load() - before; n != 0 {
 		t.Errorf("prefilter let %d payloads through to the parser", n)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// #183 benchmarks — the per-chunk cost of the attribution rewrite. benchChunk
+// is a typical streaming chat chunk (one token of content plus the framing a
+// real engine sends); benchBody is the buffered equivalent. The model value is
+// substituted so the same shape can be measured as a no-op (the chunk already
+// carries the member's relay name) and as a real rewrite.
+// ---------------------------------------------------------------------------
+
+const benchChunk = `{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,"model":"%s","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}`
+
+const benchBody = `{"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"%s","choices":[{"index":0,"message":{"role":"assistant","content":"hello there"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":8}}`
+
+const (
+	benchRelayName    = "member-x"      // what the relay stamps
+	benchUpstreamName = "upstream-qwen" // what the engine echoes
+)
+
+func benchSSELine(model string) []byte {
+	return []byte("data: " + fmt.Sprintf(benchChunk, model) + "\n")
+}
+
+func BenchmarkRewriteSSEModelNoOp(b *testing.B) {
+	line := benchSSELine(benchRelayName)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if out := rewriteSSEModel(line, benchRelayName); len(out) == 0 {
+			b.Fatal("empty")
+		}
+	}
+}
+
+func BenchmarkRewriteSSEModelRewrite(b *testing.B) {
+	line := benchSSELine(benchUpstreamName)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if out := rewriteSSEModel(line, benchRelayName); len(out) == 0 {
+			b.Fatal("empty")
+		}
+	}
+}
+
+func BenchmarkRewriteRespModelNoOp(b *testing.B) {
+	body := []byte(fmt.Sprintf(benchBody, benchRelayName))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if out := rewriteRespModel(body, benchRelayName); len(out) == 0 {
+			b.Fatal("empty")
+		}
+	}
+}
+
+func BenchmarkRewriteRespModelRewrite(b *testing.B) {
+	body := []byte(fmt.Sprintf(benchBody, benchUpstreamName))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if out := rewriteRespModel(body, benchRelayName); len(out) == 0 {
+			b.Fatal("empty")
+		}
+	}
+}
+
+// BenchmarkSetModelFields* isolates the rewrite decision from the parse (the
+// map is built outside the loop): the no-op case is what #183 makes free, and
+// the parse itself is what the deferred byte-splice item would remove.
+func BenchmarkSetModelFieldsNoOp(b *testing.B) {
+	m := parseModelMapForBench(b, fmt.Sprintf(benchChunk, benchRelayName))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if setModelFields(m, benchRelayName) {
+			b.Fatal("expected no change")
+		}
+	}
+}
+
+func BenchmarkSetModelFieldsRewrite(b *testing.B) {
+	m := parseModelMapForBench(b, fmt.Sprintf(benchChunk, benchUpstreamName))
+	stale := json.RawMessage(`"` + benchUpstreamName + `"`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		m["model"] = stale // the rewrite is in place after the first pass
+		if !setModelFields(m, benchRelayName) {
+			b.Fatal("expected a change")
+		}
+	}
+}
+
+func parseModelMapForBench(b *testing.B, in string) map[string]json.RawMessage {
+	b.Helper()
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(in), &m); err != nil {
+		b.Fatal(err)
+	}
+	return m
 }
