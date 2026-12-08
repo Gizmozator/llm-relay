@@ -17,8 +17,9 @@
 // usage extraction always read the original upstream bytes (see proxy.go),
 // and the rewrite alters as little of the content as JSON re-encoding
 // allows — no HTML escaping (marshalNoEscape keeps <, > and & verbatim),
-// and payloads that cannot carry a model field are not even parsed
-// (modelKeyMarker). A payload whose model fields already spell the member
+// and payloads that cannot carry a model field are not even parsed (the
+// prefilter: modelKeyMarker plus #203's escaped-key probe). A payload whose
+// model fields already spell the member
 // name is not re-encoded at all: it is forwarded as it arrived (#183) — unless
 // the payload spells "model" more often than the rewrite located fields, which
 // means a duplicate key is in there and the re-encode runs instead (#183). That
@@ -46,20 +47,65 @@ import (
 )
 
 // attributionParses counts payloads the attribution rewrite looked inside
-// (everything else short-circuits on modelKeyMarker). Exported only to the
+// (everything else short-circuits on the prefilter). Exported only to the
 // package's own tests, which assert the fast path stays untouched.
 var attributionParses atomic.Int64
 
-// modelKeyMarker is the pre-filter: every dialect shape that carries a
-// model field — top-level "model", "message.model", "response.model" —
-// spells the key somewhere in the payload, so a payload without it can be
-// forwarded byte-identical without a parse (usage-only chunks, [DONE],
-// binary audio/image bodies). Note embeddings DO carry "model" and are
-// parsed and rewritten like any other JSON reply (#137 comment fix).
-// The check is lexical, so a key spelled with an escape inside it
-// ("mo\u0064el") is invisible to it and that payload is not rewritten at all;
-// closing that would mean parsing every body, including binary ones.
+// modelKeyMarker is the pre-filter's first half: every dialect shape that
+// carries a model field — top-level "model", "message.model",
+// "response.model" — spells the key somewhere in the payload, so a payload
+// without it can be forwarded byte-identical without a parse (usage-only
+// chunks, [DONE], binary audio/image bodies). Note embeddings DO carry
+// "model" and are parsed and rewritten like any other JSON reply (#137
+// comment fix).
 var modelKeyMarker = []byte(`"model"`)
+
+// escapedModelAttributeProbe is the pre-filter's second half (#203). The
+// marker is lexical and blind to a key spelled with a unicode escape
+// ("mo\u0064el"), which let a hostile or malformed upstream forward its own
+// name un-stamped, duplicates included. Every letter of "model" is
+// U+0064..U+006F, so an escaped spelling ALWAYS contains at least one \u006x
+// escape (x in 4,5,c,d,f, either hex case) — \u006 is the shortest sound
+// probe for that, and the widest band an escape must sit in to be part of a
+// stamped key at all. Escapes anywhere else (\u00e9 in European text, \u4e2d
+// in CJK) cannot decode to a stamped key and never trip it.
+//
+// The probe ESCALATES ONLY: an admitted body still has to prove itself to the
+// structural scan, which decodes keys as text (keyIs, #198 — verified, the
+// scanner needed no change), before a single byte moves. A body whose escape
+// sits in a VALUE rather than a key scans clean and travels on byte-identical;
+// one that is not exactly one JSON object at all falls through the map
+// round-trip's decoder unchanged. And admitsScan's object-start half keeps the
+// probe off binary bodies and sentinels entirely — they never reach either
+// Contains.
+var escapedModelAttributeProbe = []byte(`\u006`)
+
+// admitsScan is the prefilter (#31's gate, widened by #203): whether a payload
+// can carry a field the rewrite stamps, and is therefore worth looking inside.
+// Two cheap lexical halves decide admission; the structural scan decides what
+// an admitted payload actually is.
+//
+//   - It must be able to BE the one JSON object the rewrite stamps. The scan
+//     refuses anything whose first non-whitespace byte is not '{', and the map
+//     round-trip's decoder cannot fold anything else into a map — so a payload
+//     failing this O(1) check could not be rewritten on ANY path, before or
+//     after #203, and skipping the scans for it is behaviour-preserving. That
+//     is what keeps the widened admission off binary bodies (EpSpeech audio)
+//     and sentinels ([DONE]) entirely: they pay one byte comparison, not two
+//     full passes over the payload.
+//   - It must spell a stamped key: the literal "model" marker, or an escape in
+//     the band where every letter of "model" lives (escapedModelAttributeProbe).
+//
+// The marker half runs first and short-circuits, so every payload the old
+// prefilter admitted is admitted by exactly the same code path as before; the
+// probe half runs only for the payloads the marker missed.
+func admitsScan(payload []byte) bool {
+	if i := skipWS(payload, 0); i >= len(payload) || payload[i] != '{' {
+		return false
+	}
+	return bytes.Contains(payload, modelKeyMarker) ||
+		bytes.Contains(payload, escapedModelAttributeProbe)
+}
 
 // modelDataPrefix is the SSE data-line prefix ssePayload splits on. copyStream
 // recognises the same prefix before it calls the rewriter; the rewriter checks it
@@ -88,7 +134,7 @@ func marshalNoEscape(v any) ([]byte, error) {
 // top-level "model" and ARE rewritten — they attribute like any other
 // reply (#137 comment fix).
 func rewriteRespModel(body []byte, name string) []byte {
-	if !bytes.Contains(body, modelKeyMarker) {
+	if !admitsScan(body) {
 		return body
 	}
 	attributionParses.Add(1)
@@ -157,7 +203,7 @@ func rewriteRespModelMapForce(body []byte, name string, force bool) []byte {
 // difference.
 func rewriteSSEModel(line []byte, name string) []byte {
 	payload, ok := ssePayload(line)
-	if !ok || !bytes.Contains(payload, modelKeyMarker) {
+	if !ok || !admitsScan(payload) {
 		return line
 	}
 	attributionParses.Add(1)
@@ -202,7 +248,11 @@ func rewriteSSEModelMap(line []byte, name string) []byte {
 // (see rewriteRespModelMapForce).
 func rewriteSSEModelMapForce(line []byte, name string, force bool) []byte {
 	payload, ok := ssePayload(line)
-	if !ok || !bytes.Contains(payload, modelKeyMarker) {
+	// The same admission as the entry point, not just the marker: this gate is
+	// also the forced-collapse path an escaped-key duplicate lands on, and a
+	// marker-only recheck there would refuse the very payload the scan just
+	// proved carries a duplicate (#203).
+	if !ok || !admitsScan(payload) {
 		return line
 	}
 	var m map[string]json.RawMessage
