@@ -13,10 +13,6 @@ import { SortHeader } from '../components/SortHeader';
 // with the dashboard for the same reason (#112) — one badge, one semantics.
 import { PRICE_FIELDS, ModelStatusBadges, PoolStatusCell } from '../components/ModelCells';
 
-// The sortable columns (#189). Module-level so the array identity is stable
-// across renders and across poll ticks.
-type PriceKey = 'price_in' | 'price_out' | 'price_cache_read' | 'price_cache_write';
-
 /** The number a sort column reads — the number the CELL prints, so the order
  *  matches what the operator is looking at instead of a hidden field: a group
  *  row sorts by the low end of the range the server folds over its healthy
@@ -45,16 +41,18 @@ function sortNum(
   return flat ? flat : null;
 }
 
-// PRICE_FIELDS keys are PatchableKey (the PATCH body's key union); the four
-// price columns are exactly the price keys of both the row and its ranges.
-const asPrice = (key: string) => key as PriceKey;
-
+// The sortable columns (#189). Module-level so the array identity is stable
+// across renders and across poll ticks. The price columns read `p.key` straight
+// off PRICE_FIELDS: its `as const satisfies` already narrows each key to the
+// price keys of both the row and its ranges, so no cast is needed — and a fifth
+// entry whose key is not a price/range key would fail to compile here instead of
+// silently sorting every row as missing (#212).
 const MODEL_COLUMNS: SortColumn<PublicModel>[] = [
   { key: 'name', type: 'text', value: (m) => m.name },
   ...PRICE_FIELDS.map((p) => ({
     key: p.key as string,
     type: 'number' as const,
-    value: (m: PublicModel) => sortNum(m, m[asPrice(p.key)], m.ranges?.[asPrice(p.key)], true),
+    value: (m: PublicModel) => sortNum(m, m[p.key], m.ranges?.[p.key], true),
   })),
   { key: 'context', type: 'number', value: (m) => sortNum(m, m.context_length, undefined) },
   {
