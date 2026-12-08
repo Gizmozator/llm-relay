@@ -7,6 +7,7 @@
 package store_test
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 	"time"
@@ -75,7 +76,7 @@ func TestFedServerOwnedUsageHub(t *testing.T) {
 		TS: ago(40 * 24 * time.Hour), Prompt: 999})
 
 	since := ago(30 * 24 * time.Hour)
-	all, err := store.FedServerOwnedUsageHub(d, since, "", 0)
+	all, err := store.FedServerOwnedUsageHub(context.Background(), d, since, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,14 +91,14 @@ func TestFedServerOwnedUsageHub(t *testing.T) {
 	}
 
 	// Scoped: each account sees only its own entry.
-	one, err := store.FedServerOwnedUsageHub(d, since, "", spender)
+	one, err := store.FedServerOwnedUsageHub(context.Background(), d, since, "", spender)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(one) != 1 || one[0].UserID != spender || one[0].Counts.Prompt != 7 {
 		t.Errorf("scoped spender = %+v, want the spender entry (7p)", one)
 	}
-	one, err = store.FedServerOwnedUsageHub(d, since, "", host)
+	one, err = store.FedServerOwnedUsageHub(context.Background(), d, since, "", host)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +110,7 @@ func TestFedServerOwnedUsageHub(t *testing.T) {
 	// the mid-window Local row.
 	insertFed(t, d, &store.UsageEvent{UserID: host, ModelID: mServer.ID,
 		TS: ago(15 * 24 * time.Hour), Prompt: 7})
-	bounded, err := store.FedServerOwnedUsageHub(d, since, ago(10*24*time.Hour), 0)
+	bounded, err := store.FedServerOwnedUsageHub(context.Background(), d, since, ago(10*24*time.Hour), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +179,7 @@ func TestFedServerOwnedUsageSpoke(t *testing.T) {
 		TS: ago(40 * 24 * time.Hour), Prompt: 999})
 
 	since := ago(30 * 24 * time.Hour)
-	all, err := store.FedServerOwnedUsageSpoke(d, since, "", 0)
+	all, err := store.FedServerOwnedUsageSpoke(context.Background(), d, since, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +193,7 @@ func TestFedServerOwnedUsageSpoke(t *testing.T) {
 		t.Errorf("alice local = %+v, want %+v", all[0], want)
 	}
 
-	one, err := store.FedServerOwnedUsageSpoke(d, since, "", host)
+	one, err := store.FedServerOwnedUsageSpoke(context.Background(), d, since, "", host)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,14 +250,14 @@ func TestFedUserTotalsUnchangedByServerOwned(t *testing.T) {
 	// passing because nothing was inserted): the hub variant reads the
 	// unowned-backend row, the spoke variant the flagged hub:// row — each
 	// exactly the complement of its own ledger exemption.
-	hubLocal, err := store.FedServerOwnedUsageHub(d, since, "", 0)
+	hubLocal, err := store.FedServerOwnedUsageHub(context.Background(), d, since, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(hubLocal) != 1 || hubLocal[0].UserID != alice || hubLocal[0].Counts.Prompt != 500 {
 		t.Errorf("hub local = %+v, want alice's unowned-backend row", hubLocal)
 	}
-	spokeLocal, err := store.FedServerOwnedUsageSpoke(d, since, "", 0)
+	spokeLocal, err := store.FedServerOwnedUsageSpoke(context.Background(), d, since, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

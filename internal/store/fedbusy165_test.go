@@ -309,7 +309,7 @@ func TestFedPerfFedExchangeIsOneRequestNotTwo(t *testing.T) {
 		LatencyMS: latency, FedDirection: "served", FedPeerID: &peer.ID, FedCredit: true})
 
 	since := now.Add(-time.Hour).UTC().Format(time.RFC3339)
-	perf, err := store.FedPerf(d, since, "", 1)
+	perf, err := store.FedPerf(context.Background(), d, since, "", 1)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -5,6 +5,7 @@
 package store_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"regexp"
@@ -412,7 +413,7 @@ func TestFedPeerRedCheckOrgCap(t *testing.T) {
 	// FedUserTotals: the Peer account shows BOTH sides — consumed from the
 	// stamped rows (pass 1 band), served from the local-consumption fold
 	// (pass 4 link identity).
-	totals, err := store.FedUserTotals(d, "2000-01-01T00:00:00Z", "", 0)
+	totals, err := store.FedUserTotals(context.Background(), d, "2000-01-01T00:00:00Z", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -489,7 +490,7 @@ func TestFedIdentRelayedLinkNoCollision(t *testing.T) {
 	}
 	ins(1)
 	ins(2)
-	totals, err := store.FedUserTotals(d, "2000-01-01T00:00:00Z", "", 0)
+	totals, err := store.FedUserTotals(context.Background(), d, "2000-01-01T00:00:00Z", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

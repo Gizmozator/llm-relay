@@ -5,6 +5,7 @@
 package store_test
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"testing"
@@ -68,7 +69,7 @@ func TestFedOwnUsageHubSelfUse(t *testing.T) {
 		TS: ago(40 * 24 * time.Hour), Prompt: 999})
 
 	since := ago(30 * 24 * time.Hour)
-	all, err := store.FedOwnUsageHub(d, since, "", 0)
+	all, err := store.FedOwnUsageHub(context.Background(), d, since, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,14 +85,14 @@ func TestFedOwnUsageHubSelfUse(t *testing.T) {
 
 	// Scoped: the spender has no self-use rows → no entry; the host gets
 	// their own.
-	one, err := store.FedOwnUsageHub(d, since, "", spender)
+	one, err := store.FedOwnUsageHub(context.Background(), d, since, "", spender)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(one) != 0 {
 		t.Errorf("scoped spender = %+v, want empty", one)
 	}
-	one, err = store.FedOwnUsageHub(d, since, "", host)
+	one, err = store.FedOwnUsageHub(context.Background(), d, since, "", host)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +104,7 @@ func TestFedOwnUsageHubSelfUse(t *testing.T) {
 	// the mid-window self-use row.
 	insertFed(t, d, &store.UsageEvent{UserID: host, ModelID: mOwned.ID,
 		TS: ago(15 * 24 * time.Hour), Prompt: 7})
-	bounded, err := store.FedOwnUsageHub(d, since, ago(10*24*time.Hour), 0)
+	bounded, err := store.FedOwnUsageHub(context.Background(), d, since, ago(10*24*time.Hour), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,14 +135,14 @@ func TestFedOwnUsageWindowParity(t *testing.T) {
 	}
 	since, until := ago(30*24*time.Hour), ago(10*24*time.Hour)
 
-	local, err := store.FedOwnUsageHub(d, since, until, 0)
+	local, err := store.FedOwnUsageHub(context.Background(), d, since, until, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(local) != 1 || local[0].UserID != host || local[0].Counts.Requests != 1 {
 		t.Fatalf("own = %+v, want only the mid-window self-use row", local)
 	}
-	ledger, err := store.FedUserTotals(d, since, until, 0)
+	ledger, err := store.FedUserTotals(context.Background(), d, since, until, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +207,7 @@ func TestFedOwnUsageSpokeLocalBackends(t *testing.T) {
 		TS: ago(40 * 24 * time.Hour), Prompt: 999})
 
 	since := ago(30 * 24 * time.Hour)
-	all, err := store.FedOwnUsageSpoke(d, since, "", 0)
+	all, err := store.FedOwnUsageSpoke(context.Background(), d, since, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +228,7 @@ func TestFedOwnUsageSpokeLocalBackends(t *testing.T) {
 		t.Errorf("host own = %+v, want 40p", h)
 	}
 
-	one, err := store.FedOwnUsageSpoke(d, since, "", alice)
+	one, err := store.FedOwnUsageSpoke(context.Background(), d, since, "", alice)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,7 +237,7 @@ func TestFedOwnUsageSpokeLocalBackends(t *testing.T) {
 	}
 
 	// Bounded window: [30d ago, 10d ago) excludes the "now" rows entirely.
-	bounded, err := store.FedOwnUsageSpoke(d, since, ago(10*24*time.Hour), 0)
+	bounded, err := store.FedOwnUsageSpoke(context.Background(), d, since, ago(10*24*time.Hour), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,14 +293,14 @@ func TestFedUserTotalsUnchangedBySelfUse(t *testing.T) {
 	}
 	// And the Own column really does see that traffic (the pin is not
 	// passing because nothing was inserted).
-	local, err := store.FedOwnUsageHub(d, since, "", 0)
+	local, err := store.FedOwnUsageHub(context.Background(), d, since, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(local) != 1 || local[0].UserID != host || local[0].Counts.Prompt != 500 {
 		t.Errorf("hub own = %+v, want the host self-use row", local)
 	}
-	spokeLocal, err := store.FedOwnUsageSpoke(d, since, "", 0)
+	spokeLocal, err := store.FedOwnUsageSpoke(context.Background(), d, since, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,7 +312,7 @@ func TestFedUserTotalsUnchangedBySelfUse(t *testing.T) {
 // mustTotals marshals the full fairness ledger for the byte-identity pin.
 func mustTotals(t *testing.T, d *sql.DB, since string) any {
 	t.Helper()
-	totals, err := store.FedUserTotals(d, since, "", 0)
+	totals, err := store.FedUserTotals(context.Background(), d, since, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

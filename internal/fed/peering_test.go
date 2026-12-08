@@ -247,7 +247,7 @@ func TestPeerServeAndMetering(t *testing.T) {
 	}
 
 	// The ledger shows the Peer account on A: consumed = what B spent.
-	totals, err := store.FedUserTotals(a.db, "2000-01-01T00:00:00Z", "", 0)
+	totals, err := store.FedUserTotals(context.Background(), a.db, "2000-01-01T00:00:00Z", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

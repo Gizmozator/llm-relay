@@ -39,7 +39,10 @@
 // entry (the personal view).
 package store
 
-import "database/sql"
+import (
+	"context"
+	"database/sql"
+)
 
 // FedServerOwnedEntry is one account's Local rollup for the fairness
 // column. UserID distinguishes entries whose label collapsed to
@@ -53,15 +56,18 @@ type FedServerOwnedEntry struct {
 // FedServerOwnedUsageHub is the hub variant of the Local column:
 // per-account consumption on the relay's own unowned backends. See the
 // package comment for the definition and the display-only hard rule.
-func FedServerOwnedUsageHub(db *sql.DB, since, until string, userID int64) ([]FedServerOwnedEntry, error) {
-	return fedServerOwnedUsage(db, since, until, userID, false)
+//
+// ctx bounds the read (#187) — the same contract store.FedUserTotals
+// carries: a reader who navigates away releases the pooled connection.
+func FedServerOwnedUsageHub(ctx context.Context, db *sql.DB, since, until string, userID int64) ([]FedServerOwnedEntry, error) {
+	return fedServerOwnedUsage(ctx, db, since, until, userID, false)
 }
 
 // FedServerOwnedUsageSpoke is the spoke variant of the Local column:
 // per-account consumption on the hub's server-owned (family-free) capacity.
 // See the package comment for the definition and the display-only hard rule.
-func FedServerOwnedUsageSpoke(db *sql.DB, since, until string, userID int64) ([]FedServerOwnedEntry, error) {
-	return fedServerOwnedUsage(db, since, until, userID, true)
+func FedServerOwnedUsageSpoke(ctx context.Context, db *sql.DB, since, until string, userID int64) ([]FedServerOwnedEntry, error) {
+	return fedServerOwnedUsage(ctx, db, since, until, userID, true)
 }
 
 // fedServerOwnedUsage is the shared rollup behind both variants: one range
@@ -69,7 +75,7 @@ func FedServerOwnedUsageSpoke(db *sql.DB, since, until string, userID int64) ([]
 // column's read — no per-row subquery), folding per consuming account.
 // spoke selects the hub:// server-owned-flag predicate over the hub's
 // unowned-backend predicate.
-func fedServerOwnedUsage(db *sql.DB, since, until string, userID int64, spoke bool) ([]FedServerOwnedEntry, error) {
+func fedServerOwnedUsage(ctx context.Context, db *sql.DB, since, until string, userID int64, spoke bool) ([]FedServerOwnedEntry, error) {
 	where := `u.fed_direction = '' AND u.ts >= ? AND u.user_id IS NOT NULL AND u.user_id > 0`
 	if spoke {
 		// The positive form of the ledger's #47 exemption — interpolate the
@@ -90,7 +96,7 @@ func fedServerOwnedUsage(db *sql.DB, since, until string, userID int64, spoke bo
 		where += ` AND u.user_id = ?`
 		args = append(args, userID)
 	}
-	rows, err := db.Query(`SELECT u.user_id, COALESCE(us.username,'(deleted user)'), `+fedCountAggs+`
+	rows, err := db.QueryContext(ctx, `SELECT u.user_id, COALESCE(us.username,'(deleted user)'), `+fedCountAggs+`
 		FROM usage_log u
 		LEFT JOIN model_identity mi ON mi.uid = u.model_uid
 		JOIN models m ON m.id = COALESCE(mi.model_id, u.model_id)

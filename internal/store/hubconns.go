@@ -14,6 +14,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -511,8 +512,12 @@ func GetHubFedName(db *sql.DB) string {
 
 // HubConnectionNames maps connection id → display name (hub-reported name,
 // else the label, else the slug) for the fairness labels and status table.
-func HubConnectionNames(db *sql.DB) (map[int64]string, error) {
-	rows, err := db.Query(`SELECT id, COALESCE(NULLIF(hub_name,''), NULLIF(label,''), slug, '')
+//
+// ctx (#187): this is a federation read like any other — it takes a pooled
+// connection, so the labeler that warms itself with it must be able to give
+// that connection back when the reader goes away.
+func HubConnectionNames(ctx context.Context, db *sql.DB) (map[int64]string, error) {
+	rows, err := db.QueryContext(ctx, `SELECT id, COALESCE(NULLIF(hub_name,''), NULLIF(label,''), slug, '')
 		FROM hub_connections`)
 	if err != nil {
 		return nil, err

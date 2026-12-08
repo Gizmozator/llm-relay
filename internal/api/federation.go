@@ -954,6 +954,15 @@ func fedWindow(r *http.Request) (since, until string, err error) {
 //	       (#56): each account's consumption on the hub's server-owned
 //	       (family-free) capacity — the rows the ledger exempts.)
 //	other: {"role":"standalone"}
+//
+// Cancellation (#187): every read above runs on r.Context(), so a viewer
+// who navigates away stops the aggregate and gives its pooled connection
+// back instead of finishing ~12 passes for a page that is gone. A cancelled
+// read is an error like any other and the handler answers with the generic
+// 500 — which a disconnected client never reads. Nothing here needs to tell
+// context.Canceled from a real failure: each read returns before the next
+// one starts, so a cancelled read can never render a half-filled ledger,
+// and the reader who went away has nothing to be told.
 func (s *Server) AdminFedStats(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	since, until, err := fedWindow(r)
 	if err != nil {
@@ -966,26 +975,26 @@ func (s *Server) AdminFedStats(w http.ResponseWriter, r *http.Request, c *auth.C
 	}
 	switch role {
 	case store.FedRoleHub:
-		users, local, err := store.FedLedger(s.DB, since, until, 0)
+		users, local, err := store.FedLedger(r.Context(), s.DB, since, until, 0)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		peers, err := store.FedPeerTotals(s.DB, since, until)
+		peers, err := store.FedPeerTotals(r.Context(), s.DB, since, until)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
 		}
 		// Own column (ticket #29 as "Local", renamed #56): display-only
 		// context beside the ledger, never folded into served/consumed/net.
-		ownUsage, err := store.FedOwnUsageHub(s.DB, since, until, 0)
+		ownUsage, err := store.FedOwnUsageHub(r.Context(), s.DB, since, until, 0)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
 		}
 		// Local column (#56): consumption on the relay's own server-owned
 		// backends — the rows the ledger exempts — display-only as well.
-		serverLocal, err := store.FedServerOwnedUsageHub(s.DB, since, until, 0)
+		serverLocal, err := store.FedServerOwnedUsageHub(r.Context(), s.DB, since, until, 0)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
@@ -1013,7 +1022,7 @@ func (s *Server) AdminFedStats(w http.ResponseWriter, r *http.Request, c *auth.C
 		// account — the mirror of this box's hub-side owner account. The
 		// two box-level panels stay: served_by_source (who on the hub we
 		// served) and consumed (the raw federated-model slice per user).
-		users, local, err := store.FedLedger(s.DB, since, until, 0)
+		users, local, err := store.FedLedger(r.Context(), s.DB, since, until, 0)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
@@ -1029,26 +1038,26 @@ func (s *Server) AdminFedStats(w http.ResponseWriter, r *http.Request, c *auth.C
 				}
 			}
 		}
-		served, servedTruncated, err := store.FedServedBySource(s.DB, since, until, "")
+		served, servedTruncated, err := store.FedServedBySource(r.Context(), s.DB, since, until, "")
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		consumed, err := store.FedConsumedSlice(s.DB, since, until, 0)
+		consumed, err := store.FedConsumedSlice(r.Context(), s.DB, since, until, 0)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
 		}
 		// Own column (#29/#56): each account's usage on this box's own
 		// engines — display-only, never folded into served/consumed/net.
-		ownUsage, err := store.FedOwnUsageSpoke(s.DB, since, until, 0)
+		ownUsage, err := store.FedOwnUsageSpoke(r.Context(), s.DB, since, until, 0)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
 		}
 		// Local column (#56): each account's consumption on the hub's
 		// server-owned (family-free) capacity — display-only as well.
-		serverLocal, err := store.FedServerOwnedUsageSpoke(s.DB, since, until, 0)
+		serverLocal, err := store.FedServerOwnedUsageSpoke(r.Context(), s.DB, since, until, 0)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
@@ -1105,6 +1114,11 @@ func (s *Server) AdminFedStats(w http.ResponseWriter, r *http.Request, c *auth.C
 //	       carries their usage on this box's own engines; local their share of
 //	       the hub's server-owned (family-free) capacity.
 //	other: {"role":"standalone"}
+//
+// Cancellation follows the same contract as the admin view (#187): the
+// reads run on r.Context() and a cancelled read is an ordinary error, so a
+// personal page that was navigated away from stops rather than finishing
+// its passes on a connection /v1 metering needs.
 func (s *Server) FedStats(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	since, until, err := fedWindow(r)
 	if err != nil {
@@ -1117,17 +1131,17 @@ func (s *Server) FedStats(w http.ResponseWriter, r *http.Request, c *auth.Claims
 	}
 	switch role {
 	case store.FedRoleHub:
-		totals, local, err := store.FedLedger(s.DB, since, until, c.UserID)
+		totals, local, err := store.FedLedger(r.Context(), s.DB, since, until, c.UserID)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		ownUsage, err := store.FedOwnUsageHub(s.DB, since, until, c.UserID)
+		ownUsage, err := store.FedOwnUsageHub(r.Context(), s.DB, since, until, c.UserID)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		serverLocal, err := store.FedServerOwnedUsageHub(s.DB, since, until, c.UserID)
+		serverLocal, err := store.FedServerOwnedUsageHub(r.Context(), s.DB, since, until, c.UserID)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
@@ -1156,22 +1170,22 @@ func (s *Server) FedStats(w http.ResponseWriter, r *http.Request, c *auth.Claims
 		// (local cross-user + their spending on hub-hosted models). The
 		// Federation virtual account is box-level and stays on the admin
 		// view. The consumed slice (raw federated-model spending) stays.
-		totals, local, err := store.FedLedger(s.DB, since, until, c.UserID)
+		totals, local, err := store.FedLedger(r.Context(), s.DB, since, until, c.UserID)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		consumed, err := store.FedConsumedSlice(s.DB, since, until, c.UserID)
+		consumed, err := store.FedConsumedSlice(r.Context(), s.DB, since, until, c.UserID)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		ownUsage, err := store.FedOwnUsageSpoke(s.DB, since, until, c.UserID)
+		ownUsage, err := store.FedOwnUsageSpoke(r.Context(), s.DB, since, until, c.UserID)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		serverLocal, err := store.FedServerOwnedUsageSpoke(s.DB, since, until, c.UserID)
+		serverLocal, err := store.FedServerOwnedUsageSpoke(r.Context(), s.DB, since, until, c.UserID)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return

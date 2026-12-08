@@ -19,6 +19,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -992,8 +993,11 @@ func PeerLinkVirtualUser(name string) string { return peerLabelPrefix + name }
 
 // PeerLinkNames maps link id → display name (partner name when the
 // handshake reported one, else the admin's link label).
-func PeerLinkNames(db *sql.DB) (map[int64]string, error) {
-	rows, err := db.Query(`SELECT id, name, partner_name FROM peering_links`)
+//
+// ctx (#187): same reason as HubConnectionNames — it is one of the two
+// reads the ledger's labeler warms itself with, on the stats path.
+func PeerLinkNames(ctx context.Context, db *sql.DB) (map[int64]string, error) {
+	rows, err := db.QueryContext(ctx, `SELECT id, name, partner_name FROM peering_links`)
 	if err != nil {
 		return nil, err
 	}

@@ -100,7 +100,7 @@ func wantLabels() map[string]int64 {
 func TestUserLabelerBands(t *testing.T) {
 	d := migratedDB(t)
 	id := labelSeed(t, d)
-	l := store.NewUserLabeler(d)
+	l := store.NewUserLabeler(context.Background(), d)
 	cases := []struct {
 		userID   int64
 		username string
@@ -367,7 +367,7 @@ func TestCursorLabelingNeverQueriesUnderAnOpenCursor(t *testing.T) {
 			return err
 		}},
 		{"FedUserTotals", func() error {
-			_, err := store.FedUserTotals(d, "2026-11-01T00:00:00Z", "", 0)
+			_, err := store.FedUserTotals(context.Background(), d, "2026-11-01T00:00:00Z", "", 0)
 			return err
 		}},
 	}

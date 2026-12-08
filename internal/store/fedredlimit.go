@@ -15,6 +15,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -281,7 +282,18 @@ func FedRedCheck(db *sql.DB, cfg FedRedLimitConfig, userID int64, now time.Time)
 		return false, 0, nil // off (global off and no override)
 	}
 	since, until, retry := FedRedWindowBounds(cfg.Window, now)
-	totals, err := FedUserTotals(db, since, until, userID)
+	// #187: this is the ONE production caller of FedUserTotals that has no
+	// request to hang a ctx on, and it is not a shape-threading oversight.
+	// The red-limit verdict is a box-level cached fact (proxy.redGate): one
+	// ledger walk per user per TTL, shared by every concurrent waiter
+	// through a singleflight, so it belongs to no single request's ctx —
+	// cancelling it with the first waiter's browser would fail the verdict
+	// for the others. The gate bounds it its own way (a bounded-call timeout
+	// plus a fail-open cooldown). context.Background() here therefore says
+	// exactly what it is: a whole-process context, no cancellation to hand
+	// down. Do not add new callers of this shape — a request path must pass
+	// its own ctx.
+	totals, err := FedUserTotals(context.Background(), db, since, until, userID)
 	if err != nil {
 		return false, 0, err
 	}

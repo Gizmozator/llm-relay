@@ -55,7 +55,10 @@
 // otherwise only that user's entry (the personal view).
 package store
 
-import "database/sql"
+import (
+	"context"
+	"database/sql"
+)
 
 // FedOwnUsageEntry is one account's OWN rollup for the fairness column.
 // UserID distinguishes entries whose label collapsed to '(deleted user)'.
@@ -68,23 +71,26 @@ type FedOwnUsageEntry struct {
 // FedOwnUsageHub is the hub variant of the OWN column: per-account
 // self-use (plain rows on a backend owned by the consuming user). See the
 // package comment for the definition and the display-only hard rule.
-func FedOwnUsageHub(db *sql.DB, since, until string, userID int64) ([]FedOwnUsageEntry, error) {
-	return fedOwnUsage(db, since, until, userID, true)
+//
+// ctx bounds the read (#187) — the same contract store.FedUserTotals
+// carries: a reader who navigates away releases the pooled connection.
+func FedOwnUsageHub(ctx context.Context, db *sql.DB, since, until string, userID int64) ([]FedOwnUsageEntry, error) {
+	return fedOwnUsage(ctx, db, since, until, userID, true)
 }
 
 // FedOwnUsageSpoke is the spoke variant of the OWN column: per-account
 // usage on this box's own (non-synthetic) backends, including cross-user
 // local traffic. See the package comment for the definition and the
 // display-only hard rule.
-func FedOwnUsageSpoke(db *sql.DB, since, until string, userID int64) ([]FedOwnUsageEntry, error) {
-	return fedOwnUsage(db, since, until, userID, false)
+func FedOwnUsageSpoke(ctx context.Context, db *sql.DB, since, until string, userID int64) ([]FedOwnUsageEntry, error) {
+	return fedOwnUsage(ctx, db, since, until, userID, false)
 }
 
 // fedOwnUsage is the shared rollup behind both variants: one range scan +
 // join + GROUP BY over the window (the same shape as the FedUserTotals
 // passes — no per-row subquery), folding per consuming account.
 // selfUseOnly narrows the hub variant to owner == consumer rows.
-func fedOwnUsage(db *sql.DB, since, until string, userID int64, selfUseOnly bool) ([]FedOwnUsageEntry, error) {
+func fedOwnUsage(ctx context.Context, db *sql.DB, since, until string, userID int64, selfUseOnly bool) ([]FedOwnUsageEntry, error) {
 	where := `u.fed_direction = '' AND u.ts >= ? AND u.user_id IS NOT NULL AND u.user_id > 0`
 	args := []any{since}
 	uClause, uArgs := untilBound("u.ts", until)
@@ -145,7 +151,7 @@ func fedOwnUsage(db *sql.DB, since, until string, userID int64, selfUseOnly bool
 		where += ` AND u.user_id = ?`
 		args = append(args, userID)
 	}
-	rows, err := db.Query(`SELECT u.user_id, COALESCE(us.username,'(deleted user)'), `+fedCountAggs+`
+	rows, err := db.QueryContext(ctx, `SELECT u.user_id, COALESCE(us.username,'(deleted user)'), `+fedCountAggs+`
 		FROM usage_log u
 		`+join+`
 		LEFT JOIN users us ON us.id = u.user_id

@@ -7,6 +7,7 @@
 package store_test
 
 import (
+	"context"
 	"database/sql"
 	"testing"
 	"time"
@@ -83,7 +84,7 @@ func spokeSelfUse(t *testing.T) *spokeSelfUseFixture {
 
 func totalsByUser(t *testing.T, d *sql.DB, userID int64) map[string]store.FedUserTotal {
 	t.Helper()
-	all, err := store.FedUserTotals(d, ago(30*24*time.Hour), "", userID)
+	all, err := store.FedUserTotals(context.Background(), d, ago(30*24*time.Hour), "", userID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,7 +237,7 @@ func TestFedUserTotalsSpokeSelfUseUnownedBackend(t *testing.T) {
 // contributor for self-use.
 func TestFedUserTotalsSpokeSelfUseScoped(t *testing.T) {
 	f := spokeSelfUse(t)
-	view, err := store.FedUserTotals(f.db, ago(30*24*time.Hour), "", f.host)
+	view, err := store.FedUserTotals(context.Background(), f.db, ago(30*24*time.Hour), "", f.host)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +264,7 @@ func TestFedUserTotalsSpokeSelfUseWindow(t *testing.T) {
 
 func totalsByUserWindow(t *testing.T, d *sql.DB, since, until string) map[string]store.FedUserTotal {
 	t.Helper()
-	all, err := store.FedUserTotals(d, since, until, 0)
+	all, err := store.FedUserTotals(context.Background(), d, since, until, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

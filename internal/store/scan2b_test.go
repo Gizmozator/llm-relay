@@ -3,6 +3,7 @@
 package store_test
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -33,7 +34,7 @@ func TestScan2FedTotalsHubOwnerSelfUse(t *testing.T) {
 	insertFed(t, d, &store.UsageEvent{UserID: solo, ModelID: m.ID,
 		FedDirection: "consumed", Prompt: 10, Completion: 5, CostTotal: 100})
 
-	all, err := store.FedUserTotals(d, ago(30*24*time.Hour), "", 0)
+	all, err := store.FedUserTotals(context.Background(), d, ago(30*24*time.Hour), "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +58,7 @@ func TestScan2FedTotalsHubOwnerSelfUse(t *testing.T) {
 	stranger := fedUser(t, d, "stranger")
 	insertFed(t, d, &store.UsageEvent{UserID: stranger, ModelID: m.ID,
 		FedDirection: "consumed", Prompt: 10, Completion: 5, CostTotal: 100})
-	all, err = store.FedUserTotals(d, ago(30*24*time.Hour), "", 0)
+	all, err = store.FedUserTotals(context.Background(), d, ago(30*24*time.Hour), "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

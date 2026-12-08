@@ -124,7 +124,7 @@ func spendOf(t *testing.T, d *sql.DB, uid int64, since, until string) int64 {
 // consumedOf is the fairness ledger's consumed side for one account.
 func consumedOf(t *testing.T, d *sql.DB, uid int64, since string) int64 {
 	t.Helper()
-	totals, err := store.FedUserTotals(d, since, "", uid)
+	totals, err := store.FedUserTotals(context.Background(), d, since, "", uid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -472,14 +472,14 @@ func TestReconcile146RestartAttributesTheMaterializedRow(t *testing.T) {
 // the window — the three figures that sit beside the ledger in the panel.
 func contextMicro(t *testing.T, d *sql.DB, uid int64, since string) (own, local, served int64) {
 	t.Helper()
-	ownRows, err := store.FedOwnUsageHub(d, since, "", uid)
+	ownRows, err := store.FedOwnUsageHub(context.Background(), d, since, "", uid)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, e := range ownRows {
 		own += e.Counts.CostMicro
 	}
-	localRows, err := store.FedServerOwnedUsageHub(d, since, "", uid)
+	localRows, err := store.FedServerOwnedUsageHub(context.Background(), d, since, "", uid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -497,14 +497,14 @@ func contextMicro(t *testing.T, d *sql.DB, uid int64, since string) (own, local,
 // reads them (FedOwnUsageSpoke / FedServerOwnedUsageSpoke).
 func spokeContextMicro(t *testing.T, d *sql.DB, uid int64, since string) (own, local, served int64) {
 	t.Helper()
-	ownRows, err := store.FedOwnUsageSpoke(d, since, "", uid)
+	ownRows, err := store.FedOwnUsageSpoke(context.Background(), d, since, "", uid)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, e := range ownRows {
 		own += e.Counts.CostMicro
 	}
-	localRows, err := store.FedServerOwnedUsageSpoke(d, since, "", uid)
+	localRows, err := store.FedServerOwnedUsageSpoke(context.Background(), d, since, "", uid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -617,7 +617,7 @@ func TestReconcile146ServedColumnIsNotStampedServed(t *testing.T) {
 	insertFed(t, d, &store.UsageEvent{UserID: h.userB, KeyID: h.keyB,
 		ModelID: h.model, CostTotal: 400})
 
-	totals, err := store.FedUserTotals(d, since, "", h.ownerA)
+	totals, err := store.FedUserTotals(context.Background(), d, since, "", h.ownerA)
 	if err != nil {
 		t.Fatal(err)
 	}
