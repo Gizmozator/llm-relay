@@ -326,13 +326,35 @@ export default function AdminFederationPage() {
     }
   };
 
+  // The enable toggle's PATCH and its re-read both live inside the row guard
+  // (#200, the `removeConn` shape). `reload()` only bumps a nonce and returns
+  // synchronously, so the old fire-and-forget refetch released the tag the
+  // moment the PATCH resolved: the row re-enabled while it still showed the
+  // PRE-PATCH `enabled` value, and the next click PATCHed off a value the server
+  // had already changed — the direction the guard's claim below never actually
+  // covered. Awaiting `reloadAsync` makes the guard span mutation + re-read, so
+  // the fresh row and the released guard arrive in one render.
   const patchConn = async (c: HubConnection, enabled: boolean) => {
+    let patched = true;
     try {
       await api.patchHubConnection(c.id, { enabled });
     } catch (e: unknown) {
+      patched = false;
       toast.push('error', errMsg(e));
     }
-    conns.reload();
+    // Re-read on the failure path too: a PATCH that failed after committing
+    // server-side is exactly when the table has to be current before its
+    // controls are live again.
+    try {
+      await conns.reloadAsync();
+    } catch (e: unknown) {
+      // A failed re-read is a stale table, not a failed toggle (#181's
+      // contract). Only worth saying out loud when the PATCH itself landed: a
+      // failed PATCH has already toasted its real error, and useLoad keeps the
+      // load error either way, so the page's own "Refresh failed" banner covers
+      // the stale view.
+      if (patched) staleRefresh(toast, `Hub “${connLabel(c)}” updated`, e);
+    }
   };
 
   // The enable toggles PATCH on change, so two clicks inside one round-trip
@@ -367,8 +389,10 @@ export default function AdminFederationPage() {
   // and the Delete keeps `conn-${id}-delete`; separate tags do not exclude each
   // other at the lock level, so this affordance is what keeps the PATCH off a
   // connection the delete already removed, and what stops a second confirm from
-  // firing a second DELETE over the first. (`connBusy` was the obvious name and
-  // is taken — it is the connection modal's save flag.)
+  // firing a second DELETE over the first. Both actions now await their
+  // re-read, so the affordance holds in both directions: a row goes live again
+  // only once the list it renders is the list the server has. (`connBusy` was
+  // the obvious name and is taken — it is the connection modal's save flag.)
   const connRowBusy = (id: number) =>
     pendingTags.has(`conn-${id}`) || pendingTags.has(`conn-${id}-delete`);
 
