@@ -105,6 +105,67 @@ makes the other process's writes fail with `SQLITE_BUSY` rather than merely
 wait. The builds above are nowhere near that ceiling; a ledger hundreds of
 times larger could be.
 
+## SQLite durability
+
+The relay opens its database with `PRAGMA synchronous=NORMAL` (the DSN in
+`internal/db/db.go`). SQLite's own default is `FULL`, which flushes the WAL to
+the storage device at **every commit that wrote anything**. The relay commits at
+least twice per proxied request — the usage row, then the key's last-used
+touch — and every guard-checked write transaction pays it too, so on storage
+where a flush costs anything that fsync is the ceiling on the usage recorder's
+drain rate, and a recorder that falls behind fills its buffer and starts dropping
+usage rows. `NORMAL` keeps the same WAL and flushes only when SQLite checkpoints
+it (every 1000 WAL pages ≈ 4 MiB by default, and once when the last connection
+closes). On the maintainer's NVMe box that moved the usage write path from
+~1 000 to ~11 000 requests/s and a fresh 47-migration startup from 84 ms to
+35 ms; on a tmpfs scratch directory the difference was zero, because an fsync
+there costs nothing. **How much this buys you is a property of your storage, not
+of this change** — slow or non-battery-backed storage gains the most, a
+battery-backed array close to nothing.
+
+**What the trade-off is.** A process crash, a `SIGKILL`, an OOM kill, a
+container restart or a clean shutdown loses **nothing**: the bytes are already
+handed to the operating system, which writes them to the device regardless of
+`synchronous`. The database also cannot corrupt — WAL's crash safety does not
+depend on `FULL`. What can be lost is the set of transactions written **since
+the last WAL checkpoint**, and only if the **machine itself** goes down: an OS
+crash, a power cut, a hard reset, a hypervisor losing the VM. On this relay
+those transactions are billing and fairness records — the usage rows that fit
+in the last ~4 MiB of WAL, and the `last_used` stamps alongside them. That is
+**on the order of a few hundred requests**, not a few thousand, because WAL
+frames are page-granular rather than row-granular: a commit rewrites every dirty
+page it touched instead of appending the row's own bytes, so a one-row commit
+costs far more WAL than the row is worth. Measured on the schema this relay
+migrates to, one request's two commits grow the WAL by ~26 KiB, so a ~4 MiB
+checkpoint interval holds roughly 150–200 requests. (The ~4 MiB assumes
+checkpoints actually run: a long-lived read snapshot — a large usage export —
+pins the WAL's read mark, so WAL and loss window can both grow past the
+threshold while such a reader is open.) What is lost is bounded and clean: those
+rows are gone, not wrong — no row is half-written, no ledger is left
+inconsistent, and everything checkpointed before the event is intact.
+
+**How to check the value.** `synchronous` is PER-CONNECTION state: it lives in
+the connection handle, not in the database file. So the obvious command —
+`sqlite3 relay.db 'PRAGMA synchronous'` from a shell — prints `2` (FULL) and
+tells you nothing about the relay: that is the CLI's own connection reporting
+its own default, and an operator who trusts it will conclude the DSN did nothing.
+(`journal_mode` is the opposite case — WAL is recorded in the file, so the CLI
+does report `wal`.) The relay's value is observable only from inside the relay's
+own connection, which is what `internal/db/pragma_test.go` does: it reads
+`PRAGMA synchronous` back off every pooled connection the pool hands out, so a
+future DSN edit cannot silently change it.
+
+**Getting `FULL` back.** This is a deliberate choice, not an oversight, and it is
+WAL's standard pairing — but it is not irreversible. The supported way to restore
+per-commit durability is to edit the DSN in `internal/db/db.go`,
+`_pragma=synchronous(NORMAL)` → `_pragma=synchronous(FULL)`, and rebuild: the
+value is fixed there and has no configuration flag, so it takes a new binary (and
+the test pin above asserts `NORMAL`, so a private rebuild that flips it updates
+the pin too). The no-rebuild route is storage: a device or array with a
+persistent, battery-backed write cache makes the fsync cheap and gives the same
+guarantee from the other side, which is the better answer for a deployment that
+needs per-commit durability at full write throughput.
+
 ## Common tasks
 
 | task | command |
