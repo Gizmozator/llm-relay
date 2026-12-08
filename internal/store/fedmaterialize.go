@@ -627,10 +627,13 @@ type FedModelInput struct {
 	// namespacing renamed it, AND so the proxy knows the wire name its
 	// upstream serves it under. The upsert matches an existing row by
 	// canonical name OR alias (so a slug change moves the row rather than
-	// orphaning it) and always writes the frame's alias: two hubs may share
-	// a plain name, and each row must remember its own hub's name;
-	// resolution breaks ties deterministically (see ModelByName). "" = no
-	// alias (hub-local rows, and spoke rows whose canonical name IS the
+	// orphaning it) and writes the frame's alias whenever no OTHER row on this
+	// backend already holds it: two hubs may share a plain name, and each row
+	// must remember its own hub's name; within one backend the alias index is
+	// unique, so the second of two same-named frame entries carries NULL and
+	// still materializes (#208/#209). The wire name always lands in
+	// fed_wire_name regardless, which is what forwarding rewrites to (#52).
+	// "" = no alias (hub-local rows, and spoke rows whose canonical name IS the
 	// wire name — hub-built global names).
 	Alias string
 	// LegacyName (hub-side global naming) is the frame's plain name when it
@@ -757,8 +760,10 @@ func PriceSet(p [4]int64) string {
 // instead of inserting a duplicate and orphaning the old one. The frame's
 // alias is written while the row's alias is still the materializer's (equal
 // to the previous wire name or empty — see the #52 guard below); an
-// admin-set alias survives the frame. The wire name itself is always
-// recorded in fed_wire_name: it is the row's wire name at its upstream, not
+// admin-set alias survives the frame. An alias another row on this backend
+// already holds is dropped to NULL rather than losing the model (#208/#209).
+// The wire name itself is always recorded in fed_wire_name: it is the row's
+// wire name at its upstream, not
 // a claim on the plain name globally (see the migration 0022 note).
 //
 // A re-push that CHANGES the prices of an existing row is gated (#59), and
@@ -882,27 +887,35 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 	// unchanged for every non-UUID match.
 	uuidMatch := in.ModelUID != "" && curUID == in.ModelUID
 	if err == nil && !uuidMatch && rowName != in.Name && rowName != in.LegacyName &&
-		!aliasArmMayRename(rowName, in.Owner, in.Alias) {
-		// The match came through the ALIAS arm and the row belongs to a
-		// different owner: two frame entries share this alias and this one
-		// is not the row's entry — renaming it would be a rename-hijack
-		// (the other entry's model silently loses its row). Refuse the
-		// match: the insert below then hits the per-backend unique alias
-		// index, the caller keeps the previous row (logged), and nothing
-		// is stolen.
+		!aliasArmMayRename(rowName, in.Name, in.Owner, in.Alias) {
+		// The match came through the ALIAS arm and the row is not this entry's:
+		// two frame entries share this alias and this one is another entry's row
+		// — renaming it would be a rename-hijack (the other entry's model
+		// silently loses its row, and #208: the uniquified name the caller just
+		// walked to gets undone, so one row survives carrying a mixture of the
+		// two entries). Refuse the match; the insert below materializes THIS
+		// entry as its own row, giving up the alias (#209) rather than stealing
+		// or colliding with the row that holds it.
+		// Refusing the match means the row is not this entry's: forget the id and
+		// the alias it carries, so neither the update arm nor the alias-claim
+		// check below can act on a row this frame does not own.
 		err = sql.ErrNoRows
+		rowID = 0
+		curAlias = sql.NullString{}
 	}
 	// The alias is the row's hub-side WIRE name (the frame's plain name) and
 	// is written whenever the frame carries one (spoke side; the hub side
-	// passes ""). It is deliberately NOT dropped when another row already
-	// answers to that name: two hubs may each share a model called "gamma",
-	// and every materialized row must remember the name its hub serves it
-	// under, or the spoke cannot forward requests there. Ambiguity is
-	// handled at resolution instead — ModelByName picks deterministically
-	// (exact canonical name first, then public, then lowest id), so the
-	// plain name keeps one stable winner and every row stays reachable by
-	// its namespaced canonical name. The index is unique per backend, which
-	// the upsert-by-name-or-alias above already guarantees.
+	// passes ""). A row keeps it across re-pushes even when a row on ANOTHER
+	// backend answers to the same name: two hubs may each share a model called
+	// "gamma", and every materialized row must remember the name its hub serves
+	// it under, or the spoke cannot forward requests there. Ambiguity across
+	// backends is handled at resolution instead — ModelByName picks
+	// deterministically (exact canonical name first, then public, then lowest
+	// id), so the plain name keeps one stable winner and every row stays
+	// reachable by its namespaced canonical name. Within ONE backend the index
+	// is unique, so two entries of one frame sharing the frame's plain name
+	// cannot both hold it: the loser carries NULL (#208/#209, below) and keeps
+	// its row.
 	//
 	// #52 alias ownership: an alias equal to the row's previous wire name
 	// (or empty) is the materializer's own — rewrite it freely, that is how
@@ -920,6 +933,27 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 	}
 	if curAlias.Valid && curAlias.String != "" && curAlias.String != curWire {
 		wantAlias = curAlias.String
+	}
+	// #208/#209: the alias is a convenience, not a claim. Two entries of one
+	// frame may carry the same plain name (a spoke serving two same-named models
+	// off two of its own backends, a hub whose own backends have two owners
+	// sharing a name), and models_alias_uq is unique PER BACKEND, so only one of
+	// them can hold it. Before this, the loser was dropped: the second insert
+	// died on the index (#209, logged) or the alias-arm match above renamed the
+	// first entry's row (#208). Here the loser keeps NULL and still gets its row
+	// — the name it answers to is its canonical name, and the forwarding name it
+	// would have put in the alias is in fed_wire_name, which is what #52 made
+	// authoritative. Resolution keeps one deterministic winner for the plain name
+	// (ModelByName: exact canonical name first, then public, then lowest id) and
+	// every row stays reachable by its own canonical name.
+	if wantAlias != "" {
+		held, aerr := aliasHeldOnBackend(tx, backendID, wantAlias, rowID)
+		if aerr != nil {
+			return PriceGateNone, aerr
+		}
+		if held {
+			wantAlias = ""
+		}
 	}
 	fpMode, fpSchedule, fpLimit, fpSlots := sanitizeFedFastpass(
 		in.FastpassMode, in.FastpassSchedule, in.FastpassLimit, in.FastpassSlots,
@@ -1477,8 +1511,22 @@ func sanitizeFedFastpass(mode, schedule string, limit, slots, conc int64) (strin
 // canonical name and matches through the name arm instead). A row whose
 // name carries a different owner — or an extra segment where the slug
 // should be — is another entry's canonical row: renaming it would steal it.
-func aliasArmMayRename(rowName, owner, alias string) bool {
+//
+// The second arm (#208) is the SIBLING case: the frame's canonical name is the
+// matched row's own name with one uniquifier suffix (<rowName>-N). The caller
+// walked past that name on purpose — the intra-frame `handed` set in stampGlobal
+// and builtName hands the plain candidate to the entry that arrived first and
+// gives this one the suffix — so the row it left behind belongs to that other
+// entry. Shape alone cannot see this: same slug, same owner, same alias tail, so
+// the owner test passes and the rename undoes the suffix, leaving one row whose
+// upstream and prices come from whichever entry the frame happened to list
+// first. Refusing the match costs nothing now: the insert materializes this entry
+// as its own row and gives up the alias (#209).
+func aliasArmMayRename(rowName, canonical, owner, alias string) bool {
 	if alias == "" {
+		return false
+	}
+	if isUniquifiedVariant(canonical, rowName) {
 		return false
 	}
 	tail := "/" + alias
@@ -1490,6 +1538,38 @@ func aliasArmMayRename(rowName, owner, alias string) bool {
 	}
 	slug := strings.TrimSuffix(rowName, tail)
 	return slug != "" && !strings.Contains(slug, "/")
+}
+
+// isUniquifiedVariant reports whether canonical is rowName with exactly one
+// uniquifier suffix appended: <rowName>-<digits>. This is the -2/-3 form both
+// name builders produce (store.FederatedName's caller in fed.stampGlobal and
+// builtName), mirrored here so the store can see the sibling case without
+// importing the fed layer.
+func isUniquifiedVariant(canonical, rowName string) bool {
+	rest, ok := strings.CutPrefix(canonical, rowName+"-")
+	if !ok || rest == "" {
+		return false
+	}
+	for _, r := range rest {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// aliasHeldOnBackend reports whether a row OTHER than exceptID on this backend
+// already carries this alias (models_alias_uq is per backend, so that is the
+// whole conflict set). exceptID is 0 for the insert path, where no row of this
+// frame's exists yet. #208/#209: the caller drops the alias rather than losing
+// the model to the index.
+func aliasHeldOnBackend(q rowQuerier, backendID int64, alias string, exceptID int64) (bool, error) {
+	var n int
+	if err := q.QueryRow(`SELECT COUNT(*) FROM models WHERE backend_id=? AND alias=? AND id != ?`,
+		backendID, alias, exceptID).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 // FedModelCollision reports why an advertised name may NOT be materialized:
