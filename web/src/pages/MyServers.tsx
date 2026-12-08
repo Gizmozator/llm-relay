@@ -15,7 +15,7 @@ import { api, ApiError, errMsg, isRemoteBackendUrl } from '../api';
 import type { Backend, CatalogModel, UserModelPatch } from '../api';
 import { fmtDateTime } from '../format';
 import { useLoad } from '../useLoad';
-import { useToast } from '../components/Toast';
+import { useToast, staleRefresh } from '../components/Toast';
 import { Banner, ConfirmButton, Empty, Loading, Toggle } from '../components/ui';
 import { confirmKey } from '../components/confirm';
 import { addModelsToastText, BackendFormModal, BackendSyncModal, RemoteRenameModal } from '../components/BackendModals';
@@ -70,6 +70,14 @@ export default function MyServersPage() {
   // page) instead of offering a field that can only 400.
   const [remoteEditTarget, setRemoteEditTarget] = useState<Backend | null>(null);
   const [syncTarget, setSyncTarget] = useState<Backend | null>(null);
+
+  // Which row's DELETE is in flight (#202), keyed per backend like `modelsOpen`.
+  // The Delete folds the model_count block into its identity but had nothing for
+  // the round-trip, and ConfirmButton disarms on confirm: arm → confirm → arm →
+  // confirm fired a second DELETE whose only answer was a 404/409 toast over the
+  // success one. A set rather than one id: the first delete's `finally` would
+  // clear a shared flag while a second row's DELETE was still running.
+  const [deletingIds, setDeletingIds] = useState<Set<number>>(new Set());
 
   // Models on the caller's own backends (#36): one list, grouped per backend
   // at render. The rows copy mirrors the Admin Models pattern: a field commit
@@ -180,10 +188,23 @@ export default function MyServersPage() {
   };
 
   const remove = async (id: number) => {
+    // The short-circuit Users.tsx keeps (#50): `deletingIds` is the affordance
+    // mirror, so a confirm that lands before the re-render greying the button out
+    // is refused here instead of firing a second DELETE at a gone backend.
+    if (deletingIds.has(id)) return;
+    setDeletingIds((s) => new Set(s).add(id));
     try {
       await api.deleteMyBackend(id);
-      toast.push('success', 'Backend removed.');
-      backends.reload();
+      // Awaited refresh INSIDE the guard (#181's span): `reload()` only bumps a
+      // nonce, so a fire-and-forget refetch would release the flag while the
+      // deleted row was still on screen and live. A failed re-read is a stale
+      // table, not a failed delete, so it goes to the shared helper.
+      try {
+        await backends.reloadAsync();
+        toast.push('success', 'Backend removed.');
+      } catch (e: unknown) {
+        staleRefresh(toast, 'Backend removed', e);
+      }
     } catch (e: unknown) {
       // The 409 is the dead end the row's Models count already warns about:
       // owners manage their models' settings (#36) but removal stays
@@ -196,8 +217,21 @@ export default function MyServersPage() {
       } else {
         toast.push('error', errMsg(e));
       }
+    } finally {
+      setDeletingIds((s) => {
+        const next = new Set(s);
+        next.delete(id);
+        return next;
+      });
     }
   };
+
+  // Why this row's Delete cannot run, in ONE place so the affordance and the
+  // arm's identity cannot drift (#197): 'blocked' is the 409 the server would
+  // answer a backend that still has catalog models, 'busy' is this row's own
+  // DELETE still being in flight (#202).
+  const deleteGuard = (b: Backend) =>
+    deletingIds.has(b.id) ? 'busy' : b.model_count > 0 ? 'blocked' : undefined;
 
   const list = backends.data ?? [];
 
@@ -331,14 +365,15 @@ export default function MyServersPage() {
                           }
                         >
                           <ConfirmButton
-                            // The block is in the identity, not only in
-                            // `disabled`: an arm made while the delete was
-                            // allowed must not survive the poll that adds a
-                            // model and blocks it (#197).
-                            identity={confirmKey('delete', b.model_count > 0 ? 'blocked' : undefined)}
+                            // Every reason the click cannot run is in the
+                            // identity, not only in `disabled`: an arm made while
+                            // the delete was allowed must not survive the poll
+                            // that adds a model and blocks it (#197), nor the
+                            // row's own DELETE landing under it (#202).
+                            identity={confirmKey('delete', deleteGuard(b))}
                             label="Delete"
                             onConfirm={() => remove(b.id)}
-                            disabled={b.model_count > 0}
+                            disabled={deleteGuard(b) !== undefined}
                           />
                         </span>
                       </td>
