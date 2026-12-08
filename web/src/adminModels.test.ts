@@ -244,7 +244,7 @@ test('#53 final owner round: read-only visibility + share indicators on each mod
   );
   // A dedicated Access column prints BOTH states per row — glanceable
   // without opening the drawer, editing stays in the drawer.
-  assert.match(table, /<th\s*\n?\s*className="col-access"/);
+  assert.match(table, /<th\s*\n?\s*scope="col"\s*\n?\s*className="col-access"/);
   const accessCell = table.match(/<td className="col-access">([\s\S]*?)<\/td>/);
   assert.ok(accessCell, 'access column cell not found');
   assert.match(accessCell[1], /\{m\.visibility\}/);

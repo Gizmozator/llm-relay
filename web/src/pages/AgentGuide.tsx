@@ -141,10 +141,11 @@ export default function AgentGuidePage() {
         <h3>Status values</h3>
         <div className="table-scroll">
           <table>
+            <caption className="visually-hidden">Status values and what each one means</caption>
             <thead>
               <tr>
-                <th>status</th>
-                <th>meaning</th>
+                <th scope="col">status</th>
+                <th scope="col">meaning</th>
               </tr>
             </thead>
             <tbody>

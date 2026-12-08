@@ -174,6 +174,11 @@ export default function UsagePage({ admin }: { admin: boolean }) {
     return copy;
   }, [groupBy, daySummary.data, groupSummary.data]);
 
+  // The dimension the breakdown table is grouped by, named once (#191): the
+  // panel heading and the table's own accessible name are the same string, so
+  // they cannot drift the way two copies of that lookup would.
+  const breakdownBy = GROUP_OPTIONS.find((o) => o.value === groupBy)?.label.toLowerCase() ?? groupBy;
+
   const chart = useMemo(() => {
     const groups = [...(daySummary.data?.groups ?? [])].sort((a, b) =>
       a.key.localeCompare(b.key),
@@ -404,7 +409,7 @@ export default function UsagePage({ admin }: { admin: boolean }) {
           </section>
 
           <section className="panel">
-            <h3>Breakdown by {GROUP_OPTIONS.find((o) => o.value === groupBy)?.label.toLowerCase()}</h3>
+            <h3>Breakdown by {breakdownBy}</h3>
             {(groupBy === 'day' ? daySummary.data?.truncated : groupSummary.data?.truncated) && (
               // The server capped the bucket list (#49): the cap cuts after
               // key order, so hidden buckets can include cost-heavy ones —
@@ -423,15 +428,16 @@ export default function UsagePage({ admin }: { admin: boolean }) {
             ) : (
               <div className="table-scroll">
                 <table>
+                  <caption className="visually-hidden">Breakdown by {breakdownBy}</caption>
                   <thead>
                     <tr>
-                      <th>{groupByLabel(groupBy)}</th>
-                      <th className="num">Requests</th>
-                      <th className="num">In new</th>
-                      <th className="num">Cached</th>
-                      <th className="num">Cache write</th>
-                      <th className="num">Out</th>
-                      <th className="num">Cost</th>
+                      <th scope="col">{groupByLabel(groupBy)}</th>
+                      <th scope="col" className="num">Requests</th>
+                      <th scope="col" className="num">In new</th>
+                      <th scope="col" className="num">Cached</th>
+                      <th scope="col" className="num">Cache write</th>
+                      <th scope="col" className="num">Out</th>
+                      <th scope="col" className="num">Cost</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -502,23 +508,24 @@ export default function UsagePage({ admin }: { admin: boolean }) {
             )}
             <div className="table-scroll">
             <table>
+              <caption className="visually-hidden">Recent requests</caption>
               <thead>
                 <tr>
-                  <th>Time</th>
-                  {admin && <th>User</th>}
-                  <th>Key</th>
-                  <th>Model</th>
-                  <th>Endpoint</th>
-                  <th>IP</th>
-                  <th>Session</th>
-                  <th className="num">In new</th>
-                  <th className="num">Cached</th>
-                  <th className="num">Cache write</th>
-                  <th className="num">Out</th>
-                  <th className="num">Cost</th>
-                  <th className="num">Status</th>
-                  <th className="num">Latency</th>
-                  <th>Flags</th>
+                  <th scope="col">Time</th>
+                  {admin && <th scope="col">User</th>}
+                  <th scope="col">Key</th>
+                  <th scope="col">Model</th>
+                  <th scope="col">Endpoint</th>
+                  <th scope="col">IP</th>
+                  <th scope="col">Session</th>
+                  <th scope="col" className="num">In new</th>
+                  <th scope="col" className="num">Cached</th>
+                  <th scope="col" className="num">Cache write</th>
+                  <th scope="col" className="num">Out</th>
+                  <th scope="col" className="num">Cost</th>
+                  <th scope="col" className="num">Status</th>
+                  <th scope="col" className="num">Latency</th>
+                  <th scope="col">Flags</th>
                 </tr>
               </thead>
               <tbody>

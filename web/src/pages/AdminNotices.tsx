@@ -127,13 +127,14 @@ function NoticePanel({
       )}
       <div className="table-scroll">
         <table>
+          <caption className="visually-hidden">Active notices</caption>
           <thead>
             <tr>
-              <th>Title</th>
-              <th>Severity</th>
-              <th>Created</th>
-              <th>Expires</th>
-              <th></th>
+              <th scope="col">Title</th>
+              <th scope="col">Severity</th>
+              <th scope="col">Created</th>
+              <th scope="col">Expires</th>
+              <th scope="col"></th>
             </tr>
           </thead>
           <tbody>

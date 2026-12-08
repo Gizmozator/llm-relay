@@ -31,13 +31,14 @@ const css = readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
 test('the OWN column label is present — once per table, as a header', () => {
   assert.equal((fp.match(/className="num"[^>]*>\s*Own\s*<\/th>/g) ?? []).length, 1,
     'exactly one Own header');
-  assert.match(fp, /<th className="num"[^>]*>\s*Own\s*<\/th>/);
+  // #191: the header also carries scope="col", so a row announces "Own, …".
+  assert.match(fp, /<th scope="col" className="num"[^>]*>\s*Own\s*<\/th>/);
 });
 
 test('the honest Local column exists beside Own — one header, server-owned framing', () => {
   assert.equal((fp.match(/className="num"[^>]*>\s*Local\s*<\/th>/g) ?? []).length, 1,
     'exactly one Local header');
-  assert.match(fp, /<th className="num"[^>]*>\s*Local\s*<\/th>/);
+  assert.match(fp, /<th scope="col" className="num"[^>]*>\s*Local\s*<\/th>/);
   // The Local explanations must describe SERVER-OWNED capacity, per role.
   // #141: the role-dependent phrase lives in ONE helper (serverOwnedPhrase)
   // quoted by the header tooltip, the drawer section and the personal note —
@@ -115,7 +116,7 @@ test('#60 each fairness entry is ONE compact row — the two-row pair is gone', 
   // Own | Local — one header row, every column labels its own cell.
   assert.match(
     fp,
-    /<th>User<\/th>[\s\S]*?className="num"[^>]*>\s*Net\s*<\/th>[\s\S]*?className="num"[^>]*>\s*Served\s*<\/th>[\s\S]*?className="num"[^>]*>\s*Consumed\s*<\/th>[\s\S]*?className="num"[^>]*>\s*Own\s*<\/th>[\s\S]*?className="num"[^>]*>\s*Local\s*<\/th>/,
+    /<th scope="col">User<\/th>[\s\S]*?className="num"[^>]*>\s*Net\s*<\/th>[\s\S]*?className="num"[^>]*>\s*Served\s*<\/th>[\s\S]*?className="num"[^>]*>\s*Consumed\s*<\/th>[\s\S]*?className="num"[^>]*>\s*Own\s*<\/th>[\s\S]*?className="num"[^>]*>\s*Local\s*<\/th>/,
   );
   // Net is the cost delta, colored by sign (green provider / red consumer)
   // AND printing that sign in the digits (#182) — the colour is reinforcement.

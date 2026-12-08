@@ -359,14 +359,15 @@ export default function KeysPage() {
                 each branch that can show stale rows. */}
             <div className="table-scroll">
               <table>
+                <caption className="visually-hidden">Your API keys</caption>
                 <thead>
                   <tr>
-                    <th>Name</th>
-                    <th>Prefix</th>
-                    <th>Created</th>
-                    <th>Last used</th>
-                    <th>Status</th>
-                    <th></th>
+                    <th scope="col">Name</th>
+                    <th scope="col">Prefix</th>
+                    <th scope="col">Created</th>
+                    <th scope="col">Last used</th>
+                    <th scope="col">Status</th>
+                    <th scope="col"></th>
                   </tr>
                 </thead>
                 <tbody>
@@ -476,14 +477,15 @@ export default function KeysPage() {
               )}
               <div className="table-scroll">
                 <table>
+                  <caption className="visually-hidden">Server tokens</caption>
                   <thead>
                     <tr>
-                      <th>Name</th>
-                      <th>Created</th>
-                      <th>Last seen</th>
-                      <th>Spoke version</th>
-                      <th>Status</th>
-                      <th></th>
+                      <th scope="col">Name</th>
+                      <th scope="col">Created</th>
+                      <th scope="col">Last seen</th>
+                      <th scope="col">Spoke version</th>
+                      <th scope="col">Status</th>
+                      <th scope="col"></th>
                     </tr>
                   </thead>
                   <tbody>

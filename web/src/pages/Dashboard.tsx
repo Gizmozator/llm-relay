@@ -232,15 +232,16 @@ export default function DashboardPage() {
           ) : (
             <div className="table-scroll">
               <table>
+                <caption className="visually-hidden">Active connections — one row per running stream</caption>
                 <thead>
                   <tr>
-                    <th>User</th>
-                    <th>Key</th>
-                    <th>Model</th>
-                    <th>Endpoint</th>
-                    <th>Session</th>
-                    <th>IP</th>
-                    <th className="num">Running</th>
+                    <th scope="col">User</th>
+                    <th scope="col">Key</th>
+                    <th scope="col">Model</th>
+                    <th scope="col">Endpoint</th>
+                    <th scope="col">Session</th>
+                    <th scope="col">IP</th>
+                    <th scope="col" className="num">Running</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -301,10 +302,11 @@ export default function DashboardPage() {
           ) : (
             <div className="table-scroll">
               <table>
+                <caption className="visually-hidden">Last used — most recent request per user</caption>
                 <thead>
                   <tr>
-                    <th>User</th>
-                    <th>Last used</th>
+                    <th scope="col">User</th>
+                    <th scope="col">Last used</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -328,12 +330,13 @@ export default function DashboardPage() {
         ) : (
           <div className="table-scroll">
             <table>
+              <caption className="visually-hidden">Models — status and running streams</caption>
               <thead>
                 <tr>
-                  <th>Model</th>
-                  <th>Backend</th>
-                  <th>Status</th>
-                  <th className="num">Active</th>
+                  <th scope="col">Model</th>
+                  <th scope="col">Backend</th>
+                  <th scope="col">Status</th>
+                  <th scope="col" className="num">Active</th>
                 </tr>
               </thead>
               <tbody>

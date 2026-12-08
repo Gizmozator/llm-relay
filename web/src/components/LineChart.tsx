@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import Chart from 'chart.js/auto';
 import { pointRadii } from '../pointdensity';
+import { chartSummary } from '../chartsummary';
 
 interface LineChartProps {
   labels: string[];
@@ -10,7 +11,8 @@ interface LineChartProps {
   values?: number[];
   /** Single-series dataset label; multi-series mode labels each series. */
   label?: string;
-  /** Formats a value for the tooltip and y-axis ticks. */
+  /** Formats a value for the tooltip, the y-axis ticks and the generated
+   *  accessible summary — one formatter so all three read the same. */
   format: (v: number) => string;
   /**
    * Multi-series mode: when set, renders one line per series (palette
@@ -68,6 +70,10 @@ function singleDataset(label: string) {
 /** Thin wrapper around Chart.js (no React binding): one or more line datasets. */
 export default function LineChart({ labels, values, label, format, series, legend, yMax }: LineChartProps) {
   const multi = Boolean(series && series.length > 0);
+  // The accessible name (#191) is derived from these same props on every
+  // render — the render block says why it is not memoized and never read back
+  // out of the Chart.js instance.
+  const summary = chartSummary({ labels, values, series, label, format });
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   // Typed as a line chart (it always is): the generic Chart union has no
   // pointRadius on its dataset type, which the sparse rule (#61) sets.
@@ -189,7 +195,25 @@ export default function LineChart({ labels, values, label, format, series, legen
 
   return (
     <div className="chart-wrap">
-      <canvas ref={canvasRef} />
+      {/* #191: a canvas is a bitmap, so without this the panel announces nothing
+          at all, and Chart.js tooltips are pointer-only — a keyboard user
+          cannot reach a data point. The name is generated HERE, in render,
+          from the same `labels`/`values`/`series`/`label`/`format` props the
+          update effect above hands Chart.js: no memo and no chart-state read,
+          so the sentence cannot describe an older payload than the line on
+          screen. It is a summary and a short trailing list — the data points
+          are still not keyboard-reachable. */}
+      <canvas ref={canvasRef} role="img" aria-label={summary.label} />
+      {/* The trailing points as text, for a reader who wants the numbers the
+          summary only totals. A sibling of the canvas, never a child:
+          role="img" makes the canvas a leaf, so anything inside it is skipped. */}
+      {summary.points.length > 0 && (
+        <ul className="visually-hidden">
+          {summary.points.map((p, i) => (
+            <li key={i}>{p.label === '' ? p.text : `${p.label}: ${p.text}`}</li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

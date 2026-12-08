@@ -301,14 +301,15 @@ export default function BackendsPage() {
               // summary line carries engine kind, key state and last sync.
               <div className="table-scroll table-wrap">
                 <table>
+                  <caption className="visually-hidden">Backends</caption>
                   <thead>
                     <tr>
                       <SortHeader sort={sort} colKey="name" label="Backend" />
                       <SortHeader sort={sort} colKey="base_url" label="Base URL" />
                       <SortHeader sort={sort} colKey="enabled" label="Enabled" />
                       <SortHeader sort={sort} colKey="models" label="Models" className="num" />
-                      <th className="col-owner">Owner</th>
-                      <th className="col-metrics">Summary</th>
+                      <th scope="col" className="col-owner">Owner</th>
+                      <th scope="col" className="col-metrics">Summary</th>
                     </tr>
                   </thead>
                   <tbody>

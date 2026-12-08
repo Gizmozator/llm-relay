@@ -457,15 +457,16 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
             )}
             <div className="table-scroll">
             <table>
+              <caption className="visually-hidden">Request history</caption>
               <thead>
                 <tr>
                   <SortHeader sort={sort} colKey="ts" label="Time" />
-                  {admin && <th>User</th>}
+                  {admin && <th scope="col">User</th>}
                   <SortHeader sort={sort} colKey="key" label="Key" />
                   <SortHeader sort={sort} colKey="model" label="Model" />
-                  <th>Endpoint</th>
-                  <th>IP</th>
-                  <th>Session</th>
+                  <th scope="col">Endpoint</th>
+                  <th scope="col">IP</th>
+                  <th scope="col">Session</th>
                   <SortHeader sort={sort} colKey="in_new" label="In new" className="num" />
                   <SortHeader sort={sort} colKey="cached" label="Cached" className="num" />
                   <SortHeader sort={sort} colKey="cache_write" label="Cache write" className="num" />
@@ -483,7 +484,7 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
                   />
                   <SortHeader sort={sort} colKey="status" label="Status" className="num" />
                   <SortHeader sort={sort} colKey="latency" label="Latency" className="num" />
-                  <th>Flags</th>
+                  <th scope="col">Flags</th>
                 </tr>
               </thead>
               <tbody>

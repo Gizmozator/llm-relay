@@ -490,6 +490,27 @@ select.input {
   cursor: default;
 }
 
+/* Screen-reader-only text (#191): the chart summaries' trailing point list and
+   every table's caption must be in the accessibility tree and nowhere on
+   screen. `position: absolute` takes the box out of flow — a caption would
+   otherwise widen the table it names (and the tables are `width: max-content`
+   inside a scroll wrapper), and a chart's point list would push the canvas
+   down. `clip`/`clip-path` hide the 1px box without removing it from the
+   a11y tree, which `display: none` or `visibility: hidden` would do. No
+   negative margin: these boxes sit inside `.table-scroll` (`overflow-x: auto`)
+   and must not reach for a scrollbar. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 /* ---------- tables ---------- */
 
 .table-scroll {

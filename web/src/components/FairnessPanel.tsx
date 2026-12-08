@@ -282,16 +282,17 @@ function OwnLocalSummary({
   return (
     <div className="table-scroll">
       <table>
+        <caption className="visually-hidden">Own and local usage for accounts with no ledger row</caption>
         <thead>
           <tr>
-            <th>User</th>
-            <th className="num" title={`Everything this account spent in the window — ${usageFigure} (#146)`}>
+            <th scope="col">User</th>
+            <th scope="col" className="num" title={`Everything this account spent in the window — ${usageFigure} (#146)`}>
               Total
             </th>
-            <th className="num">Own tokens (incl. cache)</th>
-            <th className="num">Own cost</th>
-            <th className="num">Local tokens (incl. cache)</th>
-            <th className="num">Local cost</th>
+            <th scope="col" className="num">Own tokens (incl. cache)</th>
+            <th scope="col" className="num">Own cost</th>
+            <th scope="col" className="num">Local tokens (incl. cache)</th>
+            <th scope="col" className="num">Local cost</th>
           </tr>
         </thead>
         <tbody>
@@ -742,31 +743,33 @@ export function FairnessPanel({ users, localOnly, own, local, spend, spendTrunca
         <>
           <div className="table-scroll">
             <table>
+              <caption className="visually-hidden">Fairness ledger — served, consumed and net per account</caption>
               <thead>
                 <tr>
-                  <th>User</th>
-                  <th className="num" title={totalTitle}>
+                  <th scope="col">User</th>
+                  <th scope="col" className="num" title={totalTitle}>
                     Total
                   </th>
                   <th
+                    scope="col"
                     className="num"
                     title="Fairness score, not a balance: served − consumed over cross-account traffic. Your own usage and server-owned capacity are in Total, not here; part of served is credit derived from other accounts’ rows, so Served is not a figure of this account’s own spending"
                   >
                     Net
                   </th>
-                  <th className="num" title="Cost and requests this account’s hardware served to others">
+                  <th scope="col" className="num" title="Cost and requests this account’s hardware served to others">
                     Served
                   </th>
-                  <th className="num" title="Cost and requests this account spent on hardware owned by others">
+                  <th scope="col" className="num" title="Cost and requests this account spent on hardware owned by others">
                     Consumed
                   </th>
-                  <th className="num" title="Tokens (cache included) and cost on hardware this account owns — context only, never in Net">
+                  <th scope="col" className="num" title="Tokens (cache included) and cost on hardware this account owns — context only, never in Net">
                     Own
                   </th>
                   {/* Honest per role, like the drawer's Local section: on a
                       spoke the server-owned capacity is the HUB's, not this
                       box's. */}
-                  <th className="num" title={localTitle}>
+                  <th scope="col" className="num" title={localTitle}>
                     Local
                   </th>
                 </tr>

@@ -43,7 +43,7 @@ test('#189 the header announces what the hook says, on the th, never a constant'
   // The attribute is on the <th> (that is where ARIA puts it) and its value is
   // the hook's answer for this column — a constant here would announce an
   // order that is not the one being read.
-  assert.match(header, /<th className=\{className\} aria-sort=\{announced\}/);
+  assert.match(header, /<th scope="col" className=\{className\} aria-sort=\{announced\}/);
   assert.match(header, /const announced = sort\.ariaSort\(colKey\);/);
   assert.ok(!/aria-sort="(none|ascending|descending)"/.test(header), 'aria-sort went constant');
   // The label is a real button, so the order is reachable from the keyboard.
@@ -78,8 +78,9 @@ test('#189 Models sorts the catalog it renders, by the row name', () => {
     /\.\.\.PRICE_FIELDS\.map\(\(p\) => \(\{\s*key: p\.key as string,/,
     'the price sort columns are not driven by PRICE_FIELDS',
   );
-  // The Status header keeps its pinned plain markup (#112) — it is not sorted.
-  assert.match(models, /<th>Status<\/th>/);
+  // The Status header keeps its pinned plain markup (#112) — it is not sorted,
+  // so it is a plain <th> (which #191 gave a scope like every other header).
+  assert.match(models, /<th scope="col">Status<\/th>/);
 });
 
 test('#189 AdminModels sorts the filtered catalog by the model id', () => {

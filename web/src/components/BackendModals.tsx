@@ -482,12 +482,13 @@ export function BackendSyncModal({
           {probe_ && discovered.length > 0 && (
             <div className="table-scroll sync-list">
               <table>
+                <caption className="visually-hidden">Models discovered by this probe</caption>
                 <thead>
                   <tr>
-                    <th></th>
-                    <th>Upstream model id</th>
-                    <th>Status</th>
-                    <th>Engine meta</th>
+                    <th scope="col"></th>
+                    <th scope="col">Upstream model id</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Engine meta</th>
                   </tr>
                 </thead>
                 <tbody>

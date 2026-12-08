@@ -80,20 +80,21 @@ export function OwnedModelTable({
   return (
     <div className="table-scroll">
       <table>
+        <caption className="visually-hidden">Models you own</caption>
         <thead>
           <tr>
-            <th>Model</th>
-            <th>Enabled</th>
-            <th title="Who can see it on this relay — public: listed on /v1/models and the dashboard; internal: hidden from the catalog but still directly requestable">
+            <th scope="col">Model</th>
+            <th scope="col">Enabled</th>
+            <th scope="col" title="Who can see it on this relay — public: listed on /v1/models and the dashboard; internal: hidden from the catalog but still directly requestable">
               Visibility
             </th>
-            <th className="num" title="Parallel streams the engine serves at once; the N+1th request queues (0 = unlimited)">
+            <th scope="col" className="num" title="Parallel streams the engine serves at once; the N+1th request queues (0 = unlimited)">
               Parallel
             </th>
-            <th className="num" title="Mean busy % at which agents see “busy” (0 = default 80; over 100 = several parallel streams)">
+            <th scope="col" className="num" title="Mean busy % at which agents see “busy” (0 = default 80; over 100 = several parallel streams)">
               Busy ≥ %
             </th>
-            <th className="actions">Details</th>
+            <th scope="col" className="actions">Details</th>
           </tr>
         </thead>
         <tbody>

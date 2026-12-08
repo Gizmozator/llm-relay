@@ -10,6 +10,11 @@
 // (a clickable <th> with role games is the worse alternative the #53/#55
 // reworks already rejected for rows). The arrow is decoration: the direction
 // is announced by aria-sort, not by a glyph.
+//
+// #191 added `scope="col"` here, for the same reason the component exists at
+// all: every sortable column IS a column header, so the rule is stated once
+// instead of being hand-copied onto every call site, where one forgotten `scope`
+// would leave a row of numbers announcing itself with no label.
 import type { ReactNode } from 'react';
 import type { SortHandle } from '../useSort';
 
@@ -34,7 +39,7 @@ export function SortHeader<T>({
   const announced = sort.ariaSort(colKey);
   const arrow = announced === 'ascending' ? '▲' : announced === 'descending' ? '▼' : '↕';
   return (
-    <th className={className} aria-sort={announced} title={title}>
+    <th scope="col" className={className} aria-sort={announced} title={title}>
       <button type="button" className="th-sort" onClick={() => sort.toggle(colKey)}>
         {label}
         <span aria-hidden="true" className={`th-arrow${announced === 'none' ? ' th-arrow-idle' : ''}`}>
