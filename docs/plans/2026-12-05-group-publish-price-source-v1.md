@@ -233,3 +233,31 @@ the rest):
   on a failed report (unknown ≠ empty). Tests: PATCH validation matrix
   + verdict surfacing (spoke published/held, disabled absent, hub and
   standalone none, list matches single).
+- 2026-12-08 — #216 fold split (capacity vs gate) lands on this plan's
+  fold: `spokeShareableGroup` grows `sumConc` — the unweighted sum over
+  the ONLINE members that state a limit — and the published
+  `ConcurrencyLimit` switches min→sumConc. `minConc` and the honesty pass
+  (`gate := e.minConc`) stay byte-for-byte: the fast-pass gate must read
+  the weakest member, never the pool's total. Legacy zeros contribute
+  nothing (no migration/backfill); nobody declaring publishes 0 exactly
+  as before; a zero-online group still publishes, with capacity 0.
+  Fail-first pinned on the operator shape 4/4/4/8 (main published 4);
+  new `TestSpokePublishSetCapacitySum` (online-only→8, all→20,
+  nil-predicate→20, unweighted, legacy-zero, no-declared→0,
+  zero-online→0, plus a divergence pin: an offline declarer keeps the
+  min-driven fast-pass claim alive while capacity is 0); the two
+  existing min-pinning tests were re-pinned, not weakened
+  (`TestSpokePublishSetPlainAndMerged` conc 4→12; the fast-pass fold
+  table's conc column min→sum, every fast-pass column untouched).
+  Mutants (a) sum→min, (b) count offline, (c) 0-as-unlimited, (d)
+  gate→sum, (f) re-fuse zero→min all killed. Deferred: decision 2
+  (refuse membership writes naming a `concurrency_limit = 0` model) —
+  an unconditional refusal breaks 15 `internal/fed` + ~30 store/api
+  fixtures and even spoke-role scoping breaks
+  `TestSpokeGroupPublishValidation`; `internal/fed` is off-limits for
+  this ticket, so the validation ships deferred with a ready patch and
+  fixture-fix list rather than forcing a forbidden edit. Enable
+  transition deliberately NOT extended: the member-loop validation
+  (when it lands) already forces new groups to declare, and legacy
+  all-zero groups publish 0 identically to today — blocking enable
+  would only strand operators mid-edit.

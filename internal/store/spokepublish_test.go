@@ -170,9 +170,13 @@ func TestSpokePublishSetPlainAndMerged(t *testing.T) {
 	if pool.UpstreamModel != "pool" {
 		t.Errorf("group upstream = %q, want the group name (the spoke resolves it)", pool.UpstreamModel)
 	}
+	// #216 moved the PUBLISHED concurrency from the conservative min to the
+	// sum over the members' declared limits (nil predicate: both count, so
+	// 4+8=12). Everything else on the entry keeps the conservative-min rule
+	// — asserted right here, unchanged.
 	if pool.ContextLength != 8192 || pool.BenchTokPerS != 40 ||
-		pool.ConcurrencyLimit != 4 || pool.BusyThresholdPct != 70 {
-		t.Errorf("merged metadata = ctx %d bench %v conc %d busy %d, want 8192/40/4/70 (conservative min)",
+		pool.ConcurrencyLimit != 12 || pool.BusyThresholdPct != 70 {
+		t.Errorf("merged metadata = ctx %d bench %v conc %d busy %d, want 8192/40/12/70 (ctx/bench/busy conservative min; capacity the summed declared limits, #216)",
 			pool.ContextLength, pool.BenchTokPerS, pool.ConcurrencyLimit, pool.BusyThresholdPct)
 	}
 	if pool.PriceIn != 100 || pool.PriceOut != 200 || pool.PriceCacheRead != 10 || pool.PriceCacheWrite != 20 {
@@ -186,6 +190,157 @@ func TestSpokePublishSetPlainAndMerged(t *testing.T) {
 		if m.Name == "half" && m.ContextLength != 0 {
 			t.Errorf("half merged context = %d, want 0 (only the shared member counts)", m.ContextLength)
 		}
+	}
+}
+
+// TestSpokePublishSetCapacitySum (#216) — the merged entry's PUBLISHED
+// concurrency is the pool's capacity: the unweighted SUM over the ONLINE
+// members that DECLARE a limit, not the min over every eligible member.
+// The operator-reported shape: four enabled members on four local backends
+// declaring 4/4/4/8; with only the limit-8 backend healthy the hub must see
+// 8 (the old min fold, offline included, advertised 4 — the weakest
+// sibling's limit instead of what the pool can serve). A nil predicate
+// counts every member (no health cache wired). Undeclared members (legacy
+// 0 = never stated a limit) contribute nothing; when NO member declares,
+// the published capacity is 0 exactly as before.
+func TestSpokePublishSetCapacitySum(t *testing.T) {
+	d := migratedDB(t)
+	// mkMember: one shareable member on its OWN backend (so the online
+	// predicate can name a single member precisely), uniform price, and an
+	// optional declared concurrency (0 = never stated).
+	mkMember := func(name string, conc int64) (int64, int64) {
+		t.Helper()
+		b, err := store.CreateBackend(d, "b-"+name, "http://127.0.0.1:0", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := store.CreateModel(d, b.ID, name+"-up", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fedAll(t, d, m.ID)
+		setPrices(t, d, m.ID, 100, 200, 10, 20)
+		if conc > 0 {
+			if _, err := store.UpdateModelPatch(d, m.ID, store.ModelPatch{ConcurrencyLimit: fn(conc)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return b.ID, m.ID
+	}
+	mkGroup := func(name string, weighted [][2]int64) int64 {
+		t.Helper()
+		g, err := store.CreateGroup(d, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		members := make([]store.GroupMemberInput, 0, len(weighted))
+		for _, w := range weighted {
+			members = append(members, store.GroupMemberInput{ModelID: w[0], Weight: float64(w[1])})
+		}
+		if _, err := store.UpdateGroup(d, g.ID, nil, ptr(true), members); err != nil {
+			t.Fatal(err)
+		}
+		return g.ID
+	}
+	// published runs the report and returns the named group's entry.
+	published := func(pred func(int64) bool, group string) store.CatalogShareableModel {
+		t.Helper()
+		rep, err := store.SpokePublishReport(d, pred)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range rep.Models {
+			if m.Name == group {
+				return m
+			}
+		}
+		t.Fatalf("%s not published (problems: %v)", group, rep.Problems)
+		return store.CatalogShareableModel{}
+	}
+	all := func(int64) bool { return true }
+	none := func(int64) bool { return false }
+
+	// The operator shape: members 4/4/4/8, only the limit-8 backend online.
+	_, m1 := mkMember("cap-a", 4)
+	_, m2 := mkMember("cap-b", 4)
+	_, m3 := mkMember("cap-c", 4)
+	b4, m4 := mkMember("cap-d", 8)
+	capID := mkGroup("capool", [][2]int64{{m1, 1}, {m2, 1}, {m3, 1}, {m4, 1}})
+	if got := published(func(bid int64) bool { return bid == b4 }, "capool").ConcurrencyLimit; got != 8 {
+		t.Errorf("published capacity with only the limit-8 member online = %d, want 8 (the sum over online declared members; the old min fold said 4)", got)
+	}
+	if got := published(all, "capool").ConcurrencyLimit; got != 20 {
+		t.Errorf("published capacity with every member online = %d, want 20 (4+4+4+8)", got)
+	}
+	if got := published(nil, "capool").ConcurrencyLimit; got != 20 {
+		t.Errorf("published capacity with no health cache (nil predicate) = %d, want 20 (every member counts)", got)
+	}
+	// The group still publishes its verdict in the report.
+	rep, err := store.SpokePublishReport(d, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := rep.Groups[capID]; !st.Published {
+		t.Errorf("capool verdict = %+v, want published", st)
+	}
+
+	// UNWEIGHTED: weights skew request distribution, not capacity — a 1 and
+	// a 3 over 4 and 8 still publish 12, never 4*1+8*3.
+	_, wm1 := mkMember("w-a", 4)
+	_, wm2 := mkMember("w-b", 8)
+	mkGroup("wpool", [][2]int64{{wm1, 1}, {wm2, 3}})
+	if got := published(all, "wpool").ConcurrencyLimit; got != 12 {
+		t.Errorf("weighted members 4(w1)+8(w3) published %d, want 12 (the sum is unweighted)", got)
+	}
+
+	// LEGACY ZEROS: a member that never stated a limit is not on offer —
+	// excluded from the sum, and the group still publishes (no hold, no
+	// migration): 4 + (unset) + 8 = 12.
+	_, zm1 := mkMember("z-a", 4)
+	_, zm2 := mkMember("z-b", 0)
+	_, zm3 := mkMember("z-c", 8)
+	mkGroup("zpool", [][2]int64{{zm1, 1}, {zm2, 1}, {zm3, 1}})
+	if got := published(all, "zpool").ConcurrencyLimit; got != 12 {
+		t.Errorf("legacy-zero member in 4/(unset)/8 published %d, want 12 (zeros are excluded, never unlimited)", got)
+	}
+	// Zero ONLINE members: the entry still publishes, with capacity 0 —
+	// consistent with "no declared member → 0" (nothing is on offer right
+	// now; the fold's other numbers keep describing what the pool IS).
+	if got := published(none, "zpool").ConcurrencyLimit; got != 0 {
+		t.Errorf("published capacity with zero online members = %d, want 0 (no declared member is on offer)", got)
+	}
+
+	// NO member declares: publish 0 exactly as today — no hold, no refusal.
+	_, nm1 := mkMember("n-a", 0)
+	_, nm2 := mkMember("n-b", 0)
+	mkGroup("npool", [][2]int64{{nm1, 1}, {nm2, 1}})
+	if got := published(all, "npool").ConcurrencyLimit; got != 0 {
+		t.Errorf("all-undeclared group published %d, want 0 (nothing stated, nothing to sum)", got)
+	}
+
+	// DECISION-1 DIVERGENCE PIN (#216): the published capacity and the
+	// fast-pass gate do NOT have to agree. X (owner mode, declares a
+	// permanent limit of 4) is OFFLINE; Y (owner mode, never declares a
+	// permanent limit — its gate is the armed dynamic fastpass_limit, the
+	// only shape local PATCH validation allows without one) is online. The
+	// min fold still counts X — offline included — so the gate is 4 > 0 and
+	// the uniform owner claim survives, while the capacity sum is 0 (X
+	// offline, Y undeclared). A gate wired to the sum would drop the claim
+	// here (gate <= 0), so this pin dies on that mutation; per decision 1
+	// the honesty pass keeps reading the min fold byte-for-byte.
+	_, xm := mkMember("fp-x", 4)
+	if _, err := store.UpdateModelPatch(d, xm, store.ModelPatch{FastpassMode: fp("owner")}); err != nil {
+		t.Fatal(err)
+	}
+	by, ym := mkMember("fp-y", 0)
+	if _, err := store.UpdateModelPatch(d, ym, store.ModelPatch{FastpassMode: fp("owner"), FastpassLimit: fn(3)}); err != nil {
+		t.Fatal(err)
+	}
+	mkGroup("fppool", [][2]int64{{xm, 1}, {ym, 1}})
+	fpp := published(func(bid int64) bool { return bid == by }, "fppool")
+	if fpp.FastpassMode != "owner" || fpp.ConcurrencyLimit != 0 {
+		t.Errorf("fppool = mode %q conc %d, want mode owner conc 0 (the gate reads the MIN fold — offline declarer keeps the claim alive — while capacity sums only the online declared members)",
+			fpp.FastpassMode, fpp.ConcurrencyLimit)
 	}
 }
 
