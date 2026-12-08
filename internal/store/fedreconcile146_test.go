@@ -347,6 +347,27 @@ func TestReconcile146LedgerAccountsForSpend(t *testing.T) {
 	}
 	peerID := h.peerB
 
+	// The #177 shape: two backends whose fairness owner was CLEARED after their
+	// rows were written (the admin action `SetBackendOwner(..., nil)`, or
+	// `DeleteUser` clearing every backend the account held). The rows carry the
+	// owner they had at write time as a #173 stamp.
+	clearedOwn, err := store.CreateBackendWithOwner(d, "was-spender", "http://was-spender:8080", "", &h.userB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mClearedOwn, err := store.CreateModel(d, clearedOwn.ID, "up-was", "was-spender-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clearedOther, err := store.CreateBackendWithOwner(d, "was-host", "http://was-host:8080", "", &h.ownerA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mClearedOther, err := store.CreateModel(d, clearedOther.ID, "up-was-host", "was-host-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	rows := []store.UsageEvent{
 		{UserID: h.userB, KeyID: h.keyB, ModelID: h.model, CostTotal: directMicro},
 		{UserID: h.userB, KeyID: 0, ModelID: h.model, FedDirection: "consumed", CostTotal: forwardedMicro},
@@ -355,9 +376,27 @@ func TestReconcile146LedgerAccountsForSpend(t *testing.T) {
 		{UserID: h.userB, KeyID: h.keyB, ModelID: mSrv.ID, CostTotal: 70},
 		{UserID: h.userB, KeyID: 0, ModelID: h.model, FedDirection: "served",
 			FedPeerID: &peerID, CostTotal: 80},
+		// Stamped self-use on a backend the consumer used to own: OWN's set, via
+		// the stamp (#175). Local used to claim it too.
+		{UserID: h.userB, KeyID: h.keyB, ModelID: mClearedOwn.ID, CostTotal: clearedStampedSelfMicro,
+			ServedOwner: ptrInt64(h.userB)},
+		// Same cleared backend, written with no stamp: Local's set, and nobody
+		// else's — the counter-case that keeps the #177 exclusion one-sided.
+		{UserID: h.userB, KeyID: h.keyB, ModelID: mClearedOwn.ID, CostTotal: clearedUnstampedMicro},
+		// Stamped CROSS-user row on the other cleared backend: the ledger's
+		// cross-user pass books it (pass 3 reads the stamp, #173). Local used to
+		// claim it as well — the older arm of the same split.
+		{UserID: h.userB, KeyID: h.keyB, ModelID: mClearedOther.ID, CostTotal: clearedStampedCrossMicro,
+			ServedOwner: ptrInt64(h.ownerA)},
 	}
 	for i := range rows {
 		insertFed(t, d, &rows[i])
+	}
+	if _, err := store.SetBackendOwner(d, clearedOwn.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SetBackendOwner(d, clearedOther.ID, nil); err != nil {
+		t.Fatal(err)
 	}
 
 	spend := spendOf(t, d, h.userB, since, "")
@@ -372,6 +411,20 @@ func TestReconcile146LedgerAccountsForSpend(t *testing.T) {
 	// instead of proving the fold.
 	if consumed == 0 || own == 0 || local == 0 || served == 0 {
 		t.Errorf("fixture degenerate: consumed=%d own=%d local=%d served=%d", consumed, own, local, served)
+	}
+	// Which column owns which row, stated exactly (#177). The identity alone
+	// would still pass if the cleared-owner scenario were dropped from the
+	// fixture, so the two columns that scenario touches are pinned by value:
+	// OWN is the self-use row plus the stamped cleared one, Local is the
+	// server-owned row plus the UNSTAMPED cleared one — never the stamped ones.
+	if own != 60+clearedStampedSelfMicro {
+		t.Errorf("own = %d, want %d (self-use 60 + the stamped cleared-owner row %d)",
+			own, 60+clearedStampedSelfMicro, clearedStampedSelfMicro)
+	}
+	if local != 70+clearedUnstampedMicro {
+		t.Errorf("local = %d, want %d (server-owned 70 + the unstamped cleared-owner row %d) — "+
+			"a stamped row is not server-owned capacity (#177)",
+			local, 70+clearedUnstampedMicro, clearedUnstampedMicro)
 	}
 }
 
