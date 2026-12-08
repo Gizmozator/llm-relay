@@ -1,11 +1,16 @@
 // Ticket #64: Close's final grace must cover a full worst-case loop
-// iteration. One iteration is TWO bounded writes (insert + key touch, each
-// insertTimeout long), and the old fixed 10 s grace equalled ONE — Close
-// could expire the grace, log "writer goroutine stuck" and return while a
-// healthy writer was mid-touch, racing the caller's db.Close. The fix: the
-// grace is derived as 2×insertTimeout, and run() re-checks the stop signal
-// between the two writes so an abandoned iteration lands the insert and
-// skips the touch.
+// iteration. When #64 was filed one iteration was TWO bounded writes (insert +
+// key touch, each insertTimeout long) and the old fixed 10 s grace equalled
+// ONE — Close could expire the grace, log "writer goroutine stuck" and return
+// while a healthy writer was mid-touch, racing the caller's db.Close. The fix:
+// the grace is derived as 2×insertTimeout, and run() re-checks the stop signal
+// between the two writes.
+//
+// #193 kept the number and moved what it counts: an iteration is now the batch
+// transaction plus the per-event replay pass that can follow it, each bounded
+// by one insertTimeout, and the stop re-check sits between those two passes.
+// Same 2× bound, new pair of passes — see docs/workflows/usage-and-retention.md
+// → Shutdown bounds.
 package usage
 
 import (

@@ -106,17 +106,13 @@ func Benchmark193LoneEventAtEachSize(b *testing.B) {
 			drainBatch = n
 			defer func() { drainBatch = old }()
 			d, uid := bench193DB(b, 20)
-			r := NewRecorder(d)
-			r.Start()
-			b.Cleanup(func() { r.Close(10 * time.Second) })
 			var lat []float64
 			for i := 0; i < b.N; i++ {
-				before := bench193HighWater(b, d)
+				r := NewRecorder(d)
+				r.Start()
 				start := time.Now()
 				r.Submit(bench193Event(int64(i), 1, uid))
-				for bench193HighWater(b, d) <= before {
-					time.Sleep(50 * time.Microsecond)
-				}
+				r.Close(10 * time.Second)
 				lat = append(lat, float64(time.Since(start).Microseconds()))
 			}
 			b.ReportMetric(medianUs(lat), "us/p50")

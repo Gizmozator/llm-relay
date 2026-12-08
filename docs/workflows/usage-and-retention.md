@@ -4,11 +4,52 @@ Two coupled loops: buffered write path (`internal/usage/recorder.go`) and retent
 
 ## Recorder
 
-Handlers `Submit(*store.UsageEvent)` → buffered chan (1024) → single writer goroutine: `store.InsertUsageContext` + `store.TouchKeyContext` (`last_used_at`, skipped for key 0 = synthetic federation key) — each write runs under its own deadline (#49), so one wedged insert fails loud instead of parking the queue behind it. Contract:
+Handlers `Submit(*store.UsageEvent)` / `SubmitPair(...)` → buffered chan (1024) → single writer goroutine that drains **up to 64 queued events per pass and lands them in ONE transaction**: every event's usage row (both legs of a #167 pair together) plus one coalesced `last_used_at` touch per distinct key, key 0 (the synthetic federation key) skipped (#193). One pass runs under one deadline (#49/#76), so a wedged write fails loud instead of parking the queue behind it. Contract:
 - `Submit` never blocks: full buffer → event dropped, logged throttled (1st + every 100th: `usage recorder full, dropped N events`). A sustained drop rate = SQLite write path slower than traffic.
 - `Submit` after `Close` drops instead of panicking (streams finishing past the shutdown deadline), logged throttled like the full-buffer case (1st + every 100th).
-- `Close(timeout)` drains; on timeout abandons the queue (logged count) and waits a further bounded grace for the writer to exit its in-flight iteration — the writer checks the abandon signal first (loop top and between the two writes of one event), so at most the write already in flight lands, bounded by `insertTimeout` (10 s), and the grace is derived as 2×`insertTimeout` (#64 — not busy_timeout, the earlier bound was wrong). If even that grace expires (wedged driver) Close logs loudly and returns anyway: guaranteed return over unbounded hang (#39). Shutdown calls `Close(5s)`.
-- Insert failure = logged `usage insert failed`, event lost; request unaffected.
+- `Close(timeout)` drains; on timeout abandons the queue (logged count) and waits a further bounded grace for the writer to exit its in-flight **batch** — the in-flight unit is a batch since #193, bounds in [Shutdown bounds](#shutdown-bounds-re-derived-for-batches-193). If even that grace expires (wedged driver) Close logs loudly and returns anyway: guaranteed return over unbounded hang (#39). Shutdown calls `Close(5s)`.
+- A failed batch is never silently a lost batch → [What a failed batch costs](#what-a-failed-batch-costs). Request unaffected by any of it.
+
+### What the batching is worth (and what it is not)
+
+The ticket's framing was "two WAL commits (two fsyncs) per request". The two commits were real; the fsyncs stopped being the bill when #184 put `synchronous=NORMAL` on the DSN. Measured on this repo's own fixture (`internal/usage/batch193_bench_test.go`, the two-write-per-request pattern over 200 requests): `synchronous=FULL` 41.9–44.1 µs/row, `NORMAL` 41.9–46.0, `OFF` 41.9–46.3 — durability mode makes no measurable difference here, so what batching removes is **per-transaction overhead, not fsyncs**.
+
+| measured | before #193 | after #193 |
+|---|---|---|
+| drain of a full 1024-event queue | 12.3–19.3 k events/s (52–84 ms) | 26.1–31.6 k events/s (32–39 ms) |
+| per event, sustained | 52–82 µs | 32–38 µs |
+| lone event, `Submit` → durable | 58–60 µs | 73–102 µs |
+| paced at 50 / 500 / 2 000 req/s | queue high-water **1**, 0 drops | queue high-water **1**, 0 drops |
+
+Read the last row honestly: **the recorder was never the ceiling at plausible traffic.** Paced at 50, 500 and 2 000 requests/s the queue's high-water mark is one event and nothing is dropped — the pre-#193 writer already kept up with ~16 k requests/s, four orders of magnitude above a homelab relay. The drop path the ticket points at is real but only reachable at rates this box will never see. What the change buys is headroom (≈1.9× drain rate), commits per request (2 per event → 1 per ≤64 events) and per-row write-lock time — not a fixed outage. The cost is the lone-event row: one event now pays for a transaction (`BEGIN IMMEDIATE` + `COMMIT`) instead of two autocommit writes, ~+20 µs to durability. It is invisible to request latency (`Submit` is asynchronous and never waits for the write) and the idle recorder has three orders of magnitude of headroom either way.
+
+### Batch size: 64
+
+`drainBatch = 64`, from the sweep in `internal/usage/batch193_sweep_test.go` (full queue, median of 30, timed to durability): 17.3 k events/s at N=1, 25.1 k at 8, 30.0 k at 32, **33.2 k at 64**, 34.8 k at 128 (+5 %), 36.4 k at 256 (+4.6 %). Past 64 every doubling buys ~5 % while the write lock it holds doubles — 1.56 ms at 64, 3.07 ms at 128, 6.4 ms at 256 (`BEGIN IMMEDIATE` → `COMMIT`) — and every other writer on the file (the fed meter on the request path, the retention purge, admin writes) waits that out under `busy_timeout`. The ticket's example of 50 sits on the same plateau.
+
+Touch coalescing is a second win on the same pass: 1024 events against one key are one `UPDATE` instead of 1024 (~20 % of the drain at that shape). The coalesced stamp is the **newest** `ts` seen for that key (RFC3339 UTC, so a lexicographic max), not the last one in queue order — two requests can finish out of order and `last_used_at` must not step backwards.
+
+### What a failed batch costs
+
+Batching moves the loss granularity from one row to a batch, so the recorder has an explicit policy per failure:
+
+| failure | what happens | rows lost |
+|---|---|---|
+| a statement inside the batch fails (bad row, trigger, constraint) | the transaction rolls back and the batch is replayed **one event at a time** under one shared `insertTimeout` — the pre-#193 path | only rows that fail on their own (usually 1) |
+| the batch's `COMMIT` fails | **not replayed**: "commit refused" cannot be told from "commit landed, error came after", and replaying that double-bills. Logged `usage batch commit failed (N so far): … — M rows lost` | up to 64 events / 128 rows |
+| the replay's shared deadline expires | logged `salvage deadline spent, N rows lost` | what the deadline cut off |
+| `Close` abandons mid-replay | logged `salvage abandoned at shutdown, N rows lost` | what was not yet replayed |
+| buffer full at `Submit` | unchanged, documented lossy path | whatever overflowed |
+
+The rule is that **a batch is never silently a lost batch**. The only loss the batching itself introduces is a failed `COMMIT`, bounded at one batch (64 events, 128 rows when every event is a federation pair), and it needs a storage-level failure: `_txlock=immediate` means the write lock is already held from `BEGIN` to `COMMIT`, so contention cannot produce it — disk-full, an I/O error, or the deadline expiring inside the commit can. Against the >99 % accuracy bar: a box would have to lose a whole batch for every ~64 rows of traffic to breach it, and every other row above replays instead of dropping.
+
+Pair-atomicity (#167/#173) survives batching: inside a batch both legs ride the same transaction as everything else in it, and in the replay a pair goes through `store.InsertUsagePair` as its own transaction. A pair is never split across two commits — pinned by `TestPairStaysAtomicInsideABatch`.
+
+### Shutdown bounds (re-derived for batches, #193)
+
+`insertTimeout` (10 s) bounds one **pass**, not one write: the batch transaction runs under a single deadline, and the replay pass that can follow it runs under one shared deadline of its own (one for the pass, not one per event). One loop iteration after an abandon signal is therefore at most two bounded passes — the batch write, then the replay if the batch failed before its commit — so `abandonGrace` stays **2×`insertTimeout` = 20 s** while its derivation changes from "insert + key touch" to "batch write + replay pass". The writer re-checks the abandon signal at the loop top and between those two passes, so it usually abandons right after the batch.
+
+What lands after `Close` abandons: at most the batch already in flight — up to 64 events (128 rows), rows and touches together in one commit, because a committed batch has no seam to cut in. Before #193 the same bound covered one event plus its touch. `Close` still guarantees a return: the grace is finite, and a wedged driver past it logs `writer goroutine stuck after abandon signal; proceeding with shutdown` and returns anyway (#39).
 
 Row content (highlights): ts UTC RFC3339, user/key, **the key's display name as a snapshot on the row** (`key_name`, see Key identity below), client_ip, session_id, endpoint, model id/requested/upstream/uid, token buckets (prompt incl. cached/cache-write, completion), cost micro-units, price snapshot, plus fed stamps `fed_direction`/`fed_peer_id`/`fed_user`/`fed_conn_id` → [federation.md](federation.md). The same table IS the fairness ledger (query, not structure) → [fairness.md](fairness.md). Client `X-Session-Id` is bounded at the proxy boundary before recording (#72): ids ≤128 B are stored verbatim, longer ones collapse to the sessions tracker's stable `h:<sha256>` digest, so oversized headers can never bloat rows.
 
@@ -84,4 +125,4 @@ honest and totals exact.
 
 - Disk only shrinks via retention (no auto-vacuum documented); forever = plan your own rotation.
 - `retention_days` < red-limit window starves fairness history — red `all` window reads the retained ledger; keep retention ≥ your audit needs.
-- Recorder drops are lossy by design (never stall a live request); occasional single drops on bursts are tolerated, floods are not.
+- Recorder drops are lossy by design (never stall a live request); occasional single drops on bursts are tolerated, floods are not. A drop is either a full-buffer `Submit` drop or a batch the database refused — the second always names its row count in the log (`usage batch commit failed … N rows lost`, `salvage deadline spent, N rows lost`), so a gap in the ledger is never unexplained.

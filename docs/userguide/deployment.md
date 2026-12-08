@@ -112,12 +112,14 @@ change, not one per request, so it never dominates a migration.
 
 The relay opens its database with `PRAGMA synchronous=NORMAL` (the DSN in
 `internal/db/db.go`). SQLite's own default is `FULL`, which flushes the WAL to
-the storage device at **every commit that wrote anything**. The relay commits at
-least twice per proxied request — the usage row, then the key's last-used
-touch — and every guard-checked write transaction pays it too, so on storage
-where a flush costs anything that fsync is the ceiling on the usage recorder's
-drain rate, and a recorder that falls behind fills its buffer and starts dropping
-usage rows. `NORMAL` keeps the same WAL and flushes only when SQLite checkpoints
+the storage device at **every commit that wrote anything**. Until #193 the relay
+committed at least twice per proxied request — the usage row, then the key's
+last-used touch — and every guard-checked write transaction pays it too, so on
+storage where a flush costs anything that fsync was the ceiling on the usage
+recorder's drain rate, and a recorder that falls behind fills its buffer and
+starts dropping usage rows. The recorder now batches up to 64 events into one
+commit, so what this pragma skips is one flush per batch instead of two per
+request. `NORMAL` keeps the same WAL and flushes only when SQLite checkpoints
 it (every 1000 WAL pages ≈ 4 MiB by default, and once when the last connection
 closes). On the maintainer's NVMe box that moved the usage write path from
 ~1 000 to ~11 000 requests/s and a fresh 47-migration startup from 84 ms to

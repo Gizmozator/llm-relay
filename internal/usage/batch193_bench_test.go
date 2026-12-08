@@ -159,9 +159,10 @@ func Benchmark193DrainFullQueue(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				r := NewRecorder(d)
 				bench193Fill(b, r, bench193Queue, keys, uid)
+				target := bench193HighWater(b, d) + bench193Queue
 				start := time.Now()
 				r.Start()
-				for len(r.events) > 0 {
+				for bench193HighWater(b, d) < target {
 					time.Sleep(200 * time.Microsecond)
 				}
 				drained = append(drained, float64(time.Since(start).Microseconds()))
@@ -177,21 +178,21 @@ func Benchmark193DrainFullQueue(b *testing.B) {
 
 // Benchmark193SingleEventLatency measures the case the relay actually lives
 // in: the queue is empty and one request arrives. This is the number batching
-// must NOT make worse — a lone event must not wait for a batch to fill. The
-// clock runs from Submit to the row being visible to another connection.
+// must NOT make worse — a lone event must not wait for a batch to fill.
+//
+// The clock runs from Submit to the writer having landed the row, read off
+// Close (which returns when the writer exits): polling for the row instead
+// measures Go's timer granularity, which showed up here as a bimodal
+// 90 µs / 1.1 ms that had nothing to do with the recorder.
 func Benchmark193SingleEventLatency(b *testing.B) {
 	d, uid := bench193DB(b, 20)
-	r := NewRecorder(d)
-	r.Start()
-	b.Cleanup(func() { r.Close(10 * time.Second) })
 	var lat []float64
 	for i := 0; i < b.N; i++ {
-		before := bench193HighWater(b, d)
+		r := NewRecorder(d)
+		r.Start()
 		start := time.Now()
 		r.Submit(bench193Event(int64(i), 1, uid))
-		for bench193HighWater(b, d) <= before {
-			time.Sleep(50 * time.Microsecond)
-		}
+		r.Close(10 * time.Second)
 		lat = append(lat, float64(time.Since(start).Microseconds()))
 	}
 	b.ReportMetric(medianUs(lat), "us/p50")
@@ -382,6 +383,67 @@ func Benchmark193WhereTheTimeGoes(b *testing.B) {
 		})
 	}
 }
+
+// Benchmark193LoneWriteShapes isolates the store-level cost of the two write
+// shapes for ONE event, with a pause between iterations so each one lands on
+// a quiet WAL (what an idle recorder actually sees) instead of being
+// amortised over a 200-row loop: the batched transaction (BEGIN IMMEDIATE,
+// insert, touch, COMMIT) against the two autocommit writes it replaced.
+func Benchmark193LoneWriteShapes(b *testing.B) {
+	d, uid := bench193DB(b, 20)
+	ctx := context.Background()
+	shapes := []struct {
+		name string
+		run  func(i int)
+	}{
+		{"one-tx", func(i int) {
+			c, cancel := context.WithTimeout(ctx, insertTimeoutForBench)
+			defer cancel()
+			tx, err := d.BeginTx(c, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err := store.InsertUsageExec(c, tx, bench193Event(int64(i), 1, uid)); err != nil {
+				tx.Rollback()
+				b.Fatal(err)
+			}
+			if err := store.TouchKeyExec(c, tx, 1, bench193Now.Format(time.RFC3339)); err != nil {
+				tx.Rollback()
+				b.Fatal(err)
+			}
+			if err := tx.Commit(); err != nil {
+				b.Fatal(err)
+			}
+		}},
+		{"two-autocommit", func(i int) {
+			c, cancel := context.WithTimeout(ctx, insertTimeoutForBench)
+			defer cancel()
+			if err := store.InsertUsageContext(c, d, bench193Event(int64(i), 1, uid)); err != nil {
+				b.Fatal(err)
+			}
+			if err := store.TouchKeyContext(c, d, 1, bench193Now.Format(time.RFC3339)); err != nil {
+				b.Fatal(err)
+			}
+		}},
+	}
+	for _, sh := range shapes {
+		b.Run(sh.name, func(b *testing.B) {
+			var ts []float64
+			for i := 0; i < b.N; i++ {
+				time.Sleep(time.Millisecond)
+				start := time.Now()
+				sh.run(i)
+				ts = append(ts, float64(time.Since(start).Microseconds()))
+			}
+			b.ReportMetric(medianUs(ts), "us/p50")
+		})
+	}
+}
+
+// insertTimeoutForBench mirrors the recorder's per-write deadline without
+// reaching into the package's tunable (this file compiles against the
+// pre-#193 writer too, for the before/after measurement).
+const insertTimeoutForBench = 10 * time.Second
 
 // Benchmark193FsyncCost answers the ticket's framing directly. It says "two
 // WAL commits (two fsyncs) per request"; that was true before #184 put
