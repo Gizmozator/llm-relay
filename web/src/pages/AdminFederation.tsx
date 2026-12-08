@@ -595,7 +595,7 @@ export default function AdminFederationPage() {
                     </th>
                     <th scope="col">Token</th>
                     <th scope="col">Enabled</th>
-                    <th scope="col"></th>
+                    <th scope="col"><span className="visually-hidden">Actions</span></th>
                   </tr>
                 </thead>
                 <tbody>
@@ -820,7 +820,7 @@ export default function AdminFederationPage() {
                   Shared
                 </th>
                 <th scope="col">Enabled</th>
-                <th scope="col"></th>
+                <th scope="col"><span className="visually-hidden">Actions</span></th>
               </tr>
             </thead>
             <tbody>

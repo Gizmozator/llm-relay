@@ -299,7 +299,7 @@ export default function MyServersPage() {
                     <th scope="col">Server version</th>
                     <th scope="col">Last probe</th>
                     <th scope="col" className="num">Models</th>
-                    <th scope="col"></th>
+                    <th scope="col"><span className="visually-hidden">Actions</span></th>
                   </tr>
                 </thead>
                 <tbody>

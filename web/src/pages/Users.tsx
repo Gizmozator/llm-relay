@@ -281,7 +281,7 @@ export default function UsersPage() {
                     </th>
                     <th scope="col">Status</th>
                     <th scope="col">Created</th>
-                    <th scope="col"></th>
+                    <th scope="col"><span className="visually-hidden">Actions</span></th>
                   </tr>
                 </thead>
                 <tbody>
