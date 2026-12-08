@@ -328,81 +328,81 @@ export default function KeysPage() {
               </Banner>
             )}
             <div className="table-scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>Name</th>
-                  <th>Prefix</th>
-                  <th>Created</th>
-                  <th>Last used</th>
-                  <th>Status</th>
-                  <th></th>
-                </tr>
-              </thead>
-              <tbody>
-                {view.rows.map((k) => (
-                  <tr key={k.id}>
-                    <td>{k.name}</td>
-                    <td className="mono">{k.prefix}…</td>
-                    <td className="nowrap">{fmtDateTime(k.created_at)}</td>
-                    <td className="nowrap">{k.last_used_at ? fmtDateTime(k.last_used_at) : 'never'}</td>
-                    <td>
-                      {k.revoked_at ? (
-                        <span className="badge err" title={fmtDateTime(k.revoked_at)}>
-                          revoked
-                        </span>
-                      ) : (
-                        <span className="badge ok">active</span>
-                      )}
-                    </td>
-                    <td className="actions">
-                      {!k.revoked_at && (
-                        // key: remount on guard-state change clears a stale
-                        // arm — an armed Revoke that went disabled mid-arm
-                        // must not come back armed when the guard lifts. The
-                        // action prefix keeps this key namespace disjoint from
-                        // Delete's below, so a live→revoked transition cannot
-                        // hand its armed fiber to the Delete button (#148).
-                        <ConfirmButton
-                          key={confirmKey('revoke', pending[`key-${k.id}`])}
-                          label="Revoke"
-                          disabled={pending[`key-${k.id}`] !== undefined}
-                          onConfirm={() => revoke(k.id)}
-                        />
-                      )}
-                      {keyDeletable(k) && (
-                        // Same row guard tag as Revoke above: one action per
-                        // row at a time (#55), and the same remount-on-guard-
-                        // change key so an arm made before the guard landed
-                        // cannot survive it. The `delete-` prefix is what makes
-                        // that key disjoint from Revoke's: without it both
-                        // buttons read 'idle' and React reuses the Revoke fiber
-                        // across the live→revoked swap, armed state included.
-                        <ConfirmButton
-                          key={confirmKey('delete', pending[`key-${k.id}`])}
-                          label="Delete"
-                          title="Remove this revoked key for good — it cannot be recovered."
-                          disabled={pending[`key-${k.id}`] !== undefined}
-                          onConfirm={() => purgeKey(k.id)}
-                        />
-                      )}
-                      {k.revoked_at && k.has_usage && (
-                        // The row that cannot be deleted says so itself instead
-                        // of leaving a dead control or a silent gap: usage_log
-                        // names this key, so the row stays to keep its name in
-                        // the billing history (#148, the shape of #15).
-                        <span
-                          className="dim"
-                          title="This key has usage history, so its row stays to keep the name in that history. Revoking is the end of its life."
-                        >
-                          kept for usage history
-                        </span>
-                      )}
-                    </td>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Prefix</th>
+                    <th>Created</th>
+                    <th>Last used</th>
+                    <th>Status</th>
+                    <th></th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {view.rows.map((k) => (
+                    <tr key={k.id}>
+                      <td>{k.name}</td>
+                      <td className="mono">{k.prefix}…</td>
+                      <td className="nowrap">{fmtDateTime(k.created_at)}</td>
+                      <td className="nowrap">{k.last_used_at ? fmtDateTime(k.last_used_at) : 'never'}</td>
+                      <td>
+                        {k.revoked_at ? (
+                          <span className="badge err" title={fmtDateTime(k.revoked_at)}>
+                            revoked
+                          </span>
+                        ) : (
+                          <span className="badge ok">active</span>
+                        )}
+                      </td>
+                      <td className="actions">
+                        {!k.revoked_at && (
+                          // key: remount on guard-state change clears a stale
+                          // arm — an armed Revoke that went disabled mid-arm
+                          // must not come back armed when the guard lifts. The
+                          // action prefix keeps this key namespace disjoint from
+                          // Delete's below, so a live→revoked transition cannot
+                          // hand its armed fiber to the Delete button (#148).
+                          <ConfirmButton
+                            key={confirmKey('revoke', pending[`key-${k.id}`])}
+                            label="Revoke"
+                            disabled={pending[`key-${k.id}`] !== undefined}
+                            onConfirm={() => revoke(k.id)}
+                          />
+                        )}
+                        {keyDeletable(k) && (
+                          // Same row guard tag as Revoke above: one action per
+                          // row at a time (#55), and the same remount-on-guard-
+                          // change key so an arm made before the guard landed
+                          // cannot survive it. The `delete-` prefix is what makes
+                          // that key disjoint from Revoke's: without it both
+                          // buttons read 'idle' and React reuses the Revoke fiber
+                          // across the live→revoked swap, armed state included.
+                          <ConfirmButton
+                            key={confirmKey('delete', pending[`key-${k.id}`])}
+                            label="Delete"
+                            title="Remove this revoked key for good — it cannot be recovered."
+                            disabled={pending[`key-${k.id}`] !== undefined}
+                            onConfirm={() => purgeKey(k.id)}
+                          />
+                        )}
+                        {k.revoked_at && k.has_usage && (
+                          // The row that cannot be deleted says so itself instead
+                          // of leaving a dead control or a silent gap: usage_log
+                          // names this key, so the row stays to keep its name in
+                          // the billing history (#148, the shape of #15).
+                          <span
+                            className="dim"
+                            title="This key has usage history, so its row stays to keep the name in that history. Revoking is the end of its life."
+                          >
+                            kept for usage history
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           </>
         )}
@@ -445,68 +445,68 @@ export default function KeysPage() {
                 </Banner>
               )}
               <div className="table-scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Name</th>
-                    <th>Created</th>
-                    <th>Last seen</th>
-                    <th>Spoke version</th>
-                    <th>Status</th>
-                    <th></th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {peers.data.map((p) => (
-                    <tr key={p.id}>
-                      <td>{p.name}</td>
-                      <td className="nowrap">{fmtDateTime(p.created_at)}</td>
-                      {/* fmtAgo is computed once per render and this page does
-                          not poll, so the relative text freezes for the whole
-                          session (#180) — the tooltip gives the exact instant,
-                          the AdminFederation servers table's shape. */}
-                      <td className="nowrap" title={p.last_seen ? fmtDateTime(p.last_seen) : undefined}>
-                        {p.last_seen ? fmtAgo(p.last_seen) : 'never'}
-                      </td>
-                      <td className="mono">{p.version || '—'}</td>
-                      <td>
-                        {p.enabled ? (
-                          <span className="badge ok">enabled</span>
-                        ) : (
-                          <span className="badge err">disabled</span>
-                        )}
-                      </td>
-                      <td className="actions">
-                        {/* One row-level guard covers both actions: while
-                            either holds the row, both buttons go inert and
-                            begin() refuses the other (#55). Both ConfirmButtons
-                            remount on guard change (key): an arm made before the
-                            guard landed must not survive it (scan2 ocr round —
-                            disabled clears the button, not the arm), and the
-                            per-action namespace keeps the two arms disjoint, so
-                            Rotate cannot inherit Delete's arm when the row
-                            re-renders (#148 rule). Rotate is armed for the same
-                            reason Delete is (#180): it invalidates a live
-                            credential, and the blast radius is the peer's
-                            tunnel, not this browser. */}
-                        <ConfirmButton
-                          key={confirmKey('rotate', pending[`peer-${p.id}`])}
-                          label={pending[`peer-${p.id}`] === 'rotate' ? 'Rotating…' : 'Rotate token'}
-                          title="Rotating invalidates the current token immediately — the spoke's tunnel drops and it cannot reconnect until its owner is given the new token."
-                          disabled={pending[`peer-${p.id}`] !== undefined}
-                          onConfirm={() => rotatePeer(p.id, p.name)}
-                        />
-                        <ConfirmButton
-                          key={confirmKey('delete', pending[`peer-${p.id}`])}
-                          label={pending[`peer-${p.id}`] === 'delete' ? 'Deleting…' : 'Delete'}
-                          disabled={pending[`peer-${p.id}`] !== undefined}
-                          onConfirm={() => deletePeer(p.id)}
-                        />
-                      </td>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Name</th>
+                      <th>Created</th>
+                      <th>Last seen</th>
+                      <th>Spoke version</th>
+                      <th>Status</th>
+                      <th></th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {peers.data.map((p) => (
+                      <tr key={p.id}>
+                        <td>{p.name}</td>
+                        <td className="nowrap">{fmtDateTime(p.created_at)}</td>
+                        {/* fmtAgo is computed once per render and this page does
+                            not poll, so the relative text freezes for the whole
+                            session (#180) — the tooltip gives the exact instant,
+                            the AdminFederation servers table's shape. */}
+                        <td className="nowrap" title={p.last_seen ? fmtDateTime(p.last_seen) : undefined}>
+                          {p.last_seen ? fmtAgo(p.last_seen) : 'never'}
+                        </td>
+                        <td className="mono">{p.version || '—'}</td>
+                        <td>
+                          {p.enabled ? (
+                            <span className="badge ok">enabled</span>
+                          ) : (
+                            <span className="badge err">disabled</span>
+                          )}
+                        </td>
+                        <td className="actions">
+                          {/* One row-level guard covers both actions: while
+                              either holds the row, both buttons go inert and
+                              begin() refuses the other (#55). Both ConfirmButtons
+                              remount on guard change (key): an arm made before the
+                              guard landed must not survive it (scan2 ocr round —
+                              disabled clears the button, not the arm), and the
+                              per-action namespace keeps the two arms disjoint, so
+                              Rotate cannot inherit Delete's arm when the row
+                              re-renders (#148 rule). Rotate is armed for the same
+                              reason Delete is (#180): it invalidates a live
+                              credential, and the blast radius is the peer's
+                              tunnel, not this browser. */}
+                          <ConfirmButton
+                            key={confirmKey('rotate', pending[`peer-${p.id}`])}
+                            label={pending[`peer-${p.id}`] === 'rotate' ? 'Rotating…' : 'Rotate token'}
+                            title="Rotating invalidates the current token immediately — the spoke's tunnel drops and it cannot reconnect until its owner is given the new token."
+                            disabled={pending[`peer-${p.id}`] !== undefined}
+                            onConfirm={() => rotatePeer(p.id, p.name)}
+                          />
+                          <ConfirmButton
+                            key={confirmKey('delete', pending[`peer-${p.id}`])}
+                            label={pending[`peer-${p.id}`] === 'delete' ? 'Deleting…' : 'Delete'}
+                            disabled={pending[`peer-${p.id}`] !== undefined}
+                            onConfirm={() => deletePeer(p.id)}
+                          />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </>
           )}
