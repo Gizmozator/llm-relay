@@ -40,6 +40,18 @@ member nests under the pool it belongs to. A member whose group emitted no line
 in the window (no completed work under the group's name yet) simply renders on
 its own rather than disappearing.
 
+Both charts carry a **screen-reader summary** (#191): the canvas is announced
+with the metric, the window its plotted points span, the total and the highest
+point with the label it happened at, followed by the last few points as a
+hidden list — the Chart.js tooltips only appear under a pointer, so this is the
+only way a keyboard or screen-reader user hears what the line says. The summary
+is computed from the same data the line is drawn from, so it cannot disagree
+with the axis, and it is deliberately a summary: the individual points are
+still not keyboard-reachable. Every table on these pages names itself and marks
+its header cells as columns, so a row reads as "Latency, 12 480 ms" rather than
+"12 480 ms"; on the Federation page's **Per server** table, whose header spans
+two rows, each cell says whether it labels one column or a group of four.
+
 Every logged-in user also sees **🐛 Report a bug** on the left of the top bar:
 it opens the project's issue tracker in a new tab — the address rides
 `/api/version` → `issues_url` (the same single source as the drawer's *Report
