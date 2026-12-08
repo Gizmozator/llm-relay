@@ -14,6 +14,7 @@
 package proxy
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -30,17 +31,19 @@ import (
 // sees after saving a change.
 var RedTTL = 30 * time.Second
 
-// redStoreTimeout bounds one store call on the red path (#40). Both calls
-// take a bare *sql.DB with no context, so under pool exhaustion (all four
-// SQLite conns busy) database/sql waits for a connection indefinitely: the
-// runner hangs, every waiter parks on its channel, and the documented
-// fail-open degrades into a hang. The call therefore runs in a helper
-// goroutine with a deadline — on expiry the runner fails open on schedule
-// and the waiters go free. The abandoned call keeps waiting for a
-// connection (the store API cannot cancel it) but holds no slot itself and
-// completes once the pool frees. 10 s sits above the 5 s SQLite busy
-// timeout so a merely-contended (not stalled) read still answers normally.
-// A var so tests can shrink the deadline.
+// redStoreTimeout bounds one red-path store call (#40, re-bounded #204).
+// It is the deadline of the runner's OWN context (see runCheck): when it
+// expires, the ledger walk's queries stop where they stand and their pooled
+// connections go back to the pool, instead of an abandoned goroutine
+// holding one of the four until the store happens to finish — the
+// accumulation that turned a slow store into a starving one. callBounded's
+// wall-clock race remains as a belt for the two reads whose store calls
+// still take a bare *sql.DB and cannot be cancelled (the settings block
+// and the transit user read): on expiry the runner fails open on schedule
+// and the waiters go free, and the abandoned call completes once the pool
+// frees. 10 s sits above the 5 s SQLite busy timeout so a merely-contended
+// (not stalled) read still answers normally. A var so tests can shrink the
+// deadline.
 var redStoreTimeout = 10 * time.Second
 
 // callBounded runs fn on a helper goroutine and returns its result, or a
@@ -48,6 +51,13 @@ var redStoreTimeout = 10 * time.Second
 // (converted to an error) so the caller's singleflight cleanup still runs
 // — same wedge class the direct recover() guarded before the call moved
 // off the runner's frame.
+//
+// Since #204 this is a BELT, not the primary bound: the ledger walk runs
+// under the runner's own deadline-bound context, so an expired deadline
+// stops the query itself and releases the connection. The race stays for
+// the store calls that take a bare *sql.DB and ignore any ctx — without
+// it those would be unbounded, and a wall clock is the only bound a
+// non-cancellable call has.
 func callBounded[T any](name string, fn func() (T, error)) (T, error) {
 	type box struct {
 		v   T
@@ -171,8 +181,8 @@ func (h *Handler) peerRedCheck(linkID int64) (time.Duration, bool) {
 	if cfg.Limit < 0 {
 		return 0, false // global red limit off: no per-link override exists
 	}
-	return h.red.verdictKeyed(store.PeerLinkVirtualID(linkID), cfg, func() (bool, time.Duration, error) {
-		return store.FedPeerRedCheck(h.red.db, cfg, linkID, time.Now())
+	return h.red.verdictKeyed(store.PeerLinkVirtualID(linkID), cfg, func(ctx context.Context) (bool, time.Duration, error) {
+		return store.FedPeerRedCheck(ctx, h.red.db, cfg, linkID, time.Now())
 	})
 }
 
@@ -313,13 +323,17 @@ func (g *redGate) refreshConfig(ch chan struct{}) (cfg store.FedRedLimitConfig, 
 }
 
 // verdict runs the per-user ledger walk (the shape every user caller
-// uses); the generic singleflight lives in verdictKeyed.
+// uses); the generic singleflight lives in verdictKeyed. The ctx the runner
+// hands the closure is the flight's own deadline-bound context (#204) —
+// never the calling request's: every waiter of the flight shares this one
+// walk, so one disconnected browser must not be able to fail it for the
+// others.
 func (g *redGate) verdict(u *store.User, cfg store.FedRedLimitConfig) (time.Duration, bool) {
-	return g.verdictKeyed(u.ID, cfg, func() (bool, time.Duration, error) {
+	return g.verdictKeyed(u.ID, cfg, func(ctx context.Context) (bool, time.Duration, error) {
 		if redCheckProbe != nil {
 			redCheckProbe()
 		}
-		return store.FedRedCheck(g.db, cfg, u.ID, time.Now())
+		return store.FedRedCheck(ctx, g.db, cfg, u.ID, time.Now())
 	})
 }
 
@@ -332,9 +346,11 @@ func (g *redGate) verdict(u *store.User, cfg store.FedRedLimitConfig) (time.Dura
 // The id is a user id OR a peering virtual id (#46) — both are int64 keys
 // into the same maps and the bands are disjoint by construction. check is
 // the store call (FedRedCheck for users, FedPeerRedCheck for links); it
-// runs exactly once per miss, outside every lock.
+// runs exactly once per miss, outside every lock, and receives the flight's
+// own deadline-bound ctx (#204) — the runner's, shared by every waiter of
+// this flight, never a waiter's request ctx.
 func (g *redGate) verdictKeyed(id int64, cfg store.FedRedLimitConfig,
-	check func() (blocked bool, retry time.Duration, err error)) (time.Duration, bool) {
+	check func(ctx context.Context) (blocked bool, retry time.Duration, err error)) (time.Duration, bool) {
 	for {
 		now := time.Now()
 		g.mu.Lock()
@@ -384,7 +400,7 @@ type verdictRes struct {
 }
 
 func (g *redGate) runCheck(id int64, cfg store.FedRedLimitConfig, ch chan struct{},
-	check func() (blocked bool, retry time.Duration, err error)) (retry time.Duration, blocked bool) {
+	check func(ctx context.Context) (blocked bool, retry time.Duration, err error)) (retry time.Duration, blocked bool) {
 	var err error
 	defer func() {
 		failed := err != nil
@@ -421,8 +437,31 @@ func (g *redGate) runCheck(id int64, cfg store.FedRedLimitConfig, ch chan struct
 			log.Print(failLog)
 		}
 	}()
+	// #204: the deadline belongs to the FLIGHT, not to any waiter and not
+	// to the gate. One context per runner invocation — which is exactly
+	// one per singleflight, because check runs once and every waiter reads
+	// the published verdict — so a disconnected browser can never fail the
+	// check for the others (#187's reason for keeping the verdict off the
+	// request path), and when the deadline expires the store call's queries
+	// STOP: the connection goes back to the pool instead of being held by
+	// an abandoned goroutine. The cancel is deferred to this frame's exit,
+	// which includes callBounded's timeout path — so even a check that
+	// ignores ctx entirely is killed when the runner gives up on it.
+	ctx, cancel := context.WithTimeout(context.Background(), redStoreTimeout)
+	defer cancel()
 	v, err := callBounded("red limit check", func() (verdictRes, error) {
-		b, rt, e := check()
+		b, rt, e := check(ctx)
+		if e != nil && errors.Is(e, context.DeadlineExceeded) {
+			// The flight's own deadline expired inside the store call.
+			// That is the same failure class as callBounded's wall-clock
+			// race (#40 ocr round): a stall, not a transient query error
+			// or a policy decision — fail open, log, and arm the cooldown
+			// so a sustained wedge cannot spawn a runner per request.
+			// Which of the two bounds fired first must not change the
+			// verdict, the log class or the cooldown, so the deadline
+			// error is re-tagged as the bounded timeout.
+			e = fmt.Errorf("%w: %v", errBoundedTimeout, e)
+		}
 		return verdictRes{blocked: b, retry: rt}, e
 	})
 	if err != nil {

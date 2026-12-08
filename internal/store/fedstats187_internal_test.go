@@ -152,6 +152,26 @@ var fedStatsReads = []struct {
 		}
 		return 0, err
 	}},
+	// #204: the two red-limit ledger walks — the heaviest queries the PROXY
+	// runs, in the singleflight runner shared by every waiter of one verdict.
+	// Their ctx is the runner's deadline-bound context, never a waiter's, so
+	// the pin's shape is the same as every other entry here: a cancelled ctx
+	// must come back as context.Canceled, never as a verdict nobody waited
+	// for — and never as a query parked on the pool after its deadline.
+	{"FedRedCheck", func(ctx context.Context, d *sql.DB) (int, error) {
+		blocked, _, err := FedRedCheck(ctx, d, FedRedLimitConfig{Limit: 0}, 1, time.Now())
+		if blocked {
+			return 1, err
+		}
+		return 0, err
+	}},
+	{"FedPeerRedCheck", func(ctx context.Context, d *sql.DB) (int, error) {
+		blocked, _, err := FedPeerRedCheck(ctx, d, FedRedLimitConfig{Limit: 0}, 1, time.Now())
+		if blocked {
+			return 1, err
+		}
+		return 0, err
+	}},
 }
 
 // pool1DB opens a migrated database whose pool is ONE connection — the
@@ -406,6 +426,13 @@ var fedStatsQueryShape = []struct {
 	{"peering.go", "PeerLinkSharesModel", 1, ""},
 	{"peering.go", "ListPeerLinks", 1, ""},
 	{"peering.go", "PeerLinkByID", 1, ""},
+	// #204: the red-limit ledger walks behind the proxy's singleflight. The
+	// runner's deadline-bound ctx must reach EVERY query in both — the
+	// runtime pin only sees the first statement of each, and a Background()
+	// re-introduced into the totals fold would compile, look converted and
+	// hold a pooled connection past its deadline exactly like #204's original.
+	{"fedredlimit.go", "FedRedCheck", 1, "FedUserTotals(ctx, "},
+	{"peering.go", "FedPeerRedCheck", 2, ""},
 	{"hubconns.go", "ListHubConnections", 1, ""},
 	{"hubconns.go", "HubConnectionByID", 1, ""},
 	{"hubconns.go", "GetHubFedName", 1, ""},
@@ -474,7 +501,6 @@ var bareQueryExceptions = map[string]map[string]string{
 		"PeerLinkAuthState":     "the ≤30 s revocation sweep (internal/fed), no reader",
 		"PeerLinkShareModels":   "catalog push (internal/fed)",
 		"PeerLinkShareGroups":   "catalog push (internal/fed)",
-		"FedPeerRedCheck":       "the proxy's cached red-limit verdict runner (internal/proxy/redlimit.go singleflight): one ledger walk per user per TTL shared by every waiter, so a waiter's ctx must not cancel the others' verdict",
 		"LinkGlobalNames":       "catalog push (internal/fed)",
 		"LinkModel":             "transit resolve (internal/fed)",
 		"PeerLinkPartnerName":   "channel attach (internal/fed)",

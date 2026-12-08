@@ -350,9 +350,12 @@ const servedBackendLocalU = `(b.base_url IS NULL OR NOT (` + syntheticWhereB + `
 // `peer://garbage`, while the SQL side asks `base_url LIKE 'peer://%'`, which
 // calls that same URL synthetic — and CreateBackend does no scheme validation, so
 // a hand-made owned backend at such a URL would be stamped by Go and denied by
-// SQL. Pre-existing, and it cannot make this OR unsound: the mismatch lands
-// inside residual 1 below, whose direction is a dropped debt, never a false
-// charge. The stamp is NOT evidence of WHOSE self-use the row is (a re-pointed
+// SQL. Pre-existing, and since #201 it cannot make this term fire on a row the
+// pass refuses to credit: the locality gate below reads the LIVE backend row
+// with the SQL definition, so a stamp written under the Go rule no longer
+// drags a synthetic row into the fire-set. The mismatch still decides what the
+// stamp fallback credits when the model row is DEAD and no live row can be read
+// — a question this term does not arbitrate either way. The stamp is NOT evidence of WHOSE self-use the row is (a re-pointed
 // backend makes the live join win, as it must): this term only asks whether the
 // pass credits the row at all, and the name term above is what decides whose
 // self-use it is. A stamped row consumed by a DIFFERENT hub account therefore
@@ -372,24 +375,52 @@ const servedBackendLocalU = `(b.base_url IS NULL OR NOT (` + syntheticWhereB + `
 // what they paid before — 137 → 143 ms on the incoming pass and 121 → 123 ms on
 // the hub-owner pass (~4 %) — and they keep the PK seek (#178).
 //
-// Residuals — pass 2 conjuncts this term does not mirror. Both predate #195 and
-// neither is widened by this OR: for the rows the OR newly covers the model row
-// is gone, so `b` is NULL and every conjunct on `b` is trivially true.
+// Residuals — pass 2 conjuncts this term does not mirror. The one that used to
+// sit here, `servedBackendLocalU`, is #201 and is now mirrored (below); what
+// remains is a theoretical approximation rather than a gap:
 //
-//  1. `servedBackendLocalU` (the #136 synthetic exclusion) is not mirrored, and
-//     the hole is reachable: a served row whose model row is ALIVE on a synthetic
-//     `peer://` backend that carries an owner (SetBackendOwner allows exactly
-//     that — see pass 2's own comment) is NOT credited by pass 2, yet the EXISTS
-//     fires on it because the EXISTS never looks at base_url. Its pass-5 debt is
-//     dropped with no credit standing behind it. Filed as #201: the fix is to
-//     mirror the conjunct inside the EXISTS, which changes behaviour on rows #195
-//     is not about.
-//  2. `fed_peer_id IS NULL` is not mirrored either, but it is a theoretical
-//     approximation rather than a gap: the guard only fires when fed_conn_id
-//     names a hub connection whose hub_owner_name equals fed_user, and no writer
-//     ever puts fed_conn_id and fed_peer_id on the same served row (proxy.go
-//     sets peerID only on a FedConsumed row; fed/serve.go's served legs set one
+//  1. `fed_peer_id IS NULL` is not mirrored, but no writer ever puts
+//     fed_conn_id and fed_peer_id on the same served row (proxy.go sets
+//     peerID only on a FedConsumed row; fed/serve.go's served legs set one
 //     or the other, never both), so a spoke-relay row cannot reach this term.
+//
+// #201: the guard's fire-set is now pass 2's WHOLE predicate, not just its
+// owner predicate. Pass 2 credits a row only when the serving backend is
+// LOCAL as well as owned (`servedBackendLocalU`, #136), and a materialized
+// model on a synthetic `peer://` backend can carry an owner — SetBackendOwner
+// allows exactly that — so the pre-#201 guard fired on those rows while pass 2
+// refused to credit them: the incoming pass dropped the debt with no credit
+// standing behind it, under-reporting the spoke's net consumption for traffic
+// that genuinely went out. The mirror is a `NOT EXISTS` on the resolved
+// backend's OWN row, and where it sits is the design:
+//
+//   - it gates the ENTIRE owner term, stamp arm included. Gating only the
+//     EXISTS arm would leave the stamp able to fire the guard on a live
+//     synthetic backend, which is the #201 shape wearing the #173 stamp;
+//   - it reads the LIVE backends row through the same identity→model→backend
+//     chain the owner term resolves, never the stamp's provenance. That is
+//     what makes the guard correct under BOTH definitions of "synthetic" the
+//     codebase carries: Go's ParseSynthetic (ServedOwnerOf's write-time rule)
+//     and the SQL LIKE pair (syntheticWhereB, migration 0046's back-fill)
+//     disagree on a hand-made `peer://garbage` — Go stamps it, SQL denies it.
+//     The guard asks the SQL question of the live row, so a stamp written
+//     under the Go rule can no longer pull a synthetic row into the fire-set
+//     (matrix shape S4 pins it). The write-side disagreement itself is
+//     pre-existing and untouched: it still decides what pass 2's stamp
+//     fallback credits when the model row is DEAD and no live row can be
+//     read — a question the guard no longer has to arbitrate;
+//   - the LIKE definition is the one mirrored because the guard exists to
+//     predict what pass 2 credits, and pass 2 asks the LIKE question. Mirroring
+//     Go's parser instead would rebuild the defect on the malformed-URL shape.
+//
+// The lookup obeys #178's performance law: scalar subqueries only, no joins,
+// every seek on a primary key (the plan pin names `mm` and `bb` alongside
+// `m_self`). Cost: candidate rows (served + name-matched + connection-learned)
+// pay one extra PK-seek chain per row; rows that fail any earlier conjunct pay
+// nothing, and the owner term is still evaluated first so an unowned row skips
+// it. Stamped rows now pay the chain too — the #195 skip-the-lookup OR still
+// holds for the OWNER term, but the locality gate is correctness, not cost,
+// and a stamped row on a live synthetic backend must not fire.
 //
 // #178: the identity and backend lookups are SCALAR SUBQUERIES (the same idiom
 // `servedOwnerPass1` uses), not joins, and that is a performance law rather than
@@ -427,7 +458,12 @@ const spokeSelfUseWhereU = `NOT (u.fed_direction = 'served' AND u.fed_user != ''
 				WHERE m_self.id = COALESCE((SELECT mi_self.model_id FROM model_identity mi_self
 						WHERE mi_self.uid = u.model_uid), u.model_id)
 					AND COALESCE((SELECT b_self.owner_user_id FROM backends b_self
-						WHERE b_self.id = m_self.backend_id), u.served_owner_user_id) IS NOT NULL)))`
+						WHERE b_self.id = m_self.backend_id), u.served_owner_user_id) IS NOT NULL))
+		AND NOT EXISTS (SELECT 1 FROM backends bb
+			WHERE bb.id = (SELECT mm.backend_id FROM models mm
+				WHERE mm.id = COALESCE((SELECT mi_gate.model_id FROM model_identity mi_gate
+						WHERE mi_gate.uid = u.model_uid), u.model_id))
+				AND (bb.base_url LIKE 'peer://%' OR bb.base_url LIKE 'hub://%')))`
 
 // addFedCounts folds one aggregated bucket into another. The rollups
 // accumulate per key so a key seen in several rows (or re-touched across

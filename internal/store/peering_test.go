@@ -352,7 +352,7 @@ func TestFedPeerRedCheckOrgCap(t *testing.T) {
 	cfg := store.FedRedLimitConfig{Limit: 1, Unit: store.FedRedUnitEUR, Window: "month"}
 	now := time.Now().UTC()
 	// Off by default (negative limit = off sentinel).
-	if off, _, err := store.FedPeerRedCheck(d, store.FedRedLimitConfig{Limit: -1, Window: "month"}, link.ID, now); err != nil || off {
+	if off, _, err := store.FedPeerRedCheck(context.Background(), d, store.FedRedLimitConfig{Limit: -1, Window: "month"}, link.ID, now); err != nil || off {
 		t.Fatalf("off sentinel = %v/%v", off, err)
 	}
 	// Partner consumes 2 EUR of our capacity (stamped to the virtual
@@ -383,7 +383,7 @@ func TestFedPeerRedCheckOrgCap(t *testing.T) {
 	}
 	linkID := link.ID
 	ins(vid, 2_000_000, "consumed", &linkID)
-	blocked, retry, err := store.FedPeerRedCheck(d, cfg, link.ID, now)
+	blocked, retry, err := store.FedPeerRedCheck(context.Background(), d, cfg, link.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -407,7 +407,7 @@ func TestFedPeerRedCheckOrgCap(t *testing.T) {
 	if err := store.InsertUsage(d, &ev); err != nil {
 		t.Fatal(err)
 	}
-	if blocked, _, err := store.FedPeerRedCheck(d, cfg, link.ID, now); err != nil || blocked {
+	if blocked, _, err := store.FedPeerRedCheck(context.Background(), d, cfg, link.ID, now); err != nil || blocked {
 		t.Fatalf("credit did not lift the cap: blocked=%v err=%v", blocked, err)
 	}
 	// FedUserTotals: the Peer account shows BOTH sides — consumed from the

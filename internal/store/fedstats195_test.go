@@ -19,6 +19,15 @@
 // owned local backend served the row, never evidence of WHOSE self-use it is.
 // That question is the name term's alone, so a stamped row whose hub-side
 // consumer is a different account must still be booked on both folds.
+//
+// #201 extends this file with the shape MATRIX (TestSpokeSelfUseGuardShapeMatrix):
+// every row shape the guard's owner term and pass 2's owner predicate can tell
+// apart, row by row, each with its two expected columns written down before the
+// fix ran. The matrix is the before/after pin #201 needs: the thirteen shapes
+// that were already right pass unchanged across the fix, and the five
+// synthetic-owned shapes (S1–S5) are the only rows allowed to move — they fail
+// against the pre-fix guard with the wrong values recorded in the failure text,
+// which is the fail-first evidence and the residual's closure in one run.
 package store_test
 
 import (
@@ -179,5 +188,242 @@ func TestFedUserTotalsSpokeSelfUseDeadModelUnstampedJoinOnly(t *testing.T) {
 	if h := e["host"]; h.Served.Prompt != 0 {
 		t.Errorf("host served = %d, want 0: nobody may be credited for a row no owner is named for",
 			h.Served.Prompt)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// #201: the shape matrix.
+//
+// The guard (spokeSelfUseWhereU) and pass 2 (the hub-owner credit) must agree
+// on WHICH served rows are self-use, or one gross column moves without its
+// partner. #195 closed the agreement on the OWNER predicate (a dead model row
+// is still credited through the stamp). #201 closes the rest of pass 2's
+// predicate: the guard now mirrors the locality conjunct too, so a row served
+// through a synthetic (peer://, hub://) backend that merely CARRIES an owner
+// — a shape SetBackendOwner allows and materialization produces every day —
+// stops firing the guard, and its incoming debt survives on the connection
+// account instead of being dropped with no credit behind it.
+//
+// Every shape is one served row on the fixture's connection (hub-side owner
+// name "host"), in its OWN database, with the schema fact it needs and the two
+// columns it must produce written down as literals. The expectations are the
+// post-#201 truth, and the run order is the evidence: against the pre-fix guard
+// exactly S1–S5 fail (their pre-fix values are printed), and the other
+// thirteen pass — which is the before/after comparison the fix is not allowed
+// to widen: those thirteen produced these same values before the guard changed
+// and produce them after.
+//
+// The synthetic definition the mirror uses is the SQL one (LIKE 'peer://%',
+// 'hub://%'), never Go's ParseSynthetic: the guard exists to predict what
+// pass 2 credits, and pass 2 asks the SQL question, so the guard asks it too.
+// S4 is the shape that pins the choice — a hand-made `peer://garbage` backend
+// carries a #173 stamp (Go's parser calls it local and ServedOwnerOf stamps
+// it), and the guard must still refuse it, because the conjunct reads the LIVE
+// backend row rather than trusting the stamp's provenance. That is also why
+// the write-side disagreement between ParseSynthetic and the LIKE pair is now
+// immaterial to the guard: it gates on the row, not on who stamped what.
+// ---------------------------------------------------------------------------
+
+type guardMatrixShape struct {
+	name string
+	// mutator sets the schema fact the shape needs and returns the model the
+	// row rides (and the row's model_uid, "" when it carries none).
+	mutator func(t *testing.T, f *spoke178Fixture, host int64) (modelID int64, uid string)
+	// consumer is the hub-stamped fed_user on the row: "host" matches the
+	// connection's learned owner name (the guard's name term), anything else
+	// does not.
+	consumer string
+	// stamp writes the #173 served_owner stamp naming host, the way a row
+	// recorded while the backend was owned-and-local would carry it.
+	stamp bool
+	// prompt is the row's unique prompt count, so a ledger dump names the shape.
+	prompt int64
+	// wantHostServed / wantConnConsumed are the expected prompt columns after
+	// the fix; requests on the connection account follow wantConnConsumed.
+	wantHostServed   int64
+	wantConnConsumed int64
+}
+
+func guardMatrixSynOwned(t *testing.T, f *spoke178Fixture, host int64, url string) (int64, string) {
+	t.Helper()
+	be, err := store.CreateBackendWithOwner(f.db, "mat-"+url, url, "", &host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.CreateModel(f.db, be.ID, "up-mat", "mat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m.ID, ""
+}
+
+func TestSpokeSelfUseGuardShapeMatrix(t *testing.T) {
+	// The prompt is unique per shape so a dump of the ledger names the row.
+	shapes := []guardMatrixShape{
+		// --- local owned backend (http://gpu:8080, owner host) -------------
+		{name: "L1 live-model stamped", prompt: 110, consumer: "host", stamp: true,
+			wantHostServed: 0, wantConnConsumed: 0},
+		{name: "L2 live-model unstamped", prompt: 120, consumer: "host",
+			wantHostServed: 0, wantConnConsumed: 0},
+		{name: "L3 live-model other-consumer", prompt: 130, consumer: "someone-else", stamp: true,
+			wantHostServed: 130, wantConnConsumed: 130},
+		{name: "L4 dead-model stamped (#195)", prompt: 140, consumer: "host", stamp: true,
+			mutator: func(t *testing.T, f *spoke178Fixture, host int64) (int64, string) {
+				deleteModelRowUnderFK(t, f.db, f.model)
+				return f.model, ""
+			},
+			wantHostServed: 0, wantConnConsumed: 0},
+		{name: "L5 dead-model unstamped (#195-C)", prompt: 150, consumer: "host",
+			mutator: func(t *testing.T, f *spoke178Fixture, host int64) (int64, string) {
+				deleteModelRowUnderFK(t, f.db, f.model)
+				return f.model, ""
+			},
+			wantHostServed: 0, wantConnConsumed: 150},
+		{name: "L6 dead-model other-consumer (#195 over-fire)", prompt: 160, consumer: "someone-else", stamp: true,
+			mutator: func(t *testing.T, f *spoke178Fixture, host int64) (int64, string) {
+				deleteModelRowUnderFK(t, f.db, f.model)
+				return f.model, ""
+			},
+			wantHostServed: 160, wantConnConsumed: 160},
+		{name: "L7 backend-dead stamped (#178-B)", prompt: 170, consumer: "host", stamp: true,
+			mutator: func(t *testing.T, f *spoke178Fixture, host int64) (int64, string) {
+				deleteBackendUnderFK(t, f.db, f.backend)
+				return f.model, ""
+			},
+			wantHostServed: 0, wantConnConsumed: 0},
+		{name: "L8 backend-dead unstamped (#178-C)", prompt: 180, consumer: "host",
+			mutator: func(t *testing.T, f *spoke178Fixture, host int64) (int64, string) {
+				deleteBackendUnderFK(t, f.db, f.backend)
+				return f.model, ""
+			},
+			wantHostServed: 0, wantConnConsumed: 180},
+		{name: "L9 identity-relinked", prompt: 190, consumer: "host",
+			mutator: func(t *testing.T, f *spoke178Fixture, host int64) (int64, string) {
+				const uid = "3f1c2a6e-0000-4000-8000-000000000201"
+				if _, err := f.db.Exec(`UPDATE models SET model_uid=? WHERE id=?`, uid, f.model); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.db.Exec(`INSERT INTO model_identity(uid,model_id,created_at) VALUES(?,?,?)`,
+					uid, f.model, "2026-01-01T00:00:00Z"); err != nil {
+					t.Fatal(err)
+				}
+				return 9999, uid // the row's own model_id dangles; only the identity resolves
+			},
+			wantHostServed: 0, wantConnConsumed: 0},
+		{name: "L10 unowned-backend", prompt: 200, consumer: "host",
+			mutator: func(t *testing.T, f *spoke178Fixture, host int64) (int64, string) {
+				be, err := store.CreateBackend(f.db, "guest", "http://guest:9", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				m, err := store.CreateModel(f.db, be.ID, "up-guest", "guest")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return m.ID, ""
+			},
+			wantHostServed: 0, wantConnConsumed: 200},
+		// --- synthetic backends that CARRY an owner (#201's shapes) --------
+		{name: "S1 peer-owned live unstamped", prompt: 210, consumer: "host",
+			mutator: func(t *testing.T, f *spoke178Fixture, host int64) (int64, string) {
+				return guardMatrixSynOwned(t, f, host, "peer://7")
+			},
+			wantHostServed: 0, wantConnConsumed: 210},
+		{name: "S2 peer-owned live stamped", prompt: 220, consumer: "host", stamp: true,
+			mutator: func(t *testing.T, f *spoke178Fixture, host int64) (int64, string) {
+				return guardMatrixSynOwned(t, f, host, "peer://7")
+			},
+			wantHostServed: 0, wantConnConsumed: 220},
+		{name: "S3 hub-owned live unstamped", prompt: 230, consumer: "host",
+			mutator: func(t *testing.T, f *spoke178Fixture, host int64) (int64, string) {
+				return guardMatrixSynOwned(t, f, host, "hub://c1")
+			},
+			wantHostServed: 0, wantConnConsumed: 230},
+		{name: "S4 peer-garbage Go-stamped", prompt: 240, consumer: "host", stamp: true,
+			mutator: func(t *testing.T, f *spoke178Fixture, host int64) (int64, string) {
+				// `peer://garbage` is the shape the two definitions of
+				// "synthetic" disagree on: Go's ParseSynthetic says no,
+				// the SQL LIKE pair says yes, so a row written under the
+				// Go rule carries a stamp the SQL rule refuses.
+				return guardMatrixSynOwned(t, f, host, "peer://garbage")
+			},
+			wantHostServed: 0, wantConnConsumed: 240},
+		{name: "S5 peer-garbage unstamped", prompt: 250, consumer: "host",
+			mutator: func(t *testing.T, f *spoke178Fixture, host int64) (int64, string) {
+				return guardMatrixSynOwned(t, f, host, "peer://garbage")
+			},
+			wantHostServed: 0, wantConnConsumed: 250},
+		// --- synthetic shapes that must NOT move (#201 must not widen) ------
+		{name: "S6 peer-unowned", prompt: 260, consumer: "host",
+			mutator: func(t *testing.T, f *spoke178Fixture, host int64) (int64, string) {
+				be, err := store.CreateBackend(f.db, "syn-unowned", "peer://8", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				m, err := store.CreateModel(f.db, be.ID, "up-syn8", "syn8")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return m.ID, ""
+			},
+			wantHostServed: 0, wantConnConsumed: 260},
+		{name: "S7 peer-owned dead-model stamped", prompt: 270, consumer: "host", stamp: true,
+			mutator: func(t *testing.T, f *spoke178Fixture, host int64) (int64, string) {
+				id, uid := guardMatrixSynOwned(t, f, host, "peer://9")
+				deleteModelRowUnderFK(t, f.db, id)
+				return id, uid
+			},
+			// The locality gate resolves through the model chain, and the
+			// model row is gone: nothing proves the backend synthetic, so
+			// the gate is vacuous and the #195 stamp arm governs — the row
+			// is still self-use, dropped on both folds.
+			wantHostServed: 0, wantConnConsumed: 0},
+		{name: "S8 peer-owned other-consumer", prompt: 280, consumer: "someone-else",
+			mutator: func(t *testing.T, f *spoke178Fixture, host int64) (int64, string) {
+				return guardMatrixSynOwned(t, f, host, "peer://10")
+			},
+			// Pass 2 never credited this row (its own locality conjunct),
+			// and the guard's name term never fired on it: both halves
+			// book exactly as before the fix.
+			wantHostServed: 0, wantConnConsumed: 280},
+	}
+
+	for _, s := range shapes {
+		s := s
+		t.Run(s.name, func(t *testing.T) {
+			f := spoke178(t)
+			mutator := s.mutator
+			if mutator == nil {
+				mutator = func(t *testing.T, f *spoke178Fixture, host int64) (int64, string) {
+					return f.model, ""
+				}
+			}
+			modelID, uid := mutator(t, f, f.host)
+			var stamp *int64
+			if s.stamp {
+				stamp = &f.host
+			}
+			insertFed(t, f.db, &store.UsageEvent{UserID: 0, ModelID: modelID, ModelUID: uid,
+				FedDirection: "served", FedUser: s.consumer, FedConnID: &f.conn,
+				Prompt: s.prompt, Completion: s.prompt / 5, CostTotal: s.prompt * 5,
+				ServedOwner: stamp})
+
+			got := totalsByUser(t, f.db, 0)
+			if h := got["host"]; h.Served.Prompt != s.wantHostServed || h.Consumed.Prompt != 0 {
+				t.Errorf("host = served %d / consumed %d, want served %d / consumed 0 (#201 matrix)",
+					h.Served.Prompt, h.Consumed.Prompt, s.wantHostServed)
+			}
+			e := got[store.FedConnVirtualUser("hub-me")]
+			wantReq := int64(0)
+			if s.wantConnConsumed > 0 {
+				wantReq = 1
+			}
+			if e.Consumed.Prompt != s.wantConnConsumed || e.Consumed.Requests != wantReq || e.Served.Prompt != 0 {
+				t.Errorf("Federation - hub-me = consumed %d prompt / %d request(s) / served %d, "+
+					"want consumed %d / %d / 0 (#201 matrix)",
+					e.Consumed.Prompt, e.Consumed.Requests, e.Served.Prompt,
+					s.wantConnConsumed, wantReq)
+			}
+		})
 	}
 }
