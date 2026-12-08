@@ -16,9 +16,18 @@
 //   * the wiring tests evaluate the auto-disarm effect against a fake `window`,
 //     so the 3 s window is checked as behaviour, not as a string;
 //   * the call-site scan fails for a `<ConfirmButton>` that does not name its
-//     identity, or for two buttons in one cell naming the same one.
+//     identity, for one outside every cell shape, and for two buttons in one
+//     cell whose identities EVALUATE to the same string in any guard state.
 //
-// No DOM harness here (node --test only) — same seam as keys180.test.ts.
+// No DOM harness here, and not for want of looking: `make test-js` is
+// `node --test` over `*.test.ts`, and Node's type stripping does not load `.tsx`
+// (ERR_UNKNOWN_FILE_EXTENSION), so the component cannot even be imported, let
+// alone rendered — a real-render test would need a JSX-capable runner AND a DOM
+// implementation (jsdom/happy-dom), neither of which this repo depends on. The
+// seam below is the strongest thing that runner can do: it evaluates the
+// component's own source rather than a restatement of it. Where a single render
+// is not enough — the guard round trip idle → busy → idle — fedArmGuard181.test.ts
+// runs the arm state machine itself against a fake `useState`.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
@@ -142,20 +151,25 @@ const renderAfter = (
   return deriveArmed()(arm, shown.identity) ? 'Confirm?' : shown.label;
 };
 
-test('#197 pin: arming Revoke in a two-button cell does not arm Delete when the sibling flips', () => {
-  // The exact #148 shape with an UNKEYED call site: the cell holds Revoke while
-  // the key is live and Delete once it is revoked, and a reload lands the
-  // transition while the Revoke confirm is pending. Before #197 a call site
-  // whose keys collided kept the arm and Delete rendered "Confirm?" — one click
-  // from a permanent purge.
+test('#197 pin: a cell that shrinks hands the armed button’s fiber to the one that moved up', () => {
+  // The reuse shape that needs no key and no conditional sibling at all: the
+  // children come from a filtered array (`{rows.filter(…).map(…)}`), Revoke
+  // drops out of the front and Delete slides from index 1 to index 0, where
+  // React's in-order walk matches it to the fiber that was Revoke's — see
+  // confirmFiber197.test.ts (`updateSlot`, and the `oldFiber.index > newIdx`
+  // guard that makes the walk positional in the SURVIVING fiber list). An armed
+  // Revoke would surface as an armed Delete: the #148 outcome, reached without
+  // anyone forgetting a key.
+  //
+  // This replaces the hole-shift cell the ticket described, which the model says
+  // does NOT reuse (a `{cond && <X/>}` hole creates no fiber) and which therefore
+  // passed whether or not the component was fixed. That shape is pinned as a
+  // statement about the model in confirmFiber197.test.ts instead.
   const before = cell([
     { label: 'Revoke', identity: confirmKey('revoke', undefined), key: null },
-    null,
-    null,
+    { label: 'Delete', identity: confirmKey('delete', undefined), key: null },
   ]);
   const after = cell([
-    null,
-    null,
     { label: 'Delete', identity: confirmKey('delete', undefined), key: null },
   ]);
   assert.equal(renderAfter(before, after, 'Revoke', 'Delete'), 'Delete');
@@ -332,9 +346,22 @@ const tags = (file: string): { at: number; tag: string }[] => {
   return out;
 };
 
+/**
+ * The `identity=` attribute of a tag: a JSX expression container or a string
+ * literal, with the braces/quotes stripped. The expression is BRACE-MATCHED,
+ * not lazily matched: `identity={confirmKey('delete', pending[`key-${k.id}`])}`
+ * contains a `}` inside a template literal, and a lazy `\{…\}` capture hands
+ * back an unterminated prefix that no longer says what the identity is — the
+ * same trap `identityExpr` in fedArmGuard181.test.ts braces around.
+ */
 const identityOf = (tag: string): string => {
-  const m = /\sidentity=(\{[\s\S]*?\}|"[^"]*")/.exec(tag);
-  return m ? m[1] : '';
+  const at = tag.search(/\sidentity=\{/);
+  if (at >= 0) {
+    const open = tag.indexOf('{', at);
+    return tag.slice(open + 1, matching(tag, open));
+  }
+  const lit = /\sidentity="([^"]*)"/.exec(tag);
+  return lit ? lit[1] : '';
 };
 
 test('#197 every ConfirmButton call site passes an identity', () => {
@@ -360,29 +387,151 @@ test('#197 every ConfirmButton call site passes an identity', () => {
   assert.ok(seen >= 15, `found ${seen} call sites — the scan is not silently matching nothing`);
 });
 
+// --- which cells exist, and what their identities evaluate to -----------------
+
+/**
+ * The container shapes the scan treats as one cell. A cell is where identities
+ * have to be disjoint, so the list has to cover every container that can hold
+ * more than one armable button: the table action cell, the settings copy-row and
+ * the drawer's danger-zone. The coverage pin below fails if a `<ConfirmButton>`
+ * turns up outside all of them, so a new container class cannot slip past the
+ * scan unnoticed — it says which shapes are covered by naming them here.
+ */
+const CELL_SHAPES: { opener: string; tag: string }[] = [
+  { opener: '<td className="actions">', tag: 'td' },
+  { opener: '<div className="copy-row">', tag: 'div' },
+  { opener: '<div className="danger-zone">', tag: 'div' },
+];
+
+/** Index of the close of the container whose opener ends at `from`. */
+const closeOf = (text: string, from: number, tag: string): number => {
+  const scan = new RegExp(`<${tag}[\\s>]|</${tag}>`, 'g');
+  scan.lastIndex = from;
+  for (let depth = 1; ; ) {
+    const m = scan.exec(text);
+    assert.ok(m, `the ${tag} cell opened at ${from} is never closed`);
+    if (m![0].startsWith('</')) {
+      depth -= 1;
+      if (depth === 0) return m!.index;
+    } else depth += 1;
+  }
+};
+
+/** Every recognised cell in a file, as [start, end) offsets into its source. */
+const cellsOf = (file: string): { start: number; end: number }[] => {
+  const text = src(`./${file}`);
+  const out: { start: number; end: number }[] = [];
+  for (const { opener, tag } of CELL_SHAPES) {
+    for (let i = text.indexOf(opener); i >= 0; i = text.indexOf(opener, i + 1)) {
+      const end = closeOf(text, i + opener.length, tag);
+      out.push({ start: i, end });
+    }
+  }
+  return out.sort((a, b) => a.start - b.start);
+};
+
+/**
+ * A stand-in for a value the call site reads from its row: `1` when the row's
+ * guards are hot and `0` when they are idle, and callable so `peerBusy(p.id)`
+ * works. Two of them, because a Proxy is always truthy and `busy ? 'busy' :
+ * undefined` has to take the other branch when the guard is down — so a name the
+ * expression tests or indexes directly is bound to plain `0` when cold, and only
+ * a called or property-read name gets the cold proxy.
+ */
+const trap = (v: number) =>
+  new Proxy(function () {}, { get: () => v, apply: () => v }) as unknown;
+const HOT = trap(1);
+const COLD = trap(0);
+
+/** Free identifiers an identity expression reads (string bodies dropped). */
+const freeNames = (expr: string): string[] => {
+  const stripped = expr
+    // keep what a template literal interpolates, drop the text around it
+    .replace(/`([^`]*)`/g, (_, body: string) => (body.match(/\$\{[^}]*\}/g) ?? []).join(' '))
+    .replace(/'[^']*'/g, '""')
+    .replace(/"[^"]*"/g, '""');
+  const names = new Set<string>();
+  const re = /(^|[^.\w$])([A-Za-z_$][\w$]*)/g;
+  for (let m = re.exec(stripped); m !== null; m = re.exec(stripped)) names.add(m[2]);
+  for (const keep of ['confirmKey', 'true', 'false', 'null', 'undefined']) names.delete(keep);
+  return [...names];
+};
+
+const valueFor = (expr: string, name: string, hot: boolean): unknown => {
+  // Called or property-read: the expression tests the RESULT, so a proxy whose
+  // traps flip is enough. Indexed or bare: the value ITSELF is tested, so cold
+  // has to be a falsy primitive (`busy ? … : …`, `pending[tag] ? … : …`).
+  const callable = new RegExp(`\\b${name}\\s*\\(`).test(expr);
+  const entity = new RegExp(`\\b${name}\\s*\\.`).test(expr);
+  if (callable || entity) return hot ? HOT : COLD;
+  return hot ? HOT : 0;
+};
+
+/**
+ * Evaluate one call site's identity expression under one guard state, the way
+ * the render would: `confirmKey` is the real helper and every other name is a
+ * stub. This is what makes the collision pin VALUE-level: `identity={'rotate-idle'}`
+ * and `identity={confirmKey('rotate', busy ? 'busy' : undefined)}` are different
+ * source text and the same identity, and only evaluating them says so.
+ */
+const evalIdentity = (expr: string, hot: boolean): string => {
+  const names = freeNames(expr);
+  assert.ok(
+    expr.length > 0,
+    'an identity expression to evaluate is missing — identityOf no longer reads the call site',
+  );
+  return new Function(...names, 'confirmKey', `return (${expr});`)(
+    ...names.map((n) => valueFor(expr, n, hot)),
+    confirmKey,
+  ) as string;
+};
+
+/** The two guard states, as the cross-product the #181 pin uses. */
+const GUARD_STATES = [false, true];
+
 test('#197 two ConfirmButtons in one cell never claim the same identity', () => {
   // Disjointness is what #148 was about, and the identity prop is now the only
   // thing enforcing it: the React key is gone, so a copy-pasted identity would
-  // put two actions back on one arm. Checked per cell — the table action cell
-  // and the settings copy-row are the two shapes that hold more than one.
+  // put two actions back on one arm. Compared as EVALUATED values under both
+  // guard states, not as source text: two expressions that read differently can
+  // still produce one string, and that is the collision that shares an arm.
   for (const file of tsxFiles()) {
-    const text = src(`./${file}`);
-    for (const [opener, closer] of [
-      ['<td className="actions">', '</td>'],
-      ['<div className="copy-row">', '</div>'],
-    ]) {
-      for (let i = text.indexOf(opener); i >= 0; i = text.indexOf(opener, i + 1)) {
-        const close = text.indexOf(closer, i);
-        const names = tags(file)
-          .filter((t) => t.at >= i && t.at < close)
-          .map((t) => identityOf(t.tag));
-        if (names.length < 2) continue;
-        assert.equal(
-          new Set(names).size,
-          names.length,
-          `${file} has two ConfirmButtons with the same identity in one cell — they share one arm (#148/#197)`,
-        );
+    for (const cell of cellsOf(file)) {
+      const exprs = tags(file)
+        .filter((t) => t.at >= cell.start && t.at < cell.end)
+        .map((t) => identityOf(t.tag));
+      if (exprs.length < 2) continue;
+      const values = exprs.map((e) => GUARD_STATES.map((hot) => evalIdentity(e, hot)));
+      for (let i = 0; i < values.length; i++) {
+        for (let j = i + 1; j < values.length; j++) {
+          for (const a of values[i]) {
+            for (const b of values[j]) {
+              assert.notEqual(
+                a,
+                b,
+                `${file} has two ConfirmButtons in one cell that both evaluate to "${a}" — they share one arm (#148/#197)`,
+              );
+            }
+          }
+        }
       }
     }
   }
 });
+
+test('#197 every ConfirmButton sits in a cell the collision scan recognises', () => {
+  // The pin above only sees the shapes in CELL_SHAPES. A third container holding
+  // two armable buttons would go unscanned in silence, so every call site has to
+  // be inside one of the listed cells — when this fails, either the button moved
+  // into a new container (add the shape) or it escaped its cell (fix the markup).
+  for (const file of tsxFiles()) {
+    const cells = cellsOf(file);
+    for (const { at, tag } of tags(file)) {
+      assert.ok(
+        identityOf(tag).length > 0 && cells.some((c) => at >= c.start && at < c.end),
+        `<ConfirmButton> at ${file}:${at} is outside every cell shape the scan knows (#197)`,
+      );
+    }
+  }
+});
+

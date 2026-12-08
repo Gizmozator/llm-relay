@@ -5,7 +5,9 @@
 // decided to reuse. This file models that decision and shows it handing one
 // action's arm to another. It is the fail-first half of #197: the pin in
 // confirmIdentity197.test.ts asserts the component can no longer do what the
-// last three tests here show it can.
+// handoff tests here show it can — and the two no-handoff tests are pinned too,
+// because a model that only ever sees handoffs cannot be trusted to say which
+// shape is safe.
 //
 // The model is React's rule, read off react-dom 19.3.1
 // (react-dom/cjs/react-dom-client.development.js):
@@ -23,10 +25,17 @@
 //     `current.elementType === element.type` — same component, same fiber,
 //     same `useState` cells. Otherwise it mounts a fresh one.
 //
-// So the rule this file encodes is: a new child reuses an old fiber when it is
-// keyed and a key matches, or when it is unkeyed and an old fiber sits at the
-// same index — and only when the component type is the same. Every child of a
-// ConfirmButton cell IS a ConfirmButton, so the type always matches here.
+// So — for the shapes this file uses — a new child reuses an old fiber when it
+// is keyed and a key matches, or when it is unkeyed and an old fiber sits at the
+// same index, and only when the component type is the same. That is a
+// *lookup*, and React really walks: the two agree because the walk carries the
+// same index (`oldFiber.index > newIdx` at 6996 refuses a fiber that has run
+// ahead of the new index, and `mapRemainingChildren` at 6549 files an unkeyed
+// fiber under the index it was placed at, not its position in the surviving
+// list). Every child of a ConfirmButton cell IS a ConfirmButton, so the type
+// always matches here. The model is not a claim about React in general — it is
+// the rule these pins need, and the hole cases below are pinned against the
+// source rather than assumed.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -155,4 +164,42 @@ test('#197 the nuance: a hole shifting an unkeyed cell does NOT hand off', () =>
   const revoked: CellChild[] = [null, { label: 'Delete', key: null }, null];
   assert.deepEqual(reconcile(live, revoked), []);
   assert.equal(armedAfterTransition(live, revoked, 'Revoke'), null);
+});
+
+test('#197 a cell that shrinks DOES hand off — no key and no shared slot needed', () => {
+  // The shape `rows.filter(…).map(…)` writes: nothing is conditional per slot,
+  // an entry simply disappears and everything after it moves up one index. The
+  // walk matches Delete (new index 0) against the fiber at the front of the old
+  // list — Revoke — because that fiber's index is 0 and so not "ahead" of the
+  // new index, and the keys match (both null). So the hazard does NOT need a
+  // shared key or a shared slot, which is what an earlier read of this file
+  // claimed: a filtered array hands off too, and this is the case the flip test
+  // in confirmIdentity197.test.ts now models.
+  const both: CellChild[] = [{ label: 'Revoke', key: null }, { label: 'Delete', key: null }];
+  const shrunk: CellChild[] = [{ label: 'Delete', key: null }];
+  assert.deepEqual(handoffs(both, shrunk), [{ now: 'Delete', was: 'Revoke' }]);
+  assert.equal(
+    armedAfterTransition(both, shrunk, 'Revoke'),
+    'Delete',
+    'the fiber that was Revoke\'s came back as an armed Delete',
+  );
+});
+
+test('#197 a hole being REMOVED does not hand off either (the walk refuses it)', () => {
+  // Checked against the reconciler because it looks like it should hand off:
+  // `[-, X]` → `[Y]` puts Y at index 0 and X is the only surviving fiber, so a
+  // positional reading matches them. React does not. The walk
+  // (reconcileChildrenArray, react-dom-client.development.js:6995) refuses it:
+  // each step starts with `oldFiber.index > newIdx ? (nextOldFiber = oldFiber,
+  // oldFiber = null)`, so X — placed at index 1 last render — is not a match
+  // for index 0 and `updateSlot` mounts Y fresh (updateElement with no current
+  // fiber creates one, :6635); X is then deleted. The fallback map does not
+  // find it either: `mapRemainingChildren` files X under 1 and `updateFromMap`
+  // looks up 0.
+  // A model that indexed the surviving fiber list positionally would disagree
+  // here, which is why the claim is pinned rather than left to prose.
+  const holed: CellChild[] = [null, { label: 'Revoke', key: null }];
+  const single: CellChild[] = [{ label: 'Delete', key: null }];
+  assert.deepEqual(reconcile(holed, single), []);
+  assert.equal(armedAfterTransition(holed, single, 'Revoke'), null);
 });

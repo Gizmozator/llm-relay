@@ -94,8 +94,19 @@ test('#181 confirming still does exactly what the old click did', () => {
 test('#181 both admin rotate doors now ask', () => {
   // The peering drawer already did this; the federation registry was the one
   // left behind. If either regresses to one click, say so.
+  //
+  // The pattern has to require the COMPONENT, not the words: `label="Rotate"`
+  // and a `title` are what a plain one-click `<button>` can copy verbatim, and a
+  // relaxed `label="Rotate"\s+title="` stayed green when the drawer's Rotate was
+  // demoted to exactly that. `[^>]*` cannot step out of the tag, so the label
+  // and the title must belong to this `<ConfirmButton>` — and the bound keeps a
+  // far-away ConfirmButton from answering for a nearby button.
   const peering = src('./components/PeeringSection.tsx');
-  assert.match(peering, /label="Rotate"\s+title="/, 'peering Rotate still confirms');
+  assert.match(
+    peering,
+    /<ConfirmButton\b[^>]*\blabel="Rotate"[^>]*\btitle="[^"]{10,}"/,
+    'peering Rotate is still a ConfirmButton that confirms and explains itself',
+  );
   assert.match(
     rotateTag(),
     /^<ConfirmButton[\s\S]*\btitle="/,
