@@ -94,7 +94,9 @@ rewrites or indexes a large table is a **startup lock**, not a background job.
 your ledger is what a schema change there costs: migration 0047's two partial
 federation indexes built in 41 + 47 ms at 300 000 rows and 144 + 169 ms at
 1 000 000, adding 1.1 MiB and 3.7 MiB (an un-partialled pair would have added
-~17 MiB and ~57 MiB and paid on every insert). Startup logs one line per
+~17 MiB and ~57 MiB and paid on every insert). Migration 0048's fed-perf overlay
+index built in 70 ms at 135 000 rows and 762 ms at 1 500 000 (about 0.5 us per
+row), adding ~12 % to the file. Startup logs one line per
 migration applied (`migration applied: 0047_fed_usage_indexes.sql`); the cost
 scales with the rows you keep, so a box with ten times that history should
 expect a second or two of extra startup before its listeners open. A second
@@ -102,8 +104,11 @@ process may boot against the same file and waits its turn behind that lock,
 but its patience is bounded by the DSN's `busy_timeout(5000)`
 (`internal/db/db.go`): a migration that holds the write lock past five seconds
 makes the other process's writes fail with `SQLITE_BUSY` rather than merely
-wait. The builds above are nowhere near that ceiling; a ledger hundreds of
-times larger could be. `audit_log` is the other table that never shrinks — it is
+wait. At the measured build rate that ceiling is around 10 million `usage_log`
+rows — a box with years of history and retention off does reach it, and there a
+restart racing your own boot is refused rather than queued. If that is your box,
+stop the old process before starting the new one. `audit_log` is the other table
+that never shrinks — it is
 append-only by design, the tamper-evidence trail
 ([audit-log.md](../workflows/audit-log.md)) — but it records one row per state
 change, not one per request, so it never dominates a migration.

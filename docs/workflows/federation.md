@@ -136,7 +136,7 @@ Accounting: hub serving peer → charged to peer's **owner user**, synthetic key
 
 `GET /api/admin/federation/stats` (hub: users/peers/local_only/own/local/spend/spend_truncated; spoke: users/local_only/served_by_source/served_by_source_truncated/consumed/own/local/spend/spend_truncated), `GET /api/federation/stats` (caller-scoped +currency), `GET /api/federation/role` (cheap role probe), `GET /api/admin/federation/perf` (hub-only routing headroom — per-peer concurrency vs `MaxInflight`, req/min vs the tier-3b ceiling, request latency (fed-vs-local), bandwidth estimate; reconstructed from usage rows, no new recording, ticket #45 — see the **Fed performance** drawer on the Federation page). The perf payload adds two live-telemetry series (#54, bounded in-memory rings, gaps never zeros): per-peer `link_latency` — the WS keepalive **pong round-trip** on each peer's live tunnel channel (measured ping-write→pong-receive in `fed/conn.go`, zero extra traffic; the hub ring holds 7 days at the 20 s ping interval per peer, 32 peers max; per-peer `link_live` is a live reading of whether that channel is connected right now, which the page captions "history begins after the last restart" with (#61)) — and `host`, this container's own cgroup v2 CPU %/RAM sampled once a minute (`hoststats`, `RELAY_CGROUP_PATH`, degrades to a page caption when unreadable). Window params `?days=1..365` (def 30) | `month=` | `week=` | `all=1`, precedence all>week>month>days. Virtual accounts: `Federation` id −1; per-conn `Federation - <hub>` id `-1-connID`; peering partner `Peer: <partner>` id `-1e9-linkID`; a connection or link that is gone (or left unnamed) falls back to the id-shaped `Federation - hub <id>` / `Peer: link <id>`. The Usage pages label those same ids with those same names (#150, `store.UserLabeler` — one vocabulary, so the Usage and Fairness pages cannot disagree about who did it), and `(deleted user)` there means a deleted account and nothing else. **One place builds each string**: `connLabel`/`linkLabel` are the only builders, and every pass that names one does it in Go — the stamped fairness pass used to rebuild `'Peer: ' || COALESCE(NULLIF(partner_name,''), name, 'partner')` in SQL and drifted to `Peer: partner` / `Peer: ` for a dangling `fed_link_id` (no FK: history outlives the link row) and an empty `name` (#150 OCR round; pinned by `TestFedUserTotalsPeerLabelMatchesUsage`). hello/hello_ack carry versions; newer peer/backend → `VERSION WARNING` log + dashboard banner (`version_warn` setting, `version_state` on lists). Every read behind these endpoints takes a ctx and runs `QueryContext` (#187), so a viewer who navigates away mid-load stops the aggregates and releases the pooled connection (the pool is 4, one stats load is ~12 range scans at 25–550 ms each on a 300 k-row ledger) instead of leaving `/v1` metering queued behind work nobody wants. A cancelled read is reported as an error, not as data: the perf handler answers nothing at all (it is the one handler of the family that logs, and a departure is not a failure), the stats handlers keep their generic error path, and neither ever renders a half-built ledger.
 
-## Fed performance reconstruction (tickets #45, #192)
+## Fed performance reconstruction (tickets #45, #192, #207)
 
 `store.FedPerf` rebuilds the drawer's series from `usage_log` in two passes.
 The **fed leg** streams the peer-hosted rows (`fed_direction = 'served' AND
@@ -149,20 +149,26 @@ count/sum/min/max and the exact nearest-rank p95 from a `ROW_NUMBER` pass.
 median of 5, a 135 k-row ledger with 105 k plain rows over 120 days — the
 density that reproduces the numbers quoted in #192):**
 
-| window | local overlay | whole `FedPerf` |
-|---|---|---|
-| 1 d (minute buckets) | 5.8 ms | 8.9 ms |
-| 7 d (hour) | 27 ms | 36 ms |
-| 30 d (hour) | 115 ms | 144 ms |
-| all-time (day) | 493 ms | 572 ms |
+| window | local overlay | whole `FedPerf` | overlay since 0048 |
+|---|---|---|---|
+| 1 d (minute buckets) | 5.8 ms | 8.9 ms | 4.2 ms |
+| 7 d (hour) | 27 ms | 36 ms | 17.7 ms |
+| 30 d (hour) | 115 ms | 144 ms | 73.7 ms |
+| all-time (day) | 493 ms | 572 ms | 326.8 ms |
 
-The cost is **Θ(rows the window covers)**, and it is paid twice: once as the
+The cost is **Θ(rows the window covers)**, and it was paid twice: once as the
 range scan (which is not index-only — `latency_ms` lives in the table, so every
 plain row costs a rowid lookup: 400 ms of the 30-day figure is that lookup,
 against 69 ms for a full table scan of the same ledger), and once as the window
-pass over those rows. The drawer does not poll (#61), so this is on-demand, and
-since #187 every leg runs `QueryContext`, so navigating away stops it and
-releases the pooled connection.
+pass over those rows. Migration 0048 (#207) removed the first half with a
+covering index, so the pass now reads `ts` and `latency_ms` out of the index and
+only the window pass remains; the two `USE TEMP B-TREE FOR ORDER BY` steps in the
+plan are that pass and they are expected. The win grows with the ledger — on 1.5 M
+rows over three years the overlay goes 178.9 → 89.3 ms at 30 d and 7 005 → 3 746 ms all-time — and what it costs
+is on the write path and at startup, not here: see
+[usage-and-retention.md](usage-and-retention.md) → *Fed-perf overlay index*. The
+drawer does not poll (#61), so this is on-demand, and since #187 every leg runs
+`QueryContext`, so navigating away stops it and releases the pooled connection.
 
 **Three guards bound the work** before it starts, all surfacing as
 `ErrFedPerfWindow` → `400 fed perf window too large — narrow the time range`:
@@ -173,7 +179,9 @@ index-only `COUNT(*)` (measured at ~0.5 % of the reconstruction it fronts:
 rows; the **bucket-axis guard** refuses an axis wider than 200 k buckets. A
 cancelled request is never reported as a too-large window — the handler tells
 `context.Canceled` apart precisely so a viewer who left is not logged as a
-failure.
+failure. The guard's `COUNT(*)` deliberately still runs on `idx_usage_ts`: it
+counts rows the overlay index excludes, and `TestMigrate0048LeavesLedgerReadsUnplanned`
+and `TestFedPerfWindowGuardStaysOnUsageTs` keep it there.
 
 **What was tried and rejected (#192)**, all on the same fixture:
 
