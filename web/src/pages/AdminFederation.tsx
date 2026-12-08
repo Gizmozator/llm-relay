@@ -208,35 +208,47 @@ export default function AdminFederationPage() {
   // used to be `curRole !== 'spoke'`, so a hub never reloaded — the Servers
   // table's online/last_seen/version_state columns, cur.version_warnings and
   // the whole ledger stayed frozen at first paint, with no manual refresh
-  // either. The ledger went stale on a spoke too, so peers and stats ride the
-  // same tick (this hook sits below those loaders for that reason).
+  // either. The ledger went stale on a spoke too, so these hooks sit below
+  // those loaders for that reason.
   //
-  // ONE hook for the whole group, not one per resource (#188): a tab focus
-  // would then fire four separate immediate bursts instead of one, and the
-  // stats leg is the expensive one (fedAdminStats runs the FedUserSpend +
-  // SummarizeUsage aggregate over the window). Standalone has nothing
-  // federated to poll, and a hook cannot be left uncalled for a role, so the
-  // gate is `enabled` — which stops the interval AND the visibility tick.
-  // allSettled (not all) so the in-flight guard spans every leg and one
-  // failing endpoint neither cuts the tick short nor escapes as an
-  // unhandled rejection: each useLoad has already recorded its own error.
-  // The shared guard is a deliberate coupling: while any leg is in flight the
-  // whole next tick is skipped, so a slow stats (the 30-day rollup) also
-  // holds settings, conns and peers until it settles. That is the point —
-  // four independent fire-and-forget reloads piled overlapping aggregates on
-  // each other and let them land out of order — but it means one slow leg
-  // throttles the group, which reads like a stalled panel if you do not know
-  // to look for it.
+  // TWO ticks, split by what the reads cost (#188 sweep). The cheap group —
+  // settings, conns, peers — is what the page is polled FOR: the online /
+  // last-seen / version badges and the role echo, three small list reads, on a
+  // 10 s tick. The stats leg is the heaviest read in the backend: it runs the
+  // window's `FedUserSpend` + `SummarizeUsage` rollup (30 days by default)
+  // under the 30 s default request timeout, and the ledger it fills is an
+  // operator drawer, not a status strip.
+  //
+  // They used to be one allSettled batch, which made the hook's single in-flight
+  // guard wait for the slowest leg: a grinding aggregate held the cheap badges
+  // with it and the panel read as frozen for up to that window. Separating them
+  // is safe because the two groups never shared ordering — every useLoad has its
+  // OWN generation guard (`useLoad.ts` `genRef`), so a late reply from one
+  // endpoint can never overwrite a fresher reply from another — and each tick
+  // still refuses to pile up on its own unfinished reply, which is the only thing
+  // the shared guard was ever buying. allSettled stays inside the cheap group so
+  // one failing endpoint neither cuts the tick short nor escapes as an unhandled
+  // rejection: each useLoad has already recorded its own error.
+  //
+  // The ledger's 60 s is set against that 30 s timeout, not picked for looks: a
+  // cadence at or under the timeout would find the previous aggregate still
+  // running on every tick, and a box slow enough to notice would then never
+  // re-read the ledger at all. Standalone has nothing federated to poll and a
+  // hook cannot be left uncalled for a role, so BOTH ticks are gated on
+  // `enabled` — which stops the interval AND the visibility tick. What the split
+  // costs is that a tab focus now fires two ticks instead of one: the same four
+  // requests, in two groups rather than one.
   usePoll(
-    () => Promise.allSettled([
-      settings.reloadAsync(),
-      conns.reloadAsync(),
-      peers.reloadAsync(),
-      stats.reloadAsync(),
-    ]),
+    () =>
+      Promise.allSettled([
+        settings.reloadAsync(),
+        conns.reloadAsync(),
+        peers.reloadAsync(),
+      ]),
     10_000,
     { enabled: curRole !== 'standalone' },
   );
+  usePoll(() => stats.reloadAsync(), 60_000, { enabled: curRole !== 'standalone' });
 
   const save = async (e: FormEvent) => {
     e.preventDefault();
@@ -326,13 +338,35 @@ export default function AdminFederationPage() {
     }
   };
 
+  // The enable toggle's PATCH and its re-read both live inside the row guard
+  // (#200, the `removeConn` shape). `reload()` only bumps a nonce and returns
+  // synchronously, so the old fire-and-forget refetch released the tag the
+  // moment the PATCH resolved: the row re-enabled while it still showed the
+  // PRE-PATCH `enabled` value, and the next click PATCHed off a value the server
+  // had already changed — the direction the guard's claim below never actually
+  // covered. Awaiting `reloadAsync` makes the guard span mutation + re-read, so
+  // the fresh row and the released guard arrive in one render.
   const patchConn = async (c: HubConnection, enabled: boolean) => {
+    let patched = true;
     try {
       await api.patchHubConnection(c.id, { enabled });
     } catch (e: unknown) {
+      patched = false;
       toast.push('error', errMsg(e));
     }
-    conns.reload();
+    // Re-read on the failure path too: a PATCH that failed after committing
+    // server-side is exactly when the table has to be current before its
+    // controls are live again.
+    try {
+      await conns.reloadAsync();
+    } catch (e: unknown) {
+      // A failed re-read is a stale table, not a failed toggle (#181's
+      // contract). Only worth saying out loud when the PATCH itself landed: a
+      // failed PATCH has already toasted its real error, and useLoad keeps the
+      // load error either way, so the page's own "Refresh failed" banner covers
+      // the stale view.
+      if (patched) staleRefresh(toast, `Hub “${connLabel(c)}” updated`, e);
+    }
   };
 
   // The enable toggles PATCH on change, so two clicks inside one round-trip
@@ -367,8 +401,20 @@ export default function AdminFederationPage() {
   // and the Delete keeps `conn-${id}-delete`; separate tags do not exclude each
   // other at the lock level, so this affordance is what keeps the PATCH off a
   // connection the delete already removed, and what stops a second confirm from
-  // firing a second DELETE over the first. (`connBusy` was the obvious name and
-  // is taken — it is the connection modal's save flag.)
+  // firing a second DELETE over the first. Both actions now await their
+  // re-read, so the affordance holds in both directions: a row goes live again
+  // only once the list it renders is the list the server has. (`connBusy` was
+  // the obvious name and is taken — it is the connection modal's save flag.)
+  //
+  // Deliberately OUT of this guard: `saveConn`, the modal's submit. The modal is
+  // only ever opened from a row that is not busy (Edit is now gated on the same
+  // guard) and its overlay covers the table while it is open, so this page cannot
+  // lose the row between opening the editor and submitting it. What it can still
+  // do is submit a connection another admin or tab deleted in the meantime, and
+  // no row guard can see that — the guard is this page's own in-flight state, not
+  // a lock on the server's row. That submit answers with the API's own error
+  // toast, which is the honest report; wrapping it in `withPending` would claim a
+  // row tag it does not own and grey a row the submit has nothing to do with.
   const connRowBusy = (id: number) =>
     pendingTags.has(`conn-${id}`) || pendingTags.has(`conn-${id}-delete`);
 
@@ -618,8 +664,17 @@ export default function AdminFederationPage() {
                         />
                       </td>
                       <td className="actions">
+                        {/* #200 (sweep 6): the guard was already here and this
+                            button read none of it. Arm + confirm Delete, then
+                            click Edit before the re-render lands, and the modal
+                            opens seeded on a connection the DELETE has already
+                            removed — its submit PATCHes a gone row and toasts a
+                            404 over the delete's own success toast. One line
+                            closes it: the row guard is what every other control
+                            in this cell already consults. */}
                         <button
                           className="btn small"
+                          disabled={connRowBusy(c.id)}
                           onClick={() =>
                             setConnModal({
                               id: c.id,
@@ -1372,8 +1427,9 @@ function Ledger({
       </section>
     );
   }
-  // #181: the page polls stats.reload() every 10 s, and useLoad keeps the last
-  // good payload when a poll fails — so during an outage the ledger stays on
+  // #181: the page re-reads stats on its own slower tick (#188 sweep), and
+  // useLoad keeps the last good payload when a poll fails — so during an outage
+  // the ledger stays on
   // screen labelled with the RETAINED payload's own since/until and reads as
   // live. That is the UI stating something untrue, so say what happened, and
   // say it ABOVE the figures the note describes (a note below them points at
