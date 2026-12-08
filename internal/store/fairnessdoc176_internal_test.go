@@ -297,12 +297,16 @@ func TestFairnessDocIdentityFamiliesMatchTheSQL(t *testing.T) {
 	//     table the way the others do;
 	//   - the served fold still resolves the model through model_identity.
 	//
-	// What is deliberately NOT pinned is the served fold's join form. #196 is
-	// rewriting it from three LEFT joins into a UNION ALL of two arms whose model
+	// What is deliberately NOT pinned is the served fold's join form. #196
+	// rewrote it from three LEFT joins into a UNION ALL of two arms whose model
 	// test is set membership rather than a join, and the outcome the paragraph
 	// describes — a dead row survives only on the fed_link_id arm — holds in both
 	// shapes. Pinning "LEFT JOIN models" here would fail a change that keeps the
 	// documented behaviour, which is the opposite of what a shape pin is for.
+	//
+	// #196 also moved the fold out of FedPeerRedCheck into its own builder, so the
+	// slice below starts at that builder rather than at the call site: the pin
+	// follows the SQL, not the function that happens to hold it.
 	redConsumed := sliceGo(t, peer, "SELECT `+fedCountAggs+` FROM usage_log\n\t\tWHERE fed_direction='consumed'",
 		").Scan(", "FedPeerRedCheck's consumed fold")
 	if !strings.Contains(redConsumed, "fed_link_id=?") {
@@ -313,8 +317,8 @@ func TestFairnessDocIdentityFamiliesMatchTheSQL(t *testing.T) {
 		t.Error("FedPeerRedCheck's consumed fold gained a join — the #169 paragraph says it " +
 			"joins nothing and so cannot drop a row for a dead model row (#176)")
 	}
-	redServed := sliceGo(t, peer, "SELECT `+fedCountAggs+` FROM usage_log u",
-		").Scan(", "FedPeerRedCheck's served fold")
+	redServed := sliceGo(t, peer, "func fedPeerServedFold(", "\n}\n",
+		"FedPeerRedCheck's served fold")
 	if !strings.Contains(redServed, "model_identity") {
 		t.Error("FedPeerRedCheck's served fold no longer resolves the model through " +
 			"model_identity — the #169 paragraph's third-family sentence is written around " +

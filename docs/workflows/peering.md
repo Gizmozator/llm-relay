@@ -115,6 +115,30 @@ plain local rows (the credit side of the cap). Spoke→hub→link transit meters
 (stamped) — the org cap (`FedPeerRedCheck`, folded into the same red gate as users) counts the
 capacity a partner took through this box; global limit only, `limit=-1` off.
 
+The cap's **served** side folds two shapes of "this box consumed the partner's capacity" — plain
+local rows on the link's synthetic backend, and stamped `served` rows keyed by `fed_link_id` — and
+it folds them as a `UNION ALL` of two arms rather than one query with the two shapes `OR`-ed across
+`usage_log → model_identity → models → backends` (#196). That sits on the federation REQUEST path,
+and the old shape paid for it: a disjunction over joined columns is not seekable, so the planner
+walked every row of the window and resolved each row's serving model with three index seeks to test
+the arm that needed them — 270 ms at a month window on a 300 k-row ledger, and no index could help,
+because 0047's `idx_usage_link_ts` is not pickable when the `fed_link_id` test is buried in an `OR`.
+Split, the stamped arm seeks that index (1.3 ms) and the plain arm keeps its window walk but stops
+paying a catalog walk per row: the link's model set is evaluated once per copy of the set in the
+statement (three `LIST SUBQUERY`s, each with its own bloom filter) rather than per row, the identity
+table is seeked per row only for rows whose own model is already on the link, and one extra one-off
+`SCAN mi` builds the uid set the first disjunct wants. 173 ms at a month window, and that is the
+floor: the bare window walk — a `COUNT(*)` over the same window, nothing else — measures ~130–165 ms
+and the fold lands ~20–40 ms above it, because nothing indexes `usage_log.model_id` and the rows that
+arm wants carry no stamp.
+`UNION ALL`, not `UNION`: the arms are disjoint (a row's `fed_direction` is one value), while each
+arm returns one aggregate row that a `UNION` would collapse whenever the two agree digit for digit.
+The verdict must not move when the shape does, so the fold is pinned three ways:
+`TestFedPeerRedCheckServedFoldMatchesJoinForm` (same rows, every identity shape, both window edges),
+`TestFedPeerRedCheckServedArmsAreDisjoint` (nothing double-counts, nothing collapses), and
+`TestFedPeerRedCheckServedFoldPlan` (the plan changed — with the same checks run against the old
+statement so the pin cannot rot).
+
 ## Config
 
 | env | default | meaning |

@@ -1014,6 +1014,112 @@ func PeerLinkNames(db *sql.DB) (map[int64]string, error) {
 	return out, rows.Err()
 }
 
+// fedPeerLinkModels is one link's model set: every model row this box serves
+// through the link's synthetic backend. base_url is NOT unique, so the set is the
+// union over every backend that carries the URL — the same set the old join form
+// reached through b.base_url=?.
+const fedPeerLinkModels = `SELECT m.id FROM models m JOIN backends b ON b.id=m.backend_id WHERE b.base_url=?`
+
+// fedPeerServedFold builds the served fold as ONE statement whose two arms each
+// get an access path of their own, and returns it with its args in placeholder
+// order (#196). It folds the same two shapes the old single query folded:
+//
+//   - arm 1, plain local rows: this box's own users (user_id > 0, no
+//     fed_direction) routed to the partner, attributed to the link by the row's
+//     serving model — the #169 identity when one exists, the row's own model_id
+//     when it does not;
+//   - arm 2, stamped transit rows: fed_direction='served' AND fed_link_id=link.
+//
+// WHY IT MOVED. The fold was one query with the two shapes OR-ed across three
+// LEFT JOINs (usage_log → model_identity → models → backends). A disjunction over
+// joined columns is not seekable, so the planner walked EVERY row of the window
+// through idx_usage_ts and, to test arm 1, resolved the serving model of every
+// one of them with three index seeks (identity by uid, models by rowid, backends
+// by rowid). Measured on a 300 k-row / 90-day fixture: 270 ms at a month window,
+// and no index helps it — 0047's idx_usage_link_ts cannot be picked when the
+// fed_link_id test is buried inside an OR, which is exactly what 0047's own
+// header says happens to a reader that does that.
+//
+// Split, each arm is cheap for a different reason:
+//
+//   - arm 2 is `fed_link_id=? AND ts>=?`, which is what idx_usage_link_ts seeks:
+//     1.3 ms, and the stamped rows no longer walk the window at all;
+//   - arm 1 still walks the window — nothing indexes usage_log.model_id and its
+//     rows carry no federation stamp, so no index can find them — but it stops
+//     paying a catalog walk per row. The link's model set is evaluated once per
+//     COPY OF THE SET, not once per row: the text below spells the set out three
+//     times, and EXPLAIN QUERY PLAN shows three LIST SUBQUERYs, each building its
+//     own index and bloom filter (`CREATE BLOOM FILTER`) before the walk starts, so
+//     a row is tested against a ready filter instead of joining the catalog. The
+//     per-row identity seek survives only for the handful of rows whose own
+//     model_id is already on the link (the correlated NOT EXISTS); the first
+//     disjunct's uid set is a separate one-off `SCAN mi` of the whole identity
+//     table (~6 ms at 60 k identity rows), not a seek. 270 → 173 ms at a month
+//     window, and that is the floor: the bare window walk (a COUNT(*) over the
+//     same window, nothing else) measured ~130–165 ms across two independent runs
+//     and the fold lands ~20–40 ms above it, so what is left is the walk, not the
+//     fold's own work.
+//
+// UNION ALL, not UNION. The arms are disjoint by construction — a row's
+// fed_direction is either the empty string or 'served', never both — so no row is
+// counted twice, while each arm returns exactly ONE aggregate row that a UNION
+// would de-duplicate whenever the two arms agree digit for digit, silently
+// dropping one side of the credit. TestFedPeerRedCheckServedArmsAreDisjoint pins
+// both halves of that.
+//
+// Arm 1's model test is the old COALESCE rewritten as set membership. Writing S
+// for the link's model set, the old predicate kept a row when
+// backend_of(COALESCE(mi.model_id, u.model_id)) was the link's backend, mi being
+// the unique identity row for u.model_uid. model_identity.model_id is NOT NULL,
+// so the fallback happens exactly when there is no identity row at all:
+//
+//	u.model_uid ∈ {uids whose identity points into S}        (the identity decides)
+//	OR (u.model_id ∈ S AND (u.model_uid IS NULL OR no identity row for that uid
+//	    points outside S))                                   (the row's own model decides)
+//
+// Row for row: an identity that exists always wins — including one pointing at a
+// dead row (model_id 0, which is in no S) — and the row's own model_id is only
+// consulted when no identity outranks it. That is also why the CORRELATED identity
+// seek is off the hot path: it runs only for rows already on the link. (The first
+// disjunct's `SCAN mi` is a per-statement build of the uid set, not a per-row seek
+// — see the cost note above.)
+//
+// Two schema facts hold this equivalence up, both from 0045:
+//
+//   - `model_identity.model_id` is NOT NULL, so the COALESCE falls back to the
+//     row's own model_id exactly when there is no identity row — which is what the
+//     two disjuncts assume;
+//   - `model_identity.uid` is the table's PRIMARY KEY, i.e. UNIQUE, so a usage row
+//     joins to AT MOST ONE identity row. That is what makes the old `COUNT(*)` a
+//     count of usage rows at all — the same argument that keeps the two UNION ALL
+//     arms from double-counting. If uid ever became non-unique, one row could match
+//     two identities and the old join would count it twice while this membership
+//     still counted it once — silently, and the number feeds the red limit. A
+//     schema change there must revisit this fold; the old-form differential in
+//     TestFedPeerRedCheckServedFoldMatchesJoinForm is where such a change would
+//     first disagree.
+//
+// TestFedPeerRedCheckServedFoldMatchesJoinForm is the differential pin.
+func fedPeerServedFold(linkID int64, since, until string) (string, []any) {
+	upper, upperArgs := untilBound("u.ts", until)
+	url := PeerBackendURLLink(linkID)
+	query := `SELECT ` + fedCountAggs + ` FROM usage_log u
+		WHERE u.fed_direction='' AND u.user_id>0 AND u.ts>=?` + upper + `
+		  AND (u.model_uid IN (SELECT mi.uid FROM model_identity mi
+		                        WHERE mi.model_id IN (` + fedPeerLinkModels + `))
+		       OR (u.model_id IN (` + fedPeerLinkModels + `)
+		           AND (u.model_uid IS NULL OR NOT EXISTS (
+		                 SELECT 1 FROM model_identity mi
+		                  WHERE mi.uid = u.model_uid
+		                    AND mi.model_id NOT IN (` + fedPeerLinkModels + `)))))
+		UNION ALL
+		SELECT ` + fedCountAggs + ` FROM usage_log u
+		WHERE u.fed_direction='served' AND u.fed_link_id=? AND u.ts>=?` + upper
+	args := append([]any{since}, upperArgs...)
+	args = append(args, url, url, url, linkID, since)
+	return query, append(args, upperArgs...)
+}
+
 // FedPeerRedCheck answers whether the partner org behind one link is over
 // the red limit right now (the org-level cap, ticket #46). The virtual
 // account has no users row, so there is no role exemption and no
@@ -1024,7 +1130,9 @@ func PeerLinkNames(db *sql.DB) (map[int64]string, error) {
 //     account (their consumption of our capacity), keyed by fed_link_id;
 //   - served: this box's own local consumption of the partner's capacity
 //     (plain unstamped rows on the link's synthetic backend) — the credit
-//     side that makes contribute-to-consume work across orgs.
+//     side that makes contribute-to-consume work across orgs. Folded by
+//     fedPeerServedFold, which is two index-friendly arms rather than one
+//     OR-ed join (#196); the numbers and the equivalence argument are there.
 func FedPeerRedCheck(db *sql.DB, cfg FedRedLimitConfig, linkID int64, now time.Time) (blocked bool, retry time.Duration, err error) {
 	if cfg.Limit < 0 {
 		return false, 0, nil // red limit off
@@ -1043,16 +1151,23 @@ func FedPeerRedCheck(db *sql.DB, cfg FedRedLimitConfig, linkID int64, now time.T
 	// box's own users routed to the partner), and stamped 'served' rows
 	// keyed by fed_link_id (this box's hub transit crediting the partner
 	// for serving one of its spokes). Both are capacity the partner gave
-	// this box; both buy the partner's cap back.
-	servedArgs := append([]any{since, PeerBackendURLLink(linkID), linkID}, untilArgs(until)...)
-	if err := db.QueryRow(`SELECT `+fedCountAggs+` FROM usage_log u
-		LEFT JOIN model_identity mi ON mi.uid = u.model_uid
-		LEFT JOIN models m ON m.id=COALESCE(mi.model_id, u.model_id)
-		LEFT JOIN backends b ON b.id=m.backend_id
-		WHERE u.ts>=? AND ((u.fed_direction='' AND u.user_id>0 AND b.base_url=?)
-			OR (u.fed_direction='served' AND u.fed_link_id=?))`+untilSQL(until),
-		servedArgs...).Scan(&served.Requests, &served.Prompt,
-		&served.Completion, &served.Cached, &served.CacheWrite, &served.CostMicro); err != nil {
+	// this box; both buy the partner's cap back. One statement, two arms —
+	// see fedPeerServedFold for why the shape is what it is (#196).
+	servedQuery, servedArgs := fedPeerServedFold(linkID, since, until)
+	rows, err := db.Query(servedQuery, servedArgs...)
+	if err != nil {
+		return false, 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var c FedCounts
+		if err := rows.Scan(&c.Requests, &c.Prompt, &c.Completion,
+			&c.Cached, &c.CacheWrite, &c.CostMicro); err != nil {
+			return false, 0, err
+		}
+		addFedCounts(&served, c)
+	}
+	if err := rows.Err(); err != nil {
 		return false, 0, err
 	}
 	if cfg.Unit == FedRedUnitTokens {
