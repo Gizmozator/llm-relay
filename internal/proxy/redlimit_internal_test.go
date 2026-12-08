@@ -438,6 +438,200 @@ func TestRedTimeoutNoGoroutineLeak(t *testing.T) {
 	}
 }
 
+// #204: a timed-out red-limit check must give its pooled connection back,
+// not leave a helper goroutine parked on the wedged pool. Pre-fix the bound
+// was callBounded's wall-clock race alone: the runner failed open on
+// schedule, but the goroutine it abandoned sat in a bare store call with
+// nothing able to cancel it, holding one of the pool's four connections
+// until the store happened to finish. Four of those and the pool is gone —
+// the feedback loop where slower checks time out more, hold more connections
+// and time out even more. The fix gives the flight its own deadline-bound
+// context, so the queued (or running) query stops AT the deadline and the
+// connection returns.
+//
+// The pin is the accumulation itself: a one-connection pool held by an open
+// tx for the whole loop, eight checks that each outlive their deadline, and
+// a goroutine census afterwards. Every helper of a timed-out check must be
+// gone by the time its verdict returns; eight that never left are the
+// pre-fix shape, and the census counts them.
+func TestRedTimedOutChecksReleaseTheirConnections(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/wedged204.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	u, err := store.CreateUser(d, "bob", "", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, err := store.UserByID(d, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Wedge the pool: one connection, held by a tx that stays open for the
+	// whole loop — every check query can do is queue for it.
+	d.SetMaxOpenConns(1)
+	tx, err := d.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`SELECT 1`); err != nil {
+		t.Fatal(err)
+	}
+
+	oldTO, oldCool := redStoreTimeout, redTimeoutCooldown
+	redStoreTimeout = 80 * time.Millisecond
+	redTimeoutCooldown = time.Nanosecond // re-arm every iteration: eight doomed flights
+	defer func() {
+		redStoreTimeout, redTimeoutCooldown = oldTO, oldCool
+		tx.Rollback()
+		d.SetMaxOpenConns(4)
+	}()
+
+	g := newRedGate(d)
+	cfg := store.FedRedLimitConfig{Limit: 0, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}
+	runtime.GC()
+	base := runtime.NumGoroutine()
+	const cycles = 8
+	for i := 0; i < cycles; i++ {
+		if retry, blocked := g.verdict(user, cfg); blocked || retry != 0 {
+			t.Fatalf("cycle %d: wedged check = (%v,%v), want fail-open (0,false)", i, retry, blocked)
+		}
+		time.Sleep(50 * time.Millisecond) // the cancelled helper must be gone by now
+	}
+	time.Sleep(200 * time.Millisecond) // drain
+	runtime.GC()
+	if n := runtime.NumGoroutine(); n > base+4 {
+		t.Errorf("goroutines after %d timed-out checks on a wedged pool = %d, baseline %d — "+
+			"%d helpers are still parked on the pool: the deadline bounds the waiter, not the "+
+			"query (#204)", cycles, n, base, n-base)
+	}
+
+	// And the pool recovers cleanly once the wedge is removed: the next
+	// check runs, answers honestly (an empty ledger is not red) and does not
+	// queue behind anything the timed-out flights left behind.
+	tx.Rollback()
+	done := make(chan bool, 1)
+	go func() {
+		_, blocked := g.verdict(user, cfg)
+		done <- blocked
+	}()
+	select {
+	case blocked := <-done:
+		if blocked {
+			t.Error("recovered check reported blocked on an empty ledger")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the pool never recovered after the wedge was removed — a timed-out " +
+			"check is still holding or queuing for its connection (#204)")
+	}
+}
+
+// #204, the trap the fix must not fall into: the deadline belongs to the
+// FLIGHT (the singleflight runner), never to the gate and never to any
+// waiter. A gate-level context would be created once and expire once — the
+// first timeout would poison every later check for the process's lifetime,
+// turning a fail-open path into a fail-open-forever one. This drives two
+// sequential flights past one deadline: the first stalls and fails open,
+// the second runs against a healthy store and MUST get its honest verdict.
+//
+// Honest about what it is: a per-flight deadline is the NEW behaviour, so
+// this test also passes against the pre-fix code (which had no context to
+// poison at all). It is the pin that keeps the fix from regressing into
+// the shared-context shape — it fails if the deadline ctx is hoisted out
+// of runCheck — not fail-first evidence for #204 itself.
+func TestRedCheckDeadlineBelongsToTheFlight(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/flight204.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	u, err := store.CreateUser(d, "bob", "", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seeded debt so an honest check BLOCKS: limit 0 EUR, 5 EUR consumed.
+	if err := store.InsertUsage(d, &store.UsageEvent{
+		TS: time.Now().UTC().Format(time.RFC3339), UserID: u.ID, ModelID: 1,
+		Endpoint: "chat", FedDirection: "consumed", CostTotal: 5_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	user, err := store.UserByID(d, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oldTO, oldCool := redStoreTimeout, redTimeoutCooldown
+	redStoreTimeout = 150 * time.Millisecond
+	redTimeoutCooldown = time.Nanosecond // the second flight may re-arm immediately
+	defer func() {
+		redStoreTimeout, redTimeoutCooldown = oldTO, oldCool
+		redCheckProbe = nil
+	}()
+
+	// Flight one stalls past the deadline: the probe parks like a query
+	// wedged on conn acquisition, ignoring ctx exactly as a bare store call
+	// would. The entered handshake is the happens-before edge with the
+	// deferred probe reset.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var first atomic.Bool
+	redCheckProbe = func() {
+		if first.CompareAndSwap(false, true) {
+			close(entered)
+			<-release
+		}
+	}
+
+	g := newRedGate(d)
+	cfg := store.FedRedLimitConfig{Limit: 0, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}
+	done := make(chan [2]any, 1)
+	go func() {
+		retry, blocked := g.verdict(user, cfg)
+		done <- [2]any{retry, blocked}
+	}()
+	<-entered
+	select {
+	case res := <-done:
+		if res[1].(bool) || res[0].(time.Duration) != 0 {
+			t.Errorf("stalled flight = %v, want fail-open (0,false)", res)
+		}
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("flight one did not fail open at its deadline")
+	}
+	close(release)
+
+	// Outlive the first flight's deadline by a margin, then fly again: the
+	// second runner gets a FRESH deadline and the healthy store answers.
+	// A ctx hoisted to the gate would already be expired here, and the
+	// second check would fail open like the first — the poisoned-verdict
+	// shape this test exists to refuse.
+	time.Sleep(300 * time.Millisecond)
+	second := make(chan [2]any, 1)
+	go func() {
+		retry, blocked := g.verdict(user, cfg)
+		second <- [2]any{retry, blocked}
+	}()
+	select {
+	case res := <-second:
+		if !res[1].(bool) || res[0].(time.Duration) <= 0 {
+			t.Errorf("second flight = %v, want blocked with a retry — the deadline must "+
+				"belong to the flight, not the gate or an earlier timeout (#204)", res)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("second flight hung — the runner after a timeout never came back")
+	}
+}
+
 // scan2 #52: RedCheckUser runs store.UserByID — a bare *sql.DB read with no
 // context — per transit frame. Under pool exhaustion it would park the
 // transit frame indefinitely instead of failing open like the other red

@@ -4,6 +4,7 @@
 package store_test
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -163,7 +164,7 @@ func TestFedRedCheckEUR(t *testing.T) {
 	ins("served", 1_000_000)
 	cfg := store.FedRedLimitConfig{Limit: 3, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}
 
-	blocked, retry, err := store.FedRedCheck(d, cfg, uid, time.Now())
+	blocked, retry, err := store.FedRedCheck(context.Background(), d, cfg, uid, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,13 +173,13 @@ func TestFedRedCheckEUR(t *testing.T) {
 	}
 	// limit == |net| is still allowed: the limit is the MAXIMUM red.
 	cfg.Limit = 4
-	blocked, _, _ = store.FedRedCheck(d, cfg, uid, time.Now())
+	blocked, _, _ = store.FedRedCheck(context.Background(), d, cfg, uid, time.Now())
 	if blocked {
 		t.Fatal("net −4 with limit 4 must be allowed (limit is the max red)")
 	}
 	// Off disables everything regardless of the ledger.
 	cfg.Limit = store.FedRedOff
-	blocked, _, _ = store.FedRedCheck(d, cfg, uid, time.Now())
+	blocked, _, _ = store.FedRedCheck(context.Background(), d, cfg, uid, time.Now())
 	if blocked {
 		t.Fatal("off limit must never block")
 	}
@@ -193,7 +194,7 @@ func TestFedRedCheckTokensUnit(t *testing.T) {
 	insertFed(t, d, &store.UsageEvent{UserID: uid, ModelID: 1, FedDirection: "served",
 		Prompt: 200})
 	cfg := store.FedRedLimitConfig{Limit: 1000, Unit: store.FedRedUnitTokens, Window: store.FedRedWindow30D}
-	blocked, _, err := store.FedRedCheck(d, cfg, uid, time.Now())
+	blocked, _, err := store.FedRedCheck(context.Background(), d, cfg, uid, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,14 +202,14 @@ func TestFedRedCheckTokensUnit(t *testing.T) {
 		t.Fatal("net −1300 tokens with limit 1000 must block")
 	}
 	cfg.Limit = 1300
-	blocked, _, _ = store.FedRedCheck(d, cfg, uid, time.Now())
+	blocked, _, _ = store.FedRedCheck(context.Background(), d, cfg, uid, time.Now())
 	if blocked {
 		t.Fatal("net −1300 with limit 1300 must be allowed")
 	}
 	// The EUR limit must NOT react to tokens when the unit is tokens and
 	// vice versa: costs are zero here, so the EUR check passes at any limit.
 	cfg = store.FedRedLimitConfig{Limit: 0, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}
-	blocked, _, _ = store.FedRedCheck(d, cfg, uid, time.Now())
+	blocked, _, _ = store.FedRedCheck(context.Background(), d, cfg, uid, time.Now())
 	if blocked {
 		t.Fatal("zero-cost net must not be red in EUR unit")
 	}
@@ -226,7 +227,7 @@ func TestFedRedCheckOverridePrecedence(t *testing.T) {
 	if err := store.SetUserFedRedLimit(d, uid, ptrFloat(0)); err != nil {
 		t.Fatal(err)
 	}
-	blocked, _, err := store.FedRedCheck(d, cfg, uid, now)
+	blocked, _, err := store.FedRedCheck(context.Background(), d, cfg, uid, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +239,7 @@ func TestFedRedCheckOverridePrecedence(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.Limit = 1
-	blocked, _, _ = store.FedRedCheck(d, cfg, uid, now)
+	blocked, _, _ = store.FedRedCheck(context.Background(), d, cfg, uid, now)
 	if blocked {
 		t.Fatal("override 100 must beat global limit 1")
 	}
@@ -247,7 +248,7 @@ func TestFedRedCheckOverridePrecedence(t *testing.T) {
 	if err := store.SetUserFedRedLimit(d, uid, nil); err != nil {
 		t.Fatal(err)
 	}
-	blocked, _, _ = store.FedRedCheck(d, cfg, uid, now)
+	blocked, _, _ = store.FedRedCheck(context.Background(), d, cfg, uid, now)
 	if !blocked {
 		t.Fatal("cleared override must inherit the global limit again")
 	}
@@ -270,7 +271,7 @@ func TestFedRedCheckExemptOverride(t *testing.T) {
 	}
 	for _, global := range []float64{0, 1, store.FedRedOff} {
 		cfg := store.FedRedLimitConfig{Limit: global, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}
-		blocked, retry, err := store.FedRedCheck(d, cfg, uid, now)
+		blocked, retry, err := store.FedRedCheck(context.Background(), d, cfg, uid, now)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -286,7 +287,7 @@ func TestFedRedCheckExemptOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := store.FedRedLimitConfig{Limit: 1, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}
-	blocked, _, err := store.FedRedCheck(d, cfg, uid, now)
+	blocked, _, err := store.FedRedCheck(context.Background(), d, cfg, uid, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -304,7 +305,7 @@ func TestFedRedCheckAdminExempt(t *testing.T) {
 	insertFed(t, d, &store.UsageEvent{UserID: admin.ID, ModelID: 1, FedDirection: "consumed",
 		CostTotal: 1_000_000_000})
 	cfg := store.FedRedLimitConfig{Limit: 0, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}
-	blocked, _, err := store.FedRedCheck(d, cfg, admin.ID, time.Now())
+	blocked, _, err := store.FedRedCheck(context.Background(), d, cfg, admin.ID, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -321,11 +322,11 @@ func TestFedRedCheckWindowExcludesOldRows(t *testing.T) {
 		TS: ago(40 * 24 * time.Hour), CostTotal: 5_000_000})
 	now := time.Now()
 	cfg := store.FedRedLimitConfig{Limit: 1, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}
-	if blocked, _, _ := store.FedRedCheck(d, cfg, uid, now); blocked {
+	if blocked, _, _ := store.FedRedCheck(context.Background(), d, cfg, uid, now); blocked {
 		t.Fatal("a row outside the 30d window must not count")
 	}
 	cfg.Window = store.FedRedWindowAll
-	blocked, retry, _ := store.FedRedCheck(d, cfg, uid, now)
+	blocked, retry, _ := store.FedRedCheck(context.Background(), d, cfg, uid, now)
 	if !blocked {
 		t.Fatal("all-time window must count the old row")
 	}
@@ -335,7 +336,7 @@ func TestFedRedCheckWindowExcludesOldRows(t *testing.T) {
 	// Calendar week: a row from last week is out of this week's window.
 	cfg.Window = store.FedRedWindowWeek
 	// "now" is real time; the row is 40 days old → outside any week.
-	if blocked, _, _ = store.FedRedCheck(d, cfg, uid, now); blocked {
+	if blocked, _, _ = store.FedRedCheck(context.Background(), d, cfg, uid, now); blocked {
 		t.Fatal("a row from a previous week must not count in the week window")
 	}
 }

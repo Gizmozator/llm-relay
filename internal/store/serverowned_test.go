@@ -326,7 +326,7 @@ func TestFedRedCheckServerOwnedFree(t *testing.T) {
 	// must not trip, because the ledger never sees it.
 	insertFed(t, d, &store.UsageEvent{UserID: alice, ModelID: mFree, Prompt: 100, CostTotal: 1000})
 	cfg := store.FedRedLimitConfig{Limit: 0.0005, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}
-	blocked, _, err := store.FedRedCheck(d, cfg, alice, time.Now().UTC())
+	blocked, _, err := store.FedRedCheck(context.Background(), d, cfg, alice, time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -261,10 +261,23 @@ func ISOWeekStart(s string) (time.Time, error) {
 // The net is folded from FedUserTotals scoped to the user — the same
 // double-entry ledger the fairness pages render, on a hub and on a spoke
 // alike.
-func FedRedCheck(db *sql.DB, cfg FedRedLimitConfig, userID int64, now time.Time) (blocked bool, retry time.Duration, err error) {
+//
+// ctx bounds every query in this call (#204, converting #187's contract to
+// the red path). The caller is the proxy's red gate, and the ctx it passes
+// is the SINGLEFLIGHT RUNNER'S OWN deadline-bound context — one per flight,
+// shared by every waiter reading the published verdict, and deliberately
+// NOT any waiter's request ctx: a disconnected browser must not fail the
+// check for the others (#187's reason for keeping this off the request
+// path stands). What #204 adds is that the runner's ctx carries a deadline
+// (redStoreTimeout): when it expires the queued-or-running query stops and
+// its pooled connection goes back to the pool, instead of an abandoned
+// goroutine holding one of the four until the store happens to finish.
+// Do not add callers that pass a per-request ctx here, and do not pass
+// context.Background() — an undeadlined ctx re-opens the abandonment.
+func FedRedCheck(ctx context.Context, db *sql.DB, cfg FedRedLimitConfig, userID int64, now time.Time) (blocked bool, retry time.Duration, err error) {
 	var role string
 	var lim sql.NullFloat64
-	err = db.QueryRow(`SELECT role, fed_red_limit FROM users WHERE id=?`, userID).Scan(&role, &lim)
+	err = db.QueryRowContext(ctx, `SELECT role, fed_red_limit FROM users WHERE id=?`, userID).Scan(&role, &lim)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, 0, ErrNotFound
 	}
@@ -282,18 +295,14 @@ func FedRedCheck(db *sql.DB, cfg FedRedLimitConfig, userID int64, now time.Time)
 		return false, 0, nil // off (global off and no override)
 	}
 	since, until, retry := FedRedWindowBounds(cfg.Window, now)
-	// #187: this is the ONE production caller of FedUserTotals that has no
-	// request to hang a ctx on, and it is not a shape-threading oversight.
-	// The red-limit verdict is a box-level cached fact (proxy.redGate): one
-	// ledger walk per user per TTL, shared by every concurrent waiter
-	// through a singleflight, so it belongs to no single request's ctx —
-	// cancelling it with the first waiter's browser would fail the verdict
-	// for the others. The gate bounds it its own way (a bounded-call timeout
-	// plus a fail-open cooldown). context.Background() here therefore says
-	// exactly what it is: a whole-process context, no cancellation to hand
-	// down. Do not add new callers of this shape — a request path must pass
-	// its own ctx.
-	totals, err := FedUserTotals(context.Background(), db, since, until, userID)
+	// #187 made this the ONE production caller of FedUserTotals that had no
+	// request to hang a ctx on, and #204 gave it the runner's deadline
+	// instead: the ctx below is the singleflight flight's own
+	// context.WithTimeout, so the whole ledger walk — every pass inside
+	// FedUserTotals — stops when the flight's deadline expires and the
+	// pooled connections go back. See the function comment for why it is
+	// not a waiter's ctx and must never become one.
+	totals, err := FedUserTotals(ctx, db, since, until, userID)
 	if err != nil {
 		return false, 0, err
 	}

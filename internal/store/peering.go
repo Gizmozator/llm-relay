@@ -1181,14 +1181,20 @@ func fedPeerServedFold(linkID int64, since, until string) (string, []any) {
 //     side that makes contribute-to-consume work across orgs. Folded by
 //     fedPeerServedFold, which is two index-friendly arms rather than one
 //     OR-ed join (#196); the numbers and the equivalence argument are there.
-func FedPeerRedCheck(db *sql.DB, cfg FedRedLimitConfig, linkID int64, now time.Time) (blocked bool, retry time.Duration, err error) {
+//
+// ctx is the proxy red gate's singleflight runner context — deadline-bound
+// per flight, shared by every waiter of that link's verdict, never a
+// waiter's request ctx (the same contract FedRedCheck carries; #204
+// converted this read alongside the user one, because the abandonment it
+// removes is identical and the gate's bound is the same wall).
+func FedPeerRedCheck(ctx context.Context, db *sql.DB, cfg FedRedLimitConfig, linkID int64, now time.Time) (blocked bool, retry time.Duration, err error) {
 	if cfg.Limit < 0 {
 		return false, 0, nil // red limit off
 	}
 	since, until, retry := FedRedWindowBounds(cfg.Window, now)
 	var served, consumed FedCounts
 	consumedArgs := append([]any{linkID, since}, untilArgs(until)...)
-	if err := db.QueryRow(`SELECT `+fedCountAggs+` FROM usage_log
+	if err := db.QueryRowContext(ctx, `SELECT `+fedCountAggs+` FROM usage_log
 		WHERE fed_direction='consumed' AND fed_link_id=? AND ts>=?`+untilSQL(until),
 		consumedArgs...).Scan(&consumed.Requests, &consumed.Prompt,
 		&consumed.Completion, &consumed.Cached, &consumed.CacheWrite, &consumed.CostMicro); err != nil {
@@ -1202,7 +1208,7 @@ func FedPeerRedCheck(db *sql.DB, cfg FedRedLimitConfig, linkID int64, now time.T
 	// this box; both buy the partner's cap back. One statement, two arms —
 	// see fedPeerServedFold for why the shape is what it is (#196).
 	servedQuery, servedArgs := fedPeerServedFold(linkID, since, until)
-	rows, err := db.Query(servedQuery, servedArgs...)
+	rows, err := db.QueryContext(ctx, servedQuery, servedArgs...)
 	if err != nil {
 		return false, 0, err
 	}
