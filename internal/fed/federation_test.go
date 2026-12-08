@@ -187,6 +187,9 @@ func newRelayOpts(t *testing.T, name string, tune func(*fed.Options)) *relay {
 	// Hub transit frames consult the proxy's cached red verdict (ticket
 	// #26) — the same wiring main.go does. Default limit off = inert.
 	mgr.SetRedGate(ph.RedCheckUser)
+	// Transit metering goes through the recorder (#194) — the same wiring
+	// main.go does, so the integration tests exercise the async path.
+	mgr.SetMeter(rec)
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", ph.Chat)
 	// #125: the relay's own mux carries the responses route (as production

@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"llm-relay/internal/store"
+	"llm-relay/internal/usage"
 	"llm-relay/internal/version"
 )
 
@@ -69,6 +70,16 @@ type Manager struct {
 	// hub-side owner, exactly what meterTransit charges. Wired once at
 	// startup via SetRedGate (nil = transit ungated).
 	redGate func(userID int64) (retry time.Duration, blocked bool)
+
+	// rec is the process usage recorder (#194). A completed transit's
+	// double-entry pair is handed to it via SubmitPair instead of being
+	// inserted synchronously on the transit pump's tail: the pump no longer
+	// waits out the BEGIN IMMEDIATE write-lock wait behind a retention purge
+	// or a fairness poll. Wired once at startup via SetMeter (nil = meter
+	// synchronously, the pre-#194 path — what unit tests that build a
+	// Manager directly get). The recorder is pair-atomic (#167): a dropped
+	// transit pair loses BOTH legs or neither, never one leg alone.
+	rec *usage.Recorder
 
 	// backendHealthy is the health-cache predicate that stamps the
 	// outbound catalog (ticket #113): "does this backend answer right
@@ -200,6 +211,41 @@ func (m *Manager) SetRedGate(fn func(userID int64) (retry time.Duration, blocked
 	m.mu.Lock()
 	m.redGate = fn
 	m.mu.Unlock()
+}
+
+// SetMeter wires the process usage recorder that a completed transit's
+// double-entry pair is handed to (#194), so the transit pump never blocks on
+// the SQLite write lock to write the pair. Called once at startup; nil = the
+// pre-#194 synchronous insert path (what a Manager built directly in a unit
+// test gets, and a defensive default that meters rather than drops). The
+// recorder is pair-atomic: handing it a pair is all-or-nothing at every seam.
+func (m *Manager) SetMeter(rec *usage.Recorder) {
+	m.mu.Lock()
+	m.rec = rec
+	m.mu.Unlock()
+}
+
+// meterPair hands one completed transit pair (consumed + served legs) to the
+// usage recorder (#194). SubmitPair never blocks: a full buffer or a closed
+// recorder drops the WHOLE pair (both legs), never one leg alone, and logs it
+// throttled — the pair stays atomic exactly as the synchronous InsertUsagePair
+// it replaces did. With no recorder wired it falls back to the synchronous
+// pair insert under fedMeterTimeout, so a Manager built without one (unit
+// tests) still meters the pair rather than silently dropping it. Exactly one
+// write happens per transit request: this is the only writer of a transit pair.
+func (m *Manager) meterPair(label string, consumed, served *store.UsageEvent) {
+	m.mu.Lock()
+	rec := m.rec
+	m.mu.Unlock()
+	if rec != nil {
+		rec.SubmitPair(consumed, served)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), fedMeterTimeout)
+	defer cancel()
+	if err := store.InsertUsagePair(ctx, m.db, consumed, served); err != nil {
+		m.opts.Log.Printf("%s: %v", label, err)
+	}
 }
 
 // SetBackendHealthy wires the health-cache predicate that stamps the
