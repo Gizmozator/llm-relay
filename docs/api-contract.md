@@ -390,7 +390,8 @@ labels the window from these echoed values, never by recomputing one.
     presentation figure.
   - spoke: `{"role":"spoke","since":"…","until":…,"users":[{"user_id":-1,"user":
     "Federation","served":{…},"consumed":{…}},…],"local_only":[…],"served_by_source":
-    [{"fed_user":"hub-alice","counts":{…}}],"consumed":[{"user_id":4,"user":"alice",
+    [{"fed_user":"hub-alice","counts":{…}}],"served_by_source_truncated":false,
+    "consumed":[{"user_id":4,"user":"alice",
     "counts":{…}}],"own":[{"user_id":4,"user":"alice","counts":{…}}],"local":[{"user_id":4,"user":"alice","counts":{…}}],"spend":[{"user_id":4,"user":"alice","counts":{…}}],"spend_truncated":false}` — the spoke's own fairness ledger (plan
     2026-11-25-spoke-fairness): per local user, `consumed` is their local
     cross-user spending **plus** their spending on hub-hosted (synthetic
@@ -417,7 +418,18 @@ labels the window from these echoed values, never by recomputing one.
     The two box-level panels
     stay: what this box served to which hub-stamped identity
     (`served_by_source`), and what local users spent on federated models
-    (`consumed`). `own` is the display-only **Own** column, box-scoped
+    (`consumed`). `served_by_source` is **capped** (#185): `fed_user` is a
+    hub-supplied string, so nothing local bounds how many identities a peer can
+    stamp, and the list stops at the store's bucket cap (the same bound
+    `SummarizeUsage` uses). `served_by_source_truncated` says the cap bit — the
+    rows shown are each a complete aggregate (the cut drops whole identities,
+    never part of one) and the list is ordered by `fed_user`, so it is the
+    deterministic alphabetical prefix — which also names what is missing: the
+    alphabetically LAST identities, however heavy their traffic; the panel marks
+    the list partial instead of letting a short table read as "everyone we
+    served". Unlike `spend`, a
+    truncated `served_by_source` still ships its rows: there is no per-figure
+    total here to under-report. `own` is the display-only **Own** column, box-scoped
     on a spoke: each account's usage on this box's own (non-synthetic)
     backends — self-use, cross-user local traffic and ownerless backends
     alike; only federated (synthetic-backend) spending stays out. Display-

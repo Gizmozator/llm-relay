@@ -933,6 +933,7 @@ func fedWindow(r *http.Request) (since, until string, err error) {
 //	       column unavailable — a display-only column never fails the ledger.)
 //	spoke: {"role":"spoke","anchor":"utc","since":…,"until":…,"users":[FedUserTotal…],
 //	       "local_only":[FedLocalOnlyEntry…],"served_by_source":[FedSourceTotals…],
+//	       "served_by_source_truncated":bool,
 //	       "consumed":[FedConsumedEntry…],"own":[FedOwnUsageEntry…],
 //	       "local":[FedServerOwnedEntry…],"spend":[FedSpendEntry…],
 //	       "spend_truncated":bool}
@@ -942,7 +943,12 @@ func fedWindow(r *http.Request) (since, until string, err error) {
 //	       their owned backends — plus the Federation virtual account (user_id
 //	       -1) mirroring this box's hub-side owner account. The two box-level
 //	       panels stay: what this box served to which hub-stamped identity,
-//	       and what local users spent on federated models. own is the
+//	       and what local users spent on federated models. served_by_source
+//	       lists at most the store's bucket cap of hub identities (fed_user is
+//	       hub-supplied, so nothing local bounds its cardinality — #185), and
+//	       served_by_source_truncated says the cap bit: the rows shown are each
+//	       complete, the LIST is not, and the panel says so instead of letting a
+//	       short list read as "everyone we served". own is the
 //	       display-only Own column: each account's usage on this box's own
 //	       (non-synthetic) engines. local is the display-only Local column
 //	       (#56): each account's consumption on the hub's server-owned
@@ -1023,7 +1029,7 @@ func (s *Server) AdminFedStats(w http.ResponseWriter, r *http.Request, c *auth.C
 				}
 			}
 		}
-		served, err := store.FedServedBySource(s.DB, since, until, "")
+		served, servedTruncated, err := store.FedServedBySource(s.DB, since, until, "")
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
@@ -1057,8 +1063,9 @@ func (s *Server) AdminFedStats(w http.ResponseWriter, r *http.Request, c *auth.C
 		writeJSON(w, http.StatusOK, map[string]any{
 			"role": role, "anchor": anchorUTC, "since": since, "until": until,
 			"users": users, "local_only": local,
-			"served_by_source": served, "consumed": consumed,
-			"own": ownUsage, "local": serverLocal, "spend": spend,
+			"served_by_source": served, "served_by_source_truncated": servedTruncated,
+			"consumed": consumed,
+			"own":      ownUsage, "local": serverLocal, "spend": spend,
 			"spend_truncated": spendTruncated,
 		})
 	default:
