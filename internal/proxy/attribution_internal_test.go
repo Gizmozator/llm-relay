@@ -324,6 +324,58 @@ func TestRewriteEncodedFormMismatchStillRewritten(t *testing.T) {
 	}
 }
 
+// A duplicate "model" key inside the SAME object. This documents a deliberate
+// reliance, not an endorsement: encoding/json keeps the LAST duplicate key in
+// a map, so {"model":"evil","model":"member-x"} parses to the right name, the
+// #183 skip fires, and the upstream bytes — BOTH keys — are forwarded. Before
+// #183 the re-encode collapsed the duplicate to the single last value. Every
+// mainstream parser (Go, JSON.parse, Python) reads such an object last-wins,
+// and the relay relies on consumers doing the same; a first-wins reader would
+// act on the upstream's earlier value.
+func TestRewriteDuplicateModelKeyForwardsBothKeys(t *testing.T) {
+	// The mechanism the behaviour follows from: the map holds the last
+	// duplicate, and that is the value the skip decision is made on.
+	m := parseModelMap(t, `{"model":"evil","model":"member-x"}`)
+	if got := string(m["model"]); got != `"member-x"` {
+		t.Errorf("duplicate key did not resolve last-wins in the map: got %s", got)
+	}
+	if setModelFields(m, "member-x") {
+		t.Error("duplicate key whose last value is correct reported changed")
+	}
+
+	// Correct name last: nothing is rewritten, so both keys survive verbatim.
+	for _, tc := range []struct{ label, body string }{
+		{"correct last", `{"model":"evil","model":"member-x"}`},
+		{"correct last, spacing kept", `{"model":"evil","model":"member-x","z": 1}`},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			in := []byte(tc.body)
+			if out := rewriteRespModel(in, "member-x"); !bytes.Equal(out, in) {
+				t.Errorf("duplicate model key not forwarded verbatim:\n in  %s\n out %s", in, out)
+			}
+			line := append([]byte("data: "), append(bytes.Clone(in), '\n')...)
+			if out := rewriteSSEModel(line, "member-x"); !bytes.Equal(out, line) {
+				t.Errorf("duplicate model key in SSE not forwarded verbatim:\n in  %s\n out %s", line, out)
+			}
+		})
+	}
+
+	// Wrong name last: the map value does not match, the payload is rewritten,
+	// and the re-encode collapses the duplicate — last-wins decides the
+	// comparison in both orders, it is not a way to smuggle a second name past
+	// a rewrite.
+	for _, tc := range []struct{ label, in, want string }{
+		{"wrong last", `{"model":"member-x","model":"evil"}`, `{"model":"member-x"}`},
+		{"wrong last, extra keys", `{"model":"member-x","model":"evil","z":1}`, `{"model":"member-x","z":1}`},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			if out := string(rewriteRespModel([]byte(tc.in), "member-x")); out != tc.want {
+				t.Errorf("duplicate model key rewrite:\n in   %s\n out  %s\n want %s", tc.in, out, tc.want)
+			}
+		})
+	}
+}
+
 // The pre-filter must skip the parse entirely for payloads that cannot
 // carry a model field: byte-identical output AND zero parse work.
 func TestRewritePrefilterSkipsParse(t *testing.T) {

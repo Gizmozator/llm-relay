@@ -118,6 +118,19 @@ func rewriteSSEModel(line []byte, name string) []byte {
 // already holds the name is left alone and does not count as a change, so a
 // chunk that needs no rewriting is reported unchanged and the caller forwards
 // the upstream bytes untouched (#183). Reports whether anything changed.
+//
+// Because a skipped field means UPSTREAM bytes are forwarded, a payload that
+// repeats the "model" key inside the SAME object keeps both copies: the map
+// round-trip used to collapse {"model":"evil","model":"member-x"} to the last
+// value alone, and now both keys reach the client. The relay relies on
+// consumers resolving duplicate keys last-wins, as every mainstream JSON
+// parser does (Go, JSON.parse, Python); a first-wins reader would act on the
+// upstream's earlier value. Detecting the duplicate by counting "model"
+// occurrences in the payload is NOT an option: a legitimate Anthropic or
+// Responses chunk carries two model fields BY DESIGN (top-level plus
+// message.model / response.model), so a count would disable the fast path for
+// exactly the shapes this skip exists to speed up. Pinned by
+// TestRewriteDuplicateModelKeyForwardsBothKeys.
 func setModelFields(m map[string]json.RawMessage, name string) bool {
 	quoted, err := marshalNoEscape(name)
 	if err != nil {
