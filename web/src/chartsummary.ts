@@ -17,7 +17,12 @@
  *  - the peak is a real point of a real series, and it is only given a label
  *    when that index HAS one;
  *  - an empty series says "no data points" instead of "total 0", which would
- *    read as a measured zero.
+ *    read as a measured zero — and it lists no points either, because a list
+ *    of gap markers right after that sentence contradicts it (#211);
+ *  - the shape of the sentence follows the plot mode the caller drew in, not
+ *    how many datasets the payload happens to hold: a chart drawn from `series`
+ *    is a set of lines, and summing one of them (a percent of one core, a
+ *    busy-% curve) invents a figure the axis never shows (#211).
  * A summary that disagrees with the visible axis is worse than none: it is a
  * confident false statement about a chart the reader cannot see.
  *
@@ -42,6 +47,16 @@ export interface ChartSummaryInput {
   series?: ChartSeries[];
   /** Single-series dataset label — the metric name the summary leads with. */
   label?: string;
+  /**
+   * The plot mode the caller actually drew in: `true` when it renders one line
+   * per `series` entry, however many there are. LineChart computes this flag to
+   * pick its datasets and hands it over, because the summary must branch on the
+   * SAME fact the drawing side used (#211): branching on the dataset count put a
+   * one-entry `series` array on the single-series path, where its values were
+   * summed into a `Total` the axis never shows. Defaults to LineChart's own rule
+   * (`series` non-empty) for callers that have no chart to ask.
+   */
+  multi?: boolean;
   /** The chart's own value formatter, so the spoken figures read exactly like
    *  the y-axis ticks and the tooltips. */
   format: (v: number) => string;
@@ -59,10 +74,16 @@ export interface ChartPoint {
 export interface ChartSummary {
   /** The generated `aria-label` for the canvas. */
   label: string;
-  /** Trailing points of a single series, oldest first. Empty in multi-series
-   *  mode, where a per-point list would be one long column of numbers with no
-   *  way to say which line each came from. */
+  /** Trailing points of a single series, oldest first. Empty when the chart
+   *  draws more than one line, where a per-point list would be one long column
+   *  of numbers with no way to say which line each came from, and empty when
+   *  nothing was plotted at all (#211). */
   points: ChartPoint[];
+  /** The accessible name for that list (#211): a bare list announces only
+   *  "list, N items", which says neither what the numbers measure nor that they
+   *  are the tail of the line the canvas just summarized. '' when `points` is
+   *  empty, so nothing names a list that is not there. */
+  listLabel: string;
 }
 
 /** How many trailing points the hidden list reads out: enough to hear where
@@ -75,15 +96,30 @@ function plottable(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v);
 }
 
-/** The same multi-series rule LineChart uses to pick its datasets, and the
- *  same non-array guard (#141): a payload that lost a `values` array plots
- *  nothing, so it must summarize as nothing rather than throw. */
-function datasetsOf(input: ChartSummaryInput): ChartSeries[] {
-  const { series, values, label } = input;
-  if (series && series.length > 0) {
-    return series.map((s) => ({ label: s.label, values: Array.isArray(s.values) ? s.values : [] }));
+/** The lines the chart is drawing, and the mode it is drawing them in — the
+ *  same multi-series rule LineChart uses to pick its datasets, and the same
+ *  non-array guard (#141): a payload that lost a `values` array (or a label)
+ *  plots nothing, so it must summarize as nothing rather than throw. */
+function datasetsOf(input: ChartSummaryInput): { datasets: ChartSeries[]; seriesMode: boolean } {
+  const { series, values, label, multi } = input;
+  if (multi !== false && Array.isArray(series) && series.length > 0) {
+    return {
+      seriesMode: true,
+      datasets: series.map((s) => ({
+        label: typeof s.label === 'string' ? s.label : '',
+        values: Array.isArray(s.values) ? s.values : [],
+      })),
+    };
   }
-  return [{ label: label ?? '', values: Array.isArray(values) ? values : [] }];
+  return {
+    seriesMode: false,
+    datasets: [
+      {
+        label: typeof label === 'string' ? label : '',
+        values: Array.isArray(values) ? values : [],
+      },
+    ],
+  };
 }
 
 function filled(s: string | undefined): s is string {
@@ -119,41 +155,95 @@ function atText(labels: string[], index: number): string {
   return l === undefined || l === '' ? '' : ` at ${l}`;
 }
 
+/** The hidden list's name (#211). Both counts come from the data in front of it,
+ *  so the wording cannot drift from `RECENT_POINTS` the way a hard-coded "last 5
+ *  points" would, and a series shorter than the window is named as the whole
+ *  series instead of promising points that were never drawn. */
+function listName(head: string, shown: number, total: number): string {
+  if (shown <= 0) return '';
+  return shown === total
+    ? `${head} — all ${shown} points`
+    : `${head} — last ${shown} of ${total} points`;
+}
+
 /**
- * `chartSummary({ labels, values, series, label, format })` — the sentence a
- * screen reader gets for one chart, plus the trailing points for the hidden
- * list. Pure: same inputs, same output, no clock, and no formatting of its own
- * beyond the `format` callback it is handed.
+ * The sentence for a chart drawing exactly one line: the window, the peak, and
+ * the trailing points. `summed` says whether a total is a figure the window
+ * really holds — a count or a cost summed over the buckets is, a percent of one
+ * core or a busy-% curve is not — and only the caller knows which it drew.
+ * #211: the dataset count was used as if it knew, and a one-line percent chart
+ * announced `Total 4,820%`.
+ */
+function oneLine(opts: {
+  head: string;
+  span: string;
+  labels: string[];
+  values: number[];
+  format: (v: number) => string;
+  summed: boolean;
+}): ChartSummary {
+  const { head, span, labels, values, format, summed } = opts;
+  const kept = values.filter(plottable);
+  const peak = peakOf(values);
+  if (kept.length === 0 || peak === null) {
+    // Nothing was drawn, so there is nothing to list either: this path used to
+    // hand back up to five gap markers, so a reader heard "No data points." and
+    // then a list reading "00:00: —" five times.
+    return { label: `${head}${span} No data points.`, points: [], listLabel: '' };
+  }
+  const start = Math.max(0, values.length - RECENT_POINTS);
+  const points: ChartPoint[] = values.slice(start).map((v, i) => ({
+    label: labels[start + i] ?? '',
+    text: plottable(v) ? format(v) : '—',
+  }));
+  // A sum that overflowed is not a figure to read out; the peak still is.
+  const total = kept.reduce((s, v) => s + v, 0);
+  const totalText = summed && Number.isFinite(total) ? ` Total ${format(total)}.` : '';
+  return {
+    label: `${head}${span}${totalText} Peak ${format(peak.value)}${atText(labels, peak.index)}.`,
+    points,
+    listLabel: listName(head, points.length, values.length),
+  };
+}
+
+/**
+ * `chartSummary({ labels, values, series, label, multi, format })` — the
+ * sentence a screen reader gets for one chart, plus the trailing points for the
+ * hidden list and that list's name. Pure: same inputs, same output, no clock,
+ * and no formatting of its own beyond the `format` callback it is handed.
  */
 export function chartSummary(input: ChartSummaryInput): ChartSummary {
-  const { labels, format } = input;
-  const datasets = datasetsOf(input);
-  const metric = (input.label ?? '').trim();
-  const head = metric === '' ? 'Line chart' : metric;
+  // The same non-array guard `values` has had since #141, for the same reason:
+  // this runs in LineChart's render body, so a throw here takes the whole panel
+  // down instead of degrading to an unlabelled line (#211).
+  const labels = Array.isArray(input.labels) ? input.labels : [];
+  const { format } = input;
+  const { datasets, seriesMode } = datasetsOf(input);
+  const metric = (typeof input.label === 'string' ? input.label : '').trim();
   const win = windowText(labels);
   const span = win === '' ? '.' : ` — ${win}.`;
 
-  // --- single series: metric, window, total, peak, and the last few points.
-  if (datasets.length === 1) {
-    const values = datasets[0].values;
-    const start = Math.max(0, values.length - RECENT_POINTS);
-    const points: ChartPoint[] = values.slice(start).map((v, i) => ({
-      label: labels[start + i] ?? '',
-      text: plottable(v) ? format(v) : '—',
-    }));
-    const kept = values.filter(plottable);
-    const peak = peakOf(values);
-    if (kept.length === 0 || peak === null) return { label: `${head}${span} No data points.`, points };
-    // A sum that overflowed is not a figure to read out; the peak still is.
-    const total = kept.reduce((s, v) => s + v, 0);
-    const totalText = Number.isFinite(total) ? ` Total ${format(total)}.` : '';
-    return {
-      label: `${head}${span}${totalText} Peak ${format(peak.value)}${atText(labels, peak.index)}.`,
-      points,
-    };
+  // --- one line, whichever mode drew it: metric, window, [total], peak, and
+  // the last few points.
+  if (!seriesMode || datasets.length === 1) {
+    const only = datasets[0].label.trim();
+    // In series mode the legend name IS the metric: the caller has no single
+    // `label` to offer (Dashboard passes ''), and dropping the name the panel
+    // draws in favour of "Line chart" was half of what #211 heard.
+    const head = metric !== '' ? metric : seriesMode && only !== '' ? only : 'Line chart';
+    return oneLine({
+      head,
+      span,
+      labels,
+      values: datasets[0].values,
+      format,
+      // A chart drawn from `series` is a set of lines and never a sum of
+      // anything, however many of them there are right now (#211).
+      summed: !seriesMode,
+    });
   }
 
-  // --- multi series: a total across lines is not a figure anyone can use
+  // --- more than one line: a total across lines is not a figure anyone can use
   // (summing twelve utilization curves would invent a number the axis never
   // shows), so the summary names the count, the span, and the one highest
   // point across every line.
@@ -163,12 +253,14 @@ export function chartSummary(input: ChartSummaryInput): ChartSummary {
     if (p === null) continue;
     if (best === null || p.value > best.value) best = { series: s.label, value: p.value, index: p.index };
   }
-  if (best === null) return { label: `${head}${span} No data points.`, points: [] };
+  const head = metric === '' ? 'Line chart' : metric;
+  if (best === null) return { label: `${head}${span} No data points.`, points: [], listLabel: '' };
   const who = best.series === '' ? '' : `${best.series}, `;
   return {
     label:
       `${head}${span} ${datasets.length} series.` +
       ` Highest: ${who}${format(best.value)}${atText(labels, best.index)}.`,
     points: [],
+    listLabel: '',
   };
 }

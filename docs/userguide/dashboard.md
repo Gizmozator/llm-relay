@@ -41,16 +41,28 @@ in the window (no completed work under the group's name yet) simply renders on
 its own rather than disappearing.
 
 Both charts carry a **screen-reader summary** (#191): the canvas is announced
-with the metric, the window its plotted points span, the total and the highest
-point with the label it happened at, followed by the last few points as a
-hidden list — the Chart.js tooltips only appear under a pointer, so this is the
-only way a keyboard or screen-reader user hears what the line says. The summary
-is computed from the same data the line is drawn from, so it cannot disagree
-with the axis, and it is deliberately a summary: the individual points are
-still not keyboard-reachable. Every table on these pages names itself and marks
-its header cells as columns, so a row reads as "Latency, 12 480 ms" rather than
-"12 480 ms"; on the Federation page's **Per server** table, whose header spans
-two rows, each cell says whether it labels one column or a group of four.
+with the metric, the window its plotted points span and the highest point with
+the label it happened at — and, for a single line, the total over that window
+plus the last few points as a hidden list. A chart drawn from several series is
+announced differently on purpose: it names how many lines there are and the one
+highest point across all of them, with **no total**, because summing twelve
+utilization curves would invent a figure the axis never shows. That rule follows
+how the chart is drawn, not how many lines it happens to be holding at the
+moment (#211): a series chart with exactly one line — *Utilization by model*
+with one busy model, or the Fed-performance CPU and RAM panels — is announced as
+that line (`llama-3.1-8b — 00:00 to 05:00. Peak 100% at 01:00.`), never as a
+summed `Total 480%` of a percentage. The hidden list names itself (`Requests —
+last 5 of 60 points`), because an unnamed one announces only "list, 5 items", and
+a series with nothing plottable says *no data points* and lists nothing, instead
+of reading five gap markers right after that sentence. The Chart.js tooltips only
+appear under a pointer, so this is the only way a keyboard or screen-reader user
+hears what the line says. The summary is computed from the same data the line is
+drawn from, so it cannot disagree with the axis, and it is deliberately a
+summary: the individual points are still not keyboard-reachable. Every table on
+these pages names itself and marks its header cells as columns, so a row reads as
+"Latency, 12 480 ms" rather than "12 480 ms"; on the Federation page's
+**Per server** table, whose header spans two rows, each cell says whether it
+labels one column or a group of four.
 
 Every logged-in user also sees **🐛 Report a bug** on the left of the top bar:
 it opens the project's issue tracker in a new tab — the address rides

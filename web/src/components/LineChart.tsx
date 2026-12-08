@@ -72,8 +72,10 @@ export default function LineChart({ labels, values, label, format, series, legen
   const multi = Boolean(series && series.length > 0);
   // The accessible name (#191) is derived from these same props on every
   // render — the render block says why it is not memoized and never read back
-  // out of the Chart.js instance.
-  const summary = chartSummary({ labels, values, series, label, format });
+  // out of the Chart.js instance. `multi` rides along because the summary has to
+  // branch on the mode THIS line was drawn in: deciding it from the dataset count
+  // gave a one-entry `series` a summed `Total` the axis never shows (#211).
+  const summary = chartSummary({ labels, values, series, label, format, multi });
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   // Typed as a line chart (it always is): the generic Chart union has no
   // pointRadius on its dataset type, which the sparse rule (#61) sets.
@@ -206,9 +208,12 @@ export default function LineChart({ labels, values, label, format, series, legen
       <canvas ref={canvasRef} role="img" aria-label={summary.label} />
       {/* The trailing points as text, for a reader who wants the numbers the
           summary only totals. A sibling of the canvas, never a child:
-          role="img" makes the canvas a leaf, so anything inside it is skipped. */}
+          role="img" makes the canvas a leaf, so anything inside it is skipped.
+          The list is named (#211): an unnamed one announces "list, 5 items" and
+          never says what those numbers measure or that they are the tail of the
+          line the canvas just described. */}
       {summary.points.length > 0 && (
-        <ul className="visually-hidden">
+        <ul className="visually-hidden" aria-label={summary.listLabel}>
           {summary.points.map((p, i) => (
             <li key={i}>{p.label === '' ? p.text : `${p.label}: ${p.text}`}</li>
           ))}
