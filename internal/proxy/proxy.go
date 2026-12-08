@@ -556,12 +556,18 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	// a clear body; for a group, invisible members are dropped before
 	// ranking (the catalog only advertises visible ones, so an invisible
 	// pick means a stale or forged request).
+	//
+	// #205: these reads run on the REQUEST's ctx, so a peer that hangs up
+	// mid-request stops the gate's query and returns its pooled connection
+	// (the pool is 4). A cancellation takes the error arm below — 500, and
+	// never the 403: nobody is left to deny, and a disconnect must not read
+	// as "the operator revoked this model".
 	if fs != nil && (fs.OriginPeer != 0 || fs.LocalOnly || fs.LinkID > 0) {
 		switch tgt.Kind {
 		case store.TargetGroup:
 			keep := make([]store.GroupMember, 0, len(tgt.Members))
 			for _, mem := range tgt.Members {
-				vis, err := fedShareVisible(h.DB, mem, fs)
+				vis, err := fedShareVisible(r.Context(), h.DB, mem, fs)
 				if err != nil {
 					log.Printf("fed serve: %v", err)
 					writeError(w, http.StatusInternalServerError, "internal error")
@@ -579,7 +585,7 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 			tgt.Members = keep
 		case store.TargetModel:
 			mem := store.GroupMember{Model: tgt.Model, Backend: tgt.Backend}
-			vis, err := fedShareVisible(h.DB, mem, fs)
+			vis, err := fedShareVisible(r.Context(), h.DB, mem, fs)
 			if err != nil {
 				log.Printf("fed serve: %v", err)
 				writeError(w, http.StatusInternalServerError, "internal error")

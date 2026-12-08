@@ -15,7 +15,7 @@ import type { AdminUser, Backend } from '../api';
 import { fmtDateTime } from '../format';
 import { ROUTES } from '../routes';
 import { useLoad } from '../useLoad';
-import { usePoll } from '../usePoll';
+import { HEALTH_POLL_MS, usePoll } from '../usePoll';
 import { useSort } from '../useSort';
 import type { SortColumn } from '../useSort';
 import { useToast, staleRefresh } from '../components/Toast';
@@ -121,7 +121,7 @@ export default function BackendsPage() {
   // `reloadAsync` so the hook can see the request still running and skip a
   // tick instead of stacking one (#188); its rejection is the hook's to drop,
   // useLoad keeps the error the banner renders.
-  usePoll(() => backends.reloadAsync(), 10_000);
+  usePoll(() => backends.reloadAsync(), HEALTH_POLL_MS);
 
   const [showAdd, setShowAdd] = useState(false);
   const [showAddRemote, setShowAddRemote] = useState(false);

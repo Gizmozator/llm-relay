@@ -528,7 +528,7 @@ test('#188 AdminFederation gates every tick on the role — standalone polls not
 
 test('#188 MyServers keeps its variable cadence and its recovery path', () => {
   const mine = src('./pages/MyServers.tsx');
-  assert.match(mine, /usePoll\(\(\) => backends\.reloadAsync\(\), disabled \? 60_000 : 10_000\)/);
+  assert.match(mine, /usePoll\(\(\) => backends\.reloadAsync\(\), disabled \? 60_000 : HEALTH_POLL_MS\)/);
   // #140: slowing down while disabled is fine, stopping is not — the loader's
   // setDisabled(false) needs a poll to fire or the disabled view is a dead end.
   assert.ok(!/enabled: !disabled/.test(mine), 'the poll was gated off while disabled: dead end again');

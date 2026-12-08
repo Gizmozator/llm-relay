@@ -115,6 +115,15 @@ plain local rows (the credit side of the cap). Spoke→hub→link transit meters
 (stamped) — the org cap (`FedPeerRedCheck`, folded into the same red gate as users) counts the
 capacity a partner took through this box; global limit only, `limit=-1` off.
 
+**The serve gate runs on the request's ctx (#205).** `store.PeerLinkSharesModel` — the share-list
+check behind `proxy.fedShareVisible` — is the one federation read on the `/v1` request path, and
+`handle()` hands it `r.Context()`: a partner that hangs up mid-request stops the gate's query and
+returns its pooled connection (the pool is 4) instead of finishing a verdict nobody will act on.
+A cancellation is never a policy answer: only "no such row" reads as *not shared* (→ 403), while a
+cancelled or failed read is an error and answers 500 — a disconnect cannot be recorded as a
+revocation. `FedPeerRedCheck` deliberately keeps `context.Background()`: its ledger walk is one
+verdict per partner shared by every waiter, so one waiter's ctx must not cancel the others'.
+
 The cap's **served** side folds two shapes of "this box consumed the partner's capacity" — plain
 local rows on the link's synthetic backend, and stamped `served` rows keyed by `fed_link_id` — and
 it folds them as a `UNION ALL` of two arms rather than one query with the two shapes `OR`-ed across

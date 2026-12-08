@@ -139,6 +139,19 @@ var fedStatsReads = []struct {
 		}
 		return 0, err
 	}},
+	// #205: the /v1 serve gate. Not a stats read — it is the federation read
+	// the PROXY waits on, and the last one whose caller had a request ctx and
+	// did not pass it. For this entry the assertion that matters is the one
+	// this list already makes: a cancelled ctx must come back as
+	// context.Canceled, never as the (false, nil) that the caller reads as
+	// "this model is not shared with you".
+	{"PeerLinkSharesModel", func(ctx context.Context, d *sql.DB) (int, error) {
+		ok, err := PeerLinkSharesModel(ctx, d, 1, 1)
+		if ok {
+			return 1, err
+		}
+		return 0, err
+	}},
 }
 
 // pool1DB opens a migrated database whose pool is ONE connection — the
@@ -386,6 +399,11 @@ var fedStatsQueryShape = []struct {
 	{"peering.go", "PeerLinkShare", 2, ""},
 	{"peering.go", "PeerLinkShareCandidates", 2, ""},
 	{"peering.go", "PeerLinkSharedRows", 2, ""},
+	// #205: the /v1 serve gate — the one federation read behind the PROXY
+	// instead of an admin handler, and the last one here whose caller had a
+	// request ctx and was not passing it. Its exception line is gone from
+	// bareQueryExceptions, so both pins must keep it honest.
+	{"peering.go", "PeerLinkSharesModel", 1, ""},
 	{"peering.go", "ListPeerLinks", 1, ""},
 	{"peering.go", "PeerLinkByID", 1, ""},
 	{"hubconns.go", "ListHubConnections", 1, ""},
@@ -454,7 +472,6 @@ var bareQueryExceptions = map[string]map[string]string{
 		"ListDialablePeerLinks": "the peering dialer reconcile set (internal/fed Reload), which belongs to no request",
 		"SetPeerLinkState":      "channel connect/offline bookkeeping (internal/fed), lifecycle not request",
 		"PeerLinkAuthState":     "the ≤30 s revocation sweep (internal/fed), no reader",
-		"PeerLinkSharesModel":   "the /v1 serve gate (internal/proxy/fedserving.go); the proxy has a request ctx but does not thread it into the store yet — follow-up",
 		"PeerLinkShareModels":   "catalog push (internal/fed)",
 		"PeerLinkShareGroups":   "catalog push (internal/fed)",
 		"FedPeerRedCheck":       "the proxy's cached red-limit verdict runner (internal/proxy/redlimit.go singleflight): one ledger walk per user per TTL shared by every waiter, so a waiter's ctx must not cancel the others' verdict",

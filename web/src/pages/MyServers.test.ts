@@ -47,7 +47,7 @@ test('a disabled surface (404) sets the calm state and slows the poll', () => {
   // must not stop either — the loader's setDisabled(false) is the only
   // recovery path the page has and it needs a poll to fire. The cadence
   // split (slow while disabled, full otherwise) is the invariant now.
-  assert.match(src, /disabled \? 60_000 : 10_000/, 'the poll slows while disabled instead of stopping');
+  assert.match(src, /disabled \? 60_000 : HEALTH_POLL_MS/, 'the poll slows while disabled instead of stopping');
 });
 
 test('the user surface never sends admin-only fields', () => {

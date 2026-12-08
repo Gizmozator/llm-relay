@@ -99,7 +99,7 @@ test('the page polls the model list so the badges stay fresh (#144)', () => {
   // badges read last-known health and freeze at mount without it (#112).
   assert.match(
     src,
-    /usePoll\(\(\) => models\.reloadAsync\(\), 10_000\)/,
+    /usePoll\(\(\) => models\.reloadAsync\(\), HEALTH_POLL_MS\)/,
     'badges read last-known health — without a poll they freeze at mount (#112 lesson)',
   );
 });
