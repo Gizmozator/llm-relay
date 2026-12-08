@@ -285,10 +285,17 @@ func checkLinkSlugFree(q dbExec, slug string) error {
 	return lrows.Err()
 }
 
+// peerLinkByIDSQL is the ONE text of "read one link row by id". peerLinkByIDQ
+// runs it inside a transaction and PeerLinkByID runs it on a pooled connection;
+// before #213 they each spelled the SELECT out, so a change to one (a JOIN, a
+// WHERE predicate, a column) silently left the other on the stale form — the
+// divergence scanPeerLink was introduced to prevent (#136).
+const peerLinkByIDSQL = `SELECT ` + peerLinkCols + ` FROM peering_links p WHERE p.id=?`
+
 func peerLinkByIDQ(q interface {
 	QueryRow(string, ...any) *sql.Row
 }, id int64) (*PeerLink, error) {
-	l, err := scanPeerLink(q.QueryRow(`SELECT `+peerLinkCols+` FROM peering_links p WHERE p.id=?`, id))
+	l, err := scanPeerLink(q.QueryRow(peerLinkByIDSQL, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -299,13 +306,12 @@ func peerLinkByIDQ(q interface {
 // check before they answer.
 //
 // ctx (#187): every caller is an HTTP handler or the fed transit path, so
-// this is a read a reader can walk away from. It shares its column list and
-// scanner with peerLinkByIDQ above, which the write paths keep: that one
-// runs inside a transaction, which already owns its connection, so a ctx
-// there would cancel nothing but the shape of the call.
+// this is a read a reader can walk away from. It shares its column list, its
+// SELECT and its scanner with peerLinkByIDQ above, which the write paths keep:
+// that one runs inside a transaction, which already owns its connection, so a
+// ctx there would cancel nothing but the shape of the call.
 func PeerLinkByID(ctx context.Context, db *sql.DB, id int64) (*PeerLink, error) {
-	l, err := scanPeerLink(db.QueryRowContext(ctx,
-		`SELECT `+peerLinkCols+` FROM peering_links p WHERE p.id=?`, id))
+	l, err := scanPeerLink(db.QueryRowContext(ctx, peerLinkByIDSQL, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
