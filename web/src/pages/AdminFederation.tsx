@@ -393,6 +393,16 @@ export default function AdminFederationPage() {
   // re-read, so the affordance holds in both directions: a row goes live again
   // only once the list it renders is the list the server has. (`connBusy` was
   // the obvious name and is taken — it is the connection modal's save flag.)
+  //
+  // Deliberately OUT of this guard: `saveConn`, the modal's submit. The modal is
+  // only ever opened from a row that is not busy (Edit is now gated on the same
+  // guard) and its overlay covers the table while it is open, so this page cannot
+  // lose the row between opening the editor and submitting it. What it can still
+  // do is submit a connection another admin or tab deleted in the meantime, and
+  // no row guard can see that — the guard is this page's own in-flight state, not
+  // a lock on the server's row. That submit answers with the API's own error
+  // toast, which is the honest report; wrapping it in `withPending` would claim a
+  // row tag it does not own and grey a row the submit has nothing to do with.
   const connRowBusy = (id: number) =>
     pendingTags.has(`conn-${id}`) || pendingTags.has(`conn-${id}-delete`);
 
@@ -642,8 +652,17 @@ export default function AdminFederationPage() {
                         />
                       </td>
                       <td className="actions">
+                        {/* #200 (sweep 6): the guard was already here and this
+                            button read none of it. Arm + confirm Delete, then
+                            click Edit before the re-render lands, and the modal
+                            opens seeded on a connection the DELETE has already
+                            removed — its submit PATCHes a gone row and toasts a
+                            404 over the delete's own success toast. One line
+                            closes it: the row guard is what every other control
+                            in this cell already consults. */}
                         <button
                           className="btn small"
+                          disabled={connRowBusy(c.id)}
                           onClick={() =>
                             setConnModal({
                               id: c.id,

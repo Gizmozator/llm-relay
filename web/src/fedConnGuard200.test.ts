@@ -124,11 +124,14 @@ test('#200 the enable PATCH and the delete cannot be in flight on the same row',
     assert.ok(guard.includes(`pendingTags.has(${tag})`), `the guard reads the ${tag} tag`);
   }
   // The Toggle lives in its own <td> (the Enabled column), so this reads the
-  // whole file: exactly the toggle and the Delete consult the row guard.
+  // whole file: every control on the row consults the guard. Sweep 6 added the
+  // Edit button — it was the one that stayed live through its own delete, so the
+  // count is three now and the point of counting it is that a fourth control
+  // cannot be added without it.
   assert.equal(
     (fed.match(/disabled=\{connRowBusy\(c\.id\)\}/g) ?? []).length,
-    2,
-    'the enable Toggle and the Delete go inert together',
+    3,
+    'the enable Toggle, the Edit button and the Delete go inert together',
   );
   const toggle = (() => {
     const at = fed.indexOf('ariaLabel={`Enable hub connection');
