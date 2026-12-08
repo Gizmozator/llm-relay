@@ -36,6 +36,8 @@ import (
 	"database/sql"
 	"errors"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -110,6 +112,32 @@ var fedStatsReads = []struct {
 	{"PeerLinkNames", func(ctx context.Context, d *sql.DB) (int, error) {
 		m, err := PeerLinkNames(ctx, d)
 		return len(m), err
+	}},
+	// The admin federation pages' own row reads: the link list, the hub
+	// connection list and its single-row lookups. Not aggregates, but the
+	// same pool and the same departed-reader problem — and each is one
+	// handler's ONLY read, so nothing else would notice if it hung.
+	{"ListPeerLinks", func(ctx context.Context, d *sql.DB) (int, error) {
+		rows, err := ListPeerLinks(ctx, d)
+		return len(rows), err
+	}},
+	{"PeerLinkByID", func(ctx context.Context, d *sql.DB) (int, error) {
+		l, err := PeerLinkByID(ctx, d, 1)
+		if l != nil {
+			return 1, err
+		}
+		return 0, err
+	}},
+	{"ListHubConnections", func(ctx context.Context, d *sql.DB) (int, error) {
+		rows, err := ListHubConnections(ctx, d)
+		return len(rows), err
+	}},
+	{"HubConnectionByID", func(ctx context.Context, d *sql.DB) (int, error) {
+		c, err := HubConnectionByID(ctx, d, 1)
+		if c != nil {
+			return 1, err
+		}
+		return 0, err
 	}},
 }
 
@@ -262,6 +290,37 @@ func TestCursorLabelerWarmUpHonoursCancel(t *testing.T) {
 	}
 }
 
+// TestGetHubFedNameDoesNotBlockOnACancelledContext is the same property for
+// the one read AdminFedStats' spoke branch does between two ctx-aware
+// aggregates. It cannot assert context.Canceled: its documented contract is
+// that a failed read reads as "no name", because the value only decorates a
+// label. What it must never do is sit in the pool's queue for a reader that
+// has already gone, so the assertion is that it comes back.
+func TestGetHubFedNameDoesNotBlockOnACancelledContext(t *testing.T) {
+	d := pool1DB(t)
+	tx, err := d.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	done := make(chan string, 1)
+	go func() { done <- GetHubFedName(ctx, d) }()
+	select {
+	case got := <-done:
+		if got != "" {
+			t.Errorf("GetHubFedName on a cancelled ctx returned %q: a read that never ran "+
+				"must not report a name it did not read", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("GetHubFedName blocked on a cancelled ctx with the pool held: the spoke stats " +
+			"page still costs a pooled connection to a reader that is gone (#187)")
+	}
+}
+
 // goFile returns a source file of this package. Test files run in the
 // package directory, so the name is the path.
 func goFile(t *testing.T, name string) string {
@@ -317,12 +376,21 @@ var fedStatsQueryShape = []struct {
 	{"hubconns.go", "HubConnectionNames", 1, ""},
 	{"peering.go", "PeerLinkNames", 1, ""},
 	{"userlabel.go", "NewCursorLabeler", 0, "l := &UserLabeler{ctx: ctx, db: db}"},
-	// The peering share editor's reads: not stats, but reads an HTTP handler
-	// calls, so they are on this side of the #187 line (the rest of peering.go
-	// is reached only from internal/fed and internal/proxy).
+	// Not stats, but reads an HTTP handler waits on — the peering share
+	// editor, the link list, and the hub-connection reads behind
+	// /api/admin/federation/connections*. They are on this side of the #187
+	// line for the same reason the stats reads are: a reader that navigates
+	// away must give its pooled connection back. What is NOT here is listed,
+	// with its reason, in bareQueryExceptions below — that list is the whole
+	// claim, so it is checked in both directions.
 	{"peering.go", "PeerLinkShare", 2, ""},
 	{"peering.go", "PeerLinkShareCandidates", 2, ""},
 	{"peering.go", "PeerLinkSharedRows", 2, ""},
+	{"peering.go", "ListPeerLinks", 1, ""},
+	{"peering.go", "PeerLinkByID", 1, ""},
+	{"hubconns.go", "ListHubConnections", 1, ""},
+	{"hubconns.go", "HubConnectionByID", 1, ""},
+	{"hubconns.go", "GetHubFedName", 1, ""},
 }
 
 func TestFedStatsReadsQueryWithContext(t *testing.T) {
@@ -357,30 +425,200 @@ func TestFedStatsReadsQueryWithContext(t *testing.T) {
 	}
 }
 
-// TestFedStatsFilesHaveNoBareQueries is the file-level sweep. fedstats.go
-// keeps exactly one documented exception: FedPeerModel, whose only
-// production caller is the federation transit path (internal/fed), which
-// this ticket does not own. The exception is pinned to THAT function, so a
-// new bare query anywhere else in the file fails, and converting
-// FedPeerModel later only needs the exception removed.
+// pooledQueryPatterns are the calls that take a connection out of the pool
+// for one read: db (the *sql.DB) and q (the helpers typed as an interface so
+// they can take a DB or a Tx — a bare one of those is the same starvation,
+// and it is invisible to a grep for db.Query). tx is deliberately absent: a
+// transaction has already acquired its connection, so a ctx on a tx query
+// releases nothing this pin cares about.
+var pooledQueryPatterns = []string{"db.Query(", "db.QueryRow(", "q.Query(", "q.QueryRow("}
+
+// bareQueryExceptions is the sweep's whole claim written out: every pooled
+// query that may stay without a ctx in a file this ticket owns, named by the
+// function that owns it, with the reason it is not a read an HTTP handler
+// waits on.
 //
-// The same rule one level down for userlabel.go: the labeler's two name
-// reads are ctx-aware now, so nothing in that file may reach for a bare
-// db.Query again.
+// It is checked in BOTH directions, because an exception list that only ever
+// shrinks failures is how a stale one hides a live read: a pooled query in an
+// unlisted function fails (a new uncancellable read), and a listed function
+// with no pooled query left fails too (the exception is stale — the read got
+// converted, so delete the line).
+var bareQueryExceptions = map[string]map[string]string{
+	"fedperf.go": {}, "fedown.go": {}, "fedserverowned.go": {}, "userlabel.go": {},
+	"fedstats.go": {
+		"FedPeerModel": "its only production caller is the federation transit path (internal/fed/serve.go), which has no request ctx to hand it",
+	},
+	"peering.go": {
+		"PeerLinkOwnHash":       "peering handshake proof-of-possession (internal/fed) — runs before any reader exists",
+		"PeerLinkPeerToken":     "dial-side handshake proof (internal/fed)",
+		"ListDialablePeerLinks": "the peering dialer reconcile set (internal/fed Reload), which belongs to no request",
+		"SetPeerLinkState":      "channel connect/offline bookkeeping (internal/fed), lifecycle not request",
+		"PeerLinkAuthState":     "the ≤30 s revocation sweep (internal/fed), no reader",
+		"PeerLinkSharesModel":   "the /v1 serve gate (internal/proxy/fedserving.go); the proxy has a request ctx but does not thread it into the store yet — follow-up",
+		"PeerLinkShareModels":   "catalog push (internal/fed)",
+		"PeerLinkShareGroups":   "catalog push (internal/fed)",
+		"FedPeerRedCheck":       "the proxy's cached red-limit verdict runner (internal/proxy/redlimit.go singleflight): one ledger walk per user per TTL shared by every waiter, so a waiter's ctx must not cancel the others' verdict",
+		"LinkGlobalNames":       "catalog push (internal/fed)",
+		"LinkModel":             "transit resolve (internal/fed)",
+		"PeerLinkPartnerName":   "channel attach (internal/fed)",
+		"peerLinkByIDQ":         "shared with the write transactions (its callers are the peering CRUD paths) and a tx already owns its connection; the read handlers wait on is PeerLinkByID, which is ctx-aware",
+		"checkLinkSlugFree":     "slug validation inside the create/update transaction",
+	},
+	"hubconns.go": {
+		"ListDialableHubConnections": "the spoke dialer reconcile set (internal/fed Reload), which belongs to no request",
+		"HubConnectionOwnerName":     "no production caller (tests only)",
+		"PrimaryHubConnectionID":     "no production caller (tests only)",
+		"HubConnectionCount":         "no production caller (tests only)",
+		"insertHubConnection":        "the create path's read-back, inside its own transaction",
+		"uniqueSlug":                 "slug allocation inside the create/update transaction, plus the dial-time slug backfill",
+		"checkConnSlugFree":          "slug validation inside the create/update transaction",
+	},
+}
+
+// funcNameRe matches a top-level func signature, with or without a receiver.
+var funcNameRe = regexp.MustCompile(`^func (?:\([^)]*\) )?([A-Za-z0-9_]+)\(`)
+
+// funcNameAt returns the top-level function whose body contains line `line`
+// (0-based) of src; "" for anything before the first func.
+func funcNameAt(src string, line int) string {
+	name := ""
+	for i, l := range strings.Split(src, "\n") {
+		if i > line {
+			break
+		}
+		if m := funcNameRe.FindStringSubmatch(l); m != nil {
+			name = m[1]
+		}
+	}
+	return name
+}
+
+// TestFedStatsFilesHaveNoBareQueries is the file-level sweep: no federation
+// read in the files this ticket owns may take a pooled connection without a
+// ctx, unless bareQueryExceptions names the function and says why it is not
+// a read a handler waits on.
 func TestFedStatsFilesHaveNoBareQueries(t *testing.T) {
-	for _, file := range []string{"fedperf.go", "fedown.go", "fedserverowned.go", "fedstats.go", "userlabel.go"} {
+	for _, file := range []string{"fedperf.go", "fedown.go", "fedserverowned.go",
+		"fedstats.go", "userlabel.go", "peering.go", "hubconns.go"} {
 		file := file
+		except := bareQueryExceptions[file]
 		t.Run(file, func(t *testing.T) {
 			src := goFile(t, file)
-			for i, line := range strings.Split(src, "\n") {
-				if !strings.Contains(line, "db.Query(") && !strings.Contains(line, "db.QueryRow(") {
+			lines := strings.Split(src, "\n")
+			seen := map[string]int{}
+			for i, line := range lines {
+				bare := false
+				for _, p := range pooledQueryPatterns {
+					if strings.Contains(line, p) {
+						bare = true
+						break
+					}
+				}
+				if !bare {
 					continue
 				}
-				if file == "fedstats.go" && strings.Contains(funcSource(t, src, "FedPeerModel"), line) {
+				fn := funcNameAt(src, i)
+				if _, ok := except[fn]; ok {
+					seen[fn]++
 					continue
 				}
-				t.Errorf("%s:%d still has a bare query: %s", file, i+1, strings.TrimSpace(line))
+				t.Errorf("%s:%d takes a pooled connection with no ctx in %s(): %s — convert it to QueryContext or add a named, justified exception to bareQueryExceptions (#187)",
+					file, i+1, fn, strings.TrimSpace(line))
+			}
+			for fn, reason := range except {
+				if seen[fn] == 0 {
+					t.Errorf("%s: exception %q (%s) has no pooled query left — the read is ctx-aware now, so the exception must be deleted (#187)",
+						file, fn, reason)
+				}
 			}
 		})
 	}
+}
+
+// labelerFactories are the constructors that bind a ctx to a labeler for the
+// life of a read: NewCursorLabeler warms the two name tables before its
+// cursor opens, and NewUserLabeler is what every label lookup runs. A
+// detached ctx here is invisible to the runtime pin — the read itself is
+// ctx-aware and passes — while the labeler's own warm-up queues
+// uncancellably on the pool, which is the exact bug #187 found. So the pin
+// is on the call sites: the first argument is the read's ctx, by name.
+var labelerFactories = []string{"NewCursorLabeler", "NewUserLabeler", "UserLabel"}
+
+func TestLabelerFactoriesNeverGetADetachedContext(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound := 0
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		for i, line := range strings.Split(goFile(t, f), "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "func ") {
+				continue // the definitions themselves
+			}
+			for _, fn := range labelerFactories {
+				for _, m := range labelerCallSites(line, fn) {
+					bound++
+					if m != "ctx" {
+						t.Errorf("%s:%d calls %s with %q as its context — a labeler built on a "+
+							"detached ctx queues its warm-up on the pool uncancellably, so the read "+
+							"it decorates cannot release the connection when its reader leaves (#187)",
+							f, i+1, fn, m)
+					}
+				}
+			}
+		}
+	}
+	if bound == 0 {
+		t.Fatal("no labeler call sites found — the scan is broken, not the code")
+	}
+}
+
+// labelerCallSites returns the first argument of every call to fn on this
+// line, "" when the line only names it. Matched with a word boundary so
+// ReservedUserLabel is not read as a call to UserLabel.
+func labelerCallSites(line, fn string) []string {
+	out := []string{}
+	for i := 0; i < len(line); {
+		j := strings.Index(line[i:], fn+"(")
+		if j < 0 {
+			break
+		}
+		i += j
+		if i > 0 {
+			c := line[i-1]
+			if c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+				i += len(fn) + 1
+				continue
+			}
+		}
+		out = append(out, strings.TrimSpace(firstArgAt(line, i+len(fn)+1)))
+		i += len(fn) + 1
+	}
+	return out
+}
+
+// firstArgAt returns the first argument of the call whose "(" ends at index
+// open: up to the first "," at depth 1, so context.Background() is reported
+// whole and not cut at its own paren.
+func firstArgAt(text string, open int) string {
+	depth := 1
+	for i := open; i < len(text); i++ {
+		switch text[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return text[open:i]
+			}
+		case ',':
+			if depth == 1 {
+				return text[open:i]
+			}
+		}
+	}
+	return text[open:]
 }

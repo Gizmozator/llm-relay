@@ -118,6 +118,14 @@ func (s *Server) AdminFedPerf(w http.ResponseWriter, r *http.Request, c *auth.Cl
 		// line per departure would bury real failures in noise. The other
 		// federation stats handlers have no log line, so their generic 500
 		// (unread by a disconnected client) is already the whole story.
+		//
+		// Writing nothing means an untouched ResponseWriter, i.e. an empty
+		// 200 to whoever is left holding the connection. Today the only way
+		// to get here is the disconnect itself, so nobody reads it. If this
+		// handler ever grows a server-side deadline (or shutdown starts
+		// cancelling in-flight requests), this branch must split again: a
+		// cancellation that is NOT the client leaving is a real failure and
+		// owes a 5xx and a log line, not silence.
 		if errors.Is(err, context.Canceled) {
 			return
 		}
