@@ -38,9 +38,16 @@
 // walk is a wash (slower at 1 d, ~14 % faster all-time), and a Go histogram
 // fold buys ~1.4x only by streaming up to one row per usage row back into Go
 // — the materialization this paragraph exists to forbid. What bounds the work
-// instead is fedPerfMaxWindowRows; what would actually speed it up is a
-// covering index on (ts, latency_ms) WHERE fed_direction = ”, which is a
-// schema change rather than a query change. Numbers: fedperf192_bench_test.go.
+// is fedPerfMaxWindowRows; what speeds it up is the covering index migration
+// 0048 added, which takes the 30-day pass from ~119 ms to ~70 ms by making the
+// rowid fetch disappear (EXPLAIN: SEARCH usage_log USING COVERING INDEX
+// idx_usage_local_ts_lat). Numbers: fedperf192_bench_test.go for the shapes,
+// fedperf207_bench_test.go for the index and what it costs the write path.
+//
+// The index is partial on `fed_direction = ”`, so this query has to keep writing
+// that term: a partial index is only eligible when the planner can prove the query
+// implies the predicate, and losing it would put the overlay back on idx_usage_ts
+// and the rowid fetch back on every plain row.
 //
 // Window bounds follow the fed stats convention (fedstats.go): `since` is
 // the inclusive UTC RFC3339 lower bound, `until` the optional exclusive
@@ -176,6 +183,44 @@ type fedPerfPeerAcc struct {
 	rows []fedPerfRow
 }
 
+// fedPerfLocalWhereBase is the local overlay's row filter, kept as a constant so
+// the plan pin (fedperf207_internal_test.go) can EXPLAIN the statement FedPerf
+// actually runs instead of a copy that could drift.
+//
+// Both terms are load-bearing, for different reasons. `fed_direction = ”` is what
+// makes migration 0048's partial index eligible at all: a partial index is only
+// usable when the planner can prove the query implies its predicate.
+// `unixepoch(ts) IS NOT NULL` is #192's junk-ts guard: a ts SQLite cannot date has
+// no bucket, and dropping the term folds those rows into the axis instead of
+// dropping them.
+const fedPerfLocalWhereBase = `fed_direction = '' AND ts >= ? AND unixepoch(ts) IS NOT NULL`
+
+// fedPerfLocalSQL builds the local overlay statement for one window. Extracted
+// from FedPerf verbatim so the plan pin and the query cannot drift apart.
+func fedPerfLocalSQL(bucketSecs int64, since, until string) (string, []any) {
+	where := fedPerfLocalWhereBase
+	args := []any{bucketSecs, since}
+	uClause, uArgs := untilBound("ts", until)
+	where += uClause
+	args = append(args, uArgs...)
+	return `
+		WITH l AS (
+			SELECT (unixepoch(ts) / ?) AS bucket,
+			       CASE WHEN latency_ms < 0 THEN 0 ELSE latency_ms END AS lat
+			FROM usage_log WHERE ` + where + `
+		), r AS (
+			SELECT bucket, lat,
+			       ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY lat) AS rn,
+			       COUNT(*)     OVER (PARTITION BY bucket)              AS n,
+			       SUM(lat)     OVER (PARTITION BY bucket)              AS total,
+			       MIN(lat)     OVER (PARTITION BY bucket)              AS lo,
+			       MAX(lat)     OVER (PARTITION BY bucket)              AS hi
+			FROM l
+		)
+		SELECT bucket, lo, hi, total, n, lat FROM r
+		WHERE rn = MAX(1, (95 * n + 99) / 100)`, args
+}
+
 // FedPerf reconstructs the per-peer performance series over [since, until).
 // bucketMinutes is the bucket width in minutes (≥1). An empty window yields
 // empty slices, not nil — the UI renders that as "no fed traffic".
@@ -298,27 +343,8 @@ func FedPerf(ctx context.Context, db *sql.DB, since, until string, bucketMinutes
 	// its own sorter and exactly ONE row per bucket crosses into Go. The
 	// bucket index is epoch-aligned (unixepoch / bucket seconds) — identical
 	// to idx() for every bucket width the API uses (minute/hour/day).
-	lWhere := `fed_direction = '' AND ts >= ? AND unixepoch(ts) IS NOT NULL`
-	lArgs := []any{bucketSecs, since}
-	luClause, luArgs := untilBound("ts", until)
-	lWhere += luClause
-	lArgs = append(lArgs, luArgs...)
-	lrows, err := db.QueryContext(ctx, `
-		WITH l AS (
-			SELECT (unixepoch(ts) / ?) AS bucket,
-			       CASE WHEN latency_ms < 0 THEN 0 ELSE latency_ms END AS lat
-			FROM usage_log WHERE `+lWhere+`
-		), r AS (
-			SELECT bucket, lat,
-			       ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY lat) AS rn,
-			       COUNT(*)     OVER (PARTITION BY bucket)              AS n,
-			       SUM(lat)     OVER (PARTITION BY bucket)              AS total,
-			       MIN(lat)     OVER (PARTITION BY bucket)              AS lo,
-			       MAX(lat)     OVER (PARTITION BY bucket)              AS hi
-			FROM l
-		)
-		SELECT bucket, lo, hi, total, n, lat FROM r
-		WHERE rn = MAX(1, (95 * n + 99) / 100)`, lArgs...)
+	lq, largs := fedPerfLocalSQL(bucketSecs, since, until)
+	lrows, err := db.QueryContext(ctx, lq, largs...)
 	if err != nil {
 		return nil, err
 	}
