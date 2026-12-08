@@ -73,6 +73,10 @@ const CATALOG_COLUMNS: SortColumn<CatalogModel>[] = [
   { key: 'enabled', type: 'number', value: (m) => (m.enabled ? 1 : 0) },
 ];
 
+// Module-level like the column list, so the sort hook's memo has stable
+// inputs and re-sorts only when the rows or the order actually changed.
+const byModelId = (m: CatalogModel): number => m.id;
+
 // nextModality toggles one value in a modality list (sorted, like the
 // server stores them): the drawer chip commit builds the whole array from
 // the current one, so a click never drops the other declarations.
@@ -216,7 +220,7 @@ export default function AdminModelsPage() {
   const visible = useMemo(() => filterCatalog(rows ?? [], query), [rows, query]);
   // The order lives in state (useSort), so a poll landing a differently
   // ordered list re-sorts it instead of resetting the operator's choice.
-  const sort = useSort(visible, 'name', CATALOG_COLUMNS, (m) => m.id);
+  const sort = useSort(visible, 'name', CATALOG_COLUMNS, byModelId);
   // Id of the model whose benchmark is in flight; the server serializes
   // benchmarks, so while one runs the others would only get a 409.
   const [benching, setBenching] = useState<number | null>(null);

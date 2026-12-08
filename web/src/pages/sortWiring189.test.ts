@@ -32,6 +32,10 @@ test('#189 every sortable page drives it through the shared hook', () => {
     assert.match(page, /<SortHeader/, `${name} does not render a sortable header`);
     // A hand-rolled aria-sort on a page is the lie this whole file prevents.
     assert.ok(!/aria-sort="/.test(page), `${name} hard-codes an aria-sort value`);
+    // The identity is a module-level function, not an inline arrow: a fresh
+    // closure on every render makes the hook's memo miss on every render, and
+    // a dep list that never hits is a dep list nothing can test.
+    assert.ok(!/useSort\([^)]*=>/.test(page), `${name} passes an inline identity`);
   }
 });
 
@@ -52,7 +56,7 @@ test('#189 the header announces what the hook says, on the th, never a constant'
 test('#189 Models sorts the catalog it renders, by the row name', () => {
   assert.match(
     models,
-    /const sort = useSort\(models\.data \?\? \[\], 'name', MODEL_COLUMNS, \(m\) => m\.name\);/,
+    /const sort = useSort\(models\.data \?\? \[\], 'name', MODEL_COLUMNS, byName\);/,
     'the sort must read the list the table renders',
   );
   assert.match(models, /\{sort\.rows\.map\(\(m\) => \{/, 'the table body is not the sorted list');
@@ -79,7 +83,7 @@ test('#189 Models sorts the catalog it renders, by the row name', () => {
 });
 
 test('#189 AdminModels sorts the filtered catalog by the model id', () => {
-  assert.match(admin, /const sort = useSort\(visible, 'name', CATALOG_COLUMNS, \(m\) => m\.id\);/);
+  assert.match(admin, /const sort = useSort\(visible, 'name', CATALOG_COLUMNS, byModelId\);/);
   assert.match(admin, /\{sort\.rows\.map\(\(m\) => \(/, 'the table body is not the sorted list');
   assert.ok(!/\{rows\.map\(/.test(admin), 'the table still renders the unfiltered rows');
   assert.ok(admin.includes('colKey="name"'), 'the Model column has no sort control');
@@ -89,7 +93,7 @@ test('#189 AdminModels sorts the filtered catalog by the model id', () => {
 test('#189 Backends sorts the list it renders, by the backend id', () => {
   assert.match(
     backends,
-    /const sort = useSort\(backends\.data \?\? \[\], 'name', BACKEND_COLUMNS, \(b\) => b\.id\);/,
+    /const sort = useSort\(backends\.data \?\? \[\], 'name', BACKEND_COLUMNS, byBackendId\);/,
   );
   assert.match(backends, /const list = sort\.rows;/, 'the table renders the raw feed');
   for (const key of ['name', 'base_url', 'enabled', 'models']) {
@@ -100,7 +104,7 @@ test('#189 Backends sorts the list it renders, by the backend id', () => {
 test('#189 History sorts the page it renders and says so', () => {
   assert.match(
     history,
-    /const sort = useSort\(rows\.data\?\.rows \?\? \[\], 'ts', HISTORY_COLUMNS, \(r\) => r\.id\);/,
+    /const sort = useSort\(rows\.data\?\.rows \?\? \[\], 'ts', HISTORY_COLUMNS, byRowId\);/,
   );
   assert.match(history, /\{sort\.rows\.map\(\(r\) => \(/, 'the table body is not the sorted list');
   assert.ok(!/rows\.data\.rows\.map\(/.test(history), 'the table still renders the raw feed');

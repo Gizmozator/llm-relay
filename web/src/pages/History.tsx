@@ -47,6 +47,10 @@ const HISTORY_COLUMNS: SortColumn<UsageRow>[] = [
   { key: 'latency', type: 'number', value: (r) => r.latency_ms },
 ];
 
+// Module-level like the column list, so the sort hook's memo has stable inputs
+// and re-sorts only when the page or the order actually changed.
+const byRowId = (r: UsageRow): number => r.id;
+
 /** Typing pause after which the free-text Session box commits its filter
  *  (same rule AdminAudit set in #41: one request per keystroke hammers the
  *  endpoint; the generation guard discards the losers but does not avoid
@@ -210,7 +214,7 @@ export default function HistoryPage({ admin }: { admin: boolean }) {
   // The operator's order over the rows of THIS page (#189). The choice lives
   // in state, so a refetch of the same page re-sorts it instead of snapping
   // back to newest-first under the operator's hands.
-  const sort = useSort(rows.data?.rows ?? [], 'ts', HISTORY_COLUMNS, (r) => r.id);
+  const sort = useSort(rows.data?.rows ?? [], 'ts', HISTORY_COLUMNS, byRowId);
   // Honest only while it is not the newest-first default the server sends:
   // then the client sort changed nothing visible and says nothing.
   const sortNote = sort.key !== 'ts' || sort.dir !== 'desc';

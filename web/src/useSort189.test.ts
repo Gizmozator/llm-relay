@@ -62,6 +62,11 @@ const COLUMNS: SortColumn<Row>[] = [
   { key: 'speed', type: 'number', defaultDir: 'desc', value: (m) => m.speed },
 ];
 
+// Stable across renders, exactly as the pages pass a module-level identity: a
+// fresh closure per render would make the hook's memo miss every time and hide
+// an incomplete dependency list from every test here.
+const ID = (r: Row): number => r.id;
+
 const row = (
   id: number,
   name: string,
@@ -157,7 +162,7 @@ const mount = (): { render: (rows: Row[], initialKey?: string) => Handle; render
       cursor = 0;
       memoCursor = 0;
       renders += 1;
-      return run(rows, initialKey, COLUMNS, (m) => m.id, useState, useMemo, sortRows, nextSortState, ariaSortOf, initialSortState);
+      return run(rows, initialKey, COLUMNS, ID, useState, useMemo, sortRows, nextSortState, ariaSortOf, initialSortState);
     },
     renders: () => renders,
   };

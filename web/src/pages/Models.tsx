@@ -64,6 +64,10 @@ const MODEL_COLUMNS: SortColumn<PublicModel>[] = [
   { key: 'parallel', type: 'number', value: (m) => sortNum(m, m.concurrency_limit, undefined) },
 ];
 
+// Module-level like the column list, so the hook's memo has stable inputs and
+// only re-sorts when the feed or the order actually changed.
+const byName = (m: PublicModel): string => m.name;
+
 // ModalityBadges (#119): the small chips beside a model name. A chip per
 // NON-text declared modality, prefixed by direction (in:image, out:audio);
 // text is every model's baseline here, so a text chip would be noise. An
@@ -109,7 +113,7 @@ export default function ModelsPage() {
   // The operator's chosen order (#189), applied to the feed the page renders.
   // It lives in state, so the 10 s poll that replaces `models.data` wholesale
   // re-sorts the fresh rows instead of resetting the table to server order.
-  const sort = useSort(models.data ?? [], 'name', MODEL_COLUMNS, (m) => m.name);
+  const sort = useSort(models.data ?? [], 'name', MODEL_COLUMNS, byName);
 
   return (
     <div className="page">

@@ -97,6 +97,10 @@ const BACKEND_COLUMNS: SortColumn<Backend>[] = [
   { key: 'models', type: 'number', value: (b) => b.model_count },
 ];
 
+// Module-level like the column list, so the sort hook's memo has stable
+// inputs and re-sorts only when the list or the order actually changed.
+const byBackendId = (b: Backend): number => b.id;
+
 export default function BackendsPage() {
   const toast = useToast();
   const backends = useLoad(() => api.backends().then((r) => r.backends), []);
@@ -230,7 +234,7 @@ export default function BackendsPage() {
 
   // The operator's order (#189), kept in state so the 10 s poll that replaces
   // the list re-sorts it instead of resetting the table to server order.
-  const sort = useSort(backends.data ?? [], 'name', BACKEND_COLUMNS, (b) => b.id);
+  const sort = useSort(backends.data ?? [], 'name', BACKEND_COLUMNS, byBackendId);
   const list = sort.rows;
 
   // One stem for both surfaces (page banner + modal note) so they cannot
