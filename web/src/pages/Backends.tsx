@@ -15,7 +15,7 @@ import type { AdminUser, Backend } from '../api';
 import { fmtDateTime } from '../format';
 import { ROUTES } from '../routes';
 import { useLoad } from '../useLoad';
-import { useToast } from '../components/Toast';
+import { useToast, staleRefresh } from '../components/Toast';
 import { Banner, ConfirmButton, EditableText, Empty, Field, Loading, Modal, Toggle } from '../components/ui';
 import { confirmKey } from '../components/confirm';
 import { Drawer, DrawerRow } from '../components/Drawer';
@@ -128,6 +128,14 @@ export default function BackendsPage() {
   const [tokenAck, setTokenAck] = useState(false);
   const tokenPending = rotating || (issued !== null && !tokenAck);
 
+  // The delete's own in-flight set (#202). The drawer's Delete folds the token
+  // lock into its identity but had nothing for the round-trip, and ConfirmButton
+  // disarms on confirm: arm → confirm → arm → confirm fired a SECOND DELETE,
+  // whose only answer was a 404 toast landing on the success one. Keyed per row
+  // (the same per-row rule as Users.tsx's `del-${id}` tag and the Federation
+  // page's `pendingTags`), so an unrelated backend stays deletable.
+  const [deletingIds, setDeletingIds] = useState<Set<number>>(new Set());
+
   // The Ack control lives inside the drawer: if the issuing row vanishes
   // (deleted by another admin/tab, un-materialized by federation on the
   // 10 s poll) the drawer unmounts with the only Ack control, so release
@@ -173,13 +181,36 @@ export default function BackendsPage() {
   };
 
   const remove = async (id: number) => {
+    // The short-circuit Users.tsx keeps (#50): `deletingIds` is the affordance
+    // mirror, so a confirm that lands before the re-render greying the button out
+    // is refused here instead of firing a second DELETE. Per-row rather than one
+    // page-wide lock so an unrelated backend stays deletable — and a single id
+    // would be worse than useless: the first delete's `finally` would clear the
+    // flag while a second row's DELETE was still in flight and re-arm it.
+    if (deletingIds.has(id)) return;
+    setDeletingIds((s) => new Set(s).add(id));
     try {
       await api.deleteBackend(id);
-      toast.push('success', 'Backend deleted.');
-      backends.reload();
+      // The catalog list is a different table: fire-and-forget, fired once the
+      // delete has landed. The backends list is the one the row lives in, so it
+      // is awaited INSIDE the guard (#181's span) — a bare reload() only bumps a
+      // nonce, so the flag would release while the deleted row was still on
+      // screen and live. A failed re-read is a stale table, not a failed delete.
       models.reload();
+      try {
+        await backends.reloadAsync();
+        toast.push('success', 'Backend deleted.');
+      } catch (e: unknown) {
+        staleRefresh(toast, 'Backend deleted', e);
+      }
     } catch (e: unknown) {
       toast.push('error', errMsg(e));
+    } finally {
+      setDeletingIds((s) => {
+        const next = new Set(s);
+        next.delete(id);
+        return next;
+      });
     }
   };
 
@@ -361,6 +392,7 @@ export default function BackendsPage() {
           rotating={rotating}
           issued={issued}
           tokenPending={tokenPending}
+          deleting={deletingIds.has(drawerBackend.id)}
           onRotate={rotateToken}
           onAck={() => {
             setIssued(null);
@@ -449,6 +481,7 @@ function BackendDrawer({
   rotating,
   issued,
   tokenPending,
+  deleting,
   onRotate,
   onAck,
   patch,
@@ -462,6 +495,7 @@ function BackendDrawer({
   rotating: boolean;
   issued: { id: number; token: string } | null;
   tokenPending: boolean;
+  deleting: boolean;
   onRotate: (id: number) => Promise<void>;
   onAck: () => void;
   patch: (id: number, p: BackendPatch) => Promise<boolean>;
@@ -471,6 +505,12 @@ function BackendDrawer({
 }) {
   const fed = isSyntheticBackendUrl(b.base_url);
   const remote = isRemoteBackendUrl(b.base_url);
+  // #202: the two reasons this Delete cannot run, in ONE value so the affordance
+  // and the arm's identity cannot drift — the token lock (deleting would destroy
+  // the one-time token with the drawer) and this row's own DELETE being in
+  // flight. `disabled` gates the click; only the identity destroys an arm that
+  // was made before either of them landed (#197).
+  const deleteBlocked = tokenPending || deleting;
   // The key draft is per-backend: the drawer stays mounted when another row
   // is clicked, so a half-typed key must not follow to the next backend
   // (the same live-row rule #53's drawer follows, done as a render-phase
@@ -696,13 +736,16 @@ function BackendDrawer({
             // The identity names the backend, not just the action: the drawer
             // stays mounted when another row is clicked, so an arm made here
             // would otherwise be waiting on the next backend's Delete (#197).
-            // The token lock is folded in for the same reason `disabled` cannot
-            // do it alone — it gates the click, not the arm.
-            identity={confirmKey('delete', tokenPending ? `${b.id}-busy` : b.id)}
+            // Every reason the click cannot run is folded in — the token lock and
+            // this row's own in-flight delete (#202) — for the same reason
+            // `disabled` cannot do it alone: it gates the click, not the arm.
+            identity={confirmKey('delete', deleteBlocked ? `${b.id}-busy` : b.id)}
             label="Delete backend"
             // Deleting the row mid-rotation would destroy the one-time token
-            // with the drawer (same hazard the modal's dismissal lock pins).
-            disabled={tokenPending}
+            // with the drawer (same hazard the modal's dismissal lock pins), and
+            // re-confirming mid-delete would fire a second DELETE at a row the
+            // first one already removed (#202).
+            disabled={deleteBlocked}
             title={tokenPending ? 'Copy the new connect token first — deleting destroys it' : undefined}
             onConfirm={() => onDelete(b.id)}
           />

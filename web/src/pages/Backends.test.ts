@@ -153,7 +153,10 @@ test('#55 the connect-token rotation keeps the one-time-token lock on the drawer
   assert.match(page, /<TokenReveal\s+key=\{issued\.token\}/);
   assert.match(page, /onAck=\{onAck\}/);
   // Deleting the row mid-rotation would destroy the token with the drawer.
-  assert.match(page, /disabled=\{tokenPending\}/);
+  // #202 folded the delete's own in-flight flag into the same value, so this
+  // reads the fold: the token lock must stay one of its two terms.
+  assert.match(page, /const deleteBlocked = tokenPending \|\| deleting;/);
+  assert.match(page, /disabled=\{deleteBlocked\}/, 'the token lock still gates the Delete');
 });
 
 test('#140 the token lock releases when the issuing row vanishes; the created token gates dismissal', () => {
