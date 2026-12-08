@@ -582,19 +582,20 @@ export default function AdminFederationPage() {
           ) : (
             <div className="table-scroll">
               <table>
+                <caption className="visually-hidden">Hub connections</caption>
                 <thead>
                   <tr>
-                    <th>Label</th>
-                    <th>Hub URL</th>
-                    <th>Namespace</th>
-                    <th>Hub name</th>
-                    <th>Status</th>
-                    <th title="Publish state of the shared catalog. The publish set is spoke-global — every hub connection receives the same list — so the badge combines the channel state with that one verdict.">
+                    <th scope="col">Label</th>
+                    <th scope="col">Hub URL</th>
+                    <th scope="col">Namespace</th>
+                    <th scope="col">Hub name</th>
+                    <th scope="col">Status</th>
+                    <th scope="col" title="Publish state of the shared catalog. The publish set is spoke-global — every hub connection receives the same list — so the badge combines the channel state with that one verdict.">
                         Publish
                     </th>
-                    <th>Token</th>
-                    <th>Enabled</th>
-                    <th></th>
+                    <th scope="col">Token</th>
+                    <th scope="col">Enabled</th>
+                    <th scope="col"></th>
                   </tr>
                 </thead>
                 <tbody>
@@ -803,21 +804,23 @@ export default function AdminFederationPage() {
           )}
           <div className="table-scroll">
           <table>
+            <caption className="visually-hidden">Servers federated with this hub</caption>
             <thead>
               <tr>
-                <th>Name</th>
-                <th>Owner</th>
-                <th>Status</th>
-                <th>Last seen</th>
-                <th>Version</th>
+                <th scope="col">Name</th>
+                <th scope="col">Owner</th>
+                <th scope="col">Status</th>
+                <th scope="col">Last seen</th>
+                <th scope="col">Version</th>
                 <th
+                  scope="col"
                   className="num"
                   title="→ models this hub shares with the peer · ← models the peer shares with this hub. Expand a row for the names."
                 >
                   Shared
                 </th>
-                <th>Enabled</th>
-                <th></th>
+                <th scope="col">Enabled</th>
+                <th scope="col"></th>
               </tr>
             </thead>
             <tbody>
@@ -1469,21 +1472,36 @@ function Ledger({
             <>
               <div className="table-scroll">
                 <table>
+                  <caption className="visually-hidden">Per server — served and consumed totals</caption>
+                  {/* Two header rows, so the scopes have to be said out loud
+                      (#191). `Server` spans both rows but labels ONE column,
+                      so it is scope="col". `Served` and `Consumed *` each span
+                      four columns, so they are column groups: scope="col" on
+                      them would have a screen reader offer "Served" as the
+                      label of the first column of the group only — the Req
+                      column — and read the other three as unlabelled, which is
+                      a wrong answer given confidently, and worse than nothing.
+                      The eight leaf headers are scope="col" and need no
+                      `headers` attribute: the HTML table algorithm already
+                      hands every data cell the group header above it as well
+                      as its own leaf header, so a cell reads "Served, Req, 12"
+                      — and hand-written ids would be a second copy of that
+                      association, free to drift the day a column is added. */}
                   <thead>
                     <tr>
-                      <th rowSpan={2}>Server</th>
-                      <th colSpan={4} className="num">Served</th>
-                      <th colSpan={4} className="num">Consumed *</th>
+                      <th scope="col" rowSpan={2}>Server</th>
+                      <th scope="colgroup" colSpan={4} className="num">Served</th>
+                      <th scope="colgroup" colSpan={4} className="num">Consumed *</th>
                     </tr>
                     <tr>
-                      <th className="num">Req</th>
-                      <th className="num">In new</th>
-                      <th className="num">Out</th>
-                      <th className="num">Cost</th>
-                      <th className="num">Req</th>
-                      <th className="num">In new</th>
-                      <th className="num">Out</th>
-                      <th className="num">Cost *</th>
+                      <th scope="col" className="num">Req</th>
+                      <th scope="col" className="num">In new</th>
+                      <th scope="col" className="num">Out</th>
+                      <th scope="col" className="num">Cost</th>
+                      <th scope="col" className="num">Req</th>
+                      <th scope="col" className="num">In new</th>
+                      <th scope="col" className="num">Out</th>
+                      <th scope="col" className="num">Cost *</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1605,13 +1623,16 @@ function CountsTable<T extends { counts: FedCounts }>({
   return (
     <div className="table-scroll">
       <table>
+        {/* Named from the same `head` the first column prints, so the caption
+            and the column it names cannot disagree (#191). */}
+        <caption className="visually-hidden">Requests, tokens and cost per {head.toLowerCase()}</caption>
         <thead>
           <tr>
-            <th>{head}</th>
-            <th className="num">Requests</th>
-            <th className="num">In new</th>
-            <th className="num">Out</th>
-            <th className="num">Cost</th>
+            <th scope="col">{head}</th>
+            <th scope="col" className="num">Requests</th>
+            <th scope="col" className="num">In new</th>
+            <th scope="col" className="num">Out</th>
+            <th scope="col" className="num">Cost</th>
           </tr>
         </thead>
         <tbody>

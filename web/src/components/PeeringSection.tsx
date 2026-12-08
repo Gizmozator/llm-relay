@@ -172,16 +172,17 @@ function LinkPanel({
       {state.error && <Banner>Refresh failed — showing the last loaded values. {state.error}</Banner>}
       <div className="table-scroll">
         <table>
+          <caption className="visually-hidden">Peering links with other hubs</caption>
           <thead>
             <tr>
-              <th>Name</th>
-              <th>Partner URL</th>
-              <th>Direction</th>
-              <th>Status</th>
-              <th>Partner</th>
-              <th>Last seen</th>
-              <th>Shares</th>
-              <th></th>
+              <th scope="col">Name</th>
+              <th scope="col">Partner URL</th>
+              <th scope="col">Direction</th>
+              <th scope="col">Status</th>
+              <th scope="col">Partner</th>
+              <th scope="col">Last seen</th>
+              <th scope="col">Shares</th>
+              <th scope="col"></th>
             </tr>
           </thead>
           <tbody>

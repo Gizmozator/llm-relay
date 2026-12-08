@@ -85,15 +85,16 @@ export default function InvitesSection() {
           )}
           <div className="table-scroll">
             <table>
+              <caption className="visually-hidden">Invite codes</caption>
               <thead>
                 <tr>
-                  <th>ID</th>
-                  <th>Label</th>
-                  <th>Created</th>
-                  <th>Expires</th>
-                  <th>Status</th>
-                  <th>Used by</th>
-                  <th></th>
+                  <th scope="col">ID</th>
+                  <th scope="col">Label</th>
+                  <th scope="col">Created</th>
+                  <th scope="col">Expires</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Used by</th>
+                  <th scope="col"></th>
                 </tr>
               </thead>
               <tbody>

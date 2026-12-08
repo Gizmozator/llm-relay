@@ -56,7 +56,7 @@ test('every fairness endpoint feeds the column (#146)', () => {
 });
 
 test('the unattributable-accounts summary carries the total too (#146)', () => {
-  assert.match(fp, /<th className="num"[^>]*>\s*Total\s*<\/th>/);
+  assert.match(fp, /<th scope="col" className="num"[^>]*>\s*Total\s*<\/th>/);
   assert.match(fp, /\{t \? fmtMoney\(t\.cost_micro, currency\) : '—'\}/,
     'the summary Total cell renders the state’s figure (a real 0 included)');
   assert.match(ledger, /for \(const e of spend\) \{/,

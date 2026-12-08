@@ -42,7 +42,7 @@ test('#112 the Models page renders the shared badge in a Status column', () => {
     page,
     /import \{ PRICE_FIELDS, ModelStatusBadges, PoolStatusCell \} from '\.\.\/components\/ModelCells';/,
   );
-  assert.match(page, /<th>Status<\/th>/);
+  assert.match(page, /<th scope="col">Status<\/th>/);
   assert.match(page, /<PoolStatusCell \/>/);
   // ocr #112: tri-state — a row WITHOUT the field (version skew) dashes;
   // only an explicit verdict renders a badge.

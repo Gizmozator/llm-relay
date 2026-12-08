@@ -289,16 +289,17 @@ export default function MyServersPage() {
           ) : (
             <div className="table-scroll">
               <table>
+                <caption className="visually-hidden">Your backends</caption>
                 <thead>
                   <tr>
-                    <th>Name</th>
-                    <th>Base URL</th>
-                    <th>Enabled</th>
-                    <th>Status</th>
-                    <th>Server version</th>
-                    <th>Last probe</th>
-                    <th className="num">Models</th>
-                    <th></th>
+                    <th scope="col">Name</th>
+                    <th scope="col">Base URL</th>
+                    <th scope="col">Enabled</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Server version</th>
+                    <th scope="col">Last probe</th>
+                    <th scope="col" className="num">Models</th>
+                    <th scope="col"></th>
                   </tr>
                 </thead>
                 <tbody>

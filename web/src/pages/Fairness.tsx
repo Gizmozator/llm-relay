@@ -86,15 +86,16 @@ export default function FairnessPage() {
               ) : (
                 <div className="table-scroll">
                   <table>
+                    <caption className="visually-hidden">Your spending on federated models</caption>
                     <thead>
                       <tr>
                         {/* The column holds user names (c.user), not model
                             names — same label the admin copy uses (#140). */}
-                        <th>User</th>
-                        <th className="num">Requests</th>
-                        <th className="num">In new</th>
-                        <th className="num">Out</th>
-                        <th className="num">Cost</th>
+                        <th scope="col">User</th>
+                        <th scope="col" className="num">Requests</th>
+                        <th scope="col" className="num">In new</th>
+                        <th scope="col" className="num">Out</th>
+                        <th scope="col" className="num">Cost</th>
                       </tr>
                     </thead>
                     <tbody>

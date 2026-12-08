@@ -264,23 +264,24 @@ export default function UsersPage() {
             )}
             <div className="table-scroll">
               <table>
+                <caption className="visually-hidden">Users</caption>
                 <thead>
                   <tr>
-                    <th>ID</th>
-                    <th>Username</th>
-                    <th>Name</th>
-                    <th>Role</th>
-                    <th className="num">
+                    <th scope="col">ID</th>
+                    <th scope="col">Username</th>
+                    <th scope="col">Name</th>
+                    <th scope="col">Role</th>
+                    <th scope="col" className="num">
                       Multiplier
                       <div className="th-sub">price ×</div>
                     </th>
-                    <th className="num">
+                    <th scope="col" className="num">
                       Red limit
                       <div className="th-sub">inherit / limit / exempt</div>
                     </th>
-                    <th>Status</th>
-                    <th>Created</th>
-                    <th></th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Created</th>
+                    <th scope="col"></th>
                   </tr>
                 </thead>
                 <tbody>

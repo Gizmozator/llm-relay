@@ -672,10 +672,12 @@ export default function AdminModelsPage() {
               summary line carries the rest. */}
           <div className="table-scroll table-wrap">
             <table>
+              <caption className="visually-hidden">Model catalog</caption>
               <thead>
                 <tr>
                   <SortHeader sort={sort} colKey="name" label="Model" />
                   <th
+                    scope="col"
                     className="col-owner"
                     title="The backend serving this model (federation rows name the peer) and the user who owns it — ownership rides the backend; model rows have no owner of their own"
                   >
@@ -685,18 +687,20 @@ export default function AdminModelsPage() {
                       table sheds owner/access/summary, but health is THE
                       operational column — it stays visible. */}
                   <th
+                    scope="col"
                     title="The engine's last-known health — the same verdict the user-facing Models page shows. Draining: no new sessions, running ones finish."
                   >
                     Status
                   </th>
                   <SortHeader sort={sort} colKey="enabled" label="Enabled" />
                   <th
+                    scope="col"
                     className="col-access"
                     title="Read-only at a glance — visibility (who can see it here) and share (who can use it in the federation). Both are edited in the drawer."
                   >
                     Access
                   </th>
-                  <th className="col-metrics">Summary</th>
+                  <th scope="col" className="col-metrics">Summary</th>
                 </tr>
               </thead>
               <tbody>
@@ -856,12 +860,13 @@ export default function AdminModelsPage() {
             {groups.error && <Banner>{groups.error}</Banner>}
             <div className="table-scroll">
               <table>
+                <caption className="visually-hidden">Model groups</caption>
                 <thead>
                   <tr>
-                    <th>Group</th>
-                    <th>Members</th>
-                    <th>Enabled</th>
-                    <th title="Provider pool (ticket #31): on, the members stay public beside the pool name, each billed at its own price; off (default), only the group name is public. The drawer spells it out.">
+                    <th scope="col">Group</th>
+                    <th scope="col">Members</th>
+                    <th scope="col">Enabled</th>
+                    <th scope="col" title="Provider pool (ticket #31): on, the members stay public beside the pool name, each billed at its own price; off (default), only the group name is public. The drawer spells it out.">
                       Pool mode
                     </th>
                   </tr>
@@ -2592,16 +2597,17 @@ function GroupMembersModal({
           ) : (
             <div className="table-scroll">
               <table>
+                <caption className="visually-hidden">Members of the {group.name} group</caption>
                 <thead>
                   <tr>
-                    <th>Model</th>
-                    <th className="num" title="Relative share of new sessions; leave blank to seed from the model's benchmark speed (a positive number is required otherwise)">
+                    <th scope="col">Model</th>
+                    <th scope="col" className="num" title="Relative share of new sessions; leave blank to seed from the model's benchmark speed (a positive number is required otherwise)">
                       Weight
                     </th>
-                    <th title="Member order (position): ties in the session-to-member choice break by it">
+                    <th scope="col" title="Member order (position): ties in the session-to-member choice break by it">
                       Order
                     </th>
-                    <th></th>
+                    <th scope="col"></th>
                   </tr>
                 </thead>
                 <tbody>

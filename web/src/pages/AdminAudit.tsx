@@ -184,13 +184,14 @@ export default function AdminAuditPage() {
             {refreshFailed}
             <div className="table-scroll">
               <table>
+                <caption className="visually-hidden">Audit log entries</caption>
                 <thead>
                   <tr>
-                    <th>Time</th>
-                    <th>Actor</th>
-                    <th>Action</th>
-                    <th>Target</th>
-                    <th>Detail</th>
+                    <th scope="col">Time</th>
+                    <th scope="col">Actor</th>
+                    <th scope="col">Action</th>
+                    <th scope="col">Target</th>
+                    <th scope="col">Detail</th>
                   </tr>
                 </thead>
                 <tbody>

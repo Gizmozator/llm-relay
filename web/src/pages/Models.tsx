@@ -152,10 +152,11 @@ export default function ModelsPage() {
             )}
             <div className="table-scroll">
             <table>
+              <caption className="visually-hidden">Model catalog</caption>
               <thead>
                 <tr>
                   <SortHeader sort={sort} colKey="name" label="Model" />
-                  <th>Status</th>
+                  <th scope="col">Status</th>
                   {PRICE_FIELDS.map((p) => (
                     <SortHeader
                       key={p.key}
