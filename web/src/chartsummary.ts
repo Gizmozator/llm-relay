@@ -223,44 +223,51 @@ export function chartSummary(input: ChartSummaryInput): ChartSummary {
   const win = windowText(labels);
   const span = win === '' ? '.' : ` — ${win}.`;
 
-  // --- one line, whichever mode drew it: metric, window, [total], peak, and
-  // the last few points.
-  if (!seriesMode || datasets.length === 1) {
-    const only = datasets[0].label.trim();
+  // --- series mode: one line per `series` entry, however many there are. The
+  // mode is the branch, not the count (#211): deciding it from the count put a
+  // one-entry array on the summed path, where a percent-of-one-core chart
+  // announced `Total 4,820%`.
+  if (seriesMode) {
     // In series mode the legend name IS the metric: the caller has no single
     // `label` to offer (Dashboard passes ''), and dropping the name the panel
     // draws in favour of "Line chart" was half of what #211 heard.
-    const head = metric !== '' ? metric : seriesMode && only !== '' ? only : 'Line chart';
-    return oneLine({
-      head,
-      span,
-      labels,
-      values: datasets[0].values,
-      format,
-      // A chart drawn from `series` is a set of lines and never a sum of
-      // anything, however many of them there are right now (#211).
-      summed: !seriesMode,
-    });
+    const only = datasets[0].label.trim();
+    const head = metric !== '' ? metric : only !== '' ? only : 'Line chart';
+    // Exactly one line: the sentence is the line's own — its name, its window,
+    // its peak, its last few points — and never a sum of it.
+    if (datasets.length === 1) {
+      return oneLine({ head, span, labels, values: datasets[0].values, format, summed: false });
+    }
+    // More than one line: a total across lines is not a figure anyone can use
+    // (summing twelve utilization curves would invent a number the axis never
+    // shows), so the summary names the count, the span, and the one highest
+    // point across every line.
+    let best: { series: string; value: number; index: number } | null = null;
+    for (const s of datasets) {
+      const p = peakOf(s.values);
+      if (p === null) continue;
+      if (best === null || p.value > best.value) best = { series: s.label, value: p.value, index: p.index };
+    }
+    if (best === null) return { label: `${head}${span} No data points.`, points: [], listLabel: '' };
+    const who = best.series === '' ? '' : `${best.series}, `;
+    return {
+      label:
+        `${head}${span} ${datasets.length} series.` +
+        ` Highest: ${who}${format(best.value)}${atText(labels, best.index)}.`,
+      points: [],
+      listLabel: '',
+    };
   }
 
-  // --- more than one line: a total across lines is not a figure anyone can use
-  // (summing twelve utilization curves would invent a number the axis never
-  // shows), so the summary names the count, the span, and the one highest
-  // point across every line.
-  let best: { series: string; value: number; index: number } | null = null;
-  for (const s of datasets) {
-    const p = peakOf(s.values);
-    if (p === null) continue;
-    if (best === null || p.value > best.value) best = { series: s.label, value: p.value, index: p.index };
-  }
-  const head = metric === '' ? 'Line chart' : metric;
-  if (best === null) return { label: `${head}${span} No data points.`, points: [], listLabel: '' };
-  const who = best.series === '' ? '' : `${best.series}, `;
-  return {
-    label:
-      `${head}${span} ${datasets.length} series.` +
-      ` Highest: ${who}${format(best.value)}${atText(labels, best.index)}.`,
-    points: [],
-    listLabel: '',
-  };
+  // --- single-series mode: the caller's own `values`, one line whose sum over
+  // the window is a figure the window really holds (requests, cost), which is
+  // what the `Total` has always promised.
+  return oneLine({
+    head: metric === '' ? 'Line chart' : metric,
+    span,
+    labels,
+    values: datasets[0].values,
+    format,
+    summed: true,
+  });
 }
