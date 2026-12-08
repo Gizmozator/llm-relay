@@ -11,14 +11,19 @@
 // the ledger by construction: the ledger's local passes require an owned
 // backend (hub) or skip the server-owned hub:// rows (spoke, pass 4's
 // serverOwnedFreeWhereB exemption) — this column reads exactly the
-// complement the ledger exempts.
+// complement the ledger exempts. #177 closed the one shape where that failed:
+// a row whose backend LOST its owner is still booked by the ledger through
+// its #173 stamp, so a stamped row is excluded here rather than being read
+// by a column and a pass at once.
 //
 // What counts as "server-owned" differs by role, matching #47:
 //
 //   - Hub (FedServerOwnedUsageHub): plain (unstamped) rows whose backend
-//     has NO fairness owner (backends.owner_user_id IS NULL) — "a backend
-//     with no owner is server-owned" (fairness.md): the relay itself owns
-//     that capacity. Synthetic backends are excluded even when unowned:
+//     has NO fairness owner (backends.owner_user_id IS NULL) and that carry
+//     no #173 serving-owner stamp either (#177) — "a backend with no owner
+//     is server-owned" (fairness.md): the relay itself owns that capacity,
+//     and a stamp is proof that some account's hardware served the row.
+//     Synthetic backends are excluded even when unowned:
 //     they are someone else's capacity seen from here.
 //
 //   - Spoke (FedServerOwnedUsageSpoke): plain rows on hub:// materialized
@@ -86,7 +91,35 @@ func fedServerOwnedUsage(ctx context.Context, db *sql.DB, since, until string, u
 		// Hub: no owner ⇒ the relay itself owns the backend (#47). The
 		// synthetic exclusion keeps a peer:// or hub:// row out even when
 		// unowned: from here that is somebody else's capacity.
-		where += ` AND b.owner_user_id IS NULL AND NOT (` + syntheticWhereB + `)`
+		//
+		// #177: and a row carrying a #173 stamp is not server-owned capacity
+		// either. `b.owner_user_id IS NULL` answers "does this backend have an
+		// owner NOW", which is not the question the column asks — an operator
+		// cleared the owner (`SetBackendOwner(…, nil)`) or deleted the owning
+		// account (`DeleteUser` nulls every backend it held), and the rows
+		// written while it still had one keep that owner in their own stamp:
+		// `ServedOwnerOf` only ever writes one for a backend that HAD an owner.
+		// Claiming such a row here double-counted it, twice over: the hub's OWN
+		// read falls back to that same stamp (#175) and claims it for the
+		// former owner, and when the stamp names a DIFFERENT account the
+		// ledger's cross-user pass books it as consumed (#173) — so one row
+		// landed in two columns of `consumed + Own + Local + stampedServed`.
+		//
+		// Dropping every stamped row is one-sided, not a trade: a stamped row
+		// always has exactly one other claimer — OWN when the stamp names the
+		// consumer (that is OWN's own predicate), pass 3 when it names anyone
+		// else (that is `servedOwnerU IS NOT NULL AND u.user_id != servedOwnerU`,
+		// and the two arms are mutually exclusive) — so no row loses its only
+		// claimer. The unstamped half of a cleared backend stays: nothing else
+		// can claim it, and it is what an over-broad "exclude the whole
+		// backend" version of this rule would silently lose.
+		//
+		// The spoke variant below needs no such term: its predicate is
+		// scheme-scoped to `hub://` rows and no writer ever stamps a synthetic
+		// backend (#136, and migration 0046 repeats the refusal), so it can
+		// never meet a stamped row.
+		where += ` AND b.owner_user_id IS NULL AND u.served_owner_user_id IS NULL` +
+			` AND NOT (` + syntheticWhereB + `)`
 	}
 	args := []any{since}
 	uClause, uArgs := untilBound("u.ts", until)
