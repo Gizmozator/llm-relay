@@ -300,8 +300,17 @@ func goFuncBody(t *testing.T, src, name string) string {
 	if j := strings.Index(body[1:], "\nfunc "); j >= 0 {
 		body = body[:j+1]
 	}
+	return stripGoLineComments(body)
+}
+
+// stripGoLineComments drops whole-line `//` comments from Go source, leaving the
+// code that runs. Shared with sliceGo in fairnessdoc176_internal_test.go, which
+// pins SQL shapes the same way and needs the same guarantee: prose inside the
+// sliced region must not be able to satisfy a shape pin, and a comment that merely
+// quotes a form must not be able to trip one either.
+func stripGoLineComments(src string) string {
 	var kept []string
-	for _, line := range strings.Split(body, "\n") {
+	for _, line := range strings.Split(src, "\n") {
 		if !strings.HasPrefix(strings.TrimSpace(line), "//") {
 			kept = append(kept, line)
 		}

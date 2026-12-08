@@ -115,7 +115,9 @@ are looking at.
 
 The panel can also find accounts that spent money the ledger cannot attribute to
 anyone and that Own/Local do not cover either (federation-stamped rows the fold
-exempts, or rows whose model row has since been deleted — #155). It then says
+exempts, or rows whose model row has since been deleted **and that carry no
+write-time owner stamp** — #155; a row that was stamped when it was written is still
+attributed, and `docs/workflows/fairness.md` keeps the detail). It then says
 "nothing to attribute between accounts" and lists their totals below, rather than
 claiming the window had no usage.
 

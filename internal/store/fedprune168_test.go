@@ -1,10 +1,12 @@
 // Ticket #168: the per-backend catalog prune DISABLES a materialized row
 // instead of deleting it, so a model the hub drops and later re-advertises
 // reuses its row and its models.id — the usage_log refs written before the
-// gap stay attributed (the fairness passes INNER JOIN models/backends on row
-// existence, so a deleted row is billed by SummarizeUsage yet invisible to
-// every join-based pass). #155 fixed that for the restart path; this is the
-// same fix for the catalog-churn route.
+// gap stay attributed (the live-join-only fairness passes INNER JOIN
+// models/backends on row existence, so a deleted row is billed by
+// SummarizeUsage yet invisible to every one of them; since #173 the
+// stamp-aware passes keep their share through the write-time stamp).
+// #155 fixed that for the restart path; this is the same fix for the
+// catalog-churn route.
 //
 // These tests pin the claims the ticket asks for:
 //
