@@ -498,7 +498,7 @@ export default function KeysPage() {
                         />
                         <ConfirmButton
                           key={confirmKey('delete', pending[`peer-${p.id}`])}
-                          label="Delete"
+                          label={pending[`peer-${p.id}`] === 'delete' ? 'Deleting…' : 'Delete'}
                           disabled={pending[`peer-${p.id}`] !== undefined}
                           onConfirm={() => deletePeer(p.id)}
                         />
