@@ -21,6 +21,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"strings"
@@ -50,12 +51,68 @@ type b193State struct {
 	execDelay      time.Duration // stall every Exec (salvage-deadline tests)
 	failFirstExec  bool          // the first Exec returns an error
 	commitErr      error         // every COMMIT fails
+	rollbackErr    error         // every ROLLBACK fails (#213)
+	touchErr       error         // every UPDATE api_keys fails (#213)
+
+	// connSeq counts connections the pool opened, and connOps is the same
+	// ledger as ops with the connection that ran each one (#213: the proof
+	// that a failed rollback hands the transaction's connection straight back
+	// to the pool). Kept separate from ops so the prefix counts above stay
+	// exactly what they were.
+	connSeq int
+	connOps []string
 }
 
 func (s *b193State) record(op string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ops = append(s.ops, op)
+}
+
+// recordConn is record with the connection that ran the op, for the #213
+// "did the pool hand the same connection back out" probes.
+func (s *b193State) recordConn(connID int, op string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.connOps = append(s.connOps, fmt.Sprintf("conn %d %s", connID, op))
+}
+
+// conns is how many driver connections the pool ever opened.
+func (s *b193State) conns() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.connSeq
+}
+
+// nextConn mints a connection id for a freshly opened driver connection.
+func (s *b193State) nextConn() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.connSeq++
+	return s.connSeq
+}
+
+// connSnapshot returns the connection-tagged ledger, for failure messages.
+func (s *b193State) connSnapshot() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.connOps...)
+}
+
+// connOfOp returns the id of the connection that ran the first op containing
+// prefix, or -1 when no op matches.
+func (s *b193State) connOfOp(prefix string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, op := range s.connOps {
+		if strings.Contains(op, prefix) {
+			var id int
+			if _, err := fmt.Sscanf(op, "conn %d ", &id); err == nil {
+				return id
+			}
+		}
+	}
+	return -1
 }
 
 func (s *b193State) snapshot() []string {
@@ -74,15 +131,16 @@ func (s *b193State) count(prefix string) int {
 	return n
 }
 
-func (s *b193State) exec(query string) (driver.Result, error) {
+func (s *b193State) exec(connID int, query string) (driver.Result, error) {
 	s.once.Do(func() {
 		if s.started != nil {
 			close(s.started)
 		}
 	})
 	s.record("EXEC " + shortQuery(query))
+	s.recordConn(connID, "EXEC "+shortQuery(query))
 	s.mu.Lock()
-	failFirst, first, every := s.failFirstExec, s.delayFirstExec, s.execDelay
+	failFirst, first, every, touchErr := s.failFirstExec, s.delayFirstExec, s.execDelay, s.touchErr
 	s.failFirstExec = false
 	s.delayFirstExec = 0
 	s.mu.Unlock()
@@ -98,6 +156,9 @@ func (s *b193State) exec(query string) (driver.Result, error) {
 	if every > 0 {
 		time.Sleep(every)
 	}
+	if touchErr != nil && strings.HasPrefix(strings.TrimSpace(query), "UPDATE api_keys") {
+		return nil, touchErr
+	}
 	return driver.RowsAffected(1), nil
 }
 
@@ -109,10 +170,13 @@ func shortQuery(q string) string {
 	return strings.Join(strings.Fields(q), " ")
 }
 
-type b193Conn struct{ st *b193State }
+type b193Conn struct {
+	st *b193State
+	id int
+}
 
 func (c *b193Conn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
-	return c.st.exec(query)
+	return c.st.exec(c.id, query)
 }
 func (c *b193Conn) Prepare(string) (driver.Stmt, error) {
 	return nil, errors.New("b193: Prepare unused")
@@ -120,13 +184,18 @@ func (c *b193Conn) Prepare(string) (driver.Stmt, error) {
 func (c *b193Conn) Close() error { return nil }
 func (c *b193Conn) Begin() (driver.Tx, error) {
 	c.st.record("BEGIN")
-	return &b193Tx{st: c.st}, nil
+	c.st.recordConn(c.id, "BEGIN")
+	return &b193Tx{st: c.st, conn: c.id}, nil
 }
 
-type b193Tx struct{ st *b193State }
+type b193Tx struct {
+	st   *b193State
+	conn int
+}
 
 func (t *b193Tx) Commit() error {
 	t.st.record("COMMIT")
+	t.st.recordConn(t.conn, "COMMIT")
 	t.st.mu.Lock()
 	err := t.st.commitErr
 	t.st.mu.Unlock()
@@ -134,17 +203,25 @@ func (t *b193Tx) Commit() error {
 }
 func (t *b193Tx) Rollback() error {
 	t.st.record("ROLLBACK")
-	return nil
+	t.st.recordConn(t.conn, "ROLLBACK")
+	t.st.mu.Lock()
+	err := t.st.rollbackErr
+	t.st.mu.Unlock()
+	return err
 }
 
 type b193Driver struct{ st *b193State }
 
-func (d b193Driver) Open(string) (driver.Conn, error) { return &b193Conn{st: d.st}, nil }
+func (d b193Driver) Open(string) (driver.Conn, error) {
+	return &b193Conn{st: d.st, id: d.st.nextConn()}, nil
+}
 
 type b193Connector struct{ st *b193State }
 
-func (c b193Connector) Connect(context.Context) (driver.Conn, error) { return &b193Conn{st: c.st}, nil }
-func (c b193Connector) Driver() driver.Driver                        { return b193Driver{st: c.st} }
+func (c b193Connector) Connect(context.Context) (driver.Conn, error) {
+	return &b193Conn{st: c.st, id: c.st.nextConn()}, nil
+}
+func (c b193Connector) Driver() driver.Driver { return b193Driver{st: c.st} }
 
 // ------------------------------------------------------------------- fixtures
 

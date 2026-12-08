@@ -42,6 +42,11 @@ var insertTimeout = 10 * time.Second
 // batch; the 2× bound keeps the guarantee honest even when it cannot. A
 // wedged driver must not hang shutdown forever, so this stays finite. Tests
 // shrink it.
+//
+// #213 added a third shape — a batch whose key touches failed is re-landed
+// once as a rows-only transaction — and it deliberately rides the BATCH's
+// deadline instead of starting one of its own, so batch + rows-only replay
+// together still cost at most one insertTimeout and the 2× bound stands.
 var abandonGrace = 2 * insertTimeout
 
 // drainBatch is how many queued events one drain pass lands in ONE
@@ -118,6 +123,12 @@ type Recorder struct {
 	// a logged gap. This is the only loss the batching itself can cause, and
 	// its worst case is drainBatch rows (pairs count double).
 	commitFailures atomic.Int64
+	// rollbackFailures counts batches whose ROLLBACK could not be confirmed
+	// (#213). Same policy as commitFailures and for the same reason: an
+	// unconfirmed rollback may have left the transaction open on its pooled
+	// connection, so replaying it could land every row twice. Those rows are
+	// counted and logged, never replayed.
+	rollbackFailures atomic.Int64
 	// salvageLost counts rows the salvage pass gave up on (its shared
 	// deadline spent, or Close abandoned mid-pass).
 	salvageLost atomic.Int64
@@ -325,13 +336,24 @@ func (r *Recorder) popBatch() ([]*usageItem, bool) {
 // drainBatch events instead of two per event.
 //
 // A transaction that fails BEFORE its commit is retried one event at a time
-// (salvage): the rollback is certain, so replaying is safe and the batching
-// itself loses nothing — a poisoned row costs one row, not the batch. A
-// failed COMMIT is NOT retried: the writer cannot tell "the commit was
-// refused" from "the commit landed and the error came after", and replaying
-// that would double-bill. Those rows are counted and logged instead. That is
-// the worst-case loss this path can cause: drainBatch rows (pairs count
-// double), and only when the commit itself fails.
+// (salvage): a confirmed rollback means nothing landed, so replaying is safe
+// and the batching itself loses nothing — a poisoned row costs one row, not
+// the batch. Two failures are NOT replayed, both because replaying them could
+// double-bill rows that may already be durable:
+//
+//   - a failed COMMIT (#193): the writer cannot tell "the commit was refused"
+//     from "the commit landed and the error came after";
+//   - a failed ROLLBACK (#213): the rollback is only certain if it reported
+//     success — see abortBatch.
+//
+// Either way the rows are counted and logged. That is the worst-case loss this
+// path can cause: drainBatch rows (pairs count double).
+//
+// A failed key TOUCH is neither: touches are best-effort, and pre-#193 the
+// usage row was already durable when its touch failed, so the failure was only
+// logged. Rolling the batch back over a touch would cost up to drainBatch
+// events the per-event replay on a database that just failed, so the batch is
+// re-landed once as a rows-only transaction instead.
 func (r *Recorder) writeBatch(batch []*usageItem) {
 	ctx, cancel := context.WithTimeout(context.Background(), insertTimeout)
 	defer cancel()
@@ -340,12 +362,35 @@ func (r *Recorder) writeBatch(batch []*usageItem) {
 		r.retryBatch(batch, err)
 		return
 	}
-	touches := coalesceTouches(batch)
+	if err := insertBatchRows(ctx, tx, batch); err != nil {
+		r.abortBatch(ctx, batch, tx, err, true)
+		return
+	}
+	for keyID, ts := range coalesceTouches(batch) {
+		if err := store.TouchKeyExec(ctx, tx, keyID, ts); err != nil {
+			// Best-effort (#213): a touch that cannot land must never be the
+			// reason a usage row is missing. Log it the way the old writer
+			// did and land the rows without the stamps.
+			if n := r.touchFailures.Add(1); n == 1 || n%100 == 0 {
+				log.Printf("key touch failed (%d so far): %v", n, err)
+			}
+			r.abortBatch(ctx, batch, tx, err, false)
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		// Ambiguous: do not replay. Count the rows and say so.
+		r.logCommitFailure(batch, err)
+	}
+}
+
+// insertBatchRows writes every event's usage row into the caller's
+// transaction — both legs of a #167 pair together, so nothing that can happen
+// to the batch can split one.
+func insertBatchRows(ctx context.Context, tx *sql.Tx, batch []*usageItem) error {
 	for _, item := range batch {
 		if err := store.InsertUsageExec(ctx, tx, item.e); err != nil {
-			_ = tx.Rollback()
-			r.retryBatch(batch, err)
-			return
+			return err
 		}
 		// The credit leg rides the SAME transaction as its primary (#167):
 		// inside a batch the whole batch is the transaction, so a failure
@@ -353,25 +398,63 @@ func (r *Recorder) writeBatch(batch []*usageItem) {
 		// guarantees on its own.
 		if item.credit != nil {
 			if err := store.InsertUsageExec(ctx, tx, item.credit); err != nil {
-				_ = tx.Rollback()
-				r.retryBatch(batch, err)
-				return
+				return err
 			}
 		}
 	}
-	for keyID, ts := range touches {
-		if err := store.TouchKeyExec(ctx, tx, keyID, ts); err != nil {
-			_ = tx.Rollback()
-			r.retryBatch(batch, err)
+	return nil
+}
+
+// abortBatch rolls a failed batch transaction back and decides what happens to
+// its rows. replayTouches says whether the replay still owes the key touches:
+// a row failure does, a touch failure has already reported its own.
+//
+// A CONFIRMED rollback (Rollback returned nil) means none of the batch is
+// durable, so the batch is replayed. An UNCONFIRMED one is treated exactly
+// like an ambiguous commit (#213), because "the rollback happened" is not
+// something a failed Rollback can be trusted to mean: database/sql hands the
+// connection back to the pool unless the driver says it is dead (Tx.rollback →
+// Tx.close → DB.putConn, which discards only on driver.ErrBadConn or a driver
+// whose IsValid fails — modernc's IsValid only fails a closed or interrupted
+// connection, so a plain I/O-error ROLLBACK keeps the connection), so the
+// transaction can still be OPEN on that pooled connection while the replay
+// runs. Replaying through r.db could then land every row a second time, and a
+// silent duplicate is worse than a logged gap: those rows are counted and
+// logged, never replayed.
+func (r *Recorder) abortBatch(ctx context.Context, batch []*usageItem, tx *sql.Tx, cause error, replayTouches bool) {
+	if err := tx.Rollback(); err != nil {
+		r.logRollbackFailure(batch, err)
+		return
+	}
+	if replayTouches {
+		r.retryBatch(batch, cause)
+		return
+	}
+	r.replayRows(ctx, batch)
+}
+
+// replayRows lands a batch whose key touches failed, in ONE fresh transaction
+// and WITHOUT the touches (#213): the rows are what the ledger needs, the
+// stamps are not. It rides the batch's own deadline rather than starting a
+// third bounded pass, so one abandoned loop iteration is still the batch pass
+// plus the salvage pass (see abandonGrace). If even this transaction fails
+// before its commit, the per-event salvage path takes over.
+func (r *Recorder) replayRows(ctx context.Context, batch []*usageItem) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		r.salvage(batch)
+		return
+	}
+	if err := insertBatchRows(ctx, tx, batch); err != nil {
+		if rerr := tx.Rollback(); rerr != nil {
+			r.logRollbackFailure(batch, rerr)
 			return
 		}
+		r.salvage(batch)
+		return
 	}
 	if err := tx.Commit(); err != nil {
-		// Ambiguous: do not replay. Count the rows and say so.
-		rows := batchRows(batch)
-		if n := r.commitFailures.Add(1); n == 1 || n%100 == 0 {
-			log.Printf("usage batch commit failed (%d so far): %v — %d rows lost", n, err, rows)
-		}
+		r.logCommitFailure(batch, err)
 	}
 }
 
@@ -384,6 +467,27 @@ func (r *Recorder) retryBatch(batch []*usageItem, cause error) {
 		log.Printf("usage batch write failed (%d so far): %v — retrying %d events individually", n, cause, len(batch))
 	}
 	r.salvage(batch)
+}
+
+// logCommitFailure reports a batch whose COMMIT failed (#193): ambiguous, so
+// it is counted as lost rather than replayed. Throttled like the rest.
+func (r *Recorder) logCommitFailure(batch []*usageItem, err error) {
+	rows := batchRows(batch)
+	if n := r.commitFailures.Add(1); n == 1 || n%100 == 0 {
+		log.Printf("usage batch commit failed (%d so far): %v — %d rows lost", n, err, rows)
+	}
+}
+
+// logRollbackFailure reports a batch whose ROLLBACK could not be confirmed
+// (#213). Whether any of its rows survived is exactly the question the failed
+// rollback cannot answer, so they are counted as lost and not replayed.
+// Throttled like the rest: a database that fails one rollback fails the next.
+func (r *Recorder) logRollbackFailure(batch []*usageItem, err error) {
+	rows := batchRows(batch)
+	if n := r.rollbackFailures.Add(1); n == 1 || n%100 == 0 {
+		log.Printf("usage batch rollback failed (%d so far): %v — %d rows lost (an unconfirmed rollback cannot be replayed without risking a double bill)",
+			n, err, rows)
+	}
 }
 
 // salvage lands one rolled-back batch's events the way the recorder did
@@ -399,6 +503,11 @@ func (r *Recorder) retryBatch(batch []*usageItem, cause error) {
 func (r *Recorder) salvage(batch []*usageItem) {
 	ctx, cancel := context.WithTimeout(context.Background(), insertTimeout)
 	defer cancel()
+	// Only the events whose rows actually landed are still owed a key touch
+	// (#213): the pre-#193 writer touched a key after that event's row
+	// committed and skipped the touch when the insert failed, so a key the
+	// ledger has no row for must not get stamped here either.
+	landed := make([]*usageItem, 0, len(batch))
 	for i, item := range batch {
 		// Re-check the abandon signal between the batch write and each
 		// replayed event (#64's lesson, moved to the new seam): an iteration
@@ -428,11 +537,13 @@ func (r *Recorder) salvage(batch []*usageItem) {
 			}
 			continue
 		}
+		landed = append(landed, item)
 	}
 	// Key touches are best-effort and ride AFTER the rows: a touch that
 	// cannot land must never be the reason a usage row is missing. Same
-	// coalescing as the batch, same shared deadline.
-	for keyID, ts := range coalesceTouches(batch) {
+	// coalescing as the batch, same shared deadline, and only over the events
+	// that landed (see above).
+	for keyID, ts := range coalesceTouches(landed) {
 		if ctx.Err() != nil {
 			return
 		}

@@ -106,6 +106,38 @@ var fedPerfMaxRows = 200_000
 // query nobody chose to wait for. A var so tests can shrink the bound.
 var fedPerfMaxWindowRows = 1_000_000
 
+// fedPerfWindowGuardSQL builds #192's window-row guard statement: how many
+// rows the window covers, counted through a subquery bounded to maxRows+1.
+//
+// That bound is the guard's own cost (#213). A bare COUNT(*) has to visit
+// every index entry in the window even after the answer is known to exceed the
+// cap, so a ledger past the cap paid a full covering-index walk of everything
+// it retains on every drawer load and *then* got the 400 — the guard's scan
+// was the entire cost of the refused request, and the "~0.5 % of the
+// reconstruction it fronts" figure only holds near the cap. Counting a capped
+// subquery keeps the same index-only walk and lets SQLite stop the coroutine
+// at the cap: on a 300 k-row ledger with an all-time window the refused load
+// went from 5.17 ms to 1.42 ms at a 50 k cap and 0.065 ms at a 1 k cap — the
+// refused cost now tracks the cap instead of the window
+// (fedperf213_bench_test.go). The plan is unchanged in kind (still
+// idx_usage_ts, never 0048's partial overlay, which excludes rows the guard
+// must count — pinned by TestMigrate0048WindowGuardStaysOnUsageTs).
+//
+// The answer is exact up to maxRows+1 and never larger, which is all the guard
+// asks of it: it only ever compares the count against maxRows, so no window's
+// verdict changes.
+func fedPerfWindowGuardSQL(since, until string, maxRows int) (string, []any) {
+	where := `ts >= ?`
+	args := []any{since}
+	uClause, uArgs := untilBound("ts", until)
+	where += uClause
+	args = append(args, uArgs...)
+	// One row past the cap: "more than maxRows" has to stay a difference the
+	// guard can see, and a window sitting exactly on the cap must still pass.
+	args = append(args, maxRows+1)
+	return `SELECT COUNT(*) FROM (SELECT 1 FROM usage_log WHERE ` + where + ` LIMIT ?)`, args
+}
+
 // ErrFedPerfWindow is the honest "window too large" refusal (ocr round):
 // a client-caused condition (window too wide for the ledger behind it), so
 // the API layer maps it to a 4xx with an actionable message instead of an
@@ -267,14 +299,15 @@ func FedPerf(ctx context.Context, db *sql.DB, since, until string, bucketMinutes
 	// the local overlay reads: that is the conservative bound (it caps the
 	// fed leg's range scan too), and it is what keeps the count index-only —
 	// no column outside idx_usage_ts is touched, so the table is never read.
+	// The count runs through a subquery capped at the guard's own bound, so a
+	// window that is already known to be too wide stops costing the whole
+	// window (#213 — see fedPerfWindowGuardSQL).
 	// A cancelled ctx surfaces here as context.Canceled, never as
 	// ErrFedPerfWindow (#187: the handler must still be able to tell a
 	// viewer who navigated away from a ledger that is genuinely too wide).
-	wClause, wArgs := untilBound("ts", until)
+	guardSQL, guardArgs := fedPerfWindowGuardSQL(since, until, fedPerfMaxWindowRows)
 	var windowRows int64
-	if err := db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM usage_log WHERE ts >= ?`+wClause,
-		append([]any{since}, wArgs...)...).Scan(&windowRows); err != nil {
+	if err := db.QueryRowContext(ctx, guardSQL, guardArgs...).Scan(&windowRows); err != nil {
 		return nil, err
 	}
 	if windowRows > int64(fedPerfMaxWindowRows) {
