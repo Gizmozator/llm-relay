@@ -73,6 +73,23 @@ test('a one-entry series with no legend name is named nothing, not "undefined"',
   assert.equal(label, 'Line chart — 00:00 to 01:00. Peak 7 at 01:00.');
 });
 
+test('a chart of several lines does not borrow one of them as its name', () => {
+  // The panel is "Utilization by model", not "llama-3.1-8b": leading a
+  // three-line sentence with whichever line happens to be first would name one
+  // line as if it were the whole chart — the same class of false statement as
+  // the summed Total, in the other direction.
+  const labels = minutes(4);
+  const series = [
+    { label: 'llama-3.1-8b', values: [80, 100, 60, 40] },
+    { label: 'qwen3-32b', values: [10, 20, 30, 40] },
+    { label: '└─ member', values: [5, 5, 5, 5] },
+  ];
+  const { label } = chartSummary({ labels, values: [], label: '', series, format: pct, multi: true });
+  assert.ok(label.startsWith('Line chart — 00:00 to 03:00. 3 series.'), label);
+  assert.ok(!/llama/.test(label.split('3 series.')[0]), `one line was named as the chart: ${label}`);
+  assert.ok(label.includes('Highest: llama-3.1-8b, 100% at 01:00.'), label);
+});
+
 test('the mode the caller names wins over what the arrays look like', () => {
   // LineChart draws `values` when it has no series to draw, and says so; the
   // summary follows that fact instead of re-deriving it from the arrays.

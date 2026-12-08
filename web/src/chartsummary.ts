@@ -228,20 +228,22 @@ export function chartSummary(input: ChartSummaryInput): ChartSummary {
   // one-entry array on the summed path, where a percent-of-one-core chart
   // announced `Total 4,820%`.
   if (seriesMode) {
-    // In series mode the legend name IS the metric: the caller has no single
-    // `label` to offer (Dashboard passes ''), and dropping the name the panel
-    // draws in favour of "Line chart" was half of what #211 heard.
-    const only = datasets[0].label.trim();
-    const head = metric !== '' ? metric : only !== '' ? only : 'Line chart';
     // Exactly one line: the sentence is the line's own — its name, its window,
-    // its peak, its last few points — and never a sum of it.
+    // its peak, its last few points — and never a sum of it. In series mode the
+    // legend name IS the metric: the caller has no single `label` to offer
+    // (Dashboard passes ''), and dropping the name the panel draws in favour of
+    // "Line chart" was half of what #211 heard.
     if (datasets.length === 1) {
+      const only = datasets[0].label.trim();
+      const head = metric !== '' ? metric : only !== '' ? only : 'Line chart';
       return oneLine({ head, span, labels, values: datasets[0].values, format, summed: false });
     }
-    // More than one line: a total across lines is not a figure anyone can use
-    // (summing twelve utilization curves would invent a number the axis never
-    // shows), so the summary names the count, the span, and the one highest
-    // point across every line.
+    // More than one line: no single line's name belongs at the front of the
+    // sentence — leading with one of three would read as the chart's subject.
+    // A total across lines is no more usable: summing twelve utilization curves
+    // would invent a number the axis never shows. So the summary names the
+    // count, the span, and the one highest point across every line.
+    const head = metric === '' ? 'Line chart' : metric;
     let best: { series: string; value: number; index: number } | null = null;
     for (const s of datasets) {
       const p = peakOf(s.values);
