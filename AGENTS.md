@@ -29,7 +29,9 @@ overridable placeholders in config. The maintainer's own registry/style host liv
 in the gitignored `local.mk` (and `.env`), so `make docker-release` and `make css`
 work locally without the host ever entering the repo. The maintainer's name in the
 `LICENSE` and `NOTICE` files is the one intentional personal-name exception. Plan docs use
-`**Owner:** maintainer`, never a personal name. Before pushing, scan the diff's
+`**Owner:** maintainer`, never a personal name. The **git author/committer trailer is
+exempt**: the maintainer's address there is already public on the GitHub profile, and
+history is not rewritten for it — reviewers should not flag it. Before pushing, scan the diff's
 added lines (AGENTS.md is excluded — it names the patterns):
 
 ```bash
