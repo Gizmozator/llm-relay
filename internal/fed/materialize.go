@@ -20,6 +20,7 @@ import (
 	"database/sql"
 	"errors"
 	"strconv"
+	"strings"
 	"sync"
 
 	"llm-relay/internal/store"
@@ -193,6 +194,120 @@ func namespacedName(slug, owner, model string) string {
 	return store.FederatedName(slug, owner, model)
 }
 
+// builtName resolves the canonical name for one spoke-side LOCAL build — the
+// frameNames default branch: a frame that carries no GlobalName (an old hub,
+// or a hub whose stamping never ran). Every other name construction in the
+// tree consults store.FedNameTaken and walks -2/-3 past a taken candidate;
+// this one used to hand the plain candidate out blind, so a collision was
+// resolved by chance instead of by the convention:
+//
+//   - two entries of ONE frame building the same name shared one row: the
+//     second entry's upsert matched the first's row by name and rewrote it in
+//     place, so the first model's row silently took the second model's
+//     upstream and prices (models.name is unique per backend, and the upsert
+//     matches on name first, so nothing raised);
+//   - a name already held by a row on ANOTHER synthetic backend materialized
+//     as a second row under the same string, and name resolution can only
+//     ever find one of them.
+//
+// The walk mirrors stampGlobal's convention exactly — same builder, same -2
+// suffix, same "a row this entry already owns is not a collision" arms — so a
+// name is chosen the same way on either side of the wire:
+//
+//   - a row this entry already owns on this backend KEEPS its name: the
+//     candidate itself (already migrated) or a <candidate>-N this entry was
+//     uniquified to on an earlier frame, found through the alias/wire name the
+//     frame gives it. That is what makes a suffixed name STABLE across frames
+//     instead of re-drawn on every push (a re-drawn name would leave the old
+//     row to the prune and churn the model id);
+//   - a candidate a LOCAL group or local public model owns is NOT suffixed
+//     past: the documented collision policy is to skip and let the admin
+//     rename, so localOwned reports it and the caller's FedModelCollision
+//     check logs the usual warning;
+//   - a DB failure is an error, never a guess: the caller keeps the previous
+//     row and degrades the frame, so no prune runs on an unverified name.
+//
+// handed is the set of names this frame already handed out (the upserts run
+// entry by entry, so a name the frame just claimed is invisible to the DB-side
+// check until the next entry) — the same guard stampGlobal keeps.
+func (m *materializer) builtName(backendID int64, slug string, cm CatalogModel,
+	handed map[string]bool) (name string, localOwned bool, err error) {
+	candidate := namespacedName(slug, cm.Owner, cm.Name)
+	id, cur, found, err := store.PeerModelRowByName(m.db, backendID, candidate, cm.Name)
+	if err != nil {
+		return "", false, err
+	}
+	// The row this entry already owns: named exactly the candidate (already
+	// migrated) or a <candidate>-N this entry was uniquified to. The variant
+	// test is what keeps a sibling entry's row out of reach: two entries of one
+	// frame may share the frame's plain name (so the alias arm below matches
+	// whichever row landed first) while their candidates differ by owner.
+	if found && cur != cm.Name && !handed[cur] && isBuiltVariant(cur, candidate) {
+		handed[cur] = true
+		return cur, false, nil
+	}
+	exclude := int64(0)
+	if found && cur == cm.Name {
+		exclude = id // the pre-namespacing row being renamed: not a collision
+	}
+	final := candidate
+	for n := 2; ; n++ {
+		taken, err := store.FedNameTaken(m.db, final, exclude)
+		if err != nil {
+			return "", false, err
+		}
+		if !taken && !handed[final] {
+			break
+		}
+		if taken && final != candidate && !handed[final] {
+			// A suffixed name this backend already carries is THIS entry's own
+			// row from an earlier frame (the candidate is unique to its
+			// owner+name, and an earlier entry of this frame would be in
+			// handed) — keep it instead of walking on to a fresh suffix.
+			ownID, own, ownFound, err := store.PeerModelRowByName(m.db, backendID, final, cm.Name)
+			if err != nil {
+				return "", false, err
+			}
+			if ownFound && own == final && ownID != exclude {
+				break
+			}
+		}
+		if final == candidate {
+			// The plain candidate is claimed. If a local group or local public
+			// model owns it the answer is the documented skip, not a suffix:
+			// hand the candidate back and let the caller's collision check say
+			// why (and log it) exactly as before.
+			if _, bad, cerr := store.FedModelCollision(m.db, final); cerr != nil {
+				return "", false, cerr
+			} else if bad {
+				return final, true, nil
+			}
+		}
+		final = candidate + "-" + strconv.Itoa(n)
+	}
+	handed[final] = true
+	return final, false, nil
+}
+
+// isBuiltVariant reports whether row is a name this entry's candidate could
+// legitimately have been uniquified to: the candidate itself, or the candidate
+// with one -N suffix (never a deeper path or another owner's name).
+func isBuiltVariant(row, candidate string) bool {
+	if row == candidate {
+		return true
+	}
+	rest, ok := strings.CutPrefix(row, candidate+"-")
+	if !ok || rest == "" {
+		return false
+	}
+	for _, r := range rest {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // frameNames resolves the canonical name, compat alias and legacy plain
 // name for one frame entry on THIS box:
 //
@@ -205,7 +320,9 @@ func namespacedName(slug, owner, model string) string {
 //     rewrites forwarded requests back to.
 //   - spoke side, no GlobalName (hub-local rows, or an old hub): build
 //     <slug>/<owner>/<model> locally; the alias is the frame's plain name,
-//     the name the hub serves it under.
+//     the name the hub serves it under. frameNames itself is a pure string
+//     builder — the caller resolves a collision on this name through
+//     builtName (#170).
 //   - hub side, no GlobalName (stamping failed this frame): plain name, no
 //     alias — today's shape, the next frame migrates.
 //
@@ -297,8 +414,35 @@ func (m *materializer) applyModels(backendID int64, models []CatalogModel, slug 
 	}
 	degraded := !authoritative
 	keep := make([]string, 0, len(models))
+	// Names this frame has already handed out to a locally built name (see
+	// builtName): the upserts run entry by entry, so the DB-side name-free
+	// check cannot see a name an earlier entry of this frame just claimed.
+	handed := map[string]bool{}
 	for _, cm := range models {
 		canonical, alias, legacy := frameNames(slug, cm)
+		if slug != "" && cm.GlobalName == "" {
+			// Spoke side, local build (#170): the one name construction in the
+			// tree that used to skip the name-free check. Resolve it the way
+			// every other path does so a collision materializes under a stable
+			// suffix instead of sharing (and rewriting) another row.
+			final, localOwned, err := m.builtName(backendID, slug, cm, handed)
+			switch {
+			case err != nil:
+				// Transient: the candidate is unverified, so the entry neither
+				// upserts nor claims a name. Keep the previous row and degrade
+				// the frame — a prune on names this frame could not verify would
+				// disable rows the provider is still advertising.
+				m.logf("fed: name-free check for locally built %q: %v (keeping previous row)", canonical, err)
+				degraded = true
+				keep = append(keep, canonical)
+				continue
+			case localOwned:
+				// A local group or local public model owns the plain name: the
+				// collision check below logs the documented skip.
+			default:
+				canonical = final
+			}
+		}
 		if slug == "" && cm.GlobalName == "" {
 			// Hub side, unstamped entry: the plain name is a placeholder,
 			// not a claim. A row already migrated to its namespaced name
