@@ -1707,6 +1707,66 @@ func PeerGlobalNames(db *sql.DB, peerID int64) (map[string]string, error) {
 	return out, rows.Err()
 }
 
+// PeerGlobalNamesByUID is the IDENTITY-keyed sibling of PeerGlobalNames
+// (#215): the same origin-row → hub-canonical-name mapping, keyed by each
+// row's origin model identity (models.model_uid, #169) instead of its wire
+// name. The relay needs the second key because the wire key COLLIDES on
+// exactly the shape #208 made legal: two rows of one origin sharing the
+// frame's plain name carry the SAME fed_wire_name, so a wire-keyed stamp
+// hands both relayed entries the surviving row's canonical name and the
+// destination upserts them onto ONE row — one model where the origin
+// advertised two. The identity does not collide (every origin row mints its
+// own UUID), so an entry carrying one resolves to its OWN row's name.
+// Rows with no identity (a pre-#169 sender, or a merged group entry, which
+// has no single origin row to publish one from) stay out of this map: the
+// wire map still covers them, with its documented last-writer-wins
+// residual for same-wire pairs.
+func PeerGlobalNamesByUID(db *sql.DB, peerID int64) (map[string]string, error) {
+	rows, err := db.Query(`SELECT COALESCE(m.model_uid,''), m.name FROM models m
+		JOIN backends b ON b.id=m.backend_id
+		WHERE b.base_url=? AND COALESCE(m.model_uid,'') <> ''`, PeerBackendURL(peerID))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var uid, canonical string
+		if err := rows.Scan(&uid, &canonical); err != nil {
+			return nil, err
+		}
+		out[uid] = canonical
+	}
+	return out, rows.Err()
+}
+
+// LinkGlobalNamesByUID is the peering mirror of PeerGlobalNamesByUID (#215),
+// reading one link's materialized backend (the peer://p<link> rows the
+// partner's share frame produced). Same rule: the identity key is what
+// survives a same-wire pair the wire key cannot tell apart — and the peering
+// share path (PeerLinkShareModels) is the LIVE producer of that pair, since
+// unlike the spoke publish set it does not dedupe names. Both readers live
+// here, beside PeerGlobalNames rather than beside their wire-name twins, so
+// one push's two naming reads sit together.
+func LinkGlobalNamesByUID(db *sql.DB, linkID int64) (map[string]string, error) {
+	rows, err := db.Query(`SELECT COALESCE(model_uid,''), name FROM models
+		WHERE backend_id=(SELECT id FROM backends WHERE base_url=?)
+		  AND COALESCE(model_uid,'') <> ''`, PeerBackendURLLink(linkID))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var uid, canonical string
+		if err := rows.Scan(&uid, &canonical); err != nil {
+			return nil, err
+		}
+		out[uid] = canonical
+	}
+	return out, rows.Err()
+}
+
 func orDefault(v, def int64) int64 {
 	if v == 0 {
 		return def
