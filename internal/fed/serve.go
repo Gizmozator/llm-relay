@@ -886,11 +886,13 @@ func (w *tailWindow) bytes() []byte {
 	return out
 }
 
-// fedMeterTimeout bounds a transit metering insert (#136). meterTransit and
-// meterTransitLink run detached from any request context, so their writes
-// carry this deadline instead of none: with a 4-connection pool, inserts
-// parked on a wedged write lock would stall every other query in the
-// process. Same bound as the usage recorder's insertTimeout.
+// fedMeterTimeout bounds the SYNCHRONOUS transit metering fallback (#136):
+// when no usage recorder is wired (a Manager built directly in a unit test),
+// meterPair inserts the pair inline under this deadline instead of none, so a
+// wedged write lock cannot park the caller forever. On the production path the
+// pair goes to the recorder and this bound is not on the request path at all —
+// the recorder's own insertTimeout covers its writes. Same bound as the usage
+// recorder's insertTimeout.
 const fedMeterTimeout = 10 * time.Second
 
 // meterTransit writes the hub's double-entry pair for one completed
@@ -1000,19 +1002,14 @@ func (m *Manager) meterTransit(fromPeer, targetPeer int64, mt *transitMeter) {
 	// already carries the busy window, so the credit leg is stamped — otherwise
 	// the hub's utilization of a transit model reads 2× the serving spoke's.
 	served.FedCredit = true
-	// #136: these writes run detached from any request ctx, so they carry
-	// their own deadline — a wedged write lock must not park the metering
-	// goroutine (and one of the four pooled conns) forever.
-	// #167: ONE transaction for the pair — two separate inserts could leave the
-	// stamped credit leg alone when the consumed insert failed (zero busy
-	// windows for a real occupation). The tx holds one conn for the pair, the
-	// same peak the two sequential inserts reached, and the ctx bounds the
-	// whole thing including conn acquisition and the BEGIN lock wait.
-	ctx, cancel := context.WithTimeout(context.Background(), fedMeterTimeout)
-	defer cancel()
-	if err := store.InsertUsagePair(ctx, m.db, &consumed, &served); err != nil {
-		m.opts.Log.Printf("fed: transit pair: %v", err)
-	}
+	// #194: hand the pair to the usage recorder instead of inserting it here.
+	// The pump used to run InsertUsagePair on the requester's tail — BEGIN
+	// IMMEDIATE + two inserts + COMMIT, worst when the write lock is held by a
+	// retention purge or a fairness poll — so every spoke→spoke transit paid that
+	// lock wait before its terminal frame was forwarded. SubmitPair is
+	// non-blocking and pair-atomic: the recorder lands both legs in one
+	// transaction (#167) or drops the whole pair under saturation, never one leg.
+	m.meterPair("fed: transit pair", &consumed, &served)
 }
 
 // meterTransitLink writes this hub's ledger pair for one completed
@@ -1108,14 +1105,9 @@ func (m *Manager) meterTransitLink(fromPeer, linkID int64, mt *transitMeter) {
 	// #165: same pair, same rule as meterTransit — the consumed leg carries the
 	// busy window, the credit leg is stamped so it does not add a second one.
 	served.FedCredit = true
-	// #136: own deadline for the same reason as meterTransit.
-	// #167: one transaction for the pair, same as meterTransit — a failed leg
-	// rolls both back instead of stranding the stamped credit leg.
-	ctx, cancel := context.WithTimeout(context.Background(), fedMeterTimeout)
-	defer cancel()
-	if err := store.InsertUsagePair(ctx, m.db, &consumed, &served); err != nil {
-		m.opts.Log.Printf("fed peering: transit pair: %v", err)
-	}
+	// #194: hand the pair to the recorder, same as meterTransit — the peering
+	// pump's tail no longer waits on the write lock to write the pair.
+	m.meterPair("fed peering: transit pair", &consumed, &served)
 }
 
 // fedRefusedPath reports whether a tunneled path names an endpoint the

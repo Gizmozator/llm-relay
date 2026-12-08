@@ -209,6 +209,11 @@ func run() error {
 	// the origin peer's hub-side owner (ticket #26): the manager consults
 	// the proxy's cached red verdict before forwarding them.
 	fedMgr.SetRedGate(ph.RedCheckUser)
+	// Transit metering hands its double-entry pair to the same recorder the
+	// proxy uses (#194), so the transit pump never blocks on the write lock
+	// to write the pair. The recorder drains after fedMgr.Close (defer order
+	// below), so a pair submitted during shutdown is still drained.
+	fedMgr.SetMeter(rec)
 	apiSrv.Flight = ph.Flight
 	// Admission queue view for the live dashboard (ticket #33). The Manager
 	// methods are nil-safe, so a nil gate wires through as "nothing queues".
