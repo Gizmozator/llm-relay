@@ -257,6 +257,18 @@ requests latency is the full stream wall time including queue wait, so the fed-v
 gap is effectively the WAN+tunnel cost. Hub-side only (a spoke's rows carry no per-peer
 attribution); engine occupancy stays on the **Dashboard**.
 
+The latency figures are exact, not sampled: **p95 is the nearest-rank
+percentile** — the value at index `ceil(0.95·n)` of that bucket's sorted
+latencies — computed over every request that completed in the bucket. That
+exactness has a price the drawer pays out loud: the local overlay reads every
+non-fed row the window covers, so a window wider than the endpoint's ceiling
+answers **400 “fed perf window too large — narrow the time range”**, and the
+drawer says so in its failed-refresh banner over the figures from the last
+window that did load. It is a refusal with a next step, never a silently
+shortened chart (#192). Narrowing the range — or picking a month instead of
+**all time** — is the operator's lever; the ceiling itself is a build-time
+constant, not a page setting.
+
 The charts and cards name the window they cover with the interval the server actually
 bounded — `6 Nov 2026, 14:23 → now (UTC)` for a rolling window, `1–30 Nov 2026 (UTC)`
 for a month — the same statement the fairness panel and the Usage page make, so the
