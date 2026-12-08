@@ -58,17 +58,19 @@ test('#181 the arm explains what rotating costs the peer', () => {
   assert.match(title, /new token/i, 'names what ends the lockout');
 });
 
-test('#181 an arm belongs to one row and one action (it cannot be inherited)', () => {
+test('#181 the two arms are namespaced per action (defensive against #148)', () => {
   // ConfirmButton keeps its arm in its own fiber, and a fiber is reused by
-  // key. The Servers rows are keyed by peer id, but the cell holds TWO
-  // ConfirmButtons as positional siblings, so both are keyed off the row's
-  // identity plus their own action: an arm made for one peer can never be
-  // handed to another row after a poll lands, and Rotate's arm can never be
-  // inherited by Delete (the #148/#180 lesson from the Keys page, where the
-  // live→revoked swap handed an armed Revoke to the Delete button).
+  // key. The Servers rows are keyed by peer id (<Fragment key={p.id}>), and
+  // both buttons render unconditionally in a fixed order, so React matches
+  // rotate→rotate and delete→delete by index: a poll cannot hand one row's arm
+  // to another row today, with or without these keys. The action namespace is
+  // defensive — it keeps the two arms disjoint so a conditional sibling added
+  // to this cell later cannot hand Rotate's arm to Delete, the #148 shape from
+  // the Keys page (keyRows.ts: Revoke and Delete share one cell and exactly one
+  // renders, so the live→revoked swap handed an armed Revoke to Delete).
   const cell = actionsCell();
-  assert.match(cell, /key=\{`peer-\$\{p\.id\}-rotate`\}/, 'the rotate arm is keyed on row identity');
-  assert.match(cell, /key=\{`peer-\$\{p\.id\}-delete`\}/, 'the delete arm is keyed the same way');
+  assert.match(cell, /key=\{`peer-\$\{p\.id\}-rotate`\}/, 'the rotate arm key carries the row id and its own action');
+  assert.match(cell, /key=\{`peer-\$\{p\.id\}-delete`\}/, 'the delete arm key is namespaced so the two arms stay disjoint');
 });
 
 test('#181 confirming still does exactly what the old click did', () => {

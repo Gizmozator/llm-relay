@@ -754,14 +754,18 @@ export default function AdminFederationPage() {
                             tunnel drops the moment the token changes and it
                             cannot dial back in until its owner pastes the new
                             one — so one click must not do it. Same shape as
-                            the peering drawer's Rotate. Both buttons in this
-                            cell key their arm on the row's identity plus
-                            their own action: ConfirmButton keeps the arm in
-                            its fiber and a fiber is reused by key, so an arm
-                            made for one peer must never be handed to another
-                            row by a poll, and Rotate's arm must never be
-                            inherited by Delete (the #148/#180 lesson from
-                            the Keys page). */}
+                            the peering drawer's Rotate. ConfirmButton keeps
+                            its arm in its own fiber and a fiber is reused by
+                            key. The row's own key (<Fragment key={p.id}>)
+                            already matches rotate→rotate and delete→delete by
+                            index across a poll, so no arm crosses rows here
+                            today. The action namespace on each button key is
+                            defensive: it keeps the two arms disjoint so a
+                            conditional sibling added to this cell later cannot
+                            hand one button's arm to the other — the #148 shape
+                            on the Keys page, where Revoke and Delete share a
+                            cell and the live→revoked swap handed an armed
+                            Revoke to the Delete button. */}
                         <ConfirmButton
                           key={`peer-${p.id}-rotate`}
                           label="Rotate token"

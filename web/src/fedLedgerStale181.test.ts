@@ -29,9 +29,15 @@ test('#181 a failed ledger poll says so instead of reading as live', () => {
   // The gate is a FAILED poll AND retained data: an in-flight refetch is not a
   // failure (#115 — a silent background refresh must not blink), and with no
   // data there is nothing stale to show (the no-data Banner already covers it).
+  // Either spelling of "failed poll over a retained payload" satisfies the pin:
+  // this page's `error && data`, or the house idiom `stale && error` that
+  // staleNote115.test.ts pins elsewhere for this page family — `isStale` is
+  // hasData && (loading || hasError), so below the no-data return the two
+  // tests are identical. The gate still has to GATE on something: a bare
+  // `stats.error` (no retained-data term) fails the pin, and would blink.
   assert.match(
     ledger,
-    /stats\.error && stats\.data \?\s*\(\s*<Banner>/,
+    /stats\.(error && stats\.data|stale && stats\.error)\s*\?\s*\(\s*<Banner>/,
     'the note is gated on a failed poll over a retained payload',
   );
   assert.match(
