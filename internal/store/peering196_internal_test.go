@@ -562,6 +562,11 @@ func TestFedPeerRedCheckServedFoldPlan(t *testing.T) {
 // assertions, run against the pre-#196 statement, must FAIL. A plan pin that
 // passed both ways would be pinning nothing.
 //
+// Note for whoever reads the plan after 0048: the retired statement's plan is not
+// what #196 recorded, because a second partial index on usage_log lets SQLite
+// decompose its OR-ed stamp test. The live fold's pin is unaffected; only the
+// foil moved, and the separation this test relies on is named below.
+//
 // It also checks the one thing the pin's doc claims about being narrower than the
 // draft it replaced: that the old plan's per-row rowid seeks ride its LEFT-JOIN
 // lines, so banning LEFT-JOIN alone still separates the two shapes. If that ever
@@ -573,9 +578,18 @@ func TestFedPeerRedCheckServedFoldPlanRejectsJoinForm(t *testing.T) {
 	plan := servedFoldPlan(t, s.d, oldServedFoldJoin+` AND u.ts<?`,
 		foldSince, PeerBackendURLLink(s.linkID), s.linkID, foldUntil)
 	text := strings.Join(plan, "\n")
-	if planNamesIndex(plan, "idx_usage_link_ts") {
-		t.Errorf("the old OR-ed shape now picks idx_usage_link_ts — the #196 premise (a stamp test buried "+
-			"in an OR cannot use the partial index) no longer holds, re-read the pin before trusting it.\nPlan:\n%s", text)
+	// #196's premise was that a stamp test buried in an OR cannot reach the partial
+	// stamped index. It held until 0048: once a second partial index exists that the
+	// other arm can satisfy, SQLite decomposes the OR (MULTI-INDEX OR) and reaches
+	// idx_usage_link_ts after all. That is a plan change for a statement this repo no
+	// longer runs — the live fold is the split one, pinned by
+	// TestFedPeerRedCheckServedFoldPlan — so the premise is recorded as
+	// index-dependent here rather than re-asserted. What still separates the two
+	// shapes, and what the checks below keep verifying, is the per-row LEFT-JOIN
+	// catalog seek.
+	if planNamesIndex(plan, "idx_usage_link_ts") && !strings.Contains(text, "MULTI-INDEX OR") {
+		t.Errorf("the old OR-ed shape picks idx_usage_link_ts without decomposing the OR — neither the #196 "+
+			"premise nor 0048's MULTI-INDEX OR explains this plan; re-read the pin before trusting it.\nPlan:\n%s", text)
 	}
 	if !strings.Contains(text, "LEFT-JOIN") {
 		t.Errorf("the old shape's plan shows no LEFT-JOIN — the #196 plan pin would no longer distinguish the "+

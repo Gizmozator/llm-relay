@@ -98,6 +98,89 @@ One cost the served fold hides: it binds the index's leading column only through
 
 Partial only works if the planner can prove the query's `WHERE` implies the index predicate, and every reader that filters on one stamp alone either names a counterparty (`fed_link_id=?`, `fed_peer_id > 0`) or writes `IS NOT NULL` — so it does, including the `> 0` shape where SQLite has to derive NOT NULL from the comparison. The one reader that does not qualify is `store.FedUserTotals`' by-user fold, which writes `fed_link_id IS NOT NULL` **inside an OR** (`(u.user_id > 0 OR u.fed_link_id IS NOT NULL)`, `internal/store/fedstats.go`): the planner cannot prove the index predicate from that, so that fold keeps its old `idx_usage_ts` plan — not broken by 0047, just not helped by it. The same trap caught `FedPeerRedCheck`'s **served** fold, which buried its `fed_link_id` test in an `OR` across three `LEFT JOIN`s: 0047's indexes could not reach it and it stayed at ~270 ms on the request path; #196 split it into two arms so the stamp test stands alone and really seeks `idx_usage_link_ts` ([peering.md](peering.md) → *Serving & ledger*). `TestMigrate0047FedIndexesAreUsed` pins the `EXPLAIN QUERY PLAN` of both real shapes and of the calendar-window form; `TestMigrate0047LeavesPlainRowsUnindexed` pins that an unstamped row still costs nothing. An index on `fed_direction` was measured and does **not** help (`''` is the majority value, `!= ''` is a negation) and is deliberately not there.
 
+## Fed-perf overlay index (migration 0048, #207)
+
+`usage_log`'s fifth index, `idx_usage_local_ts_lat ON (ts, latency_ms) WHERE
+fed_direction = ''`, exists so the Fed-performance local overlay stops paying a
+rowid lookup per row: the pass reads `ts` and `latency_ms` out of the index instead
+of seeking `idx_usage_ts` and throwing every rowid back at the table. Read-side
+numbers — see [federation.md](federation.md) — *Fed performance reconstruction*;
+this section is the side that lands on the write path, because that is the
+expensive half.
+
+**Write cost, and why it is acceptable.** Every index entry is maintained inside
+the recorder's insert, and the recorder is the ceiling on all metering — when it
+falls behind it drops usage rows. Measured through the recorder's real write shape
+(`InsertUsageContext` + `TouchKeyContext`, one transaction each, one writer) on a
+grown ledger, fresh fixture per configuration, median of 4 runs: saturation
+throughput **18 762 → 17 046 events/s (−9.1 %)**, per event 48 → 53 µs median
+and 172 → 187 µs p99. Against the ~1 k requests/day a busy homelab hub offers,
+17 046/s is three orders of magnitude of headroom either way, and a burst that fills
+the recorder's whole 1 024-slot queue drains with zero drops on both sides. The
+number that would have made this a bad trade is 20 %.
+
+**Size and startup.** 3.20 MiB at 135 000 rows, 35.96 MiB at 1 500 000 — about 12 %
+on top of the file, forever, on the one table retention does not bound. `DROP
+INDEX` does not return it to the filesystem (freelist pages, the file keeps its
+high-water mark), so the only way back down is retention or a rebuild. The build
+itself runs inside `db.Migrate`'s transaction before any listener accepts traffic:
+70 ms at 135 000 rows, 762 ms at 1 500 000, about 0.5 µs per row. Readers keep
+working during it (WAL: a 312 000-row count finished in 54 ms next to a build in
+flight); writers wait (measured: 180 ms, landing after the commit). Because the DSN
+sets `busy_timeout(5000)`, a build past five seconds makes a second process sharing
+the file fail startup with `SQLITE_BUSY` instead of queueing — roughly 10 million
+rows, which a box with years of history and retention=forever reaches. A crash
+mid-build is safe: the index and its `schema_version` row commit together or not at
+all, so a killed boot leaves an intact file with no half-built index and the next
+boot finishes the job (`TestMigrate207CrashMidIndexBuild`).
+
+**What else it does to the planner.** Six other readers also write `WHERE
+fed_direction = ''`, and a partial index is eligible for every query whose
+predicate the planner can prove implies it — `fedOwnUsage`, `fedServerOwnedUsage`,
+`FedUserTotals`' local pass, `FedLocalOnlyUsers`, `FedConsumedSlice` and the
+peering served fold. They aggregate columns this index does not carry, so being
+lured onto it means the rowid lookup the index exists to remove. Measured on a
+200 000-row hub-shaped ledger at 30 d, median of 4 per cell
+(`fedperf207_collateral_bench_test.go`): the served fold gets **1.81x** and the
+consumed slice **1.20x**, `FedUserTotals` and the OWN hub hold their medians at
+1.01–1.03x, and the OWN passes plus `FedLocalOnlyUsers` occasionally pick a plan
+that costs them up to **0.76x** of their old time — run to run, not deterministically.
+That trade was accepted for the heaviest read in the backend, and
+`TestMigrate0048LedgerReadPlanDrift` fails if the planner ever chooses a third
+option nobody measured. The #192 window-row guard is the one read that must not
+move (it counts rows the index excludes) and
+`TestMigrate0048WindowGuardStaysOnUsageTs` keeps it on `idx_usage_ts`. One plan
+moved outside the fed panels: the pre-#196 served-fold statement that
+`peering196_internal_test.go` keeps as a plan-pin foil now decomposes its OR-ed
+stamp test (MULTI-INDEX OR over this index and `idx_usage_link_ts`), which is what
+#196 recorded as impossible. The live fold is the split one and its pin is
+unaffected; the teeth-check names the decomposition it sees now.
+
+**Why the predicate is not narrower**, which is the shape most likely to be proposed
+again. Predicating on the overlay's own junk-ts guard — `WHERE fed_direction = ''
+AND unixepoch(ts) IS NOT NULL` — makes the index invisible to all six readers above
+(their plans come back byte-identical, timings 0.94–0.97x with no coin flip) and
+measures *better* on the overlay: 1.64x at 30 d against 1.57x. It is not shippable,
+because a partial index predicate may not call a non-deterministic function and
+`unixepoch(X)` is non-deterministic whenever X is a constant SQLite reads as a
+clock: with that index, `INSERT INTO usage_log(ts, endpoint)
+VALUES(''now'',''chat'')` fails at prepare time with `non-deterministic use of
+unixepoch() in an index`. `CREATE INDEX` still succeeds, so the schema change looks
+applied and only the insert fails, far from its cause. The recorder binds real
+timestamps and never sees it; `internal/db`'s own migration test does.
+`TestMigrate0048LiteralNowStillInserts` is the pin.
+
+**Measured and rejected as well:** the six-column index the ticket sketched
+(`ts, fed_direction, latency_ms, prompt_tokens, completion_tokens, cost_total`)
+costs 65 % more index (62.1 vs 36.0 MiB at 1.5 M rows), builds slower (1.06 s vs
+762 ms), writes slightly worse, and reads no better — the overlay never touches
+tokens or cost. A non-partial `(ts, latency_ms)` index measured *worse than no
+index* at 30 d (0.65–0.97x) while costing the most to write. Harnesses:
+`internal/store/fedperf207_bench_test.go`,
+`internal/store/fedperf207_collateral_bench_test.go`,
+`internal/db/migration207_test.go` (all benchmarks; `make ci` does not pay for
+them).
+
 ## Retention
 
 Setting `usage_retention_days` (settings table): `0`=forever (default — upgrading must never delete history), else 30..3650 (`retentionMinDays/MaxDays`; junk/unparseable reads as forever). Rows with `ts < now−days` (strict) are purged; comparison is lexicographic on RFC3339 UTC.

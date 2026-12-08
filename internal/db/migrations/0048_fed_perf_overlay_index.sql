@@ -1,0 +1,154 @@
+-- 0048: the fed-perf local overlay stops paying a rowid fetch per row (#207).
+--
+-- The overlay is the heaviest read in the backend. FedPerf's local leg folds
+-- every plain row (fed_direction = '') in the window into a per-bucket latency
+-- distribution in SQL, and it reads the ledger through idx_usage_ts: that index
+-- carries ts and a rowid, so for every row the pass touches it throws the rowid
+-- back at the table to fetch latency_ms. #192 measured that fetch as the bill —
+-- an index range scan plus rowid lookups cost 400 ms where a full scan of the
+-- same ledger cost 69 ms — and shipped the window cap (fedPerfMaxWindowRows)
+-- instead of an index, because a schema change on the largest table in the box
+-- has to be paid for. This is that index, and these are its prices. Every figure
+-- below was re-measured for #207 on ledgers built from these migrations; medians
+-- over 4-7 runs, harnesses fedperf207_bench_test.go,
+-- fedperf207_collateral_bench_test.go and migration207_test.go.
+--
+-- WHAT IT BUYS. On #192's own fixture shape (135 000 rows over 120 days, 78 %
+-- plain), the overlay pass alone:
+--
+--   overlay,  1 d window     5.7 ms ->  4.2 ms
+--   overlay,  7 d window    28.0 ms -> 17.7 ms
+--   overlay, 30 d window   116.9 ms -> 73.7 ms   (#192 quoted 115 -> 74)
+--   overlay, all-time      502.9 ms -> 326.8 ms  (#192 quoted 493 -> 319)
+--
+-- so #192's numbers reproduce on a second fixture. The win grows with the ledger:
+-- on 1 500 000 rows over three years the same pass goes 178.9 -> 89.3 ms at 30 d
+-- (2.0x) and 7 005 -> 3 746 ms all-time (1.87x). End to end, the whole
+-- store.FedPerf call at 30 d goes 136.3 -> 107.8 ms (1.26x). EXPLAIN QUERY PLAN
+-- says why: the pass stops being `SEARCH usage_log USING INDEX idx_usage_ts
+-- (ts>?)` and becomes `SEARCH usage_log USING COVERING INDEX
+-- idx_usage_local_ts_lat (ts>?)`. The two `USE TEMP B-TREE FOR ORDER BY` steps
+-- stay — they are the window pass itself, and #192 proved collapsing them moves
+-- nothing.
+--
+-- WHAT IT COSTS THE WRITE PATH, which is the reason this is a decision and not an
+-- improvement. Every index on usage_log is maintained inside the usage recorder's
+-- insert, and the recorder is the ceiling on all metering: when it falls behind it
+-- drops usage rows. Measured through the recorder's real write shape
+-- (store.InsertUsageContext + store.TouchKeyContext, one transaction each, one
+-- writer — what internal/usage/recorder.go does today), fresh fixture per shape so
+-- no leg inherits the previous one's bigger table, median of 4 runs per shape:
+--
+--   insert+touch, saturation   18 762 -> 17 046 ev/s   (-9.1 %)
+--   per event, median              48 us -> 53 us
+--   per event, p99                172 us -> 187 us
+--
+-- 9.1 % of the ceiling — and the ceiling is the wrong thing to compare it
+-- against. 17 046 events/s is ~1.5 billion rows a year against the ~1 k/day a busy
+-- homelab hub offers: three orders of magnitude of headroom either way, and a burst
+-- that fills the recorder's whole 1 024-slot queue drains with zero drops on both
+-- sides. The figure that would make this a bad trade is 20 %, and it is not 20 %.
+-- Worth repeating when the recorder's write path changes: this cost is per row and
+-- does not amortise, so batching inserts raises the index's share of the remaining
+-- insert cost even while it lowers the total.
+--
+-- WHAT IT COSTS IN BYTES. 3.20 MiB at 135 000 rows, 35.96 MiB at 1 500 000 — about
+-- 12 % on top of the file, forever, on the one table retention does not bound
+-- (retention defaults to forever). Dropping it later does not hand the space back
+-- to the filesystem: the pages go to the freelist and the file keeps its
+-- high-water mark.
+--
+-- WHAT IT COSTS AT STARTUP. db.Migrate runs this file in one transaction with
+-- _txlock=immediate, before any listener accepts traffic, so the box is down for
+-- the build and holds the write lock through it: 70 ms at 135 000 rows, 762 ms at
+-- 1 500 000 — about 0.5 us per row. Readers are unaffected while it runs (WAL: a
+-- 312 000-row count finished in 56 ms next to a build in flight) and a second
+-- writer waits for it (measured: it waited 129 ms and landed after the commit).
+-- But the DSN's busy_timeout is 5 000 ms, so a build past five seconds makes
+-- anything else sharing the file fail with SQLITE_BUSY rather than queue: that is
+-- roughly 10 million rows, which a box with years of history and retention=forever
+-- does reach, and for that box a concurrent second boot is refused. Pinned by
+-- TestMigrate207IndexBuildSerializesWriters and
+-- TestMigrate207WriteLockWaitsOutBusyTimeout.
+--
+-- A crash mid-build is survivable, and that is the transaction's doing rather than
+-- the index's: SIGKILLing a process with CREATE INDEX in flight leaves a file that
+-- passes integrity_check, with no half-built index and no schema_version row, and
+-- the next Migrate finishes the job (TestMigrate207CrashMidIndexBuild). Note the
+-- corollary: like 0047 this is a plain CREATE INDEX, so an operator who made the
+-- index by hand first fails startup loudly instead of recording a migration whose
+-- effect is missing. Drop theirs before upgrading.
+--
+-- WHAT ELSE THE PLANNER STARTS USING, and this is the part that was not obvious
+-- before measuring. A partial index is eligible for any query whose WHERE the
+-- planner can prove implies the index predicate, and `WHERE fed_direction = ''` is
+-- written by six other readers — store.fedOwnUsage, fedServerOwnedUsage,
+-- FedUserTotals' local pass, FedLocalOnlyUsers, FedConsumedSlice and the peering
+-- served fold. Being lured here means a rowid fetch for the columns this index
+-- does not carry, which is exactly the cost this migration exists to remove from
+-- the overlay. On a 200 000-row hub-shaped ledger, 30 d window, one no-index
+-- baseline, median of 4 per cell:
+--
+--   read                       no index    this index
+--   FedOwnUsageHub                64.0 ms     62.5 ms  (1.02x)
+--   FedOwnUsageSpoke              81.8 ms     84.3 ms  (0.97x, worst run 0.76x)
+--   FedServerOwnedUsageHub        63.3 ms     62.8 ms  (1.01x)
+--   FedServerOwnedUsageSpoke      55.2 ms     30.5 ms  (1.81x)
+--   FedUserTotals                211.4 ms    206.0 ms  (1.03x)
+--   FedLocalOnlyUsers             75.1 ms     76.2 ms  (0.99x, worst run 0.76x)
+--   FedConsumedSlice              39.0 ms     32.5 ms  (1.20x)
+--   FedPerf (whole call)         136.3 ms    107.8 ms  (1.26x)
+--
+-- Two of them get materially faster, the rest hold their medians, and two of them
+-- (the OWN passes) occasionally pick a plan that costs them up to a quarter of
+-- their time — run-to-run, not deterministic, which is why the medians are the
+-- honest summary and the worst runs are named next to them. That is accepted:
+-- these are on-demand panel reads, the heaviest read in the backend gets 1.57x,
+-- and there is no way to keep the overlay off a covering index without the
+-- predicate trick below. The window-row guard (#192) is the one read that must NOT
+-- move — it counts rows this index excludes — and
+-- TestMigrate0048WindowGuardStaysOnUsageTs pins it on idx_usage_ts.
+--
+-- One more plan moved, for completeness: the pre-#196 served-fold statement that
+-- internal/store/peering196_internal_test.go keeps around as a plan-pin foil now
+-- decomposes its OR-ed stamp test (MULTI-INDEX OR over this index and
+-- idx_usage_link_ts), which is what #196 recorded as impossible. The live fold is
+-- the split one and its pin is untouched; only the retired foil moved, and the
+-- teeth-check now names the decomposition it sees.
+--
+-- WHY THE PREDICATE IS NOT `fed_direction = '' AND unixepoch(ts) IS NOT NULL`,
+-- which is the better index on paper and cannot ship. Narrowing the predicate to
+-- the overlay's own junk-ts guard makes the index invisible to all six readers
+-- above: measured, their plans come back byte-identical to no-index and their
+-- timings land at 0.94-0.97x with no plan change and no coin flip, while the
+-- overlay does slightly better (1.64x at 30 d, 1.62x all-time). It costs about 2.4
+-- points more on inserts, which is fine. It is not fine that SQLite refuses the
+-- insert: a partial index predicate may not call a non-deterministic function, and
+-- `unixepoch(X)` counts as non-deterministic whenever X is a constant SQLite reads
+-- as a clock — so once the index exists, `INSERT INTO usage_log(ts, endpoint)
+-- VALUES('now','chat')` fails with `non-deterministic use of unixepoch() in an
+-- index`. CREATE INDEX itself succeeds, which is what makes it nasty: the schema
+-- change looks applied and then a class of previously-valid statements stops
+-- working, at prepare time, with an error that names neither the index nor the
+-- migration. The recorder binds real timestamps so production never hits it, but
+-- internal/db's own migration test does, and so would any operator's ad-hoc row.
+-- TestMigrate0048LiteralNowStillInserts is the pin; if anyone proposes narrowing
+-- this predicate again, that test is the answer.
+--
+-- WHAT THIS DELIBERATELY DOES NOT DO. It is not the six-column index the ticket
+-- sketches. The overlay reads two columns out of the table — ts and latency_ms —
+-- and never touches tokens or cost, so prompt_tokens/completion_tokens/cost_total
+-- in the key would add 65 % to the index (5.29 vs 3.20 MiB at 135 000 rows, 62.1
+-- vs 36.0 MiB at 1 500 000), cost a slower build (1.06 s vs 762 ms at 1 500 000)
+-- and a slightly worse write cost, and buy no read benefit at all: 1.53x vs 1.57x
+-- at 30 d. A non-partial (ts, latency_ms) index was measured too and is worse than
+-- nothing at 30 d (0.65-0.97x) while costing the most to write, so the partiality
+-- is load-bearing too.
+--
+-- Additive: one CREATE INDEX. No column, no row rewrite, no backfill. No row
+-- changes meaning: p95 stays exact and every fedperf answer is byte-identical with
+-- and without it (TestFedPerfLocalP95ExactDifferential, TestMigrate0048ChangesNoAnswer
+-- and the answer checksums in the #207 harnesses).
+
+CREATE INDEX idx_usage_local_ts_lat ON usage_log(ts, latency_ms)
+	WHERE fed_direction = '';
