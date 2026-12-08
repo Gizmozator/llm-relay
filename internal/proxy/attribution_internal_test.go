@@ -380,16 +380,149 @@ func TestRewriteDuplicateModelKeyIsCollapsed(t *testing.T) {
 	// Wrong name last: the map value does not match, the payload is rewritten,
 	// and the re-encode collapses the duplicate — last-wins decides the
 	// comparison in both orders, it is not a way to smuggle a second name past
-	// a rewrite.
+	// a rewrite. The nested cases are the sweep follow-up: there the duplicate's
+	// resolved value is already correct, so setModelFields skips the field and
+	// the rewrite is forced by some OTHER field.
 	for _, tc := range []struct{ label, in, want string }{
 		{"wrong last", `{"model":"member-x","model":"evil"}`, `{"model":"member-x"}`},
 		{"wrong last, extra keys", `{"model":"member-x","model":"evil","z":1}`, `{"model":"member-x","z":1}`},
+		{"nested duplicate, top forces the rewrite", `{"model":"evil","message":{"model":"evil","model":"member-x"}}`,
+			`{"message":{"model":"member-x"},"model":"member-x"}`},
+		{"nested duplicate, other nested forces the rewrite",
+			`{"message":{"model":"stale"},"response":{"model":"evil","model":"member-x"}}`,
+			`{"message":{"model":"member-x"},"response":{"model":"member-x"}}`},
 	} {
 		t.Run(tc.label, func(t *testing.T) {
 			if out := string(rewriteRespModel([]byte(tc.in), "member-x")); out != tc.want {
 				t.Errorf("duplicate model key rewrite:\n in   %s\n out  %s\n want %s", tc.in, out, tc.want)
 			}
 		})
+	}
+}
+
+// nestedModelKeyCount counts how often the "model" key marker appears inside the
+// raw bytes of one nested object field of a rewritten payload. A collapsed object
+// spells it once; a forwarded upstream object with a duplicate spells it twice.
+func nestedModelKeyCount(t *testing.T, payload []byte, field string) int {
+	t.Helper()
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &m); err != nil {
+		t.Fatalf("output is not JSON: %s", payload)
+	}
+	raw, ok := m[field]
+	if !ok {
+		t.Fatalf("output has no %q field: %s", field, payload)
+	}
+	return bytes.Count(raw, modelKeyMarker)
+}
+
+// The rewrite branch must collapse a nested duplicate too (sweep follow-up to
+// #183). The guard that refuses the no-op skip was consulted only when nothing
+// else needed rewriting, so a payload where SOME OTHER field forces the
+// re-encode while message.model (or response.model) holds a duplicate whose
+// resolved value already equals the member name reached the client with BOTH
+// nested keys: setModelFields skips a field that already spells the name, which
+// leaves the raw upstream bytes in the map, and the top-level re-encode embeds
+// them verbatim. A first-wins reader of message.model then acts on the upstream's
+// earlier value — exactly the failure the guard exists to prevent, and the shape
+// Anthropic message_start chunks are, where clients do read message.model.
+func TestRewriteNestedDuplicateOnRewriteBranchIsCollapsed(t *testing.T) {
+	for _, tc := range []struct {
+		label, in, want string
+		field           string
+	}{
+		{"top-level forces the rewrite", `{"model":"evil","message":{"model":"evil","model":"member-x"}}`,
+			`{"message":{"model":"member-x"},"model":"member-x"}`, "message"},
+		{"other nested field forces the rewrite",
+			`{"message":{"model":"stale"},"response":{"model":"evil","model":"member-x"}}`,
+			`{"message":{"model":"member-x"},"response":{"model":"member-x"}}`, "response"},
+		{"responses event", `{"model":"upstream-qwen","response":{"model":"evil","model":"member-x"}}`,
+			`{"model":"member-x","response":{"model":"member-x"}}`, "response"},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			out := rewriteRespModel([]byte(tc.in), "member-x")
+			if string(out) != tc.want {
+				t.Errorf("nested duplicate survived the rewrite branch:\n in   %s\n out  %s\n want %s",
+					tc.in, out, tc.want)
+			}
+			if n := nestedModelKeyCount(t, out, tc.field); n != 1 {
+				t.Errorf("%s carries %d model keys, want 1 (a first-wins reader takes the upstream's): %s",
+					tc.field, n, out)
+			}
+			top, msg, resp := decodeModelFields(t, out)
+			for _, f := range []struct{ where, got string }{{"top", top}, {"message", msg}, {"response", resp}} {
+				if f.got != "" && f.got != "member-x" {
+					t.Errorf("attribution wrong at %s: %q (%s)", f.where, f.got, out)
+				}
+			}
+		})
+	}
+}
+
+// The same payload through the SSE call site, pinned separately on purpose: the
+// two call sites are separate code and a fix applied to only one of them must not
+// pass. Anthropic message_start chunks arrive as SSE data lines, so this is the
+// path the finding actually matters on.
+func TestRewriteSSENestedDuplicateOnRewriteBranchIsCollapsed(t *testing.T) {
+	for _, tc := range []struct {
+		label, in, want string
+		field           string
+	}{
+		{"top-level forces the rewrite", `{"model":"evil","message":{"model":"evil","model":"member-x"}}`,
+			`data: {"message":{"model":"member-x"},"model":"member-x"}` + "\n", "message"},
+		{"other nested field forces the rewrite",
+			`{"message":{"model":"stale"},"response":{"model":"evil","model":"member-x"}}`,
+			`data: {"message":{"model":"member-x"},"response":{"model":"member-x"}}` + "\n", "response"},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			line := []byte("data: " + tc.in + "\n")
+			out := rewriteSSEModel(line, "member-x")
+			if string(out) != tc.want {
+				t.Errorf("nested duplicate survived the SSE rewrite branch:\n in   %s\n out  %s\n want %s",
+					line, out, tc.want)
+			}
+			payload := bytes.TrimSpace(out[len("data: "):])
+			if n := nestedModelKeyCount(t, payload, tc.field); n != 1 {
+				t.Errorf("SSE %s carries %d model keys, want 1: %s", tc.field, n, out)
+			}
+		})
+	}
+}
+
+// A JSON string whose ENTIRE value is the word model encodes as exactly the
+// "model" marker, so content can trip the duplicate-key guard — the claim that it
+// cannot is false. The consequence must stay a pure cost: the slower path has to
+// produce the same correct attribution and keep the content. Pinned rather than
+// asserted in prose, and NOT pinned as "the fast path is taken".
+func TestGuardFalsePositiveOnModelValuedContentCostsOnlyTheSlowPath(t *testing.T) {
+	const in = `{"choices":[{"delta":{"content":"model"}}]}`
+	// The marker really is over-counted here: one spelling, zero located fields.
+	if !hasUnlocatedModelKey([]byte(in), 0) {
+		t.Error("a content value spelling the marker no longer trips the guard; " +
+			"if the guard got smarter, update this pin and the doc comment")
+	}
+	out := rewriteRespModel([]byte(in), "member-x")
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(out, &m); err != nil {
+		t.Fatalf("output is not JSON: %s", out)
+	}
+	if _, ok := m["model"]; ok {
+		t.Errorf("rewrite invented a top-level model field: %s -> %s", in, out)
+	}
+	if !bytes.Contains(out, []byte(`"content":"model"`)) {
+		t.Errorf("content was not preserved verbatim: %s -> %s", in, out)
+	}
+
+	// Same shape with a real model field already correct: attribution must still
+	// name the member, whether or not the guard let the fast path through.
+	const withModel = `{"model":"member-x","choices":[{"delta":{"content":"model"}}]}`
+	if top, _, _ := decodeModelFields(t, rewriteRespModel([]byte(withModel), "member-x")); top != "member-x" {
+		t.Errorf("false positive changed the attribution: %s", withModel)
+	}
+	line := []byte("data: " + withModel + "\n")
+	sse := rewriteSSEModel(line, "member-x")
+	if top, _, _ := decodeModelFields(t, bytes.TrimSpace(sse[len("data: "):])); top != "member-x" {
+		t.Errorf("SSE false positive changed the attribution: %s -> %s", line, sse)
 	}
 }
 
