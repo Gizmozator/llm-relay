@@ -11,9 +11,11 @@
 // count and the hub is a semi-trusted peer — so this is the convention being
 // made uniform, not a live slowdown.
 //
-// The cap is a `var` for exactly this test (the same shape as
-// fedspend_cap_internal_test.go): the real bound is 10 000 hub identities, a
-// fixture no unit test will build.
+// The cap is a `var` for exactly these tests (the same shape as
+// fedspend_cap_internal_test.go): the real bound is 10 000 hub identities, which
+// no unit test at this layer wants to insert. The end-to-end test in internal/api
+// does build it once, at the real bound — that is the only way to show the store's
+// verdict surviving the handler.
 package store
 
 import (
@@ -79,6 +81,53 @@ func TestFedServedBySourceUnderCap(t *testing.T) {
 	if rows[0].FedUser != "hub-alice" || rows[0].Counts.Requests != 2 || rows[0].Counts.Prompt != 11 ||
 		rows[1].FedUser != "hub-bob" {
 		t.Errorf("rows = %+v, want hub-alice (2 req / 11 prompt) then hub-bob", rows)
+	}
+}
+
+// EXACTLY AT THE CAP — the boundary the flag is decided on, and the one every
+// other test here misses: under-cap sits below it (2 of 3) and over-cap is past
+// it (5 of 3), so a read that lands ON the cap is the only thing that can see an
+// off-by-one in either direction. The plausible "simplify the flag" edit
+//
+//	return out, truncated || len(out) == usageGroupCap, rows.Err()
+//
+// passes every other test in this file and the statement pins too, and it makes a
+// spoke with exactly 10 000 hub identities render "this list is incomplete" over
+// a list that is complete. The note is the panel's only warning, so a note that
+// fires when nothing was dropped trains an operator to ignore the one that is
+// true.
+func TestFedServedBySourceExactlyAtCap(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/fedserved-exactly-at-cap.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	names := []string{"hub-alice", "hub-bob", "hub-carl"}
+	shrinkCap(t, len(names)) // the cap and the identity count are the same number, on purpose
+	for _, n := range names {
+		servedAs(t, d, n, 5)
+	}
+
+	rows, truncated, err := FedServedBySource(d, "2026-01-01T00:00:00Z", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != len(names) {
+		t.Fatalf("rows = %d, want exactly the cap (%d) — a full read must not lose its last bucket: %+v",
+			len(rows), len(names), rows)
+	}
+	if truncated {
+		t.Errorf("truncated = true with exactly %d identities at a cap of %d — nothing was dropped, so the "+
+			"panel would show its incomplete-list note over a complete list (#185)", len(names), len(names))
+	}
+	for i, w := range names {
+		if rows[i].FedUser != w {
+			t.Errorf("rows[%d] = %q, want %q — the identity at the end of the cap is inside it", i, rows[i].FedUser, w)
+		}
 	}
 }
 
@@ -227,46 +276,180 @@ func TestFedServedBySourceScopedReadNeverTruncates(t *testing.T) {
 	}
 }
 
-// The SQL SHAPE is pinned at the source level, because two of its parts are
-// invisible to any behavioral fixture:
+// goFuncBody returns one top-level function's source from fedstats.go: from its
+// signature to the next top-level `func`, with whole-line `//` comments dropped.
 //
-//   - dropping `LIMIT ?` does not change what FedServedBySource RETURNS — the Go
-//     loop stops materializing at the cap either way — but it puts the unbounded
-//     row count back on the statement, and bounding the statement's work is the
-//     ticket;
-//   - dropping `ORDER BY fed_user` does not change the answer on SQLite today
-//     either (GROUP BY happens to emit its groups in key order), and that is an
-//     implementation detail, not a guarantee: an unordered LIMIT is a subset that
-//     looks stable and is not.
+// Both halves of that window are load-bearing, and both were measured on the
+// first version of this pin:
 //
-// So the text is the only honest place to pin them. Same idiom as the api
-// package's #146 payload pin: what no fixture can see is what drifts.
+//   - the window has to END at the function. A fixed byte budget ran ~1.3 kB past
+//     the closing brace, into the next function's doc comments, so a clause that
+//     only exists in prose satisfied the pin — and a refactor that moved the query
+//     a screen further down turned it red for no reason;
+//   - comments inside the function have to go. A `// GROUP BY fed_user ORDER BY
+//     fed_user LIMIT ?` line made the pin pass while the query had neither.
+//
+// What is left is the code the function runs, and nothing else.
+func goFuncBody(t *testing.T, src, name string) string {
+	t.Helper()
+	i := strings.Index(src, "\nfunc "+name+"(")
+	if i < 0 {
+		t.Fatalf("func %s not found in fedstats.go — the shape pin has nothing to check", name)
+	}
+	body := src[i:]
+	if j := strings.Index(body[1:], "\nfunc "); j >= 0 {
+		body = body[:j+1]
+	}
+	var kept []string
+	for _, line := range strings.Split(body, "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(line), "//") {
+			kept = append(kept, line)
+		}
+	}
+	return strings.Join(kept, "\n")
+}
+
+// explainOpcodeCount compiles query and counts how often SQLite's program uses
+// `op`. EXPLAIN does not run the statement, so this reads the plan of the
+// statement the driver is handed rather than a transcription of it.
+func explainOpcodeCount(t *testing.T, d *sql.DB, op, query string, args ...any) int {
+	t.Helper()
+	rows, err := d.Query("EXPLAIN "+query, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := -1
+	for i, c := range cols {
+		if c == "opcode" {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		t.Fatalf("EXPLAIN has no opcode column (got %v) — this pin cannot read SQLite's program", cols)
+	}
+	n := 0
+	for rows.Next() {
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			t.Fatal(err)
+		}
+		var s string
+		switch v := vals[idx].(type) {
+		case string:
+			s = v
+		case []byte:
+			s = string(v)
+		}
+		if s == op {
+			n++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// The LIMIT half of the cap, pinned by the statement SQLite actually compiles
+// rather than by its text (#185).
+//
+// Dropping `LIMIT ?` changes nothing a fixture can see: the Go loop stops
+// materializing at the cap either way, so the caller gets the same slice and the
+// only difference is that the statement is unbounded again — which is the thing
+// the ticket was about. A text pin can hold that line, but a text pin can also be
+// satisfied by a comment, a rename, or a clause that drifted below the window.
+// This cannot: SQLite compiles a row limit into a DecrJumpZero (decrement the row
+// counter, jump when it reaches zero) and compiles no limit into none, so the
+// count says whether the executed statement is bounded.
+//
+// The self-check is what keeps it honest: every shape is also compiled with its
+// LIMIT cut out, and if THAT still reported a counter the count would be telling
+// us something other than the limit — so an engine whose opcodes differ fails
+// here loudly instead of passing for nothing.
+func TestFedServedBySourceExecutedStatementIsCapped(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/fedserved-statement-cap.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(d); err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	// The read must run the statement the builder assembles: pinning the builder
+	// while the read built its own query somewhere else would prove nothing.
+	src, err := os.ReadFile("fedstats.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(goFuncBody(t, string(src), "FedServedBySource"), "fedServedBySourceQuery(") {
+		t.Fatal("FedServedBySource no longer builds its query with fedServedBySourceQuery — the statement " +
+			"pinned here is not the statement the read runs (#185)")
+	}
+
+	for _, c := range []struct{ name, until, fedUser string }{
+		{"unscoped", "", ""},
+		{"closed window", "2026-12-01T00:00:00Z", ""},
+		{"scoped to one identity", "", "hub-alice"},
+	} {
+		q, args := fedServedBySourceQuery("2026-01-01T00:00:00Z", c.until, c.fedUser)
+		if n := explainOpcodeCount(t, d, "DecrJumpZero", q, args...); n < 1 {
+			t.Errorf("%s: the statement the read compiles has no row counter (DecrJumpZero ×%d) — the LIMIT is "+
+				"gone. Every other store test still passes without it: the Go loop bounds the SLICE, only the "+
+				"statement is unbounded again (#185)", c.name, n)
+		}
+		uncapped := strings.Replace(q, " LIMIT ?", "", 1)
+		if uncapped == q {
+			t.Fatalf("%s: the assembled statement has no `LIMIT ?` to remove — this pin cannot discriminate", c.name)
+		}
+		if n := explainOpcodeCount(t, d, "DecrJumpZero", uncapped, args[:len(args)-1]...); n != 0 {
+			t.Errorf("%s: a statement with no LIMIT reports %d DecrJumpZero on this SQLite build, so the count says "+
+				"nothing about the cap here and this pin must not be trusted (#185)", c.name, n)
+		}
+	}
+}
+
+// The ORDER BY half stays a text pin, because nothing else can see it: SQL makes
+// no promise about the order GROUP BY emits, SQLite happens to emit groups in key
+// order today, and so a dropped `ORDER BY fed_user` answers correctly on every
+// fixture this repo can build — only the statement's shape shows it was there.
+// (The LIMIT half moved up to the compiled-statement pin, which has a real
+// substitute; this one has none.)
+//
+// This is a SHAPE pin, not a correctness check, and it carries one deliberate
+// false positive: `ORDER BY 1` means exactly the same thing here (column 1 is
+// fed_user) and fails it. That is the price of pinning group-then-order-by-the-
+// same-key as ONE string instead of three independent contains-checks a
+// half-finished edit can satisfy. If this ever fires on a rewrite you can show is
+// equivalent, update the pin on purpose — do not read it as a caught bug.
 func TestFedServedBySourceQueryIsOrderedAndCapped(t *testing.T) {
 	src, err := os.ReadFile("fedstats.go")
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := string(src)
-	i := strings.Index(s, "func FedServedBySource(")
-	if i < 0 {
-		t.Fatal("FedServedBySource not found")
+	q := goFuncBody(t, s, "fedServedBySourceQuery")
+	// Group, then order by the SAME key, as one clause: splitting these two is
+	// what makes a capped read meaningless.
+	if !strings.Contains(q, "GROUP BY fed_user ORDER BY fed_user") {
+		t.Error("the read must group and order by the same key in one clause — a LIMIT without the " +
+			"ORDER BY is an arbitrary subset that looks stable (#185)")
 	}
-	end := i + 2500
-	if end > len(s) {
-		end = len(s)
+	if !strings.Contains(q, "append(args, usageGroupCap+1)") {
+		t.Error("the bound must be usageGroupCap+1: the extra probe row is the ONLY way truncation is " +
+			"detectable, and the flag is the panel's only warning (#185). A +2 reads one more row and every " +
+			"test still passes — the loop stops at the cap either way.")
 	}
-	body := s[i:end]
-	// One clause, in this order: group, then order by the SAME key, then the cap.
-	// Splitting these three is what makes a capped read meaningless, so they are
-	// pinned as one string rather than three independent contains-checks.
-	if !strings.Contains(body, "GROUP BY fed_user ORDER BY fed_user LIMIT ?") {
-		t.Error("the read must group, order by the grouping key and cap in one clause — " +
-			"a LIMIT without the ORDER BY is an arbitrary subset that looks stable (#185)")
-	}
-	if !strings.Contains(body, "append(args, usageGroupCap+1)") {
-		t.Error("the bound must be usageGroupCap+1: the extra probe row is the ONLY way " +
-			"truncation is detectable, and the flag is the panel's only warning (#185)")
-	}
+	body := goFuncBody(t, s, "FedServedBySource")
 	if !strings.Contains(body, "if len(out) == usageGroupCap {") || !strings.Contains(body, "truncated = true") {
 		t.Error("the materialization loop must stop AT the cap and set truncated — " +
 			"the SQL bound alone does not bound the slice the caller gets (#185)")

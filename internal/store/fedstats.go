@@ -1046,6 +1046,30 @@ type FedSourceTotals struct {
 	Counts  FedCounts `json:"counts"`
 }
 
+// fedServedBySourceQuery assembles the statement FedServedBySource runs: the
+// WHERE legs plus the grouping clause, and the args in placeholder order.
+//
+// It is split out of the read for one reason: the cap pin (#185) EXPLAINs what
+// this returns and asserts the compiled program contains SQLite's row counter,
+// so the pin checks the statement the read actually executes instead of matching
+// source text that a rename or a well-placed comment can satisfy. The read must
+// build its query here — the shape pin checks that it does, or pinning this
+// builder would say nothing about the read.
+func fedServedBySourceQuery(since, until, fedUser string) (string, []any) {
+	where := `fed_direction = 'served' AND ts >= ?`
+	args := []any{since}
+	uClause, uArgs := untilBound("ts", until)
+	where += uClause
+	args = append(args, uArgs...)
+	if fedUser != "" {
+		where += ` AND fed_user = ?`
+		args = append(args, fedUser)
+	}
+	q := `SELECT fed_user, ` + fedCountAggs + `
+		FROM usage_log WHERE ` + where + ` GROUP BY fed_user ORDER BY fed_user LIMIT ?`
+	return q, append(args, usageGroupCap+1)
+}
+
 // FedServedBySource is the spoke view over its served rows. fedUser "" =
 // every source; otherwise only that identity's entry.
 //
@@ -1080,19 +1104,18 @@ type FedSourceTotals struct {
 // under-report, while a missing hub identity here loses the operator a row they
 // can be told about, not a digit. A scoped read (fedUser != "") is one bucket
 // and can never truncate — the cap bounds the list, not who exists.
+//
+// Which half of the cap is pinned where, because neither half is visible to a
+// fixture everywhere: the `LIMIT` is pinned by the COMPILED STATEMENT
+// (TestFedServedBySourceExecutedStatementIsCapped — dropping it does not change
+// a single returned row, so only SQLite's program shows it), the `ORDER BY` by
+// the statement's shape (TestFedServedBySourceQueryIsOrderedAndCapped — no
+// fixture can observe GROUP BY's output order, and SQL does not promise it), and
+// the probe row and the loop bound by the boundary reads at exactly and just
+// past the cap.
 func FedServedBySource(db *sql.DB, since, until, fedUser string) ([]FedSourceTotals, bool, error) {
-	where := `fed_direction = 'served' AND ts >= ?`
-	args := []any{since}
-	uClause, uArgs := untilBound("ts", until)
-	where += uClause
-	args = append(args, uArgs...)
-	if fedUser != "" {
-		where += ` AND fed_user = ?`
-		args = append(args, fedUser)
-	}
-	rows, err := db.Query(`SELECT fed_user, `+fedCountAggs+`
-		FROM usage_log WHERE `+where+` GROUP BY fed_user ORDER BY fed_user LIMIT ?`,
-		append(args, usageGroupCap+1)...)
+	query, args := fedServedBySourceQuery(since, until, fedUser)
+	rows, err := db.Query(query, args...)
 	if err != nil {
 		return nil, false, err
 	}

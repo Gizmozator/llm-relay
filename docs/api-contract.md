@@ -424,8 +424,10 @@ labels the window from these echoed values, never by recomputing one.
     `SummarizeUsage` uses). `served_by_source_truncated` says the cap bit — the
     rows shown are each a complete aggregate (the cut drops whole identities,
     never part of one) and the list is ordered by `fed_user`, so it is the
-    deterministic alphabetical prefix; the panel marks the list partial instead
-    of letting a short table read as "everyone we served". Unlike `spend`, a
+    deterministic alphabetical prefix — which also names what is missing: the
+    alphabetically LAST identities, however heavy their traffic; the panel marks
+    the list partial instead of letting a short table read as "everyone we
+    served". Unlike `spend`, a
     truncated `served_by_source` still ships its rows: there is no per-figure
     total here to under-report. `own` is the display-only **Own** column, box-scoped
     on a spoke: each account's usage on this box's own (non-synthetic)
