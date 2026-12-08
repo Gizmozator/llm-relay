@@ -226,7 +226,7 @@ export function chartSummary(input: ChartSummaryInput): ChartSummary {
   // --- series mode: one line per `series` entry, however many there are. The
   // mode is the branch, not the count (#211): deciding it from the count put a
   // one-entry array on the summed path, where a percent-of-one-core chart
-  // announced `Total 4,820%`.
+  // announced a `Total` the axis never shows.
   if (seriesMode) {
     // Exactly one line: the sentence is the line's own — its name, its window,
     // its peak, its last few points — and never a sum of it. In series mode the
