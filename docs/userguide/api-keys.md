@@ -25,6 +25,12 @@ retired last year does not push the live ones down. Nothing disappears silently
 exists, and an account whose keys are all revoked says so instead of showing an
 empty table.
 
+Both tables are live: they re-read every 10 s while the tab is in the
+foreground (#188), so **Last used** flips off *never* the moment an app takes
+the key you just pasted, and a server token's **Last seen** follows its
+spoke. A tab you left in the background does not poll at all and catches up
+the instant you come back to it.
+
 A reload that fails does not take the list with it. Once the keys have loaded
 once, a later failed load keeps the rows on screen under a **Refresh failed —
 showing the last loaded keys** note with a **Retry** button, so a network blip

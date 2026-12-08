@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { api, errMsg } from '../api';
 import type { LiveResponse } from '../api';
 import { useAuth } from '../auth';
 import { fmtAgo, fmtDateTime, fmtDurationSec, fmtHourMinuteLocal, fmtInt } from '../format';
 import { formatMetricValue, LIVE_METRICS } from '../metrics';
 import type { Metric } from '../metrics';
+import { usePoll } from '../usePoll';
 import { Banner, Card, Empty, Loading } from '../components/ui';
 import LineChart from '../components/LineChart';
 import { ModelStatusBadges, POOL_HINT, PoolStatusCell } from '../components/ModelCells';
@@ -31,42 +32,32 @@ export default function DashboardPage() {
   const [error, setError] = useState<string | null>(null);
   const [metric, setMetric] = useState<Metric>(LIVE_METRICS[0]);
 
-  useEffect(() => {
-    let stopped = false;
-    // One request at a time: a slow /api/live (large catalog, cold cache)
-    // must not let ticks pile up — overlapping responses can land out of
-    // order and flash stale data.
-    let inflight = false;
-    const tick = () => {
-      if (document.hidden || inflight) return;
-      inflight = true;
-      api
-        .live(Boolean(admin), WINDOW_MIN)
-        .then((d) => {
-          if (!stopped) {
-            setData(d);
-            setError(null);
-          }
-        })
-        .catch((e: unknown) => {
-          if (!stopped) setError(errMsg(e));
-        })
-        .finally(() => {
-          inflight = false;
-        });
-    };
-    tick();
-    const id = setInterval(tick, POLL_MS);
-    const onVisible = () => {
-      if (!document.hidden) tick();
-    };
-    document.addEventListener('visibilitychange', onVisible);
-    return () => {
-      stopped = true;
-      clearInterval(id);
-      document.removeEventListener('visibilitychange', onVisible);
-    };
+  // The poll IS this page's loader: Dashboard keeps its own state (it wants
+  // `data` plus an error string, not useLoad's shape), so the fetch that
+  // paints the first frame lives inside the tick — hence `immediate`. The
+  // 5 s cadence stays cheap because the server caches backend health for a
+  // minute; what the hook adds over this effect is #188's three rules: no
+  // ticks in a background tab, one the instant it is foregrounded, and one
+  // request at a time.
+  //
+  // `admin` is a dependency of the loader, not of the poll: when session
+  // revalidation reports a different role, the newest closure is what the
+  // next tick runs (at most one period later) instead of restarting the
+  // whole poll and re-fetching on the spot.
+  const load = useCallback(async () => {
+    try {
+      const d = await api.live(Boolean(admin), WINDOW_MIN);
+      setData(d);
+      setError(null);
+    } catch (e: unknown) {
+      // The hook swallows rejections on purpose — a scheduler must not
+      // report a failed load twice — so the report lives here: this page's
+      // error state is the only thing that tells the operator the relay is
+      // not answering.
+      setError(errMsg(e));
+    }
   }, [admin]);
+  usePoll(load, POLL_MS, { immediate: true });
 
   const buckets = data?.buckets ?? [];
 

@@ -15,6 +15,7 @@ import type { AdminUser, Backend } from '../api';
 import { fmtDateTime } from '../format';
 import { ROUTES } from '../routes';
 import { useLoad } from '../useLoad';
+import { usePoll } from '../usePoll';
 import { useToast, staleRefresh } from '../components/Toast';
 import { Banner, ConfirmButton, EditableText, Empty, Field, Loading, Modal, Toggle } from '../components/ui';
 import { confirmKey } from '../components/confirm';
@@ -100,10 +101,10 @@ export default function BackendsPage() {
   // health cache caps the real probes at one per backend per minute, so this
   // poll is cheap. The drawer reads the live row, so a reload never disturbs
   // a half-typed edit (EditableText keeps its own draft until commit).
-  useEffect(() => {
-    const t = setInterval(() => backends.reload(), 10_000);
-    return () => clearInterval(t);
-  }, [backends.reload]);
+  // `reloadAsync` so the hook can see the request still running and skip a
+  // tick instead of stacking one (#188); its rejection is the hook's to drop,
+  // useLoad keeps the error the banner renders.
+  usePoll(() => backends.reloadAsync(), 10_000);
 
   const [showAdd, setShowAdd] = useState(false);
   const [showAddRemote, setShowAddRemote] = useState(false);

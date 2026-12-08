@@ -125,10 +125,12 @@ test('#180 the rotate confirm names the blast radius', () => {
 // ── 3. "Last seen" is readable as an absolute instant ───────────────────────
 
 test('#180 the spoke Last seen cell carries the absolute instant as a tooltip', () => {
-  // fmtAgo is computed once per render and this page does not poll, so "3 h
-  // ago" sat next to an online spoke for the whole session. The relative text
-  // stays (it is the useful one); the tooltip gives the exact moment — the
-  // AdminFederation servers table shape for the same field.
+  // fmtAgo is computed once per render and this page did not poll when #180
+  // landed, so "3 h ago" sat next to an online spoke for the whole session.
+  // The relative text stays (it is the useful one); the tooltip gives the
+  // exact moment — the AdminFederation servers table shape for the same
+  // field. (#188 has since given this page a poll, so the relative text now
+  // ages on its own; the tooltip is still what makes the instant readable.)
   assert.match(
     keys,
     /<td className="nowrap" title=\{p\.last_seen \? fmtDateTime\(p\.last_seen\) : undefined\}>\s*\{p\.last_seen \? fmtAgo\(p\.last_seen\) : 'never'\}\s*<\/td>/,

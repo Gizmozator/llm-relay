@@ -10,11 +10,12 @@
 // components/BackendModals — same implementation the admin Backends page
 // runs, minus the admin-only props (owner selector, vanished block, token
 // rotate).
-import { Fragment, useEffect, useState } from 'react';
+import { Fragment, useState } from 'react';
 import { api, ApiError, errMsg, isRemoteBackendUrl } from '../api';
 import type { Backend, CatalogModel, UserModelPatch } from '../api';
 import { fmtDateTime } from '../format';
 import { useLoad } from '../useLoad';
+import { usePoll } from '../usePoll';
 import { useToast, staleRefresh } from '../components/Toast';
 import { Banner, ConfirmButton, Empty, Loading, Toggle } from '../components/ui';
 import { confirmKey } from '../components/confirm';
@@ -56,11 +57,10 @@ export default function MyServersPage() {
   // flips back to a 200 when the admin re-enables the toggle, and the
   // loader's setDisabled(false) is the only recovery path this page has —
   // the old early return made the disabled view a dead end until a
-  // navigation away and back (#140).
-  useEffect(() => {
-    const t = setInterval(() => backends.reload(), disabled ? 60_000 : 10_000);
-    return () => clearInterval(t);
-  }, [backends.reload, disabled]);
+  // navigation away and back (#140). So the cadence is a value the hook
+  // re-arms on, never an `enabled` gate: slowing down is fine, stopping is
+  // what made the state terminal (#188).
+  usePoll(() => backends.reloadAsync(), disabled ? 60_000 : 10_000);
 
   const [showAdd, setShowAdd] = useState(false);
   const [editTarget, setEditTarget] = useState<Backend | null>(null);

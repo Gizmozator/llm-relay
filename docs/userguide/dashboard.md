@@ -19,6 +19,14 @@ same live health verdict as its Status badge (re-probed at most once a minute,
 the page re-polls every 10 s); the **Last probe** column keeps the result of
 the last manual Probe.
 
+Every page that polls follows the same three rules (#188): a tab in the
+**background does not poll at all** — the requests stop while you are looking at
+something else and one fires the moment you switch back, rather than waiting out
+the rest of the interval — and a page never has two refreshes of the same list
+in flight at once, however slow the relay is answering. So a laptop left open
+with the dashboard in a background tab costs the box nothing, and the numbers
+you see when you come back are the fresh ones.
+
 On the **utilization graph** a model group and its members are no longer drawn
 as two peer lines for the same traffic: each member folds into an indented
 sub-row (`└─ member`) directly beneath its group's line (#158). The group's

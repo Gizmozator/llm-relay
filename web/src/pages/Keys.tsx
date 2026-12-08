@@ -8,6 +8,7 @@ import { apiBaseUrl } from '../relayurl';
 import { keyDeletable, keyListView } from './keyRows';
 import { confirmKey } from '../components/confirm';
 import { useLoad } from '../useLoad';
+import { usePoll } from '../usePoll';
 import { useToast, staleRefresh } from '../components/Toast';
 import {
   Banner,
@@ -42,6 +43,31 @@ export default function KeysPage() {
   // hub accepts federation channels), so the choice follows the role.
   const fedRole = useLoad(() => api.fedRole(), []);
   const isHub = fedRole.data?.role === 'hub';
+  // The server-token table only means something on a hub, or once a token
+  // exists (the render gate below, and the poll reads the same value so the
+  // two cannot drift).
+  const showServers = isHub || (peers.data?.length ?? 0) > 0;
+
+  // Both tables here carry a live clock and neither had one: a key's "Last
+  // used" is the whole answer to "did the app take the key I just pasted?",
+  // and a token's "Last seen" is how an operator sees a spoke is still
+  // dialling in — both sat frozen at mount (#180's tooltip was the apology,
+  // #188 fixes the cause). One hook for the pair, so a tab focus costs one
+  // burst rather than two, and the token leg only fires when that table is
+  // actually on screen. The cadence matches every other list page, and the
+  // cost is bounded: /api/keys is one indexed per-user SELECT, and /api/peers
+  // adds three catalog counts per token row (shared models, visible models,
+  // served models) — a per-row count over the local catalog, no upstream
+  // probe and no cross-box fan-out, so 10 s is cheap rather than free.
+  // `info` (currency) and `fedRole` (role) are deliberately NOT polled:
+  // nothing they feed ages.
+  usePoll(
+    () => Promise.allSettled([
+      keys.reloadAsync(),
+      ...(showServers ? [peers.reloadAsync()] : []),
+    ]),
+    10_000,
+  );
 
   const [credType, setCredType] = useState<CredType>('key');
   const [name, setName] = useState('');
@@ -419,7 +445,7 @@ export default function KeysPage() {
         )}
       </section>
 
-      {(isHub || (peers.data?.length ?? 0) > 0) && (
+      {showServers && (
         <section className="panel">
           {/* The label here is deliberate (#91 review): this section lists the
               caller's federation tokens (api.myPeers(), minted above as type
@@ -462,10 +488,11 @@ export default function KeysPage() {
                       <tr key={p.id}>
                         <td>{p.name}</td>
                         <td className="nowrap">{fmtDateTime(p.created_at)}</td>
-                        {/* fmtAgo is computed once per render and this page does
-                            not poll, so the relative text freezes for the whole
-                            session (#180) — the tooltip gives the exact instant,
-                            the AdminFederation servers table's shape. */}
+                        {/* fmtAgo is recomputed on every render and the page
+                            now polls (#188), so the relative text follows the
+                            spoke instead of freezing for the session; the
+                            tooltip still gives the exact instant — the
+                            AdminFederation servers table's shape. */}
                         <td className="nowrap" title={p.last_seen ? fmtDateTime(p.last_seen) : undefined}>
                           {p.last_seen ? fmtAgo(p.last_seen) : 'never'}
                         </td>

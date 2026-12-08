@@ -94,9 +94,12 @@ test('the Owner header is gone; the column reads Backend with the shared owner l
 });
 
 test('the page polls the model list so the badges stay fresh (#144)', () => {
+  // #188 moved the scheduling into the shared hook (hidden tab skipped, one
+  // request at a time); what this page must keep is the poll itself — the
+  // badges read last-known health and freeze at mount without it (#112).
   assert.match(
     src,
-    /setInterval\(\(\) => models\.reload\(\), 10_000\)/,
+    /usePoll\(\(\) => models\.reloadAsync\(\), 10_000\)/,
     'badges read last-known health — without a poll they freeze at mount (#112 lesson)',
   );
 });

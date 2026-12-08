@@ -25,6 +25,7 @@ import { parsePriceFields, posNumInput } from '../numinput';
 import { memberPatchMembers, memberWeightError, seedMembers } from '../groupMembers';
 import type { MemberDraft } from '../groupMembers';
 import { useLoad } from '../useLoad';
+import { usePoll } from '../usePoll';
 import { usePriceGate } from '../pricegate';
 import { useToast } from '../components/Toast';
 import {
@@ -181,10 +182,12 @@ export default function AdminModelsPage() {
   // replacement is safe mid-edit: the table carries no inline text inputs
   // (edits live in the drawer, whose drafts are component state keyed by the
   // row id), and the PATCH merge below preserves the stamp.
-  useEffect(() => {
-    const t = setInterval(() => models.reload(), 10_000);
-    return () => clearInterval(t);
-  }, [models.reload]);
+  //
+  // `reloadAsync` rather than `reload` because the hook can only skip a tick
+  // while it can see the request is still running, and `reload()` returns
+  // before the request even starts (#188). Its rejection is the hook's to
+  // swallow: useLoad has already recorded the error the banner shows.
+  usePoll(() => models.reloadAsync(), 10_000);
   // Id of the model whose benchmark is in flight; the server serializes
   // benchmarks, so while one runs the others would only get a 409.
   const [benching, setBenching] = useState<number | null>(null);
