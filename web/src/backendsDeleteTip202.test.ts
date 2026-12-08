@@ -6,10 +6,17 @@
 // control with no reason, which breaks the drawer's own stated contract ("every
 // locked field says WHY in its helper instead of silently disabling").
 //
+// #212 follow-up: that tooltip was on the disabled `<button>`, and Chromium/
+// WebKit show no `title` tooltip on a disabled control — so it was invisible in
+// exactly the greyed state it explained. The explanation now rides a wrapping
+// `<span>` (the MyServers / #44 pattern); the button stays `disabled` so it is
+// still inert, and the pins below check BOTH halves: the span carries the value
+// and the button carries none.
+//
 // The runner has no DOM, so the tooltip is pinned the way the #202 wiring is:
 // the derivation is extracted from the shipped source and EVALUATED over all
-// four flag states, and the `<ConfirmButton>` tag is pinned to pass that value
-// as `title`. The cross-check that ties the two halves together is test 3: a
+// four flag states, and the wrapping `<span>` is pinned to pass that value as
+// `title`. The cross-check that ties the two halves together is test 3: a
 // greyed Delete must always carry a reason, and a live one must never invent
 // one.
 import test from 'node:test';
@@ -33,21 +40,6 @@ const buttonTag = (label: string): string => {
   return page.slice(start, end);
 };
 
-/** One `{...}` attribute of a tag, brace-matched so `${…}` cannot end it early. */
-const attr = (tag: string, name: string): string => {
-  const at = tag.indexOf(`${name}={`);
-  assert.ok(at >= 0, `the button still passes ${name}={…}`);
-  let depth = 0;
-  for (let i = at + name.length + 1; i < tag.length; i++) {
-    if (tag[i] === '{') depth += 1;
-    else if (tag[i] === '}') {
-      depth -= 1;
-      if (depth === 0) return tag.slice(at + name.length + 2, i);
-    }
-  }
-  return assert.fail(`the ${name} expression is balanced`) as never;
-};
-
 /** Index of `needle`, failing with a named message instead of a bare -1. */
 const at = (s: string, needle: string, what: string): number => {
   const i = s.indexOf(needle);
@@ -66,6 +58,16 @@ const matchBrace = (s: string, open: number): number => {
     }
   }
   return assert.fail('the block is balanced') as never;
+};
+
+/** The `title={…}` expression on the `<span>` that wraps the Delete button —
+ *  the inner expression, brace-matched so `${…}` cannot end it early. */
+const spanTitle = (): string => {
+  const btn = at(page, 'label="Delete backend"', 'the Delete backend button');
+  const span = page.lastIndexOf('<span title={', btn);
+  assert.ok(span >= 0, 'the Delete button is wrapped in a <span title={…}>');
+  const open = page.indexOf('{', span + '<span title='.length);
+  return page.slice(open + 1, matchBrace(page, open) - 1);
 };
 
 /**
@@ -123,12 +125,15 @@ const STATES: [string, boolean, boolean][] = [
 test('#202 Backends: the drawer Delete explains the in-flight reason, not only the token lock', () => {
   // The whole finding: `deleting` greys the button, and until now the tooltip
   // said nothing, so the control read as broken rather than as busy.
-  // …and the tooltip is actually wired to the button, not just derived.
+  // …and the tooltip is actually wired to the button's wrapper, not just derived.
+  // #212: it must NOT sit on the disabled button itself — Chromium/WebKit show no
+  // title tooltip there, so the explanation would be invisible when it is needed.
   const tag = buttonTag('Delete backend');
+  assert.doesNotMatch(tag, /\btitle=/, 'the disabled button must not carry the tooltip — browsers never show it there');
   assert.equal(
-    attr(tag, 'title'),
+    spanTitle(),
     'deleteBlockedWhy',
-    `the title must be the one derived value, found: ${attr(tag, 'title')}`,
+    `the wrapping span must carry the one derived value, found: ${spanTitle()}`,
   );
   const why = reasonFor(false, true);
   assert.ok(why, 'an in-flight delete must explain itself, not grey out silently');
@@ -162,8 +167,7 @@ test('#202 Backends: every greyed Delete carries a reason and a live one carries
 test('#202 Backends: the tooltip is one derived value, not a ternary stacked on the flag', () => {
   // Shape pin: a nested ternary in the JSX is how the second reason got lost.
   // The derivation is ifs over one value, so a third reason is one more branch.
-  const tag = buttonTag('Delete backend');
-  assert.doesNotMatch(attr(tag, 'title'), /\?/, 'the title attribute must not re-derive the reason');
+  assert.doesNotMatch(spanTitle(), /\?/, 'the title must not re-derive the reason');
   const block = reasonBlock();
   assert.match(block, /if \(tokenPending\)/);
   assert.match(block, /else if \(deleting\)/, 'the in-flight reason is its own branch');
