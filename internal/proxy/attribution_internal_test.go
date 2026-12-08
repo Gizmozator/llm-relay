@@ -161,18 +161,24 @@ func rawSnapshot(t *testing.T, m map[string]json.RawMessage) map[string]string {
 // The no-op decision is made by setModelFields itself: every model field
 // already holds exactly the encoded name, so it must report "not changed" and
 // leave every raw value untouched (the caller then forwards the original bytes).
+// The located count it reports alongside is what the duplicate-key guard compares
+// against, so it is pinned here per shape.
 func TestSetModelFieldsNoOpReportsUnchanged(t *testing.T) {
-	for _, tc := range []struct{ name, in string }{
-		{"top-level", `{"id":"c1","model":"member-x","choices":[{"delta":{"content":"hi"}}]}`},
-		{"anthropic message", `{"type":"message_start","message":{"model":"member-x","role":"assistant"}}`},
-		{"responses event", `{"type":"response.completed","response":{"model":"member-x","status":"completed"}}`},
-		{"all three shapes", `{"model":"member-x","message":{"model":"member-x"},"response":{"model":"member-x"}}`},
+	for _, tc := range []struct {
+		name, in string
+		located  int
+	}{
+		{"top-level", `{"id":"c1","model":"member-x","choices":[{"delta":{"content":"hi"}}]}`, 1},
+		{"anthropic message", `{"type":"message_start","message":{"model":"member-x","role":"assistant"}}`, 1},
+		{"responses event", `{"type":"response.completed","response":{"model":"member-x","status":"completed"}}`, 1},
+		{"top plus message", `{"model":"member-x","message":{"model":"member-x"}}`, 2},
+		{"all three shapes", `{"model":"member-x","message":{"model":"member-x"},"response":{"model":"member-x"}}`, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := parseModelMap(t, tc.in)
 			before := rawSnapshot(t, m)
-			if setModelFields(m, "member-x") {
-				t.Errorf("no-op rewrite reported changed for %s", tc.in)
+			if changed, located := setModelFields(m, "member-x"); changed || located != tc.located {
+				t.Errorf("no-op rewrite for %s: changed=%v located=%d, want false/%d", tc.in, changed, located, tc.located)
 			}
 			if after := rawSnapshot(t, m); !reflect.DeepEqual(before, after) {
 				t.Errorf("setModelFields touched the map for %s:\n before %v\n after  %v", tc.in, before, after)
@@ -276,7 +282,7 @@ func TestRewriteNonStringModelUntouched(t *testing.T) {
 	} {
 		m := parseModelMap(t, in)
 		before := rawSnapshot(t, m)
-		if setModelFields(m, "member-x") {
+		if changed, _ := setModelFields(m, "member-x"); changed {
 			t.Errorf("non-string model reported changed for %s", in)
 		}
 		if after := rawSnapshot(t, m); !reflect.DeepEqual(before, after) {
@@ -324,40 +330,51 @@ func TestRewriteEncodedFormMismatchStillRewritten(t *testing.T) {
 	}
 }
 
-// A duplicate "model" key inside the SAME object. This documents a deliberate
-// reliance, not an endorsement: encoding/json keeps the LAST duplicate key in
-// a map, so {"model":"evil","model":"member-x"} parses to the right name, the
-// #183 skip fires, and the upstream bytes — BOTH keys — are forwarded. Before
-// #183 the re-encode collapsed the duplicate to the single last value. Every
-// mainstream parser (Go, JSON.parse, Python) reads such an object last-wins,
-// and the relay relies on consumers doing the same; a first-wins reader would
-// act on the upstream's earlier value.
-func TestRewriteDuplicateModelKeyForwardsBothKeys(t *testing.T) {
-	// The mechanism the behaviour follows from: the map holds the last
-	// duplicate, and that is the value the skip decision is made on.
-	m := parseModelMap(t, `{"model":"evil","model":"member-x"}`)
+// A duplicate "model" key inside the SAME object. encoding/json keeps the LAST
+// duplicate key in a map, so {"model":"evil","model":"member-x"} parses to the
+// right name and the #183 skip would fire on it — forwarding the upstream bytes
+// with BOTH keys, where a first-wins reader would act on the upstream's earlier
+// value. The guard refuses that skip: the payload spells "model" more often than
+// the parse located a field, so the re-encode runs and collapses the duplicate
+// to the value the decoder resolved. Last-wins still decides the rewrite path.
+func TestRewriteDuplicateModelKeyIsCollapsed(t *testing.T) {
+	// The mechanism the guard follows from: the map holds the last duplicate,
+	// the skip decision is made on that value, and the located count sees one
+	// field where the payload spells two.
+	const dup = `{"model":"evil","model":"member-x"}`
+	m := parseModelMap(t, dup)
 	if got := string(m["model"]); got != `"member-x"` {
 		t.Errorf("duplicate key did not resolve last-wins in the map: got %s", got)
 	}
-	if setModelFields(m, "member-x") {
-		t.Error("duplicate key whose last value is correct reported changed")
+	if changed, located := setModelFields(m, "member-x"); changed || located != 1 {
+		t.Errorf("duplicate key whose last value is correct: changed=%v located=%d, want false/1", changed, located)
+	}
+	if !hasUnlocatedModelKey([]byte(dup), 1) {
+		t.Error("duplicate model key was not detected; both keys would reach the client")
 	}
 
-	// Correct name last: nothing is rewritten, so both keys survive verbatim.
-	for _, tc := range []struct{ label, body string }{
-		{"correct last", `{"model":"evil","model":"member-x"}`},
-		{"correct last, spacing kept", `{"model":"evil","model":"member-x","z": 1}`},
+	// Correct name last: nothing needs rewriting, but the guard refuses the skip
+	// and the re-encode collapses the duplicate.
+	for _, tc := range []struct{ label, in, want string }{
+		{"correct last", dup, `{"model":"member-x"}`},
+		{"correct last, extra keys", `{"model":"evil","model":"member-x","z": 1}`, `{"model":"member-x","z":1}`},
+		{"nested duplicate", `{"message":{"model":"evil","model":"member-x"},"id":"c1"}`,
+			`{"id":"c1","message":{"model":"member-x"}}`},
+		{"responses duplicate", `{"response":{"model":"evil","model":"member-x"}}`,
+			`{"response":{"model":"member-x"}}`},
 	} {
 		t.Run(tc.label, func(t *testing.T) {
-			in := []byte(tc.body)
-			if out := rewriteRespModel(in, "member-x"); !bytes.Equal(out, in) {
-				t.Errorf("duplicate model key not forwarded verbatim:\n in  %s\n out %s", in, out)
-			}
-			line := append([]byte("data: "), append(bytes.Clone(in), '\n')...)
-			if out := rewriteSSEModel(line, "member-x"); !bytes.Equal(out, line) {
-				t.Errorf("duplicate model key in SSE not forwarded verbatim:\n in  %s\n out %s", line, out)
+			if out := string(rewriteRespModel([]byte(tc.in), "member-x")); out != tc.want {
+				t.Errorf("duplicate model key not collapsed:\n in   %s\n out  %s\n want %s", tc.in, out, tc.want)
 			}
 		})
+	}
+
+	// Same through SSE: the line is re-encoded, not forwarded verbatim.
+	line := []byte("data: " + dup + "\n")
+	want := []byte("data: {\"model\":\"member-x\"}\n")
+	if out := rewriteSSEModel(line, "member-x"); !bytes.Equal(out, want) {
+		t.Errorf("duplicate model key in SSE not collapsed:\n in   %s\n out  %s\n want %s", line, out, want)
 	}
 
 	// Wrong name last: the map value does not match, the payload is rewritten,
@@ -373,6 +390,83 @@ func TestRewriteDuplicateModelKeyForwardsBothKeys(t *testing.T) {
 				t.Errorf("duplicate model key rewrite:\n in   %s\n out  %s\n want %s", tc.in, out, tc.want)
 			}
 		})
+	}
+}
+
+// The guard must not cost the fast path to the shapes it exists for. A
+// legitimate Anthropic or Responses chunk carries TWO model fields by design
+// (top-level plus message.model / response.model), and a chunk can carry all
+// three positions at once, so the guard compares against the located count and
+// not a fixed threshold: "> 1" would re-encode every one of these payloads.
+func TestGuardKeepsLegitimateModelShapesOnFastPath(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		body    string
+		located int
+	}{
+		{"chat chunk, one field", `{"model":"member-x","choices":[{"delta":{"content":"hi"}}]}`, 1},
+		{"anthropic, two fields", `{"model":"member-x","message":{"model":"member-x","role":"assistant"}}`, 2},
+		{"responses, two fields", `{"model":"member-x","response":{"model":"member-x","status":"completed"}}`, 2},
+		{"message only", `{"type":"message_start","message":{"model":"member-x"}}`, 1},
+		{"all three fields", `{"model":"member-x","message":{"model":"member-x"},"response":{"model":"member-x"}}`, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := parseModelMap(t, tc.body)
+			if changed, located := setModelFields(m, "member-x"); changed || located != tc.located {
+				t.Errorf("setModelFields: changed=%v located=%d, want false/%d for %s",
+					changed, located, tc.located, tc.body)
+			}
+			if hasUnlocatedModelKey([]byte(tc.body), tc.located) {
+				t.Errorf("guard refused the fast path for a legitimate shape: %s", tc.body)
+			}
+			in := []byte(tc.body)
+			if out := rewriteRespModel(in, "member-x"); !bytes.Equal(out, in) {
+				t.Errorf("legitimate shape was re-encoded:\n in  %s\n out %s", in, out)
+			}
+			line := append([]byte("data: "), append(bytes.Clone(in), '\n')...)
+			if out := rewriteSSEModel(line, "member-x"); !bytes.Equal(out, line) {
+				t.Errorf("legitimate SSE shape was re-encoded:\n in  %s\n out %s", line, out)
+			}
+		})
+	}
+}
+
+// The other side of the guard: it also fires on payloads that carry a "model"
+// key somewhere the relay does not stamp, and that must stay a pure cost — the
+// slower path has to produce the same correct attribution and keep every other
+// byte. A false positive may never change which member is named.
+func TestGuardFalsePositiveCostsOnlyTheSlowPath(t *testing.T) {
+	// A "model" key inside a choices entry: located=1, the payload spells the
+	// marker twice.
+	const extra = `{"id":"c1","model":"member-x","choices":[{"index":0,"model":"sub","delta":{"content":"hi"}}]}`
+	if !hasUnlocatedModelKey([]byte(extra), 1) {
+		t.Error("an unlocated model key did not trip the guard (expected a harmless false positive)")
+	}
+	out := rewriteRespModel([]byte(extra), "member-x")
+	if top, _, _ := decodeModelFields(t, out); top != "member-x" {
+		t.Errorf("false positive changed the attribution: %s -> %s", extra, out)
+	}
+	if !bytes.Contains(out, []byte(`"model":"sub"`)) {
+		t.Errorf("false positive dropped the unlocated field: %s", out)
+	}
+
+	// Content cannot trip it at all: a quote inside a JSON string is always
+	// escaped, so a completion that spells {"model":"x"} arrives as \"model\"
+	// and the marker never matches. Pinned because it is what keeps a model
+	// emitting JSON on the fast path.
+	const quoted = `{"id":"c1","model":"member-x","choices":[{"index":0,"delta":{"content":"try {\"model\":\"x\"}"}}]}`
+	if hasUnlocatedModelKey([]byte(quoted), 1) {
+		t.Error("escaped quotes inside content tripped the guard")
+	}
+	if out := rewriteRespModel([]byte(quoted), "member-x"); !bytes.Equal(out, []byte(quoted)) {
+		t.Errorf("content quoting the marker lost the fast path:\n in  %s\n out %s", quoted, out)
+	}
+
+	// A payload with no model field is not attribution business: the guard may
+	// re-encode it, but the rewrite must never invent a field.
+	const none = `{"choices":[{"delta":{"content":"hi"},"model":"sub"}]}`
+	if out := rewriteRespModel([]byte(none), "member-x"); bytes.Contains(out, []byte(`"model":"member-x"`)) {
+		t.Errorf("guard invented a model field: %s -> %s", none, out)
 	}
 }
 
@@ -469,7 +563,7 @@ func BenchmarkSetModelFieldsNoOp(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if setModelFields(m, benchRelayName) {
+		if changed, _ := setModelFields(m, benchRelayName); changed {
 			b.Fatal("expected no change")
 		}
 	}
@@ -482,7 +576,7 @@ func BenchmarkSetModelFieldsRewrite(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		m["model"] = stale // the rewrite is in place after the first pass
-		if !setModelFields(m, benchRelayName) {
+		if changed, _ := setModelFields(m, benchRelayName); !changed {
 			b.Fatal("expected a change")
 		}
 	}
