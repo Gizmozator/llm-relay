@@ -252,13 +252,14 @@ func TestSpokeBuiltNameLocalOwnerStillSkips(t *testing.T) {
 }
 
 // Two entries of ONE frame building the same name (same owner, same plain name
-// — the hub can share two same-named models from two of its own backends). The
-// alias the frame gives them is the same string, and models.alias is unique per
-// backend, so no name scheme can give both a row: this pins that the path now
-// behaves exactly like the stamped path does for the same frame (the surviving
-// row keeps the plain candidate's owner and the frame settles on the first
-// entry's data) instead of silently rewriting the first row under the plain
-// name, and that the outcome is stable from the second frame on.
+// — the hub can share two same-named models from two of its own backends). #170
+// documented this as unfixable ("no name scheme can give both a row") and pinned
+// one surviving row; what actually made it unfixable was the ALIAS, not the name
+// — models_alias_uq is per backend, so the second entry's row was dropped on the
+// index or renamed onto the first's (#208/#209). With the alias no longer a claim
+// both entries materialize, each keeping its own upstream, and the outcome is
+// stable from the first frame on. The pins #170 wrote for this frame stay: no two
+// rows share a name, and a re-push does not churn.
 func TestSpokeIntraFrameDuplicateMatchesStampedPath(t *testing.T) {
 	d := scanDB(t)
 	m := &materializer{db: d, logf: func(string, ...any) {}}
@@ -277,8 +278,19 @@ func TestSpokeIntraFrameDuplicateMatchesStampedPath(t *testing.T) {
 		t.Errorf("the first entry's model has %d live rows, want 1 (rows: %v)",
 			n, snapshotRows(t, d))
 	}
-	if n := countRowsSpoke(t, d, `SELECT COUNT(*) FROM models WHERE name='hub7/alice/gamma'`); n != 0 {
-		t.Errorf("a row still answers to the plain candidate while the collision is unresolved (%d)", n)
+	if n := countRowsSpoke(t, d, `SELECT COUNT(*) FROM models WHERE upstream_model='g2' AND enabled=1`); n != 1 {
+		t.Errorf("the second entry's model has %d live rows, want 1 (rows: %v)",
+			n, snapshotRows(t, d))
+	}
+	// The first entry keeps the plain candidate; the second is the uniquified
+	// sibling, and neither one's row was renamed onto the other's name.
+	if n := countRowsSpoke(t, d, `SELECT COUNT(*) FROM models WHERE name='hub7/alice/gamma'
+		AND upstream_model='g1'`); n != 1 {
+		t.Errorf("the first entry's row is not on the plain candidate (%d)", n)
+	}
+	if n := countRowsSpoke(t, d, `SELECT COUNT(*) FROM models WHERE name='hub7/alice/gamma-2'
+		AND upstream_model='g2'`); n != 1 {
+		t.Errorf("the second entry's row is not on the uniquified name (%d)", n)
 	}
 	before := snapshotRows(t, d)
 	m.hubFrame(7, "hub7", cat)

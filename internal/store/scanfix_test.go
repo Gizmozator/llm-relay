@@ -15,23 +15,33 @@ import (
 // Two frame entries sharing one alias with DIFFERENT owners must not let
 // the second upsert rename the first's row through the alias arm
 // (rename-hijack: owner A's model silently loses its row). The cross-owner
-// alias match is refused; the honest slug-change rename must keep working.
+// alias MATCH is refused; the honest slug-change rename must keep working.
+//
+// #209 changed what refusing the match costs: the refused entry used to be
+// dropped (its insert died on the per-backend alias index, so the model was
+// lost), and this test pinned that. Now the refused entry materializes as its
+// own row and gives up the alias — the guard's promise (nobody else's row is
+// renamed) is unchanged, the model loss was never part of it.
 func TestUpsertFedModelAliasCrossOwnerGuard(t *testing.T) {
 	d := migratedDB(t)
 	b, err := store.EnsureSyntheticBackend(d, "federation: spoke", store.PeerBackendURL(7))
 	if err != nil {
 		t.Fatal(err)
 	}
-	in := func(name, owner string) store.FedModelInput {
+	// Distinct upstreams: models(backend_id, upstream_model) is unique, so two
+	// entries sharing one upstream collide on THAT index and the test would
+	// never reach the alias path it exists to pin.
+	in := func(name, owner, up string) store.FedModelInput {
 		return store.FedModelInput{Name: name, Alias: "gamma", Owner: owner,
-			UpstreamModel: "g", PriceIn: 1, PriceOut: 2}
+			UpstreamModel: up, PriceIn: 1, PriceOut: 2}
 	}
-	if err := store.UpsertFedModel(d, b.ID, in("hub/alice/gamma", "alice")); err != nil {
+	if err := store.UpsertFedModel(d, b.ID, in("hub/alice/gamma", "alice", "g1")); err != nil {
 		t.Fatal(err)
 	}
-	// Same alias, different owner: refused (would rename alice's row).
-	if err := store.UpsertFedModel(d, b.ID, in("hub/bob/gamma", "bob")); err == nil {
-		t.Fatal("cross-owner alias claim must be refused")
+	// Same alias, different owner: the alias-arm match is refused (it would
+	// rename alice's row); the entry lands its own row instead of being lost.
+	if err := store.UpsertFedModel(d, b.ID, in("hub/bob/gamma", "bob", "g2")); err != nil {
+		t.Fatalf("the cross-owner entry must materialize as its own row: %v", err)
 	}
 	var n int
 	if err := d.QueryRow(`SELECT COUNT(*) FROM models WHERE name='hub/alice/gamma'`).Scan(&n); err != nil {
@@ -40,11 +50,13 @@ func TestUpsertFedModelAliasCrossOwnerGuard(t *testing.T) {
 	if n != 1 {
 		t.Fatalf("alice's row was renamed/stolen (rows named hub/alice/gamma: %d)", n)
 	}
-	if err := d.QueryRow(`SELECT COUNT(*) FROM models WHERE name='hub/bob/gamma'`).Scan(&n); err != nil {
+	// Bob's row exists but holds no alias: alice's row owns the plain name.
+	if err := d.QueryRow(`SELECT COUNT(*) FROM models WHERE name='hub/bob/gamma'
+		AND alias IS NULL AND fed_wire_name='gamma'`).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
-	if n != 0 {
-		t.Error("the refused claim must not have inserted a row either")
+	if n != 1 {
+		t.Errorf("bob's row is missing or claimed the alias (matches %d)", n)
 	}
 	// Legit same-owner rename (slug change): matched via alias, moved in
 	// place — the id must survive.
@@ -53,7 +65,7 @@ func TestUpsertFedModelAliasCrossOwnerGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := store.UpsertFedModel(d, b.ID, store.FedModelInput{
-		Name: "other/alice/gamma", Alias: "gamma", Owner: "alice", UpstreamModel: "g",
+		Name: "other/alice/gamma", Alias: "gamma", Owner: "alice", UpstreamModel: "g1",
 	}); err != nil {
 		t.Fatalf("same-owner slug-change rename must succeed: %v", err)
 	}

@@ -161,6 +161,23 @@ func (m *materializer) stampGlobal(backendID, peerID int64, models []CatalogMode
 			if !taken && !localBuilt[final] && !handed[final] {
 				break
 			}
+			if taken && final != candidate && !handed[final] && !localBuilt[final] {
+				// A suffixed name this backend already carries is THIS entry's
+				// own row from an earlier frame (#208: the sibling entry holds
+				// the plain candidate, so the lookup above could not see past
+				// it). Keep it instead of walking on to a fresh suffix — walking
+				// on re-materialized the model under a new name every frame and
+				// left the old row to the prune. Same arm builtName has.
+				own, err := m.rowIsThisEntryOwn(backendID, final, cm.Name, exclude)
+				if err != nil {
+					m.logf("fed: own-row check for %q: %v (dropping this entry this frame)", final, err)
+					unverified = true
+					break
+				}
+				if own {
+					break
+				}
+			}
 			final = candidate + "-" + strconv.Itoa(n)
 		}
 		if unverified {
@@ -178,6 +195,25 @@ func (m *materializer) stampGlobal(backendID, peerID int64, models []CatalogMode
 		out = append(out, cm)
 	}
 	return out, stamped
+}
+
+// rowIsThisEntryOwn reports whether the suffixed candidate `final` on this
+// backend is a row THIS frame entry was uniquified to on an earlier frame: a row
+// named exactly `final` (not one merely answering to the plain name), and not
+// the pre-namespacing row the caller is already renaming (exclude). The
+// candidate is unique to its owner+name, and an earlier entry of the same frame
+// would already be in the caller's `handed` set, so a suffixed name the DB
+// reports as taken and that this frame has not handed out can only be this
+// entry's own row — the walk must keep it rather than draw a fresh suffix, which
+// would re-materialize the model under a new name every frame and leave the old
+// row to the prune (#170's rule, needed on the stamped path for #208 because the
+// sibling entry holds the plain candidate and shadows it from the lookup).
+func (m *materializer) rowIsThisEntryOwn(backendID int64, final, plain string, exclude int64) (bool, error) {
+	id, cur, found, err := store.PeerModelRowByName(m.db, backendID, final, plain)
+	if err != nil {
+		return false, err
+	}
+	return found && cur == final && id != exclude, nil
 }
 
 // namespacedName builds a federated name locally (ticket #24):
@@ -264,11 +300,11 @@ func (m *materializer) builtName(backendID int64, slug string, cm CatalogModel,
 			// row from an earlier frame (the candidate is unique to its
 			// owner+name, and an earlier entry of this frame would be in
 			// handed) — keep it instead of walking on to a fresh suffix.
-			ownID, own, ownFound, err := store.PeerModelRowByName(m.db, backendID, final, cm.Name)
+			own, err := m.rowIsThisEntryOwn(backendID, final, cm.Name, exclude)
 			if err != nil {
 				return "", false, err
 			}
-			if ownFound && own == final && ownID != exclude {
+			if own {
 				break
 			}
 		}
