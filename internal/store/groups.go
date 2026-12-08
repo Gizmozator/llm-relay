@@ -36,6 +36,22 @@ var ErrSpokeFedMember = fmt.Errorf("%w: federated models cannot be group members
 // it to 409.
 var ErrPriceSourceNotMember = fmt.Errorf("%w: price source is not a group member", ErrConflict)
 
+// ErrUnsetMemberConcurrency marks a SPOKE-role membership write (#219)
+// joining a model whose concurrency_limit was never stated (0 = unset).
+// A spoke group publishes ONE merged catalog entry whose capacity is the
+// unweighted sum of its ONLINE members' stated limits (#216), so an
+// undeclared joiner silently shrinks the number the hub admits traffic
+// on — the declaration is demanded at the door, not discovered at publish.
+// Role-scoped like ErrSpokeFedMember: the sum is a spoke-publish consumer;
+// on hub/standalone the same column is per-row admission config, policed
+// at the model door, and grouping does not own it. Fresh joins ONLY:
+// members a legacy group already held are grandfathered (#216's
+// no-migration decision) so editing their weight/position keeps working —
+// a member that LEAVES must declare to re-enter, which is how legacy
+// zeros clean themselves as members are edited. Wraps ErrConflict like
+// ErrNoEligibleMember; handlers map it to 409.
+var ErrUnsetMemberConcurrency = fmt.Errorf("%w: group members must declare a concurrency limit", ErrConflict)
+
 // nonLocalHolding is one member of a LOCAL (federated=0) group riding a
 // NON-LOCAL backend — a synthetic peer://…/hub://… row host, i.e. a
 // borrowed model (#217). GroupEnabled mirrors g.enabled so each caller
