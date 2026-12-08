@@ -2237,6 +2237,8 @@ func writeGroupErr(w http.ResponseWriter, err error, fallback string) {
 		writeErr(w, http.StatusConflict, "cannot enable a group with no eligible members")
 	case errors.Is(err, store.ErrSpokeFedMember):
 		writeErr(w, http.StatusConflict, "federated models cannot be group members on a spoke")
+	case errors.Is(err, store.ErrUnsetMemberConcurrency):
+		writeErr(w, http.StatusConflict, "group members must declare a concurrency limit")
 	case errors.Is(err, store.ErrPriceSourceNotMember):
 		writeErr(w, http.StatusConflict, "price source must be a group member")
 	case errors.Is(err, store.ErrConflict):

@@ -111,6 +111,12 @@ func TestSpokeRejectsFederatedMembers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// #219: a spoke pools its OWN machines and each member must state the
+	// capacity it contributes — declare it up front so the guard arms below
+	// exercise the federated-member refusal, not the declaration door.
+	if _, err := store.UpdateModelPatch(d, lm.ID, store.ModelPatch{ConcurrencyLimit: fn(8)}); err != nil {
+		t.Fatal(err)
+	}
 	sb, err := store.EnsureSyntheticBackend(d, "peer-1", store.PeerBackendURL(1))
 	if err != nil {
 		t.Fatal(err)

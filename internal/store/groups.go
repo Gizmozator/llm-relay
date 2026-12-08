@@ -649,24 +649,39 @@ func UpdateGroup(db *sql.DB, id int64, name *string, enabled *bool, members []Gr
 			}
 			seen[mem.ModelID] = true
 			var vis, baseURL string
-			err := tx.QueryRow(`SELECT m.visibility, b.base_url FROM models m
-				JOIN backends b ON b.id=m.backend_id WHERE m.id=?`, mem.ModelID).Scan(&vis, &baseURL)
+			var conc int64
+			err := tx.QueryRow(`SELECT m.visibility, b.base_url, m.concurrency_limit FROM models m
+				JOIN backends b ON b.id=m.backend_id WHERE m.id=?`, mem.ModelID).Scan(&vis, &baseURL, &conc)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, fmt.Errorf("%w: model %d", ErrNotFound, mem.ModelID)
 			}
 			if err != nil {
 				return nil, err
 			}
+			// Pre-call membership: carried = this model was ALREADY a member
+			// of this group before the wholesale replace below ran. The
+			// capacity guard judges FRESH joins by it alone (see below);
+			// the visibility rule uses it to carry a stored record across.
+			prev, carried := was[mem.ModelID]
 			if spokeGuard {
 				if _, _, syn := SyntheticBaseURL(baseURL); syn {
 					return nil, fmt.Errorf("%w: model %d", ErrSpokeFedMember, mem.ModelID)
+				}
+				// Capacity declaration (#219), role-scoped like the guard
+				// above: a spoke group publishes its capacity as the sum of
+				// its members' stated limits (#216), so a FRESH joiner that
+				// never declared one (0 = unset) would silently shrink the
+				// published number. Members the group already held are
+				// grandfathered — #216's no-migration decision — so legacy
+				// groups stay editable; a departure ends the grandfathering.
+				if !carried && conc <= 0 {
+					return nil, fmt.Errorf("%w: model %d", ErrUnsetMemberConcurrency, mem.ModelID)
 				}
 			}
 			// Pre-join visibility: a model that was already a member of
 			// THIS group carries its stored record across the wholesale
 			// replace (its current 'internal' is the previous flip, not a
 			// pre-join state); a fresh join records what it is right now.
-			prev, carried := was[mem.ModelID]
 			if !carried {
 				prev = vis
 			}

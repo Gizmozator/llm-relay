@@ -98,6 +98,45 @@ func TestSpokeJoinRequiresDeclaredConcurrency(t *testing.T) {
 	if err := join(undeclared, other); !errors.Is(err, store.ErrUnsetMemberConcurrency) {
 		t.Fatalf("rejoining an undeclared former member = %v, want ErrUnsetMemberConcurrency", err)
 	}
+
+	// Atomicity with a MID-LIST refusal: the wholesale replace inserts
+	// member-by-member INSIDE the transaction, so a fresh member named
+	// before the offender is already inserted when the refusal fires —
+	// only the rollback keeps it invisible. The group must keep its
+	// ORIGINAL membership, not the partial replacement.
+	g2, err := store.CreateGroup(d, "pool2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkDeclared := func(name string, limit int64) int64 {
+		t.Helper()
+		id := mk(name)
+		if _, err := store.UpdateModelPatch(d, id, store.ModelPatch{ConcurrencyLimit: fn(limit)}); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	base := mkDeclared("m-base", 4)
+	part := mkDeclared("m-partial", 4)
+	bad := mk("m-bad-unset")
+	rep := func(gid int64, ids ...int64) error {
+		members := make([]store.GroupMemberInput, 0, len(ids))
+		for i, id := range ids {
+			members = append(members, store.GroupMemberInput{ModelID: id, Position: i})
+		}
+		_, err := store.UpdateGroup(d, gid, nil, nil, members)
+		return err
+	}
+	if err := rep(g2.ID, base); err != nil {
+		t.Fatal(err)
+	}
+	if err := rep(g2.ID, part, bad); !errors.Is(err, store.ErrUnsetMemberConcurrency) {
+		t.Fatalf("mid-list refusal = %v, want ErrUnsetMemberConcurrency", err)
+	}
+	_, got, _ := store.GetGroup(d, g2.ID)
+	if len(got) != 1 || got[0].ModelID != base {
+		t.Errorf("mid-list refusal left members %v, want the original [%d] rolled back whole", got, base)
+	}
 }
 
 // TestLegacyGroupEditsDoNotDemandDeclarations pins the carve-out behind the
