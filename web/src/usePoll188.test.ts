@@ -483,8 +483,22 @@ test('#188 a useLoad page polls with reloadAsync so the in-flight guard has some
   // short while the other three are still running.
   for (const f of ['./pages/AdminFederation.tsx', './pages/Keys.tsx']) {
     assert.match(src(f), /usePoll\(\s*\(\)\s*=>\s*Promise\.allSettled\(/, `${f} must poll its group as one`);
-    assert.equal((src(f).match(/usePoll\(/g) ?? []).length, 1, `${f} must keep ONE hook per tick group`);
   }
+  // One hook per tick GROUP — not one per page. AdminFederation split its
+  // expensive stats leg onto a slower tick of its own (#188 sweep) so a slow
+  // aggregate cannot hold the cheap status badges behind it (that split and its
+  // cadences are pinned by fedPollSplit188.test.ts, which RUNS both polls);
+  // Keys has one group and must not grow a second one.
+  assert.equal(
+    (src('./pages/Keys.tsx').match(/usePoll\(/g) ?? []).length,
+    1,
+    'Keys must keep ONE hook for its one tick group',
+  );
+  assert.equal(
+    (src('./pages/AdminFederation.tsx').match(/usePoll\(/g) ?? []).length,
+    2,
+    'AdminFederation runs exactly two tick groups: the cheap one and the stats one',
+  );
 });
 
 test('#188 only Dashboard ticks on mount; the useLoad pages must not ask twice', () => {
@@ -497,14 +511,18 @@ test('#188 only Dashboard ticks on mount; the useLoad pages must not ask twice',
   }
 });
 
-test('#188 AdminFederation gates the whole group on the role — standalone polls nothing', () => {
+test('#188 AdminFederation gates every tick on the role — standalone polls nothing', () => {
   const fed = src('./pages/AdminFederation.tsx');
-  assert.match(fed, /enabled: curRole !== 'standalone'/);
-  // One tick group, four reloads: a tab focus must not multiply into four
-  // hooks each firing their own immediate burst, one of them the 30-day
-  // FedUserSpend + SummarizeUsage aggregate.
+  // Two tick groups since the #188 sweep (cheap + stats); BOTH must carry the
+  // gate, or a standalone keeps polling one of them — and the stats one is the
+  // request nobody wants from a box with no federation to measure.
+  assert.equal(
+    (fed.match(/enabled: curRole !== 'standalone'/g) ?? []).length,
+    2,
+    'every tick group on this page is gated on the role',
+  );
   for (const r of ['settings', 'conns', 'peers', 'stats']) {
-    assert.ok(fed.includes(`${r}.reloadAsync()`), `the poll group no longer refreshes ${r}`);
+    assert.ok(fed.includes(`${r}.reloadAsync()`), `the polls no longer refresh ${r}`);
   }
 });
 

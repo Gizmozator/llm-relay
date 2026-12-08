@@ -2,8 +2,9 @@
 // out loud when its figures froze. Same idiom as staleNote115.test.ts: no DOM
 // harness, read the source and fail the suite when an invariant disappears.
 //
-// The page polls stats.reload() every 10 s and useLoad keeps the last good
-// payload when a poll fails, so a failing stats endpoint leaves the ledger on
+// The page re-reads stats on its own poll tick (#188 gave it a slower one), and
+// useLoad keeps the last good payload when a poll fails, so a failing stats
+// endpoint leaves the ledger on
 // screen labelled with the RETAINED payload's own since/until (#154). Without
 // a note the frozen figures read as live, which is the UI stating something
 // untrue. The note is a plain per-page Banner: staleNote115.test.ts bans a

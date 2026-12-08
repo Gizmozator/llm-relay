@@ -208,35 +208,47 @@ export default function AdminFederationPage() {
   // used to be `curRole !== 'spoke'`, so a hub never reloaded — the Servers
   // table's online/last_seen/version_state columns, cur.version_warnings and
   // the whole ledger stayed frozen at first paint, with no manual refresh
-  // either. The ledger went stale on a spoke too, so peers and stats ride the
-  // same tick (this hook sits below those loaders for that reason).
+  // either. The ledger went stale on a spoke too, so these hooks sit below
+  // those loaders for that reason.
   //
-  // ONE hook for the whole group, not one per resource (#188): a tab focus
-  // would then fire four separate immediate bursts instead of one, and the
-  // stats leg is the expensive one (fedAdminStats runs the FedUserSpend +
-  // SummarizeUsage aggregate over the window). Standalone has nothing
-  // federated to poll, and a hook cannot be left uncalled for a role, so the
-  // gate is `enabled` — which stops the interval AND the visibility tick.
-  // allSettled (not all) so the in-flight guard spans every leg and one
-  // failing endpoint neither cuts the tick short nor escapes as an
-  // unhandled rejection: each useLoad has already recorded its own error.
-  // The shared guard is a deliberate coupling: while any leg is in flight the
-  // whole next tick is skipped, so a slow stats (the 30-day rollup) also
-  // holds settings, conns and peers until it settles. That is the point —
-  // four independent fire-and-forget reloads piled overlapping aggregates on
-  // each other and let them land out of order — but it means one slow leg
-  // throttles the group, which reads like a stalled panel if you do not know
-  // to look for it.
+  // TWO ticks, split by what the reads cost (#188 sweep). The cheap group —
+  // settings, conns, peers — is what the page is polled FOR: the online /
+  // last-seen / version badges and the role echo, three small list reads, on a
+  // 10 s tick. The stats leg is the heaviest read in the backend: it runs the
+  // window's `FedUserSpend` + `SummarizeUsage` rollup (30 days by default)
+  // under the 30 s default request timeout, and the ledger it fills is an
+  // operator drawer, not a status strip.
+  //
+  // They used to be one allSettled batch, which made the hook's single in-flight
+  // guard wait for the slowest leg: a grinding aggregate held the cheap badges
+  // with it and the panel read as frozen for up to that window. Separating them
+  // is safe because the two groups never shared ordering — every useLoad has its
+  // OWN generation guard (`useLoad.ts` `genRef`), so a late reply from one
+  // endpoint can never overwrite a fresher reply from another — and each tick
+  // still refuses to pile up on its own unfinished reply, which is the only thing
+  // the shared guard was ever buying. allSettled stays inside the cheap group so
+  // one failing endpoint neither cuts the tick short nor escapes as an unhandled
+  // rejection: each useLoad has already recorded its own error.
+  //
+  // The ledger's 60 s is set against that 30 s timeout, not picked for looks: a
+  // cadence at or under the timeout would find the previous aggregate still
+  // running on every tick, and a box slow enough to notice would then never
+  // re-read the ledger at all. Standalone has nothing federated to poll and a
+  // hook cannot be left uncalled for a role, so BOTH ticks are gated on
+  // `enabled` — which stops the interval AND the visibility tick. What the split
+  // costs is that a tab focus now fires two ticks instead of one: the same four
+  // requests, in two groups rather than one.
   usePoll(
-    () => Promise.allSettled([
-      settings.reloadAsync(),
-      conns.reloadAsync(),
-      peers.reloadAsync(),
-      stats.reloadAsync(),
-    ]),
+    () =>
+      Promise.allSettled([
+        settings.reloadAsync(),
+        conns.reloadAsync(),
+        peers.reloadAsync(),
+      ]),
     10_000,
     { enabled: curRole !== 'standalone' },
   );
+  usePoll(() => stats.reloadAsync(), 60_000, { enabled: curRole !== 'standalone' });
 
   const save = async (e: FormEvent) => {
     e.preventDefault();
@@ -1415,8 +1427,9 @@ function Ledger({
       </section>
     );
   }
-  // #181: the page polls stats.reload() every 10 s, and useLoad keeps the last
-  // good payload when a poll fails — so during an outage the ledger stays on
+  // #181: the page re-reads stats on its own slower tick (#188 sweep), and
+  // useLoad keeps the last good payload when a poll fails — so during an outage
+  // the ledger stays on
   // screen labelled with the RETAINED payload's own since/until and reads as
   // live. That is the UI stating something untrue, so say what happened, and
   // say it ABOVE the figures the note describes (a note below them points at
