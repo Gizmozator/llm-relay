@@ -2,7 +2,8 @@
 // ConfirmButton gave it an in-flight label ('Rotating…') but left the sibling
 // Delete with a static label="Delete". A disabled ConfirmButton renders its
 // label verbatim (components/ui.tsx: {armed ? 'Confirm?' : label}, and the arm
-// resets when the row guard remounts it), so during a delete round-trip BOTH
+// goes inert when the row guard lands because the guard rides the arm's
+// identity — #181 through #197), so during a delete round-trip BOTH
 // buttons sat greyed with idle labels and the operator could not tell which
 // action held the row — even though the guard map already records it, and the
 // row-guard comment says the map exists "for button labels". The Delete label
