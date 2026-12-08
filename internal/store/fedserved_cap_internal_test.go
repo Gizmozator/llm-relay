@@ -18,6 +18,8 @@ package store
 
 import (
 	"database/sql"
+	"os"
+	"strings"
 	"testing"
 
 	"llm-relay/internal/db"
@@ -222,5 +224,51 @@ func TestFedServedBySourceScopedReadNeverTruncates(t *testing.T) {
 	if truncated || len(rows) != 0 {
 		t.Errorf("scoped read of an unused identity = %d rows, truncated=%v, want 0/false",
 			len(rows), truncated)
+	}
+}
+
+// The SQL SHAPE is pinned at the source level, because two of its parts are
+// invisible to any behavioral fixture:
+//
+//   - dropping `LIMIT ?` does not change what FedServedBySource RETURNS — the Go
+//     loop stops materializing at the cap either way — but it puts the unbounded
+//     row count back on the statement, and bounding the statement's work is the
+//     ticket;
+//   - dropping `ORDER BY fed_user` does not change the answer on SQLite today
+//     either (GROUP BY happens to emit its groups in key order), and that is an
+//     implementation detail, not a guarantee: an unordered LIMIT is a subset that
+//     looks stable and is not.
+//
+// So the text is the only honest place to pin them. Same idiom as the api
+// package's #146 payload pin: what no fixture can see is what drifts.
+func TestFedServedBySourceQueryIsOrderedAndCapped(t *testing.T) {
+	src, err := os.ReadFile("fedstats.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(src)
+	i := strings.Index(s, "func FedServedBySource(")
+	if i < 0 {
+		t.Fatal("FedServedBySource not found")
+	}
+	end := i + 2500
+	if end > len(s) {
+		end = len(s)
+	}
+	body := s[i:end]
+	// One clause, in this order: group, then order by the SAME key, then the cap.
+	// Splitting these three is what makes a capped read meaningless, so they are
+	// pinned as one string rather than three independent contains-checks.
+	if !strings.Contains(body, "GROUP BY fed_user ORDER BY fed_user LIMIT ?") {
+		t.Error("the read must group, order by the grouping key and cap in one clause — " +
+			"a LIMIT without the ORDER BY is an arbitrary subset that looks stable (#185)")
+	}
+	if !strings.Contains(body, "append(args, usageGroupCap+1)") {
+		t.Error("the bound must be usageGroupCap+1: the extra probe row is the ONLY way " +
+			"truncation is detectable, and the flag is the panel's only warning (#185)")
+	}
+	if !strings.Contains(body, "if len(out) == usageGroupCap {") || !strings.Contains(body, "truncated = true") {
+		t.Error("the materialization loop must stop AT the cap and set truncated — " +
+			"the SQL bound alone does not bound the slice the caller gets (#185)")
 	}
 }
