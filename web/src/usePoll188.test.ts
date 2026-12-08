@@ -1,5 +1,5 @@
-// Behaviour + wiring pins for #188: the polling that five pages hand-rolled now
-// lives in one hook, `usePoll`.
+// Behaviour + wiring pins for #188: the polling that five pages hand-rolled
+// (and the Keys page never had) now lives in one hook, `usePoll`.
 //
 // The runner has no DOM and cannot import a .tsx page, so this file does what
 // fedArmGuard181.test.ts does for ConfirmButton: it reads the REAL source of
@@ -33,6 +33,7 @@ const PAGES = [
   './pages/Models.tsx',
   './pages/MyServers.tsx',
   './pages/AdminFederation.tsx',
+  './pages/Keys.tsx',
 ];
 
 /**
@@ -477,21 +478,13 @@ test('#188 a useLoad page polls with reloadAsync so the in-flight guard has some
   ]) {
     assert.match(src(f), /usePoll\(\(\) => \w+\.reloadAsync\(\)/, `${f} polls fire-and-forget`);
   }
-  // The group poll waits for the whole group, so the guard spans every request
+  // The group polls wait for the whole group, so the guard spans every request
   // in the tick — and allSettled (not all) so one failure cannot cut the tick
   // short while the other three are still running.
-  const fed = src('./pages/AdminFederation.tsx');
-  assert.match(
-    fed,
-    /usePoll\(\s*\(\)\s*=>\s*Promise\.allSettled\(/,
-    'the group must poll as one',
-  );
-  assert.equal(
-    (fed.match(/usePoll\(/g) ?? []).length,
-    1,
-    'AdminFederation must keep ONE hook per tick group: a tab focus would ' +
-      'otherwise fire four separate bursts, one of them the expensive ledger aggregate',
-  );
+  for (const f of ['./pages/AdminFederation.tsx', './pages/Keys.tsx']) {
+    assert.match(src(f), /usePoll\(\s*\(\)\s*=>\s*Promise\.allSettled\(/, `${f} must poll its group as one`);
+    assert.equal((src(f).match(/usePoll\(/g) ?? []).length, 1, `${f} must keep ONE hook per tick group`);
+  }
 });
 
 test('#188 only Dashboard ticks on mount; the useLoad pages must not ask twice', () => {
@@ -521,4 +514,20 @@ test('#188 MyServers keeps its variable cadence and its recovery path', () => {
   // #140: slowing down while disabled is fine, stopping is not — the loader's
   // setDisabled(false) needs a poll to fire or the disabled view is a dead end.
   assert.ok(!/enabled: !disabled/.test(mine), 'the poll was gated off while disabled: dead end again');
+});
+
+test('#188 the Keys page polls the two live tables it renders and nothing else', () => {
+  const keys = src('./pages/Keys.tsx');
+  const at = keys.indexOf('Promise.allSettled([');
+  assert.ok(at > 0, 'the Keys poll is one allSettled group');
+  const group = keys.slice(at, keys.indexOf('])', at));
+  assert.ok(group.includes('keys.reloadAsync()'), 'the key list must refresh: Last used is the point');
+  assert.ok(group.includes('peers.reloadAsync()'), 'server tokens must refresh: Last seen is the point');
+  // The page's other two loads are static for its lifetime (currency, role);
+  // polling them would be load the page never displays.
+  assert.ok(!group.includes('info.'), 'the poll fires a request the page does not display');
+  assert.ok(!group.includes('fedRole.'), 'the poll fires a request the page does not display');
+  // The token table is not on screen for a standalone with no tokens, so the
+  // poll must not fetch it there either.
+  assert.match(keys, /showServers \? \[peers\.reloadAsync\(\)\] : \[\]/);
 });
