@@ -308,6 +308,23 @@ export default function KeysPage() {
       )}
 
       <section className="panel">
+        {/* ONE refresh-failure note for the key list, hoisted above the chain
+            (#188 — the debt the folded branch below recorded and paid here).
+            The page polls, so a failed /api/keys tick is reachable in EVERY
+            branch below: useLoad keeps the last good rows, usePoll swallows the
+            rejection by design (no toast), and a note inside the table branch
+            left the all-revoked branch silently asserting a count it could no
+            longer verify. The data guard is what buys the single message (#115):
+            the bare-error branch below only renders when there is nothing to
+            show, this one only when rows are retained — they cannot both show. */}
+        {keys.error && keys.data && keys.data.length > 0 && (
+          <Banner>
+            Refresh failed — showing the last loaded keys: {keys.error}{' '}
+            <button className="btn small" onClick={() => keys.reload()}>
+              Retry
+            </button>
+          </Banner>
+        )}
         {keys.loading && !keys.data ? (
           <Loading />
         ) : keys.error && (!keys.data || keys.data.length === 0) ? (
@@ -319,22 +336,14 @@ export default function KeysPage() {
           // "No API keys yet" would be a lie — say what is hidden instead
           // (#148: hiding must never read as losing).
           //
-          // HAZARD (#180 review, closed in the #180 follow-up): this branch
-          // carries no inline refresh-failure note, so on its own a reload that
-          // fails while every key is revoked would leave the panel asserting a
-          // count it can no longer verify. It is guarded at the source instead:
-          // create() now awaits keys.reloadAsync() and hands a failed re-read
-          // to staleRefresh, so the folded count always travels with the shared
-          // "values shown may be stale" toast — the same contract revoke and
-          // purgeKey already keep. (An earlier note here claimed the state was
-          // unreachable because nothing reloaded while allHidden; that was
-          // wrong — create() reloads, and its reload can fail right here.) If
-          // #188's visibility-aware poll lands, hoist an inline note out of the
-          // table branch to just above this ternary chain, gated on
-          // `keys.error && keys.data && keys.data.length > 0` (the
-          // Backends.tsx:211/235 shape): that covers this branch and the table
-          // branch from one place, and the data guard keeps it from
-          // double-messaging the bare-error banner above.
+          // DEBT PAID (#180 review → #188): this branch used to carry no
+          // refresh-failure note at all, and once the page started polling a
+          // failed tick left it asserting the folded count with nothing beside
+          // it. The note now lives above the chain, gated on
+          // `keys.error && keys.data && keys.data.length > 0`, so it covers this
+          // branch and the table branch from one place. Do not move it back in
+          // here: the hoisted copy plus one here is the same sentence twice over
+          // one panel (#115), and keysRefreshStale188.test.ts pins both halves.
           <Empty
             label={`No active keys — all ${view.revoked} of your keys are revoked.`}
           />
@@ -345,15 +354,9 @@ export default function KeysPage() {
                 across a failed reload, so the retained rows stay and the
                 failure rides above them with a retry — the operator can still
                 read the names and prefixes and revoke a key. Only the no-data
-                case above swaps the panel for the bare banner. */}
-            {keys.error && (
-              <Banner>
-                Refresh failed — showing the last loaded keys: {keys.error}{' '}
-                <button className="btn small" onClick={() => keys.reload()}>
-                  Retry
-                </button>
-              </Banner>
-            )}
+                case above swaps the panel for the bare banner. Since #188 the
+                note itself is hoisted above the chain rather than repeated in
+                each branch that can show stale rows. */}
             <div className="table-scroll">
               <table>
                 <thead>

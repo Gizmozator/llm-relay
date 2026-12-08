@@ -32,17 +32,27 @@ test('#180 a failed keys refresh gates on error && !data, not on error alone', (
 });
 
 test('#180 the retained keys table says the data is stale and offers a retry', () => {
-  // The banner lives INSIDE the table branch: after the empty branch, before
-  // the rows. Above the chain it would double-message with the bare-error
-  // banner (the #115 single-message rule); below the rows it would not read.
+  // The banner names the failure and carries the retry. WHERE it lives changed
+  // when #188's poll landed: the note in the folded branch asked for exactly
+  // this — one copy hoisted above the ternary chain, gated on retained data, so
+  // it covers the folded branch and the table branch instead of one per branch.
+  // The position rule is therefore "above the chain, exactly once"; the gate and
+  // the mutual exclusion with the bare-error banner (the #115 single-message
+  // rule this position used to guard alone) are pinned in
+  // keysRefreshStale188.test.ts.
   const banner = at(keys, 'Refresh failed — showing the last loaded keys', 'the stale-data banner');
   assert.ok(
-    banner > at(keys, 'No API keys yet', 'the empty branch'),
-    'the stale banner must not sit above the no-data branches',
+    banner < at(keys, '{keys.loading && !keys.data ? (', 'the key-list ternary chain'),
+    'the stale banner is hoisted above the chain so the all-revoked branch is covered too (#188)',
   );
   assert.ok(
     banner < at(keys, 'view.rows.map', 'the key rows'),
-    'the stale banner must be inside the branch that renders the rows',
+    'the stale banner reads above the rows it calls stale',
+  );
+  assert.equal(
+    keys.split('Refresh failed — showing the last loaded keys').length - 1,
+    1,
+    'exactly one copy — a leftover in-table note double-messages the hoisted one (#115)',
   );
   assert.match(
     keys,
@@ -63,9 +73,11 @@ test('#180 the server-token table keeps its rows on a failed refresh too', () =>
     'Refresh failed — showing the last loaded server tokens',
     'the peers stale-data banner',
   );
-  // Same position semantics as the key table above: the note belongs inside the
-  // branch that has rows. Hoisted above the empty branch it would fire with no
-  // rows to stale and double-message the bare-error banner (#115).
+  // The peers note stays inside its own branch: the token table has no folded
+  // branch, so the one branch that can show stale rows carries its own note and
+  // hoisting above the empty branch would fire with no rows to stale (#115).
+  // The key table differs on purpose — #188 made its all-revoked branch
+  // reachable, which is why that one is hoisted.
   assert.ok(
     banner > at(keys, 'No server tokens yet', 'the peers empty branch'),
     'the peers stale banner must not sit above the no-data branches',

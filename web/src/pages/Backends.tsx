@@ -512,6 +512,21 @@ function BackendDrawer({
   // flight. `disabled` gates the click; only the identity destroys an arm that
   // was made before either of them landed (#197).
   const deleteBlocked = tokenPending || deleting;
+  // #202 sweep: `disabled` gates the CLICK and nothing else, so the tooltip is
+  // the only explanation a greyed Delete ever gets — and it must cover every
+  // reason the button is grey, not just the first. The drawer's own contract is
+  // that a locked field says WHY instead of silently disabling, and the
+  // in-flight case used to grey the button while the tooltip stayed empty.
+  // Sequential ifs over one value (not a nested ternary): a third reason is one
+  // more branch. Both true reads as the token case, because copying the token is
+  // what unblocks the operator either way and the delete landing destroys it —
+  // the in-flight sentence would point at a step that is already lost.
+  let deleteBlockedWhy: string | undefined;
+  if (tokenPending) {
+    deleteBlockedWhy = 'Copy the new connect token first — deleting destroys it';
+  } else if (deleting) {
+    deleteBlockedWhy = 'Delete already in flight — this backend is being removed';
+  }
   // The key draft is per-backend: the drawer stays mounted when another row
   // is clicked, so a half-typed key must not follow to the next backend
   // (the same live-row rule #53's drawer follows, done as a render-phase
@@ -747,7 +762,7 @@ function BackendDrawer({
             // re-confirming mid-delete would fire a second DELETE at a row the
             // first one already removed (#202).
             disabled={deleteBlocked}
-            title={tokenPending ? 'Copy the new connect token first — deleting destroys it' : undefined}
+            title={deleteBlockedWhy}
             onConfirm={() => onDelete(b.id)}
           />
           <p className="drawer-help">

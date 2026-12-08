@@ -35,8 +35,11 @@ A reload that fails does not take the list with it. Once the keys have loaded
 once, a later failed load keeps the rows on screen under a **Refresh failed —
 showing the last loaded keys** note with a **Retry** button, so a network blip
 never hides your key names or prefixes or leaves you unable to revoke; the same
-holds for the server-token table. Only a first load that fails — when there is
-nothing to show yet — replaces the table with the error.
+holds for the server-token table. The note sits above the list rather than
+inside it, so it also appears over the **No active keys — all N of your keys are
+revoked** view: a poll that fails while every key is revoked says so instead of
+leaving that count standing on its own (#188). Only a first load that fails —
+when there is nothing to show yet — replaces the table with the error.
 
 ## Deleting a key for good
 
