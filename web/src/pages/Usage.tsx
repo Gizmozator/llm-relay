@@ -22,7 +22,12 @@ import { useToast } from '../components/Toast';
 import { Banner, Card, Empty, Loading } from '../components/ui';
 import LineChart from '../components/LineChart';
 
-const GROUP_OPTIONS: { value: GroupBy; label: string }[] = [
+// Literal-preserving (#218): the annotation this list used to carry widened
+// every value to `GroupBy`, which made the exhaustiveness check below
+// vacuous — the compiler could no longer tell WHICH dimensions the list
+// actually names. `satisfies` keeps the element contract (and the dropdown's
+// typing) while the literal union survives for the check.
+const GROUP_OPTIONS = [
   { value: 'day', label: 'Day' },
   { value: 'user', label: 'User' },
   { value: 'key', label: 'Key' },
@@ -30,12 +35,29 @@ const GROUP_OPTIONS: { value: GroupBy; label: string }[] = [
   { value: 'ip', label: 'Client IP' },
   { value: 'endpoint', label: 'Endpoint' },
   { value: 'session', label: 'Session' },
-];
+] as const satisfies readonly { value: GroupBy; label: string }[];
 
-// The one label lookup for a grouping (#212): the dropdown options, the
-// breakdown table's first column header and the caption's `breakdownBy` all
-// read it, so a new dimension is one edit to GROUP_OPTIONS — not a second
-// hand-maintained switch that can silently disagree with the first.
+type GroupOptionValue = (typeof GROUP_OPTIONS)[number]['value'];
+
+// Compile-time exhaustiveness (#218): GROUP_OPTIONS must name EVERY member
+// of GroupBy. Add a dimension without an option here and the assignment
+// stops compiling — instead of the breakdown header rendering the raw
+// lowercase token the dropdown never offered. tsc IS this pin: the gate's
+// `npx tsc --noEmit` is what fails. The runtime `?? g` in groupLabel stays
+// as the belt. The `void` beneath is what keeps noUnusedLocals from
+// rejecting the check for being unread — it is read by nothing at runtime
+// on purpose.
+const GROUP_OPTIONS_ARE_EXHAUSTIVE: Exclude<GroupBy, GroupOptionValue> extends never
+  ? true
+  : { ERROR: 'GROUP_OPTIONS is missing GroupBy members — add the dimension above' } = true;
+void GROUP_OPTIONS_ARE_EXHAUSTIVE;
+
+// The one label lookup for a grouping (#212): the breakdown table's first
+// column header and the caption's `breakdownBy` read it, and its labels COME
+// FROM the dropdown options — GROUP_OPTIONS is the source, not a reader of
+// the lookup. A new dimension is one edit to GROUP_OPTIONS (pinned
+// exhaustive above), not a second hand-maintained switch that can silently
+// disagree with the first.
 const groupLabel = (g: GroupBy): string => GROUP_OPTIONS.find((o) => o.value === g)?.label ?? g;
 
 const PAGE_SIZE = 25;

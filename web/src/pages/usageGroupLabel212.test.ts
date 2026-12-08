@@ -19,19 +19,25 @@ const page = readFileSync(new URL('./Usage.tsx', import.meta.url), 'utf8');
 /** Every GroupBy value (mirrors the union in api.ts). */
 const GROUP_BY: string[] = ['day', 'user', 'key', 'model', 'ip', 'endpoint', 'session'];
 
-/** The `const GROUP_OPTIONS = [...]` declaration, annotation stripped to plain JS. */
+/** The `const GROUP_OPTIONS = [...]` declaration, cut to plain JS. #218
+ *  dropped the type annotation — it widened every value to `GroupBy` and
+ *  made the exhaustiveness check in Usage.tsx vacuous — in favour of
+ *  `as const satisfies …`, which Node's type stripper does NOT erase (it is
+ *  an expression, not an annotation). So the cut is at the closing bracket
+ *  itself, and the prefix between `=` and `[` must stay bare: an annotation
+ *  creeping back in fails here loudly instead of being eval'd as syntax. */
 const groupOptionsDecl = (): string => {
   const start = page.indexOf('const GROUP_OPTIONS');
   assert.ok(start >= 0, 'GROUP_OPTIONS is still declared in Usage.tsx');
-  const end = page.indexOf('];', start);
-  assert.ok(end > start, 'GROUP_OPTIONS is a closed array literal');
-  const decl = page.slice(start, end + 2);
+  const eq = page.indexOf('=', start);
+  const open = page.indexOf('[', start);
   assert.ok(
-    !/:\s*\{/.test(decl.replace('const GROUP_OPTIONS: { value: GroupBy; label: string }[] =', '')),
-    'GROUP_OPTIONS carries an unexpected annotation — teach the strip',
+    eq > start && open > eq && page.slice(eq + 1, open).trim() === '',
+    '#218: GROUP_OPTIONS must carry no type annotation between = and [ — teach the strip',
   );
-  return decl
-    .replace('const GROUP_OPTIONS: { value: GroupBy; label: string }[] =', 'const GROUP_OPTIONS =');
+  const end = page.indexOf('] as const', open);
+  assert.ok(end > open, 'GROUP_OPTIONS is a closed array literal');
+  return `${page.slice(start, end + 1)};`;
 };
 
 /** The `const groupLabel = ...` declaration, annotations stripped to plain JS. */

@@ -16,6 +16,11 @@ import { foldUtil } from '../utilfold';
 const POLL_MS = 5000;
 const WINDOW_MIN = 60;
 
+// The Active-connections subtitle and its hidden caption share ONE wording
+// (#211: the caption mirrors the subtitle; #218: physically one literal, so
+// the mirror cannot drift by edit).
+const CONN_SUBTITLE = 'one row per running stream · finished fold per session';
+
 // Composite key for "rows sharing this name AND upstream" (NUL cannot
 // occur in model names, so the parts cannot alias across fields).
 const keyTwin = (name: string, upstream: string) => `${name}\u0000${upstream}`;
@@ -225,7 +230,7 @@ export default function DashboardPage() {
         <section className="panel">
           <div className="panel-head">
             <h3>Active connections</h3>
-            <span className="dim">one row per running stream · finished fold per session</span>
+            <span className="dim">{CONN_SUBTITLE}</span>
           </div>
           {connRows.length === 0 ? (
             <Empty label="No requests in the last minute." />
@@ -237,7 +242,7 @@ export default function DashboardPage() {
                     the muted rows are one finished fold per session ("done 4 s
                     ×3"), so a caption promising only streams was contradicted by
                     the rows read right after it. */}
-                <caption className="visually-hidden">Active connections — one row per running stream · finished fold per session</caption>
+                <caption className="visually-hidden">Active connections — {CONN_SUBTITLE}</caption>
                 <thead>
                   <tr>
                     <th scope="col">User</th>

@@ -81,3 +81,45 @@ test('#211 the running-streams caption says what the table holds', () => {
   }
   assert.ok(cap[1].startsWith('Active connections — '), `the caption does not name its table: ${cap[1]}`);
 });
+
+test('#218 the Active-connections subtitle is ONE literal both sites read', () => {
+  // #211 made the hidden caption mirror the visible subtitle; two copies of
+  // the phrase can still drift apart by edit. One constant, read twice: the
+  // phrase appears exactly once in the file — inside the constant's own
+  // definition — and both render sites interpolate it.
+  const dash = read('pages/Dashboard.tsx');
+  const sites = dash.match(/one row per running stream/g) ?? [];
+  assert.equal(sites.length, 1, `the subtitle phrase exists in ${sites.length} places — the constant and a copy have drifted`);
+  assert.match(dash, /const CONN_SUBTITLE = 'one row per running stream · finished fold per session';/);
+  assert.ok(dash.includes('<span className="dim">{CONN_SUBTITLE}</span>'), 'the visible subtitle no longer reads the constant');
+  assert.ok(dash.includes('Active connections — {CONN_SUBTITLE}'), 'the caption no longer reads the constant');
+});
+
+test('#218 SortHeader describes its title to AT: a referenced hidden element, name untouched', () => {
+  // STRUCTURE ONLY — this box has no screen reader, so nothing here can say
+  // what NVDA/JAWS actually voice, and this pin does not claim to. What it
+  // pins: the diagnostic exists as an element, the button REFERENCES it by
+  // id, the id is unique per instance, and the element sits OUTSIDE the
+  // button — inside it, the text would join the accessible NAME, which the
+  // ticket forbids changing (the diagnostic is a description, not a label).
+  const header = read('components/SortHeader.tsx');
+  const buttonLine = header
+    .slice(header.indexOf('<th scope="col"'))
+    .split('\n')
+    .find((line) => line.includes('<button'));
+  assert.ok(buttonLine, 'SortHeader renders no <button>');
+  // The reference rides the button itself, on the same line the #211 pin
+  // reads (title stays for pointer users — hover is what a description
+  // cannot give; that is a decision, not an oversight).
+  assert.match(buttonLine, /aria-describedby=\{title \? tipId : undefined\}/, 'the button does not reference a description id (#218)');
+  assert.match(buttonLine, /title=\{title\}/, 'the #211 pointer affordance must not be traded away for the description');
+  // The described element: visually-hidden (the #211 action-label convention),
+  // carrying the title verbatim, keyed to the same per-instance id.
+  assert.match(header, /<span id=\{tipId\} className="visually-hidden">\{title\}<\/span>/, 'the hidden description element carrying the title is gone');
+  assert.match(header, /const tipId = `\$\{useId\(\)\}-th-tip`;/, 'the description id is not per-instance — History stacks ~ten SortHeaders and two elements answering one id describe whichever the UA picks first');
+  // Outside the button: the description follows the close tag, so the NAME
+  // source ({label} + the aria-hidden arrow) is all the button contains.
+  const btnClose = header.indexOf('</button>');
+  const descAt = header.indexOf('<span id={tipId}');
+  assert.ok(btnClose > 0 && descAt > btnClose, 'the description element must sit outside the button, or its text joins the accessible name');
+});
