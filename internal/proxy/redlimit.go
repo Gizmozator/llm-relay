@@ -82,6 +82,17 @@ func callBounded[T any](name string, fn func() (T, error)) (T, error) {
 	}
 }
 
+// retagDeadline re-tags a store call's own deadline error as the
+// bounded-timeout class (#204). The cause stays wrapped (#218): the #204
+// line used one %w and one %v, which kept the sentinel class but left the
+// wrapped cause — which pass of the ledger walk failed — as unreachable
+// text. Both operands are %w now (Go 1.20+ unwraps to a slice), so
+// errors.Is AND errors.As walk the whole chain; the formatted message is
+// the same string either way, so the fail-open log line does not move.
+func retagDeadline(e error) error {
+	return fmt.Errorf("%w: %w", errBoundedTimeout, e)
+}
+
 // redCheckProbe, when set (tests only), is called once per REAL
 // store.FedRedCheck run — the singleflight test counts it to prove N
 // concurrent misses collapse into one ledger walk.
@@ -445,8 +456,11 @@ func (g *redGate) runCheck(id int64, cfg store.FedRedLimitConfig, ch chan struct
 	// request path), and when the deadline expires the store call's queries
 	// STOP: the connection goes back to the pool instead of being held by
 	// an abandoned goroutine. The cancel is deferred to this frame's exit,
-	// which includes callBounded's timeout path — so even a check that
-	// ignores ctx entirely is killed when the runner gives up on it.
+	// which includes callBounded's timeout path. Cancelling does NOT kill
+	// anything, though: Go has no way to stop a goroutine, so a check that
+	// ignores the ctx keeps running — and holding its pooled connection —
+	// until it finishes on its own. For those calls the wall clock is the
+	// only bound there is (callBounded's whole reason to exist).
 	ctx, cancel := context.WithTimeout(context.Background(), redStoreTimeout)
 	defer cancel()
 	v, err := callBounded("red limit check", func() (verdictRes, error) {
@@ -460,7 +474,7 @@ func (g *redGate) runCheck(id int64, cfg store.FedRedLimitConfig, ch chan struct
 			// Which of the two bounds fired first must not change the
 			// verdict, the log class or the cooldown, so the deadline
 			// error is re-tagged as the bounded timeout.
-			e = fmt.Errorf("%w: %v", errBoundedTimeout, e)
+			e = retagDeadline(e)
 		}
 		return verdictRes{blocked: b, retry: rt}, e
 	})

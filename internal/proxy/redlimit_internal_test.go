@@ -6,7 +6,12 @@
 package proxy
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -695,5 +700,60 @@ func TestRedCheckUserPoolExhaustionFailsOpen(t *testing.T) {
 	}
 	if el := time.Since(start); el > 50*time.Millisecond {
 		t.Errorf("cooled transit check took %v — the cooldown did not skip the doomed query", el)
+	}
+}
+
+// #218: the re-tag must keep BOTH the sentinel class and the underlying
+// cause reachable. The cooldown keys off errors.Is(err, errBoundedTimeout),
+// and the wrapped cause — which pass of the ledger walk failed, which
+// driver error surfaced it — is only recoverable through the chain. The
+// #204 line wrapped the cause with %v, which left it as text in the log
+// line and nothing else: errors.Is/As could not see it.
+type retagDriverErr struct{ pass string }
+
+func (e *retagDriverErr) Error() string { return "driver failed in pass " + e.pass }
+
+func TestRetagDeadlineKeepsClassAndCause(t *testing.T) {
+	// The shape a cancelled query leaves behind: the flight's deadline plus
+	// a typed driver error from the pass that was running when it fired.
+	storeErr := fmt.Errorf("query usage_ledger: %w: %w", context.DeadlineExceeded, &retagDriverErr{pass: "peer totals"})
+	tagged := retagDeadline(storeErr)
+
+	if !errors.Is(tagged, errBoundedTimeout) {
+		t.Errorf("re-tag lost the bounded-timeout class — the cooldown would not arm: %v", tagged)
+	}
+	if !errors.Is(tagged, context.DeadlineExceeded) {
+		t.Errorf("the deadline cause is unreachable through the chain (#218): %v", tagged)
+	}
+	var target *retagDriverErr
+	if !errors.As(tagged, &target) {
+		t.Errorf("the typed driver cause is unreachable through the chain (#218): %v", tagged)
+	} else if target.pass != "peer totals" {
+		t.Errorf("errors.As recovered the wrong error: %+v", target)
+	}
+	// The log text must not move: the fail-open line prints this value with
+	// %v, and keeping the log class is half of what the re-tag is for.
+	if want := errBoundedTimeout.Error() + ": " + storeErr.Error(); tagged.Error() != want {
+		t.Errorf("log text moved: got %q, want %q", tagged.Error(), want)
+	}
+}
+
+// #218: the #204 comment claimed a cancelled context kills a check that
+// ignores it. Go cannot kill a goroutine — an ignored-ctx call keeps
+// holding its pooled connection until it finishes on its own, which is
+// exactly what this file's own callBounded/redStoreTimeout comments say.
+// Source-pin so the overstatement cannot come back and the caveat cannot
+// be dropped (features_test.go's read-the-source pattern).
+func TestRedLimitCommentDoesNotOverstateCancel(t *testing.T) {
+	b, err := os.ReadFile("redlimit.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	if strings.Contains(s, "is killed when the runner gives up") {
+		t.Error("the #204 comment overstates cancel again: Go cannot kill a goroutine (#218)")
+	}
+	if !strings.Contains(s, "Cancelling does NOT kill") {
+		t.Error("the non-cancellable caveat is gone — it must sit next to the deadline comment (#218)")
 	}
 }
