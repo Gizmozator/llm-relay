@@ -2607,7 +2607,7 @@ function GroupMembersModal({
                     <th scope="col" title="Member order (position): ties in the session-to-member choice break by it">
                       Order
                     </th>
-                    <th scope="col"></th>
+                    <th scope="col"><span className="visually-hidden">Actions</span></th>
                   </tr>
                 </thead>
                 <tbody>

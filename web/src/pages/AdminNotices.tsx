@@ -134,7 +134,7 @@ function NoticePanel({
               <th scope="col">Severity</th>
               <th scope="col">Created</th>
               <th scope="col">Expires</th>
-              <th scope="col"></th>
+              <th scope="col"><span className="visually-hidden">Actions</span></th>
             </tr>
           </thead>
           <tbody>

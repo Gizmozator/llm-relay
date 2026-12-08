@@ -42,6 +42,19 @@ export interface PollOptions {
 export const HEALTH_POLL_MS = 10_000;
 
 /**
+ * The Federation page's LEDGER refresh cadence (#210) — deliberately NOT
+ * {@link HEALTH_POLL_MS}, because this one was chosen against a timeout
+ * rather than tuned for freshness: the stats leg runs the window's spend +
+ * usage rollup under the server's 30 s default request timeout (#188), so
+ * the cadence must stay ABOVE that timeout. At or under it, every tick would
+ * find the previous aggregate still running when its own next tick arrives,
+ * and a box slow enough to notice would never re-read the ledger at all.
+ * The cheap status reads are a different read with a different knob; folding
+ * the two together would make one retune silently break that relationship.
+ */
+export const FED_STATS_POLL_MS = 60_000;
+
+/**
  * Poll `fn` every `ms` while the tab is visible (#188), with the three
  * behaviours `Dashboard` used to hand-roll and the other pages never had:
  *
