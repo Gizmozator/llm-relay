@@ -29,6 +29,61 @@ the claims cannot drift). The column used to read **Owner** while showing
 the backend, which sent admins looking for a user that was never there
 (#144).
 
+## Sorting the tables
+
+Every column that holds a plain value on the **Models** page and the admin
+**Model catalog** is sortable: click the header and the table re-reads itself in
+that order (#189). On the user-facing Models page that is **Model**, the four
+price columns, **Context**, **TG**, **PP** and **Parallel** — so "which model is
+cheapest per 1M" and "which decodes fastest" are one click instead of a scan. A
+group row sorts by the number its cell actually shows: the low end of the range
+the server folds over its healthy members, and a pool with nothing healthy (or
+nothing benchmarked) has no value to sort by.
+
+Clicking a header once sorts ascending, clicking it again reverses, and a third
+click returns to ascending — there is no third state that quietly re-sorts to
+something else. The active header announces its direction to a screen reader
+(`aria-sort`) and the arrow beside the label is that direction made visible.
+Rows with no value in the column — an unbenchmarked speed, an unset context
+window — sort **last in both directions**, so reversing the order never moves
+the empty cells to the top of the table.
+
+The order you picked survives the 10 s refresh: these pages re-read their list
+while the tab is in the foreground, and the fresh rows are put back into the
+order you chose rather than the order the server sent.
+
+The admin catalog sorts by **Model** and **Enabled**; its Backend and Status
+columns are covered by the catalog filter below.
+
+## Filtering the catalog
+
+The admin **Model catalog** has a **Filter** box above the table (#190). It is a
+client-side search over the rows already loaded — the public **name**, the
+**alias**, the **backend** (a federation row names the peer there) and the
+**upstream** model id the engine actually serves — so on a hub that materializes
+a row per peer model you can type `peer-a` or an upstream id and read just those
+rows. It is case-insensitive, ignores stray whitespace, and every word you type
+must match somewhere (`qwen gpu1` narrows to rows whose name or alias contains
+`qwen` and whose backend is `gpu1`). Clearing the box — or the **Clear filter**
+button beside it — brings every row back.
+
+Beside the panel head the page states what it is showing: `Showing all 42
+models`, `Showing 3 of 42 models`, or, when nothing matches, `No model matches
+“xyz” — the catalog still has 42 models`. That last one is the point of the line:
+an empty table under a filter is not an empty catalog, and the count follows the
+10 s refresh, so M is the catalog's real size whenever the page re-reads it.
+
+Filtering changes nothing about what the page fetches or when, and it does not
+disturb an edit in flight: it runs over the merged rows (the fresh list plus any
+confirmed change the page is still holding against a racing poll), so hiding a
+row never drops a change you just made — clear the filter and the value you set
+is still there. A drawer you opened before filtering stays open on its live row
+even when the filter hides that row.
+
+The filter and the sort compose: the filter decides which rows are on screen,
+the sort decides the order they are read in, and narrowing or widening the
+filter keeps the order you picked.
+
 ## Benchmark
 
 For self-hosted engines, the admin Models page has a **Benchmark** button per model:

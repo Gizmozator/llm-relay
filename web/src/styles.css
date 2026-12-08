@@ -639,6 +639,71 @@ td.net-neg,
      it again dropped 10px header text below AA contrast (#141). */
 }
 
+/* Sortable column header (#189): the label is a real <button> so the order is
+   reachable from the keyboard, but it must not read as a button — it inherits
+   the th's typography and only the arrow is an affordance. The direction is
+   announced by aria-sort on the th, so the arrow is aria-hidden decoration and
+   an inactive column's arrow is dimmer than the active one's. */
+.th-sort {
+  appearance: none;
+  background: none;
+  border: 0;
+  margin: 0;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  text-transform: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+}
+
+th .th-sort:hover {
+  color: var(--text);
+}
+
+.th-sort:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+.th-arrow {
+  font-size: 9px;
+  line-height: 1;
+}
+
+.th-arrow-idle {
+  opacity: 0.45;
+}
+
+/* Admin catalog (#190): the filter box and the "showing N of M" line share the
+   panel head, so the count sits beside the table it counts. */
+.catalog-head {
+  margin-bottom: 12px;
+}
+
+.catalog-filter {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.catalog-count {
+  margin: 0;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* History (#189): says a client-side sort ordered the rows on this page, not
+   the whole server-paged range. */
+.history-sort-note {
+  margin: 0 0 10px;
+  font-size: 12px;
+}
+
 .actions {
   white-space: nowrap;
   text-align: right;

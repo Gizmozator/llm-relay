@@ -16,7 +16,10 @@ import { fmtDateTime } from '../format';
 import { ROUTES } from '../routes';
 import { useLoad } from '../useLoad';
 import { usePoll } from '../usePoll';
+import { useSort } from '../useSort';
+import type { SortColumn } from '../useSort';
 import { useToast, staleRefresh } from '../components/Toast';
+import { SortHeader } from '../components/SortHeader';
 import { Banner, ConfirmButton, EditableText, Empty, Field, Loading, Modal, Toggle } from '../components/ui';
 import { confirmKey } from '../components/confirm';
 import { Drawer, DrawerRow } from '../components/Drawer';
@@ -83,6 +86,20 @@ type BackendPatch = {
   draining?: boolean;
   owner_user_id?: number | null;
 };
+
+// The sortable columns (#189): the two text columns compare as names (the
+// `peer://`/`remote://` prefixes fall inside the string, so federation rows
+// group together), Enabled and the model count as numbers.
+const BACKEND_COLUMNS: SortColumn<Backend>[] = [
+  { key: 'name', type: 'text', value: (b) => b.name },
+  { key: 'base_url', type: 'text', value: (b) => b.base_url },
+  { key: 'enabled', type: 'number', value: (b) => (b.enabled ? 1 : 0) },
+  { key: 'models', type: 'number', value: (b) => b.model_count },
+];
+
+// Module-level like the column list, so the sort hook's memo has stable
+// inputs and re-sorts only when the list or the order actually changed.
+const byBackendId = (b: Backend): number => b.id;
 
 export default function BackendsPage() {
   const toast = useToast();
@@ -215,7 +232,10 @@ export default function BackendsPage() {
     }
   };
 
-  const list = backends.data ?? [];
+  // The operator's order (#189), kept in state so the 10 s poll that replaces
+  // the list re-sorts it instead of resetting the table to server order.
+  const sort = useSort(backends.data ?? [], 'name', BACKEND_COLUMNS, byBackendId);
+  const list = sort.rows;
 
   // One stem for both surfaces (page banner + modal note) so they cannot
   // drift (#41 ocr round): a failed users load empties the Owner selector
@@ -283,10 +303,10 @@ export default function BackendsPage() {
                 <table>
                   <thead>
                     <tr>
-                      <th>Backend</th>
-                      <th>Base URL</th>
-                      <th>Enabled</th>
-                      <th className="num">Models</th>
+                      <SortHeader sort={sort} colKey="name" label="Backend" />
+                      <SortHeader sort={sort} colKey="base_url" label="Base URL" />
+                      <SortHeader sort={sort} colKey="enabled" label="Enabled" />
+                      <SortHeader sort={sort} colKey="models" label="Models" className="num" />
                       <th className="col-owner">Owner</th>
                       <th className="col-metrics">Summary</th>
                     </tr>
