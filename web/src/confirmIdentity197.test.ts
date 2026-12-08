@@ -31,7 +31,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
-import { armFor, confirmKey, IDLE_ARM, isArmed, ARM_WINDOW_MS } from './components/confirm.ts';
+import { armFor, confirmKey, IDLE_ARM, isArmed, isIdle, ARM_WINDOW_MS } from './components/confirm.ts';
 
 const src = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
 const ui = src('./components/ui.tsx');
@@ -272,6 +272,7 @@ test('#197 the 3 s auto-disarm still runs, and resets the labelled record', () =
     'window',
     'IDLE_ARM',
     'ARM_WINDOW_MS',
+    'isIdle',
     `return (${fn.slice(arrow, close + 1)})();`,
   ) as (
     arm: unknown,
@@ -279,6 +280,7 @@ test('#197 the 3 s auto-disarm still runs, and resets the labelled record', () =
     win: unknown,
     idle: unknown,
     windowMs: number,
+    idleP: (arm: unknown) => boolean,
   ) => () => void;
 
   const scheduled: { cb: () => void; ms: number }[] = [];
@@ -291,7 +293,14 @@ test('#197 the 3 s auto-disarm still runs, and resets the labelled record', () =
     },
     clearTimeout: (id: number) => cleared.push(id),
   };
-  const cleanup = run(armFor('revoke-idle'), (r) => set.push(r), fakeWindow, IDLE_ARM, ARM_WINDOW_MS);
+  const cleanup = run(
+    armFor('revoke-idle'),
+    (r) => set.push(r),
+    fakeWindow,
+    IDLE_ARM,
+    ARM_WINDOW_MS,
+    isIdle,
+  );
   assert.equal(scheduled.length, 1, 'an armed button schedules exactly one expiry');
   assert.equal(scheduled[0].ms, ARM_WINDOW_MS, 'the expiry is the auto-disarm window');
   scheduled[0].cb();
@@ -302,7 +311,10 @@ test('#197 the 3 s auto-disarm still runs, and resets the labelled record', () =
   // And an unarmed button schedules nothing — the effect must not arm a timer
   // for a button nobody clicked, which is what kept the old one honest.
   scheduled.length = 0;
-  assert.equal(run(IDLE_ARM, (r) => set.push(r), fakeWindow, IDLE_ARM, ARM_WINDOW_MS), undefined);
+  assert.equal(
+    run(IDLE_ARM, (r) => set.push(r), fakeWindow, IDLE_ARM, ARM_WINDOW_MS, isIdle),
+    undefined,
+  );
   assert.deepEqual(scheduled, [], 'an unarmed button schedules nothing');
 });
 
@@ -311,6 +323,52 @@ test('#197 the auto-disarm window is still three seconds', () => {
   // away confirm cannot be picked up minutes later. Pinned as a value because
   // the component now reads it from the shared module instead of a literal.
   assert.equal(ARM_WINDOW_MS, 3000);
+});
+
+test('#197 IDLE_ARM is frozen — the one shared idle record cannot be corrupted', () => {
+  // This object is the `useState` initial value of every ConfirmButton in the
+  // app, the value every reset writes, and the reference React compares against
+  // when it bails out of `setArm(IDLE_ARM)` without re-rendering. `readonly` on
+  // `ArmRecord.for` is compile-time only: without a freeze, one write through a
+  // cast (or one future non-`readonly` field) would corrupt the idle state of
+  // every button at once and break the bail-out silently. ESM is strict mode,
+  // so the write throws at the line that attempted it (#197 sweep).
+  assert.ok(Object.isFrozen(IDLE_ARM), 'IDLE_ARM is frozen at runtime (#197 sweep)');
+  const was = IDLE_ARM.for;
+  assert.throws(
+    () => {
+      (IDLE_ARM as { for: string | null }).for = 'poison';
+    },
+    TypeError,
+    'writing through a cast must throw, not quietly arm every button in the app',
+  );
+  assert.equal(IDLE_ARM.for, was, 'the shared idle record is unchanged');
+  // The bail-out works on identity, and identity survives the freeze: every
+  // reset hands React the same reference.
+  assert.equal(isIdle(IDLE_ARM), true);
+});
+
+test('#197 the idle predicate lives in confirm.ts and the component asks it', () => {
+  // `ArmRecord`'s shape has one home. A component that reads `arm.for` itself
+  // has to be found and updated in lockstep whenever the record grows a field
+  // (`armedAt`, for a sliding window), and a missed one silently schedules the
+  // auto-disarm timer for a button nobody clicked. The complement of `isArmed`
+  // is exported so the question is asked the same way in both files (#197 sweep).
+  assert.equal(isIdle(IDLE_ARM), true, 'the idle record is idle');
+  assert.equal(isIdle(armFor(confirmKey('revoke', undefined))), false, 'an arm is not');
+  const fn = confirmButton();
+  assert.match(
+    fn,
+    /if \(isIdle\(arm\)\) return;/,
+    'the auto-disarm effect asks confirm.ts whether the record is idle',
+  );
+  // Comments may name the field (the #181 write-up does); the code may not.
+  const code = fn.replace(/^\s*\/\/.*$/gm, '');
+  assert.doesNotMatch(
+    code,
+    /arm\.for/,
+    'ConfirmButton must not reach into ArmRecord’s shape — isIdle and isArmed own it',
+  );
 });
 
 test('#197 ConfirmButton still gates both the arm and the confirm on disabled', () => {

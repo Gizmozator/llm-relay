@@ -1,4 +1,6 @@
 // Source pins for the #181 follow-up (sweep 3), re-pointed at #197's mechanism.
+// Sweep 5 added the peering page's Kick button at the bottom: the same property,
+// with a guard the identity had never been told about.
 // #181's second pass made the Servers row's Rotate token and Delete buttons
 // `disabled={peerBusy(p.id)}`, which reads as "the row guard owns the buttons"
 // but only gates the CLICK: ConfirmButton wires `disabled` to the <button
@@ -34,7 +36,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { armFor, confirmKey, IDLE_ARM, isArmed, type ArmRecord } from './components/confirm.ts';
+import { armFor, confirmKey, IDLE_ARM, isArmed, isIdle, type ArmRecord } from './components/confirm.ts';
 
 const src = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
 const fed = src('./pages/AdminFederation.tsx');
@@ -144,6 +146,10 @@ test('#181 an arm made while idle is inert once the guard lands', () => {
  * paint and so leaves the window open), dies here instead of in a hand-written
  * model of what the component is assumed to do.
  *
+ * `disabled` is a parameter of the fake render for the same reason `identity`
+ * is: the render-phase disarm (#197 sweep) reads it, and a harness that could
+ * only ever render an enabled button cannot see the rule at all.
+ *
  * The auto-disarm effect is deliberately NOT run: no timer expires inside a
  * simulated render, which is exactly the #181 case — the PATCH lands well under
  * ARM_WINDOW_MS. The timer's own behaviour is pinned in confirmIdentity197.test.ts.
@@ -166,16 +172,20 @@ const armMachine = (): (() => Fibre) => {
   let run: (
     useState: (init: unknown) => [unknown, (next: unknown) => void],
     identity: string,
+    disabled: boolean,
     idle: ArmRecord,
     derive: (arm: ArmRecord, identity: string) => boolean,
+    idleP: (arm: ArmRecord) => boolean,
     toast: () => unknown,
   ) => boolean;
   try {
     run = new Function(
       'useState',
       'identity',
+      'disabled',
       'IDLE_ARM',
       'isArmed',
+      'isIdle',
       'useToast',
       `${body}\nreturn armed;`,
     ) as typeof run;
@@ -205,11 +215,19 @@ const armMachine = (): (() => Fibre) => {
       return [slots[slot], set];
     };
     const fibre: Fibre = {
-      render(identity: string): boolean {
+      render(identity: string, disabled = false): boolean {
         for (let pass = 0; pass < 8; pass++) {
           renderPhase = false;
           cursor = 0;
-          const armed = run(useState, identity, IDLE_ARM, isArmed, () => ({ push: () => {} }));
+          const armed = run(
+            useState,
+            identity,
+            disabled,
+            IDLE_ARM,
+            isArmed,
+            isIdle,
+            () => ({ push: () => {} }),
+          );
           if (!renderPhase) return armed;
         }
         throw new Error('ConfirmButton never settles: its render-phase update re-renders forever');
@@ -225,8 +243,11 @@ const armMachine = (): (() => Fibre) => {
 };
 
 interface Fibre {
-  /** One render with `identity`; returns what the component computed for `armed`. */
-  render(identity: string): boolean;
+  /**
+   * One render with `identity` and (default false) `disabled`; returns what the
+   * component computed for `armed`.
+   */
+  render(identity: string, disabled?: boolean): boolean;
   /** The first click, which arms the button for `identity`. */
   click(identity: string): void;
 }
@@ -317,4 +338,147 @@ test('#181 the guard fold goes through the shared confirmKey helper', () => {
     3,
     'the Servers cell pair plus the hub-connection Delete are the only confirmKey users on this page',
   );
+});
+
+// --- the peering page's Kick button: a guard the identity did not know about ---
+//
+// #197 sweep. Everything above folds ONE row guard into both the affordance and
+// the identity, so nothing here had ever shown what happens when `disabled` is
+// stricter than `identity` — and the peering page's Kick button was exactly
+// that call site: `disabled={busy[l.id] || !l.connected}` against
+// `confirmKey('kick', busy[l.id] ? 'busy' : undefined)`. The reachable sequence
+// needs no row action at all: arm Kick on a connected link → any action on
+// another row calls links.reloadAsync() → the re-read reports this link
+// disconnected → the button sits disabled-but-armed with its 3 s timer running
+// → a later re-read reports it connected again → the first click drops the live
+// channel with no second confirm. The #181 outcome, arriving from a different
+// direction.
+//
+// Two fixes, so two pins. The call site folds the disconnect into the identity
+// (the pattern the Servers row above and MyServers' blocked Delete already
+// keep), and the component disarms whenever `disabled` is true, so a call site
+// that forgets is no longer a live hazard — the fold becomes belt-and-braces.
+
+const peer = src('./components/PeeringSection.tsx');
+
+/** The peering row's Kick `<ConfirmButton>` tag, addressed by its label. */
+const kickTag = (): string => {
+  const at = peer.indexOf('label="Kick"');
+  assert.ok(at > 0, 'the peering row still has a Kick button');
+  const start = peer.lastIndexOf('<ConfirmButton', at);
+  const end = peer.indexOf('/>', at);
+  assert.ok(start > 0 && end > at, 'the Kick button tag is self-contained');
+  return peer.slice(start, end);
+};
+
+/** One `{...}` attribute of the Kick tag, brace-matched for the same reason
+ *  identityExpr is: the expression nests parens and ternaries. */
+const kickAttr = (name: string): string => {
+  const tag = kickTag();
+  const at = tag.indexOf(`${name}={`);
+  assert.ok(at >= 0, `the Kick button still passes ${name}={…}`);
+  let depth = 0;
+  for (let i = at + name.length + 1; i < tag.length; i++) {
+    if (tag[i] === '{') depth += 1;
+    else if (tag[i] === '}') {
+      depth -= 1;
+      if (depth === 0) return tag.slice(at + name.length + 2, i);
+    }
+  }
+  return assert.fail(`the Kick button's ${name} expression is balanced`) as never;
+};
+
+/** Evaluate the Kick identity the way the row renders it: `busy` is the
+ *  in-flight map, `l` the link row. */
+const evalKick = (state: { busy: boolean; connected: boolean }): string =>
+  new Function('confirmKey', 'busy', 'l', `return (${kickAttr('identity')});`)(
+    confirmKey,
+    { 7: state.busy },
+    { id: 7, connected: state.connected },
+  ) as string;
+
+test('#197 the peering Kick identity folds every condition its disabled folds', () => {
+  // The call-site half, pinned the way the pins above read the Servers row: the
+  // identity has to depend on the SAME signals the affordance does. Folding
+  // only `busy[l.id]` was the bug — the disconnect was left as a rule the call
+  // site had to remember, which is the rule #197 set out to retire.
+  const expr = kickAttr('identity');
+  assert.match(expr, /busy\[l\.id\]/, 'the in-flight guard is still in the identity');
+  assert.match(expr, /l\.connected/, 'the disconnect is in the identity, not only in disabled');
+  assert.notEqual(
+    evalKick({ busy: false, connected: true }),
+    evalKick({ busy: false, connected: false }),
+    'an arm made while the channel was live survives the re-read that says it is not',
+  );
+  assert.notEqual(
+    evalKick({ busy: true, connected: true }),
+    evalKick({ busy: false, connected: true }),
+    'an arm made while idle survives the row guard landing',
+  );
+  assert.notEqual(
+    evalKick({ busy: false, connected: false }),
+    confirmKey('rotate', undefined),
+    'kick and rotate must not share one identity in one cell (#148)',
+  );
+});
+
+test('#197 an arm made on a live link is gone when it drops and comes back', () => {
+  // The reachable sequence, rendered through the component's own statements:
+  // the identity changes when the link drops, so the arm is destroyed, and the
+  // round trip back to "connected" does not bring it back.
+  const live = evalKick({ busy: false, connected: true });
+  const offline = evalKick({ busy: false, connected: false });
+  const fibre = armMachine()();
+  assert.equal(fibre.render(live), false, 'Kick starts unarmed');
+  fibre.click(live);
+  assert.equal(fibre.render(live), true, 'the first click arms it');
+  assert.equal(
+    fibre.render(offline, true),
+    false,
+    'the re-read that reports the link disconnected leaves the button unarmed',
+  );
+  assert.equal(
+    fibre.render(live),
+    false,
+    'RESURRECTION: the link is back and so is the arm made while it was live — one click drops the channel with no second confirm (#197)',
+  );
+});
+
+test('#197 a disabled button holds no arm, whatever its identity says', () => {
+  // The component half, and the pin that makes the fold above belt-and-braces.
+  // The identity here is deliberately GUARD-BLIND — the same string enabled and
+  // disabled, i.e. the call-site mistake the fold rule exists to prevent — and
+  // the component still refuses to hold an arm it cannot click. Before the
+  // disarm-on-disabled the last line read "Confirm?": the #181 outcome with no
+  // row action anywhere in the app.
+  const id = confirmKey('kick', undefined);
+  const fibre = armMachine()();
+  assert.equal(fibre.render(id), false, 'starts unarmed');
+  fibre.click(id);
+  assert.equal(fibre.render(id), true, 'the first click arms it');
+  assert.equal(fibre.render(id, true), false, 'a disabled button does not show "Confirm?"');
+  assert.equal(
+    fibre.render(id, false),
+    false,
+    'RESURRECTION: the arm made before the guard landed is still in the fiber, so one click now fires it (#197)',
+  );
+});
+
+test('#197 the disarm is a level, not an edge: nothing sits armed while disabled', () => {
+  // "disabled NOW", not "disabled just turned true": an arm in the record while
+  // the button cannot be clicked is dropped, whoever put it there. The live DOM
+  // cannot reach this today — a disabled <button> swallows the click — so this
+  // pins the rule as written rather than a second live path: an edge-triggered
+  // rewrite ("disarm when disabled becomes true") passes the round trip above
+  // and dies here, which is the difference the component chose to make.
+  const id = confirmKey('kick', undefined);
+  const fibre = armMachine()();
+  assert.equal(fibre.render(id, true), false, 'a button mounted disabled is unarmed');
+  fibre.click(id);
+  assert.equal(
+    fibre.render(id, true),
+    false,
+    'an arm made while the button is disabled survives the next render',
+  );
+  assert.equal(fibre.render(id, false), false, 'and nothing is left for the guard to hand back');
 });

@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
 import { copyToClipboard } from '../format';
 import { parseNumInput } from '../numinput';
-import { ARM_WINDOW_MS, armFor, IDLE_ARM, isArmed } from './confirm';
+import { ARM_WINDOW_MS, armFor, IDLE_ARM, isArmed, isIdle } from './confirm';
 import type { ArmRecord } from './confirm';
 import { STATS_DAY_CHOICES, monthOffset, weekOffset, windowLabel } from '../statswindow';
 import type { StatsWindow } from '../statswindow';
@@ -242,9 +242,12 @@ export function Toggle({
  * starts rendering its buttons out of a filtered array, which hands off with
  * neither a shared key nor a shared slot. `confirmKey` (in
  * ./confirm.ts, beside this file) builds the identity from the action plus
- * whatever must invalidate it — the in-flight guard, because `disabled` gates
- * the click and nothing else, so an arm made before a guard landed would
- * otherwise still be armed when it lifted (#181); or the entity id when the same
+ * whatever must invalidate it — the in-flight guard, so an arm made before a
+ * guard landed dies with it (#181); `disabled` alone no longer suffices to keep
+ * one, because the component drops the arm whenever the button cannot be
+ * clicked (#197 sweep), which makes the fold belt-and-braces rather than a rule
+ * every call site has to remember. The other invalidator is the entity id when
+ * the same
  * button can be re-pointed at another row without remounting, as a drawer that
  * swaps its subject does. A cell with one armable button and no guard can pass
  * a plain action name. Full write-up: ./confirm.ts.
@@ -267,7 +270,9 @@ export function ConfirmButton({
    *  is exactly the bug this prop exists to close. */
   identity: string;
   className?: string;
-  /** Blocks both the arm and the confirm (e.g. the action is in flight). */
+  /** Blocks the click and drops any arm: a disabled button holds none, so an
+   *  arm made before this guard landed cannot fire once the guard lifts
+   *  (#181/#197). E.g. the action is in flight. */
   disabled?: boolean;
   /** Hover explanation, for actions whose blast radius needs a sentence. */
   title?: string;
@@ -282,9 +287,25 @@ export function ConfirmButton({
   // identity is `rotate-idle` again and the button is live showing "Confirm?" —
   // one click from firing. The reset must happen in the render phase: an effect
   // lands after paint, so the window would only be narrower, not closed.
+  //
+  // `disabled` gets the same treatment, and it closes the same hole from the
+  // other side (#197 sweep). `disabled` gates the CLICK and nothing else, so a
+  // call site whose `disabled` is stricter than its `identity` kept a live arm —
+  // timer running — behind a greyed button: arm Kick on a connected link, any
+  // action on another row re-reads the list and reports this link disconnected,
+  // the button sits disabled-but-armed, and the next re-read that says
+  // "connected" hands the operator a live "Confirm?" one click from dropping the
+  // channel. Making the call site fold every disabling condition into
+  // `identity` was the rule that rule (#181) — the component now drops the arm
+  // whenever the button cannot be clicked, so the fold is belt-and-braces
+  // instead of a rule every call site has to remember. The test is a LEVEL
+  // ("disabled now"), not an edge ("disabled just turned true"), so no arm is
+  // ever in the record while the button is inert.
   const [seenIdentity, setSeenIdentity] = useState(identity);
   if (seenIdentity !== identity) {
     setSeenIdentity(identity);
+    setArm(IDLE_ARM);
+  } else if (disabled && !isIdle(arm)) {
     setArm(IDLE_ARM);
   }
   const toast = useToast();
@@ -293,7 +314,7 @@ export function ConfirmButton({
   const armed = isArmed(arm, identity);
 
   useEffect(() => {
-    if (arm.for === null) return;
+    if (isIdle(arm)) return;
     const t = window.setTimeout(() => setArm(IDLE_ARM), ARM_WINDOW_MS);
     return () => window.clearTimeout(t);
   }, [arm]);
