@@ -227,7 +227,12 @@ function LinkPanel({
                       onConfirm={() => onRotate(l)}
                     />
                     <ConfirmButton
-                      identity={confirmKey('kick', busy[l.id] ? 'busy' : undefined)}
+                      // The disconnect is in the identity, not only in
+                      // `disabled`: an arm made while the channel was live must
+                      // not survive the re-read that says it is not, and must
+                      // not come back when a later re-read says it is live
+                      // again (#197, same fold as MyServers' blocked Delete).
+                      identity={confirmKey('kick', busy[l.id] ? 'busy' : l.connected ? undefined : 'offline')}
                       label="Kick"
                       title="Drop the live channel now? The partner reconnects immediately unless the link is disabled."
                       disabled={busy[l.id] || !l.connected}

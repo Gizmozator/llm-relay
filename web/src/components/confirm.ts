@@ -44,8 +44,19 @@ export interface ArmRecord {
   readonly for: string | null;
 }
 
-/** The unarmed state, and the state an expired arm falls back to. */
-export const IDLE_ARM: ArmRecord = { for: null };
+/**
+ * The unarmed state, and the state an expired arm falls back to.
+ *
+ * FROZEN, and it has to be: this one object is the `useState` initial value of
+ * every `ConfirmButton` in the app, the value every reset writes, and the
+ * reference React compares against when it bails out of `setArm(IDLE_ARM)`
+ * without re-rendering. `readonly` on `ArmRecord.for` is compile-time only, so
+ * one write through a cast — or one future field that is not `readonly` — would
+ * corrupt the idle state of every button at once and break the bail-out
+ * silently, arming buttons nobody clicked. `Object.freeze` makes that a
+ * TypeError at the line that did it, at zero runtime cost (#197 sweep).
+ */
+export const IDLE_ARM: ArmRecord = Object.freeze({ for: null });
 
 /** Arm the button for `identity`. */
 export function armFor(identity: string): ArmRecord {
@@ -60,6 +71,22 @@ export function armFor(identity: string): ArmRecord {
  */
 export function isArmed(arm: ArmRecord, identity: string): boolean {
   return arm.for === identity;
+}
+
+/**
+ * Does this record hold no arm at all? The complement of `isArmed` for the
+ * unarmed case — false only for `IDLE_ARM` (or a record reset to it), and true
+ * for any identity, whether or not it is the one now rendering.
+ *
+ * It lives here for the same reason the rest of the rule does: `ArmRecord`'s
+ * shape has one home. A consumer that reaches past this module for `arm.for`
+ * has to be found and updated in lockstep whenever the record grows a field
+ * (`armedAt`, for a sliding window), and a missed one silently schedules the
+ * auto-disarm timer for a button nobody clicked. Anything asking "is there an
+ * arm?" asks this instead (#197 sweep).
+ */
+export function isIdle(arm: ArmRecord): boolean {
+  return arm.for === null;
 }
 
 /**
