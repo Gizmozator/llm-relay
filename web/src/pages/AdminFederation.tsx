@@ -386,6 +386,20 @@ export default function AdminFederationPage() {
     }
   };
 
+  // One guard per Servers row (#181 sweep). The tags stay namespaced per action
+  // — the enable toggle owns `peer-${id}` and the two ConfirmButtons keep their
+  // own arm keys — but any action that holds the row makes every action on it
+  // inert, because they do not compose: a second rotate overwrites the token
+  // that is shown exactly once, so the first one becomes unrecoverable for the
+  // peer that already copied it, and a PATCH that lands after a delete toasts
+  // an error over a peer that is already gone. withPending is the lock; this is
+  // the affordance over all three of its tags (the Keys page's servers cell is
+  // the same shape, #55/#180).
+  const peerBusy = (id: number) =>
+    pendingTags.has(`peer-${id}`) ||
+    pendingTags.has(`peer-${id}-rotate`) ||
+    pendingTags.has(`peer-${id}-delete`);
+
   const backendById = useMemo(
     () => new Map<number, Backend>((backends.data ?? []).map((b) => [b.id, b])),
     [backends.data],
@@ -745,7 +759,7 @@ export default function AdminFederationPage() {
                         <Toggle
                           checked={p.enabled}
                           ariaLabel={`Enable server ${p.name}`}
-                          disabled={pendingTags.has(`peer-${p.id}`)}
+                          disabled={peerBusy(p.id)}
                           onChange={(v) => withPending(`peer-${p.id}`, () => patch(p.id, v))}
                         />
                       </td>
@@ -765,17 +779,26 @@ export default function AdminFederationPage() {
                             hand one button's arm to the other — the #148 shape
                             on the Keys page, where Revoke and Delete share a
                             cell and the live→revoked swap handed an armed
-                            Revoke to the Delete button. */}
+                            Revoke to the Delete button.
+                            #181 sweep: the two-step gate stops an accidental
+                            click, not a second confirm while the first request
+                            is still running, so both actions also run inside
+                            the row's own guard (peerBusy / withPending). A
+                            second rotate would overwrite the token that is
+                            shown once and make the first one unrecoverable; a
+                            second delete only toasts over a gone peer. */}
                         <ConfirmButton
                           key={`peer-${p.id}-rotate`}
                           label="Rotate token"
                           title="Rotate this server's token? Its tunnel drops now and it cannot reconnect until its owner pastes the new token."
-                          onConfirm={() => rotate(p)}
+                          disabled={peerBusy(p.id)}
+                          onConfirm={() => withPending(`peer-${p.id}-rotate`, () => rotate(p))}
                         />
                         <ConfirmButton
                           key={`peer-${p.id}-delete`}
                           label="Delete"
-                          onConfirm={() => remove(p)}
+                          disabled={peerBusy(p.id)}
+                          onConfirm={() => withPending(`peer-${p.id}-delete`, () => remove(p))}
                         />
                       </td>
                     </tr>

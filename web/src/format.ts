@@ -42,6 +42,26 @@ export function fmtMoney(micro: number, currency: string): string {
 }
 
 /**
+ * Which Net delta gains a `+` — the whole law, in one place (#182, hoisted out
+ * of the two Net formatters that each carried a copy of it).
+ *
+ * A **strictly positive, finite** delta gains the sign; everything else
+ * contributes nothing, so zero stays unsigned, a negative keeps the minus the
+ * plain formatter already printed, and a non-finite value keeps the bare
+ * em-dash. The finiteness check is load-bearing, not decoration: `Infinity > 0`,
+ * and the plain formatters render a non-finite value as the dash, so without it
+ * a missing figure would print "+—".
+ *
+ * One home because the law is a contract, not a detail: a third Net formatter
+ * (a percentage, a latency delta) or a change to the law — say also signing a
+ * value that rounds to zero — must be one edit, not a hunt through every
+ * formatter that claims to follow it.
+ */
+function netSign(x: number): string {
+  return Number.isFinite(x) && x > 0 ? '+' : '';
+}
+
+/**
  * Money for a fairness **Net** delta: `fmtMoney` plus an explicit `+` on a
  * strictly positive value (#182).
  *
@@ -53,13 +73,11 @@ export function fmtMoney(micro: number, currency: string): string {
  *
  * Deliberately NOT a `fmtMoney` option: fmtMoney prices every ordinary money
  * value in the dashboard, and a `+` on a price or a total would be wrong. Only
- * the Net call sites call this one. Zero stays unsigned and a non-finite value
- * keeps the bare em-dash — `Infinity > 0`, so the finiteness check is what
- * stops a missing figure from printing "+—".
+ * the Net call sites call this one. Which values gain the sign is netSign's
+ * decision; this function only says where the prefix goes.
  */
 export function fmtNetMoney(micro: number, currency: string): string {
-  const s = fmtMoney(micro, currency);
-  return Number.isFinite(micro) && micro > 0 ? `+${s}` : s;
+  return `${netSign(micro)}${fmtMoney(micro, currency)}`;
 }
 
 /**
@@ -72,15 +90,12 @@ export function fmtNetMoney(micro: number, currency: string): string {
  * "Req 12 · In new 3,400 · Out 900 · Cost +1.50 EUR" — the same defect #182
  * removes, one label away from the value it fixed.
  *
- * Same laws as fmtNetMoney, and for the same reasons: only a strictly positive
- * value gains the sign, zero stays unsigned, a negative keeps its minus, and a
- * non-finite value keeps the bare em-dash (the finiteness check is what stops
- * `Infinity > 0` from printing "+—"). fmtInt itself is untouched — it prints
- * every ordinary count in the dashboard.
+ * Same law as fmtNetMoney because it is literally the same helper (netSign),
+ * and for the same reasons. fmtInt itself is untouched — it prints every
+ * ordinary count in the dashboard.
  */
 export function fmtNetInt(n: number): string {
-  const s = fmtInt(n);
-  return Number.isFinite(n) && n > 0 ? `+${s}` : s;
+  return `${netSign(n)}${fmtInt(n)}`;
 }
 
 /** Micro-units per 1M tokens → plain number string for price inputs.
