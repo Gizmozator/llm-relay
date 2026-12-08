@@ -756,8 +756,11 @@ func dedupeIDs(ids []int64) []int64 {
 }
 
 // PeerLinkShare reads the link's share list (model ids, group ids).
-func PeerLinkShare(db *sql.DB, linkID int64) (modelIDs, groupIDs []int64, err error) {
-	mrows, err := db.Query(`SELECT model_id FROM peering_share_models WHERE link_id=? ORDER BY model_id`, linkID)
+//
+// ctx (#187): the share editor is an admin read on the request path, so
+// it stops with the reader instead of finishing on a pooled connection.
+func PeerLinkShare(ctx context.Context, db *sql.DB, linkID int64) (modelIDs, groupIDs []int64, err error) {
+	mrows, err := db.QueryContext(ctx, `SELECT model_id FROM peering_share_models WHERE link_id=? ORDER BY model_id`, linkID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -772,7 +775,7 @@ func PeerLinkShare(db *sql.DB, linkID int64) (modelIDs, groupIDs []int64, err er
 	if err := mrows.Err(); err != nil {
 		return nil, nil, err
 	}
-	grows, err := db.Query(`SELECT group_id FROM peering_share_groups WHERE link_id=? ORDER BY group_id`, linkID)
+	grows, err := db.QueryContext(ctx, `SELECT group_id FROM peering_share_groups WHERE link_id=? ORDER BY group_id`, linkID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -800,10 +803,10 @@ type ShareCandidate struct {
 // (non-synthetic) models and local (non-federated) groups — the same
 // local-only rule SetPeerLinkShare enforces at the write door, so the
 // editor can never offer a row the save would refuse.
-func PeerLinkShareCandidates(db *sql.DB) (models, groups []ShareCandidate, err error) {
-	mrows, err := db.Query(`SELECT m.id, m.name, m.enabled FROM models m
+func PeerLinkShareCandidates(ctx context.Context, db *sql.DB) (models, groups []ShareCandidate, err error) {
+	mrows, err := db.QueryContext(ctx, `SELECT m.id, m.name, m.enabled FROM models m
 		JOIN backends b ON b.id=m.backend_id
-		WHERE NOT (` + syntheticWhereB + `) ORDER BY m.name`)
+		WHERE NOT (`+syntheticWhereB+`) ORDER BY m.name`)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -820,7 +823,7 @@ func PeerLinkShareCandidates(db *sql.DB) (models, groups []ShareCandidate, err e
 	if err := mrows.Err(); err != nil {
 		return nil, nil, err
 	}
-	grows, err := db.Query(`SELECT id, name, enabled FROM model_groups
+	grows, err := db.QueryContext(ctx, `SELECT id, name, enabled FROM model_groups
 		WHERE federated=0 ORDER BY name`)
 	if err != nil {
 		return nil, nil, err
@@ -843,8 +846,8 @@ func PeerLinkShareCandidates(db *sql.DB) (models, groups []ShareCandidate, err e
 // names them). Rows deleted out from under the list simply vanish — the FK
 // cascade makes that impossible through this API, but a hand-edited DB must
 // not 500 the editor.
-func PeerLinkSharedRows(db *sql.DB, linkID int64) (models, groups []ShareCandidate, err error) {
-	mrows, err := db.Query(`SELECT m.id, m.name, m.enabled FROM models m
+func PeerLinkSharedRows(ctx context.Context, db *sql.DB, linkID int64) (models, groups []ShareCandidate, err error) {
+	mrows, err := db.QueryContext(ctx, `SELECT m.id, m.name, m.enabled FROM models m
 		JOIN peering_share_models s ON s.model_id=m.id WHERE s.link_id=? ORDER BY m.name`, linkID)
 	if err != nil {
 		return nil, nil, err
@@ -862,7 +865,7 @@ func PeerLinkSharedRows(db *sql.DB, linkID int64) (models, groups []ShareCandida
 	if err := mrows.Err(); err != nil {
 		return nil, nil, err
 	}
-	grows, err := db.Query(`SELECT g.id, g.name, g.enabled FROM model_groups g
+	grows, err := db.QueryContext(ctx, `SELECT g.id, g.name, g.enabled FROM model_groups g
 		JOIN peering_share_groups s ON s.group_id=g.id WHERE s.link_id=? ORDER BY g.name`, linkID)
 	if err != nil {
 		return nil, nil, err

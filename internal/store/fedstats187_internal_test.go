@@ -317,6 +317,12 @@ var fedStatsQueryShape = []struct {
 	{"hubconns.go", "HubConnectionNames", 1, ""},
 	{"peering.go", "PeerLinkNames", 1, ""},
 	{"userlabel.go", "NewCursorLabeler", 0, "l := &UserLabeler{ctx: ctx, db: db}"},
+	// The peering share editor's reads: not stats, but reads an HTTP handler
+	// calls, so they are on this side of the #187 line (the rest of peering.go
+	// is reached only from internal/fed and internal/proxy).
+	{"peering.go", "PeerLinkShare", 2, ""},
+	{"peering.go", "PeerLinkShareCandidates", 2, ""},
+	{"peering.go", "PeerLinkSharedRows", 2, ""},
 }
 
 func TestFedStatsReadsQueryWithContext(t *testing.T) {

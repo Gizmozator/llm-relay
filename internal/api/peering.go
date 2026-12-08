@@ -418,19 +418,19 @@ func (s *Server) AdminGetPeerLinkShare(w http.ResponseWriter, r *http.Request, c
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	modelIDs, groupIDs, err := store.PeerLinkShare(s.DB, id)
+	modelIDs, groupIDs, err := store.PeerLinkShare(r.Context(), s.DB, id)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "share list read failed")
 		return
 	}
-	candModels, candGroups, err := store.PeerLinkShareCandidates(s.DB)
+	candModels, candGroups, err := store.PeerLinkShareCandidates(r.Context(), s.DB)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "share inventory read failed")
 		return
 	}
 	// The shared rows with their names (the editor shows what is ON, not
 	// just which ids).
-	sharedModels, sharedGroups, err := store.PeerLinkSharedRows(s.DB, id)
+	sharedModels, sharedGroups, err := store.PeerLinkSharedRows(r.Context(), s.DB, id)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "share list read failed")
 		return

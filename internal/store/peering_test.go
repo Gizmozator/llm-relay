@@ -259,7 +259,7 @@ func TestPeerLinkShareListLocalOnly(t *testing.T) {
 		t.Fatalf("sharing a synthetic model err = %v, want refusal", err)
 	}
 	// Nothing half-written by the refused call.
-	mids, gids, err := store.PeerLinkShare(d, link.ID)
+	mids, gids, err := store.PeerLinkShare(context.Background(), d, link.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -532,7 +532,7 @@ func TestSetPeerLinkShareDedupes(t *testing.T) {
 	if err := store.SetPeerLinkShare(d, link.ID, []int64{m.ID, m.ID, m.ID}, nil); err != nil {
 		t.Fatalf("duplicate model ids err = %v, want deduped success", err)
 	}
-	mIDs, _, err := store.PeerLinkShare(d, link.ID)
+	mIDs, _, err := store.PeerLinkShare(context.Background(), d, link.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -645,7 +645,7 @@ func TestSetPeerLinkSharePatch(t *testing.T) {
 	if len(mRes) != 0 || len(gRes) != 1 || gRes[0] != g.ID {
 		t.Fatalf("patch returned %v/%v, want []/[%d]", mRes, gRes, g.ID)
 	}
-	mids, gids, err := store.PeerLinkShare(d, link.ID)
+	mids, gids, err := store.PeerLinkShare(context.Background(), d, link.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -657,7 +657,7 @@ func TestSetPeerLinkSharePatch(t *testing.T) {
 	if _, _, err := store.SetPeerLinkSharePatch(d, link.ID, nil, &groups); err != nil {
 		t.Fatal(err)
 	}
-	if mids, gids, err = store.PeerLinkShare(d, link.ID); err != nil || len(mids) != 0 || len(gids) != 0 {
+	if mids, gids, err = store.PeerLinkShare(context.Background(), d, link.ID); err != nil || len(mids) != 0 || len(gids) != 0 {
 		t.Fatalf("after empty group patch = %v/%v (%v)", mids, gids, err)
 	}
 	// Unknown link: ErrNotFound (the handler's 404 door).
