@@ -232,7 +232,12 @@ export default function DashboardPage() {
           ) : (
             <div className="table-scroll">
               <table>
-                <caption className="visually-hidden">Active connections — one row per running stream</caption>
+                {/* #211: the caption says what the table holds, in the subtitle's
+                    own words — a `row.kind === 'running'` row is a stream, and
+                    the muted rows are one finished fold per session ("done 4 s
+                    ×3"), so a caption promising only streams was contradicted by
+                    the rows read right after it. */}
+                <caption className="visually-hidden">Active connections — one row per running stream · finished fold per session</caption>
                 <thead>
                   <tr>
                     <th scope="col">User</th>

@@ -94,7 +94,10 @@ export default function InvitesSection() {
                   <th scope="col">Expires</th>
                   <th scope="col">Status</th>
                   <th scope="col">Used by</th>
-                  <th scope="col"></th>
+                  {/* #211: this cell held the row's only button and announced
+                      nothing before it. Hidden name, so the column stays as
+                      narrow as the button it holds. */}
+                  <th scope="col"><span className="visually-hidden">Actions</span></th>
                 </tr>
               </thead>
               <tbody>

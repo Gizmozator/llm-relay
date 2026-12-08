@@ -32,8 +32,10 @@ test('#191 the canvas carries a role and the generated name', () => {
 
 test('#191 the summary is built from the props the chart draws, not a copy', () => {
   // The one call, with the bare prop names — no slice, no recomputed window,
-  // no value read back out of the Chart.js instance.
-  assert.match(chart, /const summary = chartSummary\(\{ labels, values, series, label, format \}\);/);
+  // no value read back out of the Chart.js instance. `multi` is the flag the
+  // create/update effects already use to pick the datasets (#211): the summary
+  // gets the chart's own plot mode rather than re-deriving it from the arrays.
+  assert.match(chart, /const summary = chartSummary\(\{ labels, values, series, label, format, multi \}\);/);
   assert.ok(!/chartSummary\([^)]*slice/.test(chart), 'the summary was handed a different window');
   assert.ok(!/chartSummary\([^)]*chartRef/.test(chart), 'the summary reads the chart instance');
   // And those same props are what the update effect hands Chart.js: if either
@@ -47,7 +49,9 @@ test('#191 the point list is a sibling of the canvas, not its child', () => {
   // role="img" makes the canvas a leaf: content inside it is skipped by AT,
   // so the list has to sit beside it.
   const canvas = chart.indexOf('<canvas ref={canvasRef}');
-  const list = chart.indexOf('<ul className="visually-hidden">');
+  // Matched as a tag, not a fixed string: the list gained an `aria-label` in
+  // #211, and what this pin guards is the position, not the attribute order.
+  const list = chart.search(/<ul\b[^>]*className="visually-hidden"/);
   assert.ok(canvas > 0 && list > canvas, 'the hidden list is not after the canvas');
   assert.ok(/<canvas[^>]*\/>/.test(chart.slice(canvas, list)), 'the canvas is not closed before the list');
   assert.match(chart, /summary\.points\.length > 0 &&/);
