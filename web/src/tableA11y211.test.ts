@@ -81,3 +81,16 @@ test('#211 the running-streams caption says what the table holds', () => {
   }
   assert.ok(cap[1].startsWith('Active connections — '), `the caption does not name its table: ${cap[1]}`);
 });
+
+test('#218 the Active-connections subtitle is ONE literal both sites read', () => {
+  // #211 made the hidden caption mirror the visible subtitle; two copies of
+  // the phrase can still drift apart by edit. One constant, read twice: the
+  // phrase appears exactly once in the file — inside the constant's own
+  // definition — and both render sites interpolate it.
+  const dash = read('pages/Dashboard.tsx');
+  const sites = dash.match(/one row per running stream/g) ?? [];
+  assert.equal(sites.length, 1, `the subtitle phrase exists in ${sites.length} places — the constant and a copy have drifted`);
+  assert.match(dash, /const CONN_SUBTITLE = 'one row per running stream · finished fold per session';/);
+  assert.ok(dash.includes('<span className="dim">{CONN_SUBTITLE}</span>'), 'the visible subtitle no longer reads the constant');
+  assert.ok(dash.includes('Active connections — {CONN_SUBTITLE}'), 'the caption no longer reads the constant');
+});

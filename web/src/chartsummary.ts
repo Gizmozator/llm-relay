@@ -166,6 +166,16 @@ function listName(head: string, shown: number, total: number): string {
     : `${head} — last ${shown} of ${total} points`;
 }
 
+/** What the sentence leads with (#218): the precedence in ONE place — the
+ *  caller's metric name, else the lone drawn line's own legend name, else
+ *  the neutral fallback. Three sites used to carry their own copies of
+ *  these terms, and a wording change could drift between the shapes. */
+function headFor(metric: string, seriesLabel?: string): string {
+  if (metric !== '') return metric;
+  const only = seriesLabel === undefined ? '' : seriesLabel.trim();
+  return only !== '' ? only : 'Line chart';
+}
+
 /**
  * The sentence for a chart drawing exactly one line: the window, the peak, and
  * the trailing points. `summed` says whether a total is a figure the window
@@ -183,9 +193,15 @@ function oneLine(opts: {
   summed: boolean;
 }): ChartSummary {
   const { head, span, labels, values, format, summed } = opts;
-  const kept = values.filter(plottable);
+  // `peak === null` IS "nothing plottable was drawn": peakOf skips exactly
+  // the values `plottable` rejects, so it answers null on the same condition
+  // the old kept-array's length carried. Checking it once removes a
+  // full-series allocation from every render that never reads a total
+  // (#218) — the array fed only that emptiness gate and the reduce below,
+  // and the reduce's result is a figure the window holds only when the
+  // caller drew a sum (#211).
   const peak = peakOf(values);
-  if (kept.length === 0 || peak === null) {
+  if (peak === null) {
     // Nothing was drawn, so there is nothing to list either: this path used to
     // hand back up to five gap markers, so a reader heard "No data points." and
     // then a list reading "00:00: —" five times.
@@ -196,9 +212,15 @@ function oneLine(opts: {
     label: labels[start + i] ?? '',
     text: plottable(v) ? format(v) : '—',
   }));
-  // A sum that overflowed is not a figure to read out; the peak still is.
-  const total = kept.reduce((s, v) => s + v, 0);
-  const totalText = summed && Number.isFinite(total) ? ` Total ${format(total)}.` : '';
+  // Only a summed chart computes a total at all (#218): a percent curve
+  // discards it, so the filter-and-reduce pass is skipped rather than
+  // computed and thrown away. A sum that overflowed is not a figure to read
+  // out; the peak still is.
+  let totalText = '';
+  if (summed) {
+    const total = values.filter(plottable).reduce((s, v) => s + v, 0);
+    totalText = Number.isFinite(total) ? ` Total ${format(total)}.` : '';
+  }
   return {
     label: `${head}${span}${totalText} Peak ${format(peak.value)}${atText(labels, peak.index)}.`,
     points,
@@ -234,8 +256,7 @@ export function chartSummary(input: ChartSummaryInput): ChartSummary {
     // (Dashboard passes ''), and dropping the name the panel draws in favour of
     // "Line chart" was half of what #211 heard.
     if (datasets.length === 1) {
-      const only = datasets[0].label.trim();
-      const head = metric !== '' ? metric : only !== '' ? only : 'Line chart';
+      const head = headFor(metric, datasets[0].label);
       return oneLine({ head, span, labels, values: datasets[0].values, format, summed: false });
     }
     // More than one line: no single line's name belongs at the front of the
@@ -243,7 +264,7 @@ export function chartSummary(input: ChartSummaryInput): ChartSummary {
     // A total across lines is no more usable: summing twelve utilization curves
     // would invent a number the axis never shows. So the summary names the
     // count, the span, and the one highest point across every line.
-    const head = metric === '' ? 'Line chart' : metric;
+    const head = headFor(metric);
     let best: { series: string; value: number; index: number } | null = null;
     for (const s of datasets) {
       const p = peakOf(s.values);
@@ -265,7 +286,7 @@ export function chartSummary(input: ChartSummaryInput): ChartSummary {
   // the window is a figure the window really holds (requests, cost), which is
   // what the `Total` has always promised.
   return oneLine({
-    head: metric === '' ? 'Line chart' : metric,
+    head: headFor(metric),
     span,
     labels,
     values: datasets[0].values,

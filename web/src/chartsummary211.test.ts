@@ -8,6 +8,7 @@
 // single-series branch and was summed into a `Total` the axis never shows.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { chartSummary, RECENT_POINTS } from './chartsummary.ts';
 import type { ChartSeries, ChartSummaryInput } from './chartsummary.ts';
 
@@ -186,4 +187,47 @@ test('no list means no list name', () => {
   });
   assert.deepEqual(multi.points, []);
   assert.equal(multi.listLabel, '');
+});
+
+// ── #218: the head precedence lives in ONE place ────────────────────────────
+
+/** The head of a sentence built empty: every shape below plots nothing, so
+ *  each label is `<head>. No data points.` and the head is the whole answer. */
+const headOf = (label: string): string => {
+  const tail = '. No data points.';
+  assert.ok(label.endsWith(tail), `expected the no-data shape, got: ${label}`);
+  return label.slice(0, label.length - tail.length);
+};
+
+test('#218 the three sentence shapes lead with one head: metric first, then the lone line, then the fallback', () => {
+  // The fallback was written at three sites and a wording change could drift
+  // between the branches. All three shapes now call one helper; the
+  // agreement is asserted rather than trusted.
+  const labels: string[] = [];
+  const shapes = (metric: string) => ({
+    single: chartSummary({ labels, values: [], label: metric, format: plain }).label,
+    one: chartSummary({ labels, series: [{ label: 'CPU %', values: [] }], label: metric, multi: true, format: plain }).label,
+    many: chartSummary({ labels, series: [{ label: 'a', values: [] }, { label: 'b', values: [] }], label: metric, multi: true, format: plain }).label,
+  });
+  // A named metric leads EVERY shape — the tiers cannot disagree about who
+  // wins when the caller brought a name.
+  const cost = shapes('Cost');
+  assert.equal(headOf(cost.single), 'Cost', cost.single);
+  assert.equal(headOf(cost.one), 'Cost', cost.one);
+  assert.equal(headOf(cost.many), 'Cost', cost.many);
+  // No metric: the one-line shape speaks its own legend name (#211), the
+  // other two fall back to the neutral head — one string, spelled once.
+  const blank = shapes('');
+  assert.equal(headOf(blank.one), 'CPU %', blank.one);
+  assert.equal(headOf(blank.single), 'Line chart', blank.single);
+  assert.equal(headOf(blank.many), 'Line chart', blank.many);
+});
+
+test('#218 the neutral fallback is spelled exactly once in the source', () => {
+  // Fail-first on the pre-dedup shape: the literal sat at three sites, and a
+  // re-copy is exactly the drift the helper exists to prevent. The agreement
+  // test above cannot see that drift while all copies agree — this pin can.
+  const src = readFileSync(new URL('./chartsummary.ts', import.meta.url), 'utf8');
+  const hits = src.match(/'Line chart'/g) ?? [];
+  assert.equal(hits.length, 1, `the fallback appears ${hits.length}× in chartsummary.ts — it has been re-copied`);
 });
