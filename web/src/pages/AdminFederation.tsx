@@ -19,6 +19,7 @@ import { lazyPage } from '../lazyPage';
 import { suggestFedName } from '../fedNameSuggest';
 import { useFedRole } from '../fedrole';
 import { useLoad } from '../useLoad';
+import { usePoll } from '../usePoll';
 import type { LoadState } from '../useLoad';
 import { useToast, staleRefresh } from '../components/Toast';
 import { confirmKey } from '../components/confirm';
@@ -207,19 +208,28 @@ export default function AdminFederationPage() {
   // used to be `curRole !== 'spoke'`, so a hub never reloaded — the Servers
   // table's online/last_seen/version_state columns, cur.version_warnings and
   // the whole ledger stayed frozen at first paint, with no manual refresh
-  // either. The ledger went stale on a spoke too, so peers and stats ride
-  // the same interval (this effect sits below those loaders for that
-  // reason). Standalone has nothing federated to poll.
-  useEffect(() => {
-    if (curRole === 'standalone') return;
-    const t = setInterval(() => {
-      settings.reload();
-      conns.reload();
-      peers.reload();
-      stats.reload();
-    }, 10_000);
-    return () => clearInterval(t);
-  }, [curRole, settings.reload, conns.reload, peers.reload, stats.reload]);
+  // either. The ledger went stale on a spoke too, so peers and stats ride the
+  // same tick (this hook sits below those loaders for that reason).
+  //
+  // ONE hook for the whole group, not one per resource (#188): a tab focus
+  // would then fire four separate immediate bursts instead of one, and the
+  // stats leg is the expensive one (fedAdminStats runs the FedUserSpend +
+  // SummarizeUsage aggregate over the window). Standalone has nothing
+  // federated to poll, and a hook cannot be left uncalled for a role, so the
+  // gate is `enabled` — which stops the interval AND the visibility tick.
+  // allSettled (not all) so the in-flight guard spans every leg and one
+  // failing endpoint neither cuts the tick short nor escapes as an
+  // unhandled rejection: each useLoad has already recorded its own error.
+  usePoll(
+    () => Promise.allSettled([
+      settings.reloadAsync(),
+      conns.reloadAsync(),
+      peers.reloadAsync(),
+      stats.reloadAsync(),
+    ]),
+    10_000,
+    { enabled: curRole !== 'standalone' },
+  );
 
   const save = async (e: FormEvent) => {
     e.preventDefault();

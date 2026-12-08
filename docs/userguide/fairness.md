@@ -62,7 +62,8 @@ which interval a number came from; compare the pages over a UTC month or week
 preset, where both use the same interval. The ledger stays UTC-anchored because
 it is reconciled across boxes and read for audit — it must not change depending
 on who is looking (#154). A failed refresh is named where it shows: the admin
-ledger polls every 10 s, and when a poll fails the panel keeps the last good
+ledger polls every 10 s while its tab is in the foreground (#188), and when a
+poll fails the panel keeps the last good
 payload on screen and puts a **Refresh failed** note above the figures saying
 they come from the last successful load — a frozen ledger never gets to read as
 live (#181). And one request

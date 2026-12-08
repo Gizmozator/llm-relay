@@ -13,8 +13,9 @@ provider's engine is down reads offline everywhere even while the channel is
 up. The admin catalog stamps disabled rows too (it lists them; the live
 view's skip-disabled rule is a routing concern, not a display one). Group
 rows show a dash: a pool has no single per-row status, and the page dashes
-instead of inventing an aggregate. The catalog re-reads the list every 10 s,
-so the badges stay fresh without a manual reload.
+instead of inventing an aggregate. The catalog re-reads the list every 10 s
+while the tab is in the foreground, so the badges stay fresh without a manual
+reload and stop costing anything while the tab sits in the background (#188).
 
 ## Backend column
 

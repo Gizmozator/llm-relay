@@ -1,9 +1,9 @@
-import { useEffect } from 'react';
 import { api } from '../api';
 import type { MemberRange } from '../api';
 import { fmtDateTime, fmtInt, fmtMoney } from '../format';
 import { groupSpeedLabel, spanLabel } from '../groupSpeed';
 import { useLoad } from '../useLoad';
+import { usePoll } from '../usePoll';
 import { Banner, Empty, Loading } from '../components/ui';
 // The same list the shared cells use: a fifth price column is added once
 // (#50 ocr — this page used to hand-copy it). The status badges are shared
@@ -47,10 +47,10 @@ export default function ModelsPage() {
   // mount, "online"/"offline" frozen for as long as the tab stayed open
   // (#140, the Backends/MyServers pattern; the shared health cache caps
   // real probes at one per backend per minute, so this poll is cheap).
-  useEffect(() => {
-    const t = setInterval(() => models.reload(), 10_000);
-    return () => clearInterval(t);
-  }, [models.reload]);
+  // `reloadAsync` gives the hook a promise to hold the in-flight guard on
+  // (#188); the rejection it rethrows is swallowed there, after useLoad has
+  // already recorded the error this page's banner shows.
+  usePoll(() => models.reloadAsync(), 10_000);
 
   return (
     <div className="page">
