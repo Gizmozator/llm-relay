@@ -27,6 +27,15 @@ Requested name → enabled group with ≥1 eligible member (member model enabled
 
 Session key = **requested** name (group name) → affinity survives membership edits; `X-Session-Id` header overrides derivation → see fairness.md §affinity.
 
+## Federation publish fold — capacity vs gate (#216)
+
+An enabled spoke group publishes to its hub as ONE merged entry (#30; the surface is `store.SpokePublishReport`). Its numbers fold two different ways on purpose:
+
+- **Conservative MIN** over the shareable members governs context, bench, the busy threshold and the output caps (`0` = unset never wins over a stated value), and the **fast-pass honesty gate**: the merged entry may only advertise a fast-pass claim EVERY member honors (`gate := e.minConc`; a folded combination violating the local PATCH invariants drops the claim whole). #172 keeps offline members in these folds — an engine being down has not changed a price or a context.
+- **The published `concurrency_limit` is the ONE exception** (#216): it answers "how much can this pool serve *right now*", so it is the **unweighted sum of the limits stated by the members whose backend is ONLINE** (the report's health predicate; `nil` = every member counts). An offline member drops out — its capacity is not on offer right now, #172's modality rule extended to this one number — and a member that never stated a limit (legacy `0`) contributes nothing: no migration, no backfill, legacy groups keep publishing and their zeros stay out until a limit is declared. Weights are ignored (a weight skews request distribution, not capacity). When NO member declares, the entry publishes `0` exactly as before; when ZERO members are online the entry still publishes, with capacity `0`.
+
+The two aggregates are **meant to diverge** (maintainer decision, #216): the gate reads the min even while the capacity field sums, because a summed gate would admit more fast-pass traffic than the weakest member can serve. Pinned divergence shape: a group whose only limit-declaring member is OFFLINE publishes capacity `0` with a uniform owner-mode fast-pass claim still standing (the gate is the offline member's min > 0) — `TestSpokePublishSetCapacitySum`. Before #216 the entry published the min including offline members, so a healthy pool declaring 4/4/4/8 showed its hub **4** — the weakest sibling's limit — and the published number did not follow health at all. It does now; the fluctuation is the honest behaviour. Hub-side, the materialized row's number feeds the pool-level admission gate and the display/utilization surfaces; per-member enforcement stays on the spoke, which gates each member at its own limit.
+
 ## Operator notes
 
 - Utilization/live views show pools as synthetic rows (id `-groupID`): pool busy = EVERY accepting member ≥ its threshold; `utilization_pct` = MAX member load → [fairness.md](fairness.md).

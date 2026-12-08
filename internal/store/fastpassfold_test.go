@@ -123,19 +123,24 @@ func TestSpokePublishFastpassFold(t *testing.T) {
 	for _, cm := range models {
 		byName[cm.Name] = cm
 	}
+	// #216: the conc column is the PUBLISHED capacity — the sum over the
+	// members' declared limits (publishSet's nil predicate counts every
+	// member) — while mode/schedule/limit/slots stay the min/AND honesty
+	// folds they always were. A case whose fast-pass verdict changed would
+	// be a regression, not an expectation update.
 	for _, tc := range []struct {
 		group              string
 		mode, schedule     string
 		limit, slots, conc int64
 	}{
-		{"g-ok", "owner", "08:00-17:00", 2, 1, 4},
-		{"g-sched", "off", "", 0, 0, 4},
-		{"g-empty-sched", "off", "", 0, 0, 4},
-		{"g-ab-repro", "owner", "", 0, 0, 4},
-		{"g-limitzero", "owner", "", 0, 0, 4},
-		{"g-slots", "owner", "", 0, 2, 4},
-		{"g-slots-over", "off", "", 0, 0, 4},
-		{"g-mixed-mode", "off", "", 0, 0, 4},
+		{"g-ok", "owner", "08:00-17:00", 2, 1, 12},
+		{"g-sched", "off", "", 0, 0, 8},
+		{"g-empty-sched", "off", "", 0, 0, 8},
+		{"g-ab-repro", "owner", "", 0, 0, 14},
+		{"g-limitzero", "owner", "", 0, 0, 14},
+		{"g-slots", "owner", "", 0, 2, 14},
+		{"g-slots-over", "off", "", 0, 0, 14},
+		{"g-mixed-mode", "off", "", 0, 0, 8},
 	} {
 		cm, ok := byName[tc.group]
 		if !ok {

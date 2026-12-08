@@ -10,8 +10,12 @@
 //     absolute, no group flag ever crosses the wire). The entry carries
 //     merged conservative metadata: context = min over the shareable
 //     members (a request that fits the merged number fits every member),
-//     bench/concurrency/threshold likewise conservative (min; 0 means
-//     "unset/default" and never wins over a stated value), and the price:
+//     bench/threshold likewise conservative (min; 0 means
+//     "unset/default" and never wins over a stated value), and
+//     concurrency the ONE exception (#216): the published capacity is the
+//     unweighted sum over the ONLINE members that declare a limit — what
+//     the pool can serve right now — while the fast-pass gate still folds
+//     the min (what every member honors), and the price:
 //     either UNIFORM across the merged members, or the price of the member
 //     the group picked as its hub price source (#145) — always a real
 //     member price, because billing the hub's consumer at a price no
@@ -87,11 +91,15 @@ type PublishReport struct {
 // `online` is the provider-health predicate (#172): the merged group entry's
 // modality union is folded over the members whose engine is currently
 // reachable, so the hub never advertises a capability that only an offline
-// member has. nil means no health cache is wired and every member counts —
-// the pre-#113 optimism, and what every non-fed caller and test wants. It
-// affects the MODALITY fold only: price, context and the other merged numbers
-// describe what the pool IS, not what is up right now, and a member that is
-// merely offline has not changed its price.
+// member has, and — since #216 — the published capacity is summed over the
+// online members that declare a limit, so the hub sees what the pool can
+// serve right now instead of the weakest sibling's limit. nil means no
+// health cache is wired and every member counts — the pre-#113 optimism,
+// and what every non-fed caller and test wants. It affects the MODALITY
+// fold and the capacity sum only: price, context and the other merged
+// numbers describe what the pool IS, not what is up right now, a member
+// that is merely offline has not changed its price, and the fast-pass gate
+// keeps folding over every member (#216 decision 1).
 func SpokePublishReport(db *sql.DB, online func(backendID int64) bool) (*PublishReport, error) {
 	// #136: both halves are read in ONE tx (deferred Rollback — this is a
 	// read-only snapshot). As two autocommit reads, a group-membership commit
@@ -150,7 +158,13 @@ func SpokePublishReport(db *sql.DB, online func(backendID int64) bool) (*Publish
 				PriceIn: priceIn, PriceOut: priceOut,
 				PriceCacheRead: cacheRe, PriceCacheWrite: cacheWr,
 				ContextLength: g.minContext, BenchTokPerS: g.minBench,
-				ConcurrencyLimit: g.minConc, BusyThresholdPct: g.minBusy,
+				// Capacity publishes the SUM over the online members that
+				// declared a limit, not the conservative min (#216): the hub
+				// sees what the pool can serve right now instead of the
+				// weakest sibling's limit. Every other merged number on this
+				// entry stays a min fold, and the fast-pass gate keeps
+				// reading minConc.
+				ConcurrencyLimit: g.sumConc, BusyThresholdPct: g.minBusy,
 				MaxTokensCap: g.minCap, MaxTokensDefault: g.minDefault,
 				FastpassMode: g.mode, FastpassSchedule: g.schedule,
 				FastpassLimit: g.minLimit, FastpassSlots: g.minSlots,
@@ -261,8 +275,26 @@ type spokeShareableGroup struct {
 	priceCacheWr int64
 	minContext   int64
 	minBench     float64
-	minConc      int64
-	minBusy      int64
+	// minConc is the conservative concurrency fold: the min over the stated
+	// limits of ALL shareable members (offline included). The fast-pass
+	// honesty pass gates on it (#216 decision 1 — a fast-pass claim must be
+	// one EVERY member honors), and it stays the merged concurrency for
+	// every purpose except the published capacity field.
+	minConc int64
+	// sumConc (#216) is the PUBLISHED capacity: the unweighted sum of the
+	// limits stated by the members whose backend is ONLINE (`online`
+	// predicate; nil = every member counts). The two aggregates answer
+	// different questions and are meant to diverge: minConc asks "what can
+	// every member guarantee?" (the fast-pass gate), sumConc asks "how much
+	// can the pool serve right now?" (the published ConcurrencyLimit). An
+	// offline member drops out of the sum — its capacity is not on offer
+	// right now, #172's modality rule applied to the capacity number — and a
+	// member that never stated a limit (legacy 0) contributes nothing
+	// either; when nobody states one the sum stays 0, exactly like minConc.
+	// Weights are deliberately ignored: a weight skews request distribution,
+	// not capacity.
+	sumConc int64
+	minBusy int64
 	// Output-token limits (#37) fold with the same conservative rule as
 	// context: min over the shareable members, 0 = unset never wins over a
 	// stated value — a request sized to the merged cap fits every member.
@@ -313,9 +345,13 @@ type spokeShareableGroup struct {
 	// A capability that lives only on an offline member is not on offer, so it
 	// must not widen the published name — the hub would advertise it, admit
 	// the traffic, and the spoke would have nowhere to send it. This is the
-	// ONE place the published copy and the local fold diverge: the local gate
-	// reads stored rows and still admits the modality (the member walk then
-	// refuses 503), while the hub's narrowed copy refuses 400 at its gate.
+	// ONE place the published copy and the local fold diverge for MODALITIES;
+	// #216 adds a second, deliberate divergence for the concurrency NUMBER
+	// (the published capacity is the sum over online members that declare a
+	// limit, while the local fold and the fast-pass gate still read the min).
+	// The local gate reads stored rows and still admits the modality (the
+	// member walk then refuses 503), while the hub's narrowed copy refuses
+	// 400 at its gate.
 	inCSVs  []string
 	outCSVs []string
 	inMods  []string
@@ -332,7 +368,9 @@ type spokeShareableGroup struct {
 // can read it on its snapshot tx (#136).
 //
 // `online` (#172) gates which members contribute to the modality union; nil
-// counts every member. It changes nothing else — see SpokePublishReport.
+// counts every member. Since #216 it also gates the published capacity sum
+// (an offline member's capacity is not on offer right now); it changes
+// nothing else — see SpokePublishReport.
 func spokeShareableGroups(q dbExec, online func(backendID int64) bool) ([]spokeShareableGroup, error) {
 	rows, err := q.Query(`SELECT g.id, g.name, m.backend_id, m.price_in, m.price_out,
 		m.price_cache_read, m.price_cache_write, m.context_length, m.bench_tok_per_s,
@@ -371,8 +409,17 @@ func spokeShareableGroups(q dbExec, online func(backendID int64) bool) ([]spokeS
 		// #172: an offline member is still a member — it keeps the group's
 		// price/context/etc. fold exactly as before — but its declared
 		// capabilities are not on offer right now, so they stay out of the
-		// union. A nil predicate means no health cache is wired.
+		// union, and out of the published capacity sum (#216: capacity
+		// answers "what can the pool serve right now?"). A nil predicate
+		// means no health cache is wired.
 		live := online == nil || online(backendID)
+		// #216: the capacity sum counts an online member only when it STATES
+		// a limit — a legacy 0 (never stated) is not on offer, and the sum
+		// is unweighted (a weight skews distribution, not capacity).
+		concSum := int64(0)
+		if live && conc > 0 {
+			concSum = conc
+		}
 		var inCSVs, outCSVs []string
 		if live {
 			inCSVs, outCSVs = []string{inCSV}, []string{outCSV}
@@ -395,7 +442,7 @@ func spokeShareableGroups(q dbExec, online func(backendID int64) bool) ([]spokeS
 				priceIn: priceIn, priceOut: priceOut,
 				priceCacheRe: cacheRe, priceCacheWr: cacheWr,
 				minContext: ctx, minBench: bench,
-				minConc: conc, minBusy: busy,
+				minConc: conc, sumConc: concSum, minBusy: busy,
 				minCap: capV, minDefault: defV,
 				mode: representableMode(fpMode), schedule: fpSchedule,
 				scheduleOK: true,
@@ -429,6 +476,9 @@ func spokeShareableGroups(q dbExec, online func(backendID int64) bool) ([]spokeS
 		if conc > 0 && (e.minConc == 0 || conc < e.minConc) {
 			e.minConc = conc
 		}
+		// #216: capacity accumulates over the ONLINE members that stated a
+		// limit; the min fold above stays the fast-pass gate's aggregate.
+		e.sumConc += concSum
 		if bench > 0 && (e.minBench == 0 || bench < e.minBench) {
 			e.minBench = bench
 		}
@@ -486,6 +536,11 @@ func spokeShareableGroups(q dbExec, online func(backendID int64) bool) ([]spokeS
 		if e.minCap > 0 && e.minDefault > e.minCap {
 			e.minDefault = 0
 		}
+		// The gate reads the MIN fold, never the published capacity sum
+		// (#216 decision 1): a fast-pass claim may only advertise what EVERY
+		// shareable member honors, and reported capacity and gate are meant
+		// to diverge — summing the gate would admit more fast-pass traffic
+		// than the weakest member can serve.
 		gate := e.minConc
 		if gate == 0 {
 			gate = e.minLimit

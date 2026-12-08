@@ -57,7 +57,12 @@ prices label the whole pool on the hub (group drawer → **Hub price**). The
 same drawer carries the group's **publish state** (*published*, or *held*
 with the fix line), and the group table badges a held group; traffic the hub
 tunnels back is billed on the spoke at that same published price, so what the
-hub charged and what the spoke served stay equal. See
+hub charged and what the spoke served stay equal. The concurrency a group
+publishes is the pool's capacity **right now** — the sum of the limits stated
+by its *online* members (#216), so a healthy pool is no longer masked by its
+weakest sibling — while each member's own limit is still enforced on the
+spoke; the other published numbers (context, speed) stay conservative minima
+over the shared members. See
 [federation.md](federation.md).
 
 The agent endpoints (`GET /v1/utilization`, MCP `check_utilization`) mirror
