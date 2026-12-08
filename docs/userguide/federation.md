@@ -165,7 +165,13 @@ alias route and meter to the same row, the peer's wire name moved to its own
 column (`models.fed_wire_name`, what forwarding actually rewrites to) so
 serving is untouched, and re-materialization frames leave an admin alias
 alone — clearing it hands the name back to the materializer on the next
-push. Aliases are never advertised on `/v1/models`, only resolved.
+push. Aliases are never advertised on `/v1/models`, only resolved. The alias
+is a **convenience, not a claim** (**#208**/**#209**): two models a peer shares
+under one plain name (two of its own backends carrying the same name) both
+materialize, and the one that cannot hold the alias simply carries none — it
+keeps its canonical name, requests still forward to the provider's plain name,
+and the plain name keeps one stable winner at resolution instead of one of the
+two models going missing.
 
 ## Sharing
 
