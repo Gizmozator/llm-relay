@@ -4,14 +4,17 @@
 // greyscale laptops, printed screenshots and any screenshot pasted into a
 // ticket lost the one signal the column exists to carry.
 //
-// Two layers, both the seam the rest of the web suite already uses:
+// Three layers, all the seam the rest of the web suite already uses:
 //  - `fmtNetMoney` (money) and `fmtNetInt` (counts) are pure formatters in
 //    format.ts, so their output is asserted directly (the same seam as
 //    format.test.ts);
 //  - the two call sites (the table's Net cell, the drawer's Net section) live
 //    in a .tsx the runner cannot import, so they are pinned at source — and
 //    pinned to the SAME formatter, because table/drawer drift is exactly what
-//    this fix exists to prevent (serverOwnedPhrase #141 is the precedent).
+//    this fix exists to prevent (serverOwnedPhrase #141 is the precedent);
+//  - the sign law itself is pinned to ONE home in format.ts with the same
+//    anti-drift count style, so a third Net formatter cannot quietly
+//    re-derive it and the two copies cannot drift apart again (#182 sweep).
 //
 // The colour is NOT removed: it stops being the only carrier of the sign.
 import test from 'node:test';
@@ -102,6 +105,107 @@ test('fmtInt is untouched: ordinary counts never gain a + (#182 law)', () => {
   assert.equal(fmtInt(-12), '-12');
   assert.equal(fmtInt(NaN), '—');
   assert.equal(fmtInt(Infinity), '—');
+});
+
+// ------------------------------------------------------- the law has one home
+
+const fmtSrc = readFileSync(new URL('./format.ts', import.meta.url), 'utf8');
+
+/** One exported function's source text, signature to its closing brace. */
+const fnSrc = (name: string): string => {
+  const at = fmtSrc.indexOf(`export function ${name}(`);
+  assert.ok(at >= 0, `${name} is still exported from format.ts`);
+  const end = fmtSrc.indexOf('\n}', at);
+  assert.ok(end > at, `${name} still closes with a brace at column 0`);
+  return fmtSrc.slice(at, end + 2);
+};
+
+/** The same text with comment lines dropped: byte-identical CODE, so a doc
+ *  tweak cannot trip the byte pins while a changed line still can. */
+const codeSrc = (name: string): string =>
+  fnSrc(name)
+    .split('\n')
+    .filter((l) => !l.trim().startsWith('//'))
+    .join('\n');
+
+test('the Net sign law is written in exactly one place (#182 sweep)', () => {
+  // `Number.isFinite(x) && x > 0` used to sit in both fmtNetMoney and fmtNetInt
+  // while both doc comments declared it as ONE shared contract — with nothing
+  // enforcing that. A third Net formatter (a percentage, a latency delta) or a
+  // change to the law (say, also signing a value that rounds to zero) would
+  // have to be applied by hand, and the table/drawer drift #182 exists to
+  // prevent would reappear one formatter over. So the law has one home now, and
+  // the count is pinned the way the call sites above are.
+  const LAW = /Number\.isFinite\([A-Za-z_$][\w$]*\) && [A-Za-z_$][\w$]* > 0/g;
+  assert.equal((fmtSrc.match(LAW) ?? []).length, 1, 'the finiteness-and-sign law appears once, in the helper');
+  assert.equal(
+    (fmtSrc.match(/netSign\(/g) ?? []).length,
+    3,
+    'one definition plus exactly one use per Net formatter — a third Net formatter must reuse it too',
+  );
+  // Neither app-wide formatter picked the law up on the way past.
+  assert.doesNotMatch(fnSrc('fmtMoney'), /netSign|&& [A-Za-z_$][\w$]* > 0/, 'fmtMoney stays unsigned');
+  assert.doesNotMatch(fnSrc('fmtInt'), /netSign|&& [A-Za-z_$][\w$]* > 0/, 'fmtInt stays unsigned');
+});
+
+test('each Net formatter is a one-liner over the shared law (#182 sweep)', () => {
+  assert.match(
+    fnSrc('fmtNetMoney'),
+    /return `\$\{netSign\(micro\)\}\$\{fmtMoney\(micro, currency\)\}`;/,
+    'the Net money formatter only prefixes fmtMoney',
+  );
+  assert.match(
+    fnSrc('fmtNetInt'),
+    /return `\$\{netSign\(n\)\}\$\{fmtInt\(n\)\}`;/,
+    'the Net count formatter only prefixes fmtInt',
+  );
+});
+
+test('a Net figure is the plain figure with a prefix — the digits never move (#182)', () => {
+  // The refactor must be invisible in the output: every Net string is the plain
+  // string with at most a `+` in front, and the prefix is exactly the law.
+  for (const v of [1_500_000, 420_000, 1, 0, -1, -1_100_000, NaN, Infinity, -Infinity]) {
+    const plain = fmtMoney(v, 'EUR');
+    const want = (Number.isFinite(v) && v > 0 ? '+' : '') + plain;
+    assert.equal(fmtNetMoney(v, 'EUR'), want, `money ${v}`);
+  }
+  for (const v of [12, 3400, 0, -12, -3400, NaN, Infinity, -Infinity]) {
+    const plain = fmtInt(v);
+    const want = (Number.isFinite(v) && v > 0 ? '+' : '') + plain;
+    assert.equal(fmtNetInt(v), want, `count ${v}`);
+  }
+});
+
+test('fmtMoney and fmtInt are byte-for-byte the app-wide formatters (#182 law)', () => {
+  // Hoisting the law must not have touched the two formatters every other page
+  // uses: their executable text is pinned here, braces and all, so a tidy-up
+  // that slips a sign into either one fails here rather than in a screenshot
+  // three pages away. (The outputs are pinned above too — this is the stricter
+  // half: it also catches a changed rounding rule that the value table misses.)
+  assert.equal(
+    codeSrc('fmtMoney'),
+    [
+      'export function fmtMoney(micro: number, currency: string): string {',
+      "  if (!Number.isFinite(micro)) return '—';",
+      '  const v = micro / 1e6;',
+      '  const digits = Math.abs(v) >= 1 ? 2 : 4;',
+      '  const s = v.toLocaleString(NUM_LOCALE, {',
+      '    minimumFractionDigits: digits,',
+      '    maximumFractionDigits: digits,',
+      '  });',
+      '  return currency ? `${s} ${currency}` : s;',
+      '}',
+    ].join('\n'),
+  );
+  assert.equal(
+    codeSrc('fmtInt'),
+    [
+      'export function fmtInt(n: number): string {',
+      "  if (!Number.isFinite(n)) return '—';",
+      '  return n.toLocaleString(NUM_LOCALE);',
+      '}',
+    ].join('\n'),
+  );
 });
 
 // ----------------------------------------------------------------- call sites
