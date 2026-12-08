@@ -32,6 +32,16 @@
 // distribution is fully SQL-computed, exact p95 included, via a
 // ROW_NUMBER window pass.
 //
+// That pass is Θ(rows in the window) and it is the heaviest read in the
+// backend. #192 measured the ways out and kept the shape: collapsing the two
+// window sorts into one changes nothing (~1 %), the per-bucket LIMIT/OFFSET
+// walk is a wash (slower at 1 d, ~14 % faster all-time), and a Go histogram
+// fold buys ~1.4x only by streaming up to one row per usage row back into Go
+// — the materialization this paragraph exists to forbid. What bounds the work
+// instead is fedPerfMaxWindowRows; what would actually speed it up is a
+// covering index on (ts, latency_ms) WHERE fed_direction = ”, which is a
+// schema change rather than a query change. Numbers: fedperf192_bench_test.go.
+//
 // Window bounds follow the fed stats convention (fedstats.go): `since` is
 // the inclusive UTC RFC3339 lower bound, `until` the optional exclusive
 // upper bound ("" = open-ended). The bucket width is the caller's choice
@@ -69,11 +79,31 @@ const fedPerfMaxBuckets = 200_000
 // fully SQL-aggregated (see FedPerf). A var so tests can shrink the bound.
 var fedPerfMaxRows = 200_000
 
+// fedPerfMaxWindowRows bounds the rows a window may hand to either pass
+// (#192). The fed leg has had a row guard since scan2 #67 because it
+// materializes; the local overlay materializes nothing — it aggregates in SQL
+// — so it carried no bound at all, and its cost turned out to be Θ(rows in the
+// window), not the "double sort" the ticket blamed: measured on a 135 k-row
+// ledger, collapsing the two window sorts into one changes the runtime by
+// ~1 %, and the ticket's own per-bucket LIMIT/OFFSET walk is a wash (slower at
+// 1 d, ~14 % faster all-time). See fedperf192_bench_test.go for the harness.
+// What does bound it is the window itself, and with retention defaulting to
+// forever an all-time window grows without limit, so the endpoint needs a
+// ceiling on the work one drawer load may ask for. The count in front of the
+// passes touches no column outside idx_usage_ts, so it is index-only —
+// measured at ~0.5 % of the reconstruction it fronts (2.5 ms against 490 ms).
+// 1 M rows is the same order of work the existing 200 k-row fed guard already
+// admits (a hub whose fed share is ~20 % hits that guard at ~1 M total rows),
+// and above it the honest answer is the same ErrFedPerfWindow the row guard
+// raises: a 400 telling the operator to narrow the range, not a multi-second
+// query nobody chose to wait for. A var so tests can shrink the bound.
+var fedPerfMaxWindowRows = 1_000_000
+
 // ErrFedPerfWindow is the honest "window too large" refusal (ocr round):
 // a client-caused condition (window too wide for the ledger behind it), so
 // the API layer maps it to a 4xx with an actionable message instead of an
-// opaque logged-500. Returned by both the row guard and the bucket-axis
-// guard.
+// opaque logged-500. Returned by the row guard, the bucket-axis guard and the
+// window-row guard (#192).
 var ErrFedPerfWindow = errors.New("fed perf window too large to reconstruct")
 
 // FedPerfBucketLayout is the format FedPerf mints its bucket-axis labels
@@ -156,6 +186,9 @@ type fedPerfPeerAcc struct {
 // the pooled connection instead of finishing a reconstruction nobody
 // reads, and the handler's window-too-large guards keep their meaning: a
 // cancelled ctx surfaces as `context.Canceled`, never as ErrFedPerfWindow.
+// Three guards bound the work before it starts: the window-row guard (#192,
+// every row in the window), the fed row guard (scan2 #67) and the bucket-axis
+// guard.
 func FedPerf(ctx context.Context, db *sql.DB, since, until string, bucketMinutes int) (*FedPerfData, error) {
 	if bucketMinutes < 1 {
 		bucketMinutes = 1
@@ -182,6 +215,25 @@ func FedPerf(ctx context.Context, db *sql.DB, since, until string, bucketMinutes
 		if i > axisMax {
 			axisMax = i
 		}
+	}
+
+	// ---- window-row guard (#192): one index-only count in front of both ----
+	// passes. It counts EVERY row the window covers, not only the plain ones
+	// the local overlay reads: that is the conservative bound (it caps the
+	// fed leg's range scan too), and it is what keeps the count index-only —
+	// no column outside idx_usage_ts is touched, so the table is never read.
+	// A cancelled ctx surfaces here as context.Canceled, never as
+	// ErrFedPerfWindow (#187: the handler must still be able to tell a
+	// viewer who navigated away from a ledger that is genuinely too wide).
+	wClause, wArgs := untilBound("ts", until)
+	var windowRows int64
+	if err := db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM usage_log WHERE ts >= ?`+wClause,
+		append([]any{since}, wArgs...)...).Scan(&windowRows); err != nil {
+		return nil, err
+	}
+	if windowRows > int64(fedPerfMaxWindowRows) {
+		return nil, ErrFedPerfWindow
 	}
 
 	// ---- fed rows: one per peer-hosted request (see package comment) ----

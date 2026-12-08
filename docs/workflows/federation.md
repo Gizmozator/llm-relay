@@ -136,6 +136,77 @@ Accounting: hub serving peer → charged to peer's **owner user**, synthetic key
 
 `GET /api/admin/federation/stats` (hub: users/peers/local_only/own/local/spend/spend_truncated; spoke: users/local_only/served_by_source/served_by_source_truncated/consumed/own/local/spend/spend_truncated), `GET /api/federation/stats` (caller-scoped +currency), `GET /api/federation/role` (cheap role probe), `GET /api/admin/federation/perf` (hub-only routing headroom — per-peer concurrency vs `MaxInflight`, req/min vs the tier-3b ceiling, request latency (fed-vs-local), bandwidth estimate; reconstructed from usage rows, no new recording, ticket #45 — see the **Fed performance** drawer on the Federation page). The perf payload adds two live-telemetry series (#54, bounded in-memory rings, gaps never zeros): per-peer `link_latency` — the WS keepalive **pong round-trip** on each peer's live tunnel channel (measured ping-write→pong-receive in `fed/conn.go`, zero extra traffic; the hub ring holds 7 days at the 20 s ping interval per peer, 32 peers max; per-peer `link_live` is a live reading of whether that channel is connected right now, which the page captions "history begins after the last restart" with (#61)) — and `host`, this container's own cgroup v2 CPU %/RAM sampled once a minute (`hoststats`, `RELAY_CGROUP_PATH`, degrades to a page caption when unreadable). Window params `?days=1..365` (def 30) | `month=` | `week=` | `all=1`, precedence all>week>month>days. Virtual accounts: `Federation` id −1; per-conn `Federation - <hub>` id `-1-connID`; peering partner `Peer: <partner>` id `-1e9-linkID`; a connection or link that is gone (or left unnamed) falls back to the id-shaped `Federation - hub <id>` / `Peer: link <id>`. The Usage pages label those same ids with those same names (#150, `store.UserLabeler` — one vocabulary, so the Usage and Fairness pages cannot disagree about who did it), and `(deleted user)` there means a deleted account and nothing else. **One place builds each string**: `connLabel`/`linkLabel` are the only builders, and every pass that names one does it in Go — the stamped fairness pass used to rebuild `'Peer: ' || COALESCE(NULLIF(partner_name,''), name, 'partner')` in SQL and drifted to `Peer: partner` / `Peer: ` for a dangling `fed_link_id` (no FK: history outlives the link row) and an empty `name` (#150 OCR round; pinned by `TestFedUserTotalsPeerLabelMatchesUsage`). hello/hello_ack carry versions; newer peer/backend → `VERSION WARNING` log + dashboard banner (`version_warn` setting, `version_state` on lists). Every read behind these endpoints takes a ctx and runs `QueryContext` (#187), so a viewer who navigates away mid-load stops the aggregates and releases the pooled connection (the pool is 4, one stats load is ~12 range scans at 25–550 ms each on a 300 k-row ledger) instead of leaving `/v1` metering queued behind work nobody wants. A cancelled read is reported as an error, not as data: the perf handler answers nothing at all (it is the one handler of the family that logs, and a departure is not a failure), the stats handlers keep their generic error path, and neither ever renders a half-built ledger.
 
+## Fed performance reconstruction (tickets #45, #192)
+
+`store.FedPerf` rebuilds the drawer's series from `usage_log` in two passes.
+The **fed leg** streams the peer-hosted rows (`fed_direction = 'served' AND
+fed_peer_id > 0`, one row per request) into Go, because the peak-simultaneous
+concurrency sweep has no SQL formulation. The **local overlay** is fully
+SQL-aggregated (scan2 #68): one row per bucket crosses into Go, carrying
+count/sum/min/max and the exact nearest-rank p95 from a `ROW_NUMBER` pass.
+
+**Cost profile, measured (#192, `internal/store/fedperf192_bench_test.go`,
+median of 5, a 135 k-row ledger with 105 k plain rows over 120 days — the
+density that reproduces the numbers quoted in #192):**
+
+| window | local overlay | whole `FedPerf` |
+|---|---|---|
+| 1 d (minute buckets) | 5.8 ms | 8.9 ms |
+| 7 d (hour) | 27 ms | 36 ms |
+| 30 d (hour) | 115 ms | 144 ms |
+| all-time (day) | 493 ms | 572 ms |
+
+The cost is **Θ(rows the window covers)**, and it is paid twice: once as the
+range scan (which is not index-only — `latency_ms` lives in the table, so every
+plain row costs a rowid lookup: 400 ms of the 30-day figure is that lookup,
+against 69 ms for a full table scan of the same ledger), and once as the window
+pass over those rows. The drawer does not poll (#61), so this is on-demand, and
+since #187 every leg runs `QueryContext`, so navigating away stops it and
+releases the pooled connection.
+
+**Three guards bound the work** before it starts, all surfacing as
+`ErrFedPerfWindow` → `400 fed perf window too large — narrow the time range`:
+the **window-row guard** (#192) counts every row in the window with an
+index-only `COUNT(*)` (measured at ~0.5 % of the reconstruction it fronts:
+2.5 ms against 490 ms) and refuses above `fedPerfMaxWindowRows` (1 M); the
+**fed row guard** (scan2 #67) aborts while streaming past 200 k materialized
+rows; the **bucket-axis guard** refuses an axis wider than 200 k buckets. A
+cancelled request is never reported as a too-large window — the handler tells
+`context.Canceled` apart precisely so a viewer who left is not logged as a
+failure.
+
+**What was tried and rejected (#192)**, all on the same fixture:
+
+- *Collapse the two window sorts into one shared `WINDOW` spec.* The plan does
+  lose one `USE TEMP B-TREE FOR ORDER BY`, and the runtime does not move
+  (115 → 113 ms at 30 d, 493 → 489 ms all-time). The ticket's "the cost is the
+  double sort" premise does not survive contact with a measurement.
+- *`GROUP BY bucket` + a bounded per-bucket `LIMIT/OFFSET` p95 walk* (the
+  ticket's own proposal). A wash, and worse where the buckets are narrow:
+  122 ms at 30 d, 425 ms all-time, **2.7× slower at 1 d** (1440 round trips).
+  It also has a correctness trap: a walk bounded by the bucket alone pulls rows
+  past `until` into the straddling bucket — `TestFedPerfLocalP95ExactDifferential`
+  pins both halves. It cannot be collapsed into one statement either: SQLite
+  refuses an outer reference inside `LIMIT/OFFSET`.
+- *A `(bucket, latency)` histogram folded in Go.* The only no-schema-change
+  shape that wins (84 ms at 30 d, 321 ms all-time — ~1.4×), and it buys that by
+  streaming up to one row per usage row back into Go, which is the
+  materialization #68 removed. Rejected with the reasoning left here so nobody
+  re-derives it.
+
+**What would actually move it** is a covering index, e.g.
+`CREATE INDEX … ON usage_log(ts, latency_ms) WHERE fed_direction = ''`, which
+removes the per-row table lookup: measured 115 → 32 ms at 30 d and 493 → 158 ms
+all-time with the histogram shape, and 115 → 74 ms with the current one. That
+is a schema change on the relay's hottest insert path (migration + write
+amplification + index size), so it is its own ticket, not a line in this one.
+
+The p95 stays exact: `TestFedPerfLocalP95ExactDifferential` diffs the shipped
+query against a brute-force Go reference over a fixture holding a single-row
+bucket, an all-ties bucket, a bucket whose rank lands mid-tie-group, an empty
+bucket, a bucket straddling the window edge, a row exactly on the lower bound,
+a negative latency and a junk timestamp.
+
 ## Notices (ticket #51)
 
 Admin announcements as dashboard banners; the federation half is a hub→spoke **set-sync** of the hub's active notices. Frame `notices` (push-only, hub→spoke): `{"t":"notices","notices":[{id,title,body,severity,created_at,expires_at?}]}` — the FULL active set, never a delta. The hub pushes on channel-up (the peer-event worker's online branch — this is the offline-spoke catch-up) and on any create/update/delete/expiry (`Manager.NoticesChanged`, debounced like the catalog push, failure-retry backed off like `catalogCtl`). The spoke **set-replaces** its hub-tagged cache (`notices` rows tagged `source='hub', hub_conn_id, hub_notice_id`): deletions propagate for free (a vanished entry is simply absent from the next set), and one hub's push can never clear another hub's cache (multi-hub spokes, #24). Like `catalog`, the `notices` field carries NO omitempty: `null` = no data (frame ignored, cache kept), `[]` = "nothing to announce" (cache cleared) — a hub never sends a frame it could not build completely (a failed read aborts the push and re-arms). PUSH-ONLY is deliberate: the set-sync push fires on every event and on reconnect, so a scheduled pull could only re-deliver a set that cannot have drifted. Spoke notices NEVER travel up (no handler on hub-side channels; the spoke's push loop is hub-role-only). Cache teardown has two paths: deleting a hub connection drops its conn-scoped rows, and a ROLE CHANGE away from spoke purges ALL hub-tagged rows (the Reload sweep, same rule as materialized models — a box that is not a spoke has no dialer left to clear them). Ids are the hub's local row ids, namespaced per connection on the spoke (`hub:<conn>:<id>` dismissal keys survive set-replaces and separate two hubs' id spaces). Inbound entries are normalized at the boundary (severity enum, rune-truncated text, UTC-canonical timestamps — an unparseable `expires_at` drops the entry). Expiry is a lazy read filter on BOTH sides (an expired row is never served even in a stale cache); a periodic sweep deletes dead rows and, on the hub, fires the re-push. Old peers ignore the unknown frame type (forward-compat rule in the read pump); old hubs simply never push, and spoke users see only local notices.
