@@ -627,10 +627,13 @@ type FedModelInput struct {
 	// namespacing renamed it, AND so the proxy knows the wire name its
 	// upstream serves it under. The upsert matches an existing row by
 	// canonical name OR alias (so a slug change moves the row rather than
-	// orphaning it) and always writes the frame's alias: two hubs may share
-	// a plain name, and each row must remember its own hub's name;
-	// resolution breaks ties deterministically (see ModelByName). "" = no
-	// alias (hub-local rows, and spoke rows whose canonical name IS the
+	// orphaning it) and writes the frame's alias whenever no OTHER row on this
+	// backend already holds it: two hubs may share a plain name, and each row
+	// must remember its own hub's name; within one backend the alias index is
+	// unique, so the second of two same-named frame entries carries NULL and
+	// still materializes (#208/#209). The wire name always lands in
+	// fed_wire_name regardless, which is what forwarding rewrites to (#52).
+	// "" = no alias (hub-local rows, and spoke rows whose canonical name IS the
 	// wire name — hub-built global names).
 	Alias string
 	// LegacyName (hub-side global naming) is the frame's plain name when it
@@ -757,8 +760,10 @@ func PriceSet(p [4]int64) string {
 // instead of inserting a duplicate and orphaning the old one. The frame's
 // alias is written while the row's alias is still the materializer's (equal
 // to the previous wire name or empty — see the #52 guard below); an
-// admin-set alias survives the frame. The wire name itself is always
-// recorded in fed_wire_name: it is the row's wire name at its upstream, not
+// admin-set alias survives the frame. An alias another row on this backend
+// already holds is dropped to NULL rather than losing the model (#208/#209).
+// The wire name itself is always recorded in fed_wire_name: it is the row's
+// wire name at its upstream, not
 // a claim on the plain name globally (see the migration 0022 note).
 //
 // A re-push that CHANGES the prices of an existing row is gated (#59), and
