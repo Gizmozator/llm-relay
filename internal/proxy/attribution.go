@@ -24,6 +24,19 @@
 // means a duplicate key is in there and the re-encode runs instead (#183). That
 // same duplicate check folds a nested duplicate away when some other field
 // forces the re-encode, so a repeated key reaches the client on neither path (#183).
+//
+// THERE ARE TWO REWRITE PATHS (#198). The hot one is a byte splice: one
+// structural scan finds the byte span of each model field and replaces exactly
+// those bytes, so the upstream's key order, whitespace and escaping of everything
+// else reach the client verbatim — no parse, no re-encode. The scan is
+// FAIL-CLOSED: it refuses anything it cannot prove is exactly one JSON object,
+// and it refuses every payload that repeats a stamped key. A refusal falls back
+// to the map round-trip (rewriteRespModelMap), which is what guaranteed valid
+// JSON out before #198 and still does for every payload the splice will not
+// take. Spliced bytes are additionally checked with json.Valid before they are
+// emitted: the splice's construction means the output differs from the input
+// only inside the spans it rewrote, and json.Valid means those bytes are JSON,
+// so no bug in the splice's own scanner can put a malformed chunk on the wire.
 package proxy
 
 import (
@@ -32,9 +45,9 @@ import (
 	"sync/atomic"
 )
 
-// attributionParses counts payloads the attribution rewrite actually
-// parsed (everything else short-circuits on modelKeyMarker). Exported only
-// to the package's own tests, which assert the fast path stays unparsed.
+// attributionParses counts payloads the attribution rewrite looked inside
+// (everything else short-circuits on modelKeyMarker). Exported only to the
+// package's own tests, which assert the fast path stays untouched.
 var attributionParses atomic.Int64
 
 // modelKeyMarker is the pre-filter: every dialect shape that carries a
@@ -43,6 +56,9 @@ var attributionParses atomic.Int64
 // forwarded byte-identical without a parse (usage-only chunks, [DONE],
 // binary audio/image bodies). Note embeddings DO carry "model" and are
 // parsed and rewritten like any other JSON reply (#137 comment fix).
+// The check is lexical, so a key spelled with an escape inside it
+// ("mo\u0064el") is invisible to it and that payload is not rewritten at all;
+// closing that would mean parsing every body, including binary ones.
 var modelKeyMarker = []byte(`"model"`)
 
 // modelDataPrefix is the SSE data-line prefix ssePayload splits on. copyStream
@@ -76,6 +92,20 @@ func rewriteRespModel(body []byte, name string) []byte {
 		return body
 	}
 	attributionParses.Add(1)
+	out, res := spliceModel(body, name)
+	switch res {
+	case spliceDone:
+		if json.Valid(out) {
+			return out
+		}
+		// Cannot happen with a correct scan, and is not worth a comment beyond
+		// this: the belt means a scanner bug costs the slow path, never a
+		// malformed body to the client.
+	case spliceUnchanged:
+		return body
+	case spliceDuplicate:
+		return rewriteRespModelMapForce(body, name, true)
+	}
 	return rewriteRespModelMap(body, name)
 }
 
@@ -86,12 +116,20 @@ func rewriteRespModel(body []byte, name string) []byte {
 // differential in attribution_splice_test.go compares against it). The caller
 // has already run the modelKeyMarker prefilter.
 func rewriteRespModelMap(body []byte, name string) []byte {
+	return rewriteRespModelMapForce(body, name, false)
+}
+
+// rewriteRespModelMapForce is the map round-trip with the duplicate flag forced
+// on: the splice's structural scan found a repeated stamped key that the lexical
+// marker guard cannot see (an escaped key spelling, #183's documented gap), so
+// the collapse must run whether or not the marker count noticed anything.
+func rewriteRespModelMapForce(body []byte, name string, force bool) []byte {
 	var m map[string]json.RawMessage
 	if json.Unmarshal(body, &m) != nil || m == nil {
 		return body
 	}
 	changed, located := setModelFields(m, name)
-	dup := hasUnlocatedModelKey(body, located)
+	dup := force || hasUnlocatedModelKey(body, located)
 	if !changed && !dup {
 		return body
 	}
@@ -117,6 +155,17 @@ func rewriteSSEModel(line []byte, name string) []byte {
 		return line
 	}
 	attributionParses.Add(1)
+	out, res := spliceModel(payload, name)
+	switch res {
+	case spliceDone:
+		if json.Valid(out) {
+			return append(append([]byte("data: "), out...), '\n')
+		}
+	case spliceUnchanged:
+		return line
+	case spliceDuplicate:
+		return rewriteSSEModelMapForce(line, name, true)
+	}
 	return rewriteSSEModelMap(line, name)
 }
 
@@ -139,6 +188,12 @@ func ssePayload(line []byte) ([]byte, bool) {
 // canonical "data: " spacing. Kept byte-exact as the splice's fallback and as the
 // differential's fixed target.
 func rewriteSSEModelMap(line []byte, name string) []byte {
+	return rewriteSSEModelMapForce(line, name, false)
+}
+
+// rewriteSSEModelMapForce is rewriteSSEModelMap with the duplicate flag forced on
+// (see rewriteRespModelMapForce).
+func rewriteSSEModelMapForce(line []byte, name string, force bool) []byte {
 	payload, ok := ssePayload(line)
 	if !ok || !bytes.Contains(payload, modelKeyMarker) {
 		return line
@@ -148,7 +203,7 @@ func rewriteSSEModelMap(line []byte, name string) []byte {
 		return line
 	}
 	changed, located := setModelFields(m, name)
-	dup := hasUnlocatedModelKey(payload, located)
+	dup := force || hasUnlocatedModelKey(payload, located)
 	if !changed && !dup {
 		return line
 	}
@@ -160,6 +215,396 @@ func rewriteSSEModelMap(line []byte, name string) []byte {
 		return line
 	}
 	return append(append([]byte("data: "), out...), '\n')
+}
+
+// ---------------------------------------------------------------------------
+// the byte splice (#198)
+// ---------------------------------------------------------------------------
+
+// spliceResult is what one splice attempt reports.
+type spliceResult uint8
+
+const (
+	// spliceNo means the payload cannot be spliced — the scan could not prove it
+	// is exactly one JSON object — so the caller must use the map round-trip.
+	spliceNo spliceResult = iota
+	// spliceUnchanged means every model field the scan located already holds
+	// exactly the bytes the relay writes: forward the payload untouched (#183).
+	spliceUnchanged
+	// spliceDone means out holds the payload with the model values replaced.
+	spliceDone
+	// spliceDuplicate means the scan found a stamped key (model, message or
+	// response) repeated inside its object. The map round-trip must run AND
+	// collapse: the marker guard cannot always see such a duplicate (an escaped
+	// key spelling is invisible to it, #183), and a first-wins reader of the
+	// forwarded bytes would act on the upstream's earlier value.
+	spliceDuplicate
+)
+
+// spliceModel rewrites the model fields of payload by replacing exactly the
+// bytes of their values and copying every other byte verbatim, so the upstream's
+// key order, whitespace and escaping survive (#198). It is fail-closed: unless
+// the scan can prove the payload is exactly one JSON object, and prove that no
+// stamped key repeats, it refuses and the caller takes the map path.
+//
+// The construction is the safety argument: the output is
+// payload[:start] + quoted + payload[end:] for each stamped span, so bytes
+// outside those spans are literally the input's bytes, and the only thing the
+// scan has to get right is where those spans are. The callers still run
+// json.Valid on the result.
+func spliceModel(payload []byte, name string) ([]byte, spliceResult) {
+	quoted, err := marshalNoEscape(name)
+	if err != nil {
+		return nil, spliceNo
+	}
+	s := scanModel(payload)
+	if !s.ok {
+		return nil, spliceNo
+	}
+	if s.dup {
+		return nil, spliceDuplicate
+	}
+	out := make([]byte, 0, len(payload)+s.n*len(quoted))
+	prev, written := 0, 0
+	for _, slot := range s.order[:s.n] {
+		if !s.isStr[slot] || bytes.Equal(payload[s.start[slot]:s.end[slot]], quoted) {
+			continue
+		}
+		out = append(out, payload[prev:s.start[slot]]...)
+		out = append(out, quoted...)
+		prev = s.end[slot]
+		written++
+	}
+	if written == 0 {
+		return nil, spliceUnchanged
+	}
+	return append(out, payload[prev:]...), spliceDone
+}
+
+// The three positions the dialects put a model field at. A payload can carry any
+// subset; a legitimate Anthropic or Responses chunk carries two by design.
+const (
+	slotTop = iota
+	slotMessage
+	slotResponse
+	slotCount
+)
+
+// maxScanDepth bounds the nesting the splice walk follows. Past it the payload is
+// not splicable and the map path takes it — the cap is what stops a hostile
+// deeply-nested body from growing the goroutine stack, and the map path has its
+// own (much larger) limit, so nothing is refused service.
+const maxScanDepth = 200
+
+// modelScan is one structural pass over a payload: the byte span of each model
+// field the rewrite stamps, in document order, plus whether any stamped key was
+// repeated. ok=false means the payload is not provably one JSON object.
+type modelScan struct {
+	ok  bool
+	dup bool
+	n   int
+	// order lists the recorded slots in document order, which is not slot order:
+	// {"message":{"model":…},"model":…} records the nested one first.
+	order     [slotCount]int
+	start     [slotCount]int
+	end       [slotCount]int
+	isStr     [slotCount]bool
+	seenModel [slotCount]bool
+	seenBox   [slotCount]bool
+}
+
+// scanModel walks payload and reports the model fields the rewrite stamps. Every
+// byte of the payload is walked, so an ok result also means the payload is
+// exactly one JSON object with nothing after it.
+func scanModel(b []byte) modelScan {
+	var s modelScan
+	i := skipWS(b, 0)
+	if i >= len(b) || b[i] != '{' {
+		return s
+	}
+	end, ok := s.object(b, i, 0, slotTop, true)
+	if !ok {
+		return s
+	}
+	if skipWS(b, end) != len(b) {
+		return s // trailing bytes: not exactly one JSON value
+	}
+	s.ok = true
+	return s
+}
+
+// record notes a model key in the object that owns slot. A second one is a
+// duplicate: the decoder folds it into the first, so the splice must not stamp
+// both and the map path has to collapse them.
+func (s *modelScan) record(slot, start, end int, isStr bool) {
+	if s.seenModel[slot] {
+		s.dup = true
+		return
+	}
+	s.seenModel[slot] = true
+	s.order[s.n] = slot
+	s.n++
+	s.start[slot], s.end[slot], s.isStr[slot] = start, end, isStr
+}
+
+// box handles a top-level message/response value. A repeated box key is as
+// dangerous as a repeated model key (the decoder keeps the last one, so stamping
+// both would be wrong), and an object box is walked for its own model key. A
+// non-object box was already validated by the value walk and has nothing to stamp.
+func (s *modelScan) box(b []byte, start, depth, slot int) bool {
+	if s.seenBox[slot] {
+		s.dup = true
+		return true
+	}
+	s.seenBox[slot] = true
+	if start >= len(b) || b[start] != '{' {
+		return true
+	}
+	_, ok := s.object(b, start, depth, slot, false)
+	return ok
+}
+
+// object walks the object at b[i] (b[i] == '{'), validating every member value.
+// slot is the model slot a "model" key in this object records into (-1 for an
+// object the rewrite does not stamp); top descends into message/response.
+func (s *modelScan) object(b []byte, i, depth, slot int, top bool) (int, bool) {
+	if depth > maxScanDepth {
+		return 0, false
+	}
+	i++ // '{'
+	for {
+		i = skipWS(b, i)
+		if i >= len(b) || b[i] != '"' {
+			return 0, false
+		}
+		keyStart := i
+		keyEnd, ok := skipString(b, i)
+		if !ok {
+			return 0, false
+		}
+		key := b[keyStart:keyEnd]
+		i = skipWS(b, keyEnd)
+		if i >= len(b) || b[i] != ':' {
+			return 0, false
+		}
+		i = skipWS(b, i+1)
+		if i >= len(b) {
+			return 0, false
+		}
+		valStart := i
+		valEnd, ok := s.value(b, i, depth)
+		if !ok {
+			return 0, false
+		}
+		switch {
+		case slot >= 0 && keyIs(key, "model"):
+			s.record(slot, valStart, valEnd, b[valStart] == '"')
+		case top && keyIs(key, "message"):
+			if !s.box(b, valStart, depth+1, slotMessage) {
+				return 0, false
+			}
+		case top && keyIs(key, "response"):
+			if !s.box(b, valStart, depth+1, slotResponse) {
+				return 0, false
+			}
+		}
+		i = skipWS(b, valEnd)
+		if i >= len(b) {
+			return 0, false
+		}
+		switch b[i] {
+		case ',':
+			i++
+		case '}':
+			return i + 1, true
+		default:
+			return 0, false
+		}
+	}
+}
+
+// array walks the array at b[i] (b[i] == '['), validating every element.
+func (s *modelScan) array(b []byte, i, depth int) (int, bool) {
+	if depth > maxScanDepth {
+		return 0, false
+	}
+	i++ // '['
+	i = skipWS(b, i)
+	if i < len(b) && b[i] == ']' {
+		return i + 1, true
+	}
+	for {
+		i = skipWS(b, i)
+		e, ok := s.value(b, i, depth)
+		if !ok {
+			return 0, false
+		}
+		i = skipWS(b, e)
+		if i >= len(b) {
+			return 0, false
+		}
+		switch b[i] {
+		case ',':
+			i++
+		case ']':
+			return i + 1, true
+		default:
+			return 0, false
+		}
+	}
+}
+
+// value walks one JSON value and returns the index just past it.
+func (s *modelScan) value(b []byte, i, depth int) (int, bool) {
+	if i >= len(b) {
+		return 0, false
+	}
+	switch c := b[i]; c {
+	case '"':
+		return skipString(b, i)
+	case '{':
+		return s.object(b, i, depth+1, -1, false)
+	case '[':
+		return s.array(b, i, depth+1)
+	case 't':
+		return skipLiteral(b, i, "true")
+	case 'f':
+		return skipLiteral(b, i, "false")
+	case 'n':
+		return skipLiteral(b, i, "null")
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return skipNumber(b, i)
+	}
+	return 0, false
+}
+
+// skipWS returns the index of the next byte that is not JSON whitespace.
+func skipWS(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\n', '\r':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+// skipString returns the index just past the closing quote of the string literal
+// at b[i] (b[i] must be '"'). Honouring the backslash escapes is the whole reason
+// a scan for the next '"' cannot find a model value: in "a\"b" the value ends
+// three bytes past the quote that follows the backslash, and a splice that
+// stopped there would write into the middle of someone else's string.
+func skipString(b []byte, i int) (int, bool) {
+	i++ // opening quote
+	for i < len(b) {
+		switch c := b[i]; c {
+		case '"':
+			return i + 1, true
+		case '\\':
+			i++
+			if i >= len(b) {
+				return 0, false
+			}
+			switch b[i] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				i++
+			case 'u':
+				if i+4 >= len(b) || !isHex(b[i+1]) || !isHex(b[i+2]) || !isHex(b[i+3]) || !isHex(b[i+4]) {
+					return 0, false
+				}
+				i += 5
+			default:
+				return 0, false // \q and friends: not JSON
+			}
+		default:
+			if c < 0x20 {
+				return 0, false // a raw control character is not allowed in a string
+			}
+			i++
+		}
+	}
+	return 0, false
+}
+
+// skipNumber walks a JSON number with the grammar encoding/json accepts:
+// -? (0 | [1-9][0-9]*) (.[0-9]+)? ([eE][+-]?[0-9]+)? — so 01, .5, 1. and 1e are
+// refused here exactly as the decoder refuses them.
+func skipNumber(b []byte, i int) (int, bool) {
+	if i < len(b) && b[i] == '-' {
+		i++
+	}
+	start := i
+	for i < len(b) && isDigit(b[i]) {
+		i++
+	}
+	if i == start || (b[start] == '0' && i-start > 1) {
+		return 0, false
+	}
+	if i < len(b) && b[i] == '.' {
+		i++
+		start = i
+		for i < len(b) && isDigit(b[i]) {
+			i++
+		}
+		if i == start {
+			return 0, false
+		}
+	}
+	if i < len(b) && (b[i] == 'e' || b[i] == 'E') {
+		i++
+		if i < len(b) && (b[i] == '+' || b[i] == '-') {
+			i++
+		}
+		start = i
+		for i < len(b) && isDigit(b[i]) {
+			i++
+		}
+		if i == start {
+			return 0, false
+		}
+	}
+	return i, true
+}
+
+func skipLiteral(b []byte, i int, lit string) (int, bool) {
+	if i+len(lit) <= len(b) && string(b[i:i+len(lit)]) == lit {
+		return i + len(lit), true
+	}
+	return 0, false
+}
+
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }
+
+func isHex(c byte) bool {
+	return isDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// keyIs reports whether a raw key literal (quotes included) spells want. A key
+// with no backslash is compared byte-for-byte; one with a backslash is decoded
+// first, so "mo\u0064el" is seen as the model key it decodes to. The marker
+// guard cannot see that spelling, which is how a duplicate written that way used
+// to slip past it (#183), and stamping only one of two keys that decode to the
+// same name would be wrong anyway.
+func keyIs(raw []byte, want string) bool {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return false
+	}
+	body := raw[1 : len(raw)-1]
+	if string(body) == want {
+		return true
+	}
+	for _, c := range body {
+		if c == '\\' {
+			var s string
+			if json.Unmarshal(raw, &s) != nil {
+				return false
+			}
+			return s == want
+		}
+	}
+	return false
 }
 
 // setModelFields stamps name onto the model fields the three dialects use:
@@ -195,8 +640,9 @@ func rewriteSSEModelMap(line []byte, name string) []byte {
 // exactly the shapes this skip exists to speed up. A false positive (a model
 // key in a position the relay does not stamp) costs the slower correct path,
 // never a wrong attribution. The check is lexical, so a duplicate whose earlier
-// key spells "model" with a unicode escape inside the key is not caught;
-// closing that would need a token-level scan of the payload. Pinned by
+// key spells "model" with a unicode escape inside the key is not caught here —
+// the splice's structural scan is what sees that one (#198), and it forces this
+// path to collapse through rewriteRespModelMapForce. Pinned by
 // TestRewriteDuplicateModelKeyIsCollapsed, TestRewriteNestedDuplicateOnRewriteBranchIsCollapsed
 // and TestRewriteSSENestedDuplicateOnRewriteBranchIsCollapsed.
 func setModelFields(m map[string]json.RawMessage, name string) (changed bool, located int) {
@@ -259,6 +705,10 @@ func setModelFields(m map[string]json.RawMessage, name string) (changed bool, lo
 // by TestGuardFalsePositiveOnModelValuedContentCostsOnlyTheSlowPath. Text that
 // merely SPELLS a model field stays safe: its inner quotes are escaped as
 // \"model\" and never match the marker.
+//
+// This is the map path's duplicate detector. The splice path (#198) detects
+// duplicates structurally instead, exactly and only where they matter, so on the
+// splice path the false positives this count produces disappear.
 func hasUnlocatedModelKey(payload []byte, located int) bool {
 	return bytes.Count(payload, modelKeyMarker) > located
 }
@@ -297,7 +747,8 @@ func collapseNestedModelKeys(m map[string]json.RawMessage) {
 // behaviour re-emitted the encoder's spelling, and a decoded compare would
 // silently keep the escaped form. Comparing bytes keeps the two cases apart —
 // and keeps the encoder's own escapes (U+2028) in the no-op set, because the
-// stored bytes are then exactly what the encoder produces.
+// stored bytes are then exactly what the encoder produces. The splice compares
+// the same encoded bytes against the same quoted value (#198).
 func modelAlreadySet(raw, quoted []byte) bool {
 	return bytes.Equal(bytes.TrimSpace(raw), quoted)
 }

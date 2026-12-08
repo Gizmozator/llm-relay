@@ -213,34 +213,49 @@ func TestRewriteNoOpIsByteIdentical(t *testing.T) {
 }
 
 // The other side of the same coin: a chunk carrying a DIFFERENT name is still
-// rewritten, and the bytes it comes back with are exactly what the map
-// round-trip produced before this fast path existed (goldens taken off the
-// pre-#183 code: keys sorted, compact, RawMessage values verbatim).
+// rewritten. Since #198 that rewrite is a byte splice, so the bytes that come
+// back are the upstream's own with ONLY the model value replaced — its key order,
+// its whitespace, its escaping of everything else. The `wantMap` column is what
+// the map round-trip produced before #198 (keys sorted, compact) and still
+// produces on the fallback; pinning both keeps the canonicalisation the fallback
+// performs pinned too, and the gap between the two columns IS the behaviour
+// change #198 names: the relay no longer canonicalises a rewritten payload.
 func TestRewriteWrongNameOutputUnchanged(t *testing.T) {
-	for _, tc := range []struct{ name, in, want string }{
+	for _, tc := range []struct{ name, in, want, wantMap string }{
 		{"chat chunk",
 			`{"id":"c1","model":"upstream-qwen","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}`,
+			`{"id":"c1","model":"member-x","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}`,
 			`{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}],"id":"c1","model":"member-x"}`},
 		{"usage body",
 			`{"id":"c1","model":"upstream-qwen","usage":{"prompt_tokens":5,"completion_tokens":2}}`,
+			`{"id":"c1","model":"member-x","usage":{"prompt_tokens":5,"completion_tokens":2}}`,
 			`{"id":"c1","model":"member-x","usage":{"prompt_tokens":5,"completion_tokens":2}}`},
 		{"anthropic message",
 			`{"type":"message_start","message":{"model":"claude-x","role":"assistant"},"usage":{"input_tokens":3}}`,
+			`{"type":"message_start","message":{"model":"member-x","role":"assistant"},"usage":{"input_tokens":3}}`,
 			`{"message":{"model":"member-x","role":"assistant"},"type":"message_start","usage":{"input_tokens":3}}`},
 		{"responses event",
 			`{"type":"response.completed","response":{"model":"resp-x","status":"completed"},"id":"resp_1"}`,
+			`{"type":"response.completed","response":{"model":"member-x","status":"completed"},"id":"resp_1"}`,
 			`{"id":"resp_1","response":{"model":"member-x","status":"completed"},"type":"response.completed"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if out := string(rewriteRespModel([]byte(tc.in), "member-x")); out != tc.want {
-				t.Errorf("rewrite changed its output:\n in   %s\n out  %s\n want %s", tc.in, out, tc.want)
+				t.Errorf("splice changed more than the model value:\n in   %s\n out  %s\n want %s", tc.in, out, tc.want)
+			}
+			if out := string(rewriteRespModelMap([]byte(tc.in), "member-x")); out != tc.wantMap {
+				t.Errorf("map fallback changed its output:\n in   %s\n out  %s\n want %s", tc.in, out, tc.wantMap)
 			}
 		})
 	}
-	line := `data: {"id":"c1","model":"upstream-qwen","choices":[{"index":0,"delta":{"content":"hi"}}]}` + "\n"
-	want := `data: {"choices":[{"index":0,"delta":{"content":"hi"}}],"id":"c1","model":"member-x"}` + "\n"
+	const line = `data: {"id":"c1","model":"upstream-qwen","choices":[{"index":0,"delta":{"content":"hi"}}]}` + "\n"
+	const want = `data: {"id":"c1","model":"member-x","choices":[{"index":0,"delta":{"content":"hi"}}]}` + "\n"
+	const wantMap = `data: {"choices":[{"index":0,"delta":{"content":"hi"}}],"id":"c1","model":"member-x"}` + "\n"
 	if out := string(rewriteSSEModel([]byte(line), "member-x")); out != want {
-		t.Errorf("SSE rewrite changed its output:\n in   %s\n out  %s\n want %s", line, out, want)
+		t.Errorf("SSE splice changed more than the model value:\n in   %s\n out  %s\n want %s", line, out, want)
+	}
+	if out := string(rewriteSSEModelMap([]byte(line), "member-x")); out != wantMap {
+		t.Errorf("SSE map fallback changed its output:\n in   %s\n out  %s\n want %s", line, out, wantMap)
 	}
 }
 
@@ -298,17 +313,23 @@ func TestRewriteNonStringModelUntouched(t *testing.T) {
 // value that merely DECODES to the name must still be rewritten — the bytes
 // the old code emitted were the encoder's spelling, and an escaped solidus,
 // escaped non-ASCII, escaped HTML character or escaped plain ASCII all decode
-// to the name while spelling it with bytes the encoder would not produce.
+// to the name while spelling it with bytes the encoder would not produce. Since
+// #198 the splice writes the encoder's spelling over the stored bytes in place,
+// so the name is normalised while the rest of the payload keeps the bytes it
+// arrived with; wantMap is the map fallback, which still sorts the keys.
 func TestRewriteEncodedFormMismatchStillRewritten(t *testing.T) {
-	for _, tc := range []struct{ label, name, in, want string }{
-		{"escaped solidus", "a/b", `{"model":"a\/b","id":"c1"}`, `{"id":"c1","model":"a/b"}`},
-		{"escaped non-ascii", "m\u00f6del", `{"model":"m\u00f6del","id":"c1"}`, `{"id":"c1","model":"mödel"}`},
-		{"escaped html chars", "<b>", `{"model":"\u003cb\u003e","id":"c1"}`, `{"id":"c1","model":"<b>"}`},
-		{"escaped plain ascii", "A", `{"model":"\u0041","id":"c1"}`, `{"id":"c1","model":"A"}`},
+	for _, tc := range []struct{ label, name, in, want, wantMap string }{
+		{"escaped solidus", "a/b", `{"model":"a\/b","id":"c1"}`, `{"model":"a/b","id":"c1"}`, `{"id":"c1","model":"a/b"}`},
+		{"escaped non-ascii", "m\u00f6del", `{"model":"m\u00f6del","id":"c1"}`, `{"model":"mödel","id":"c1"}`, `{"id":"c1","model":"mödel"}`},
+		{"escaped html chars", "<b>", `{"model":"\u003cb\u003e","id":"c1"}`, `{"model":"<b>","id":"c1"}`, `{"id":"c1","model":"<b>"}`},
+		{"escaped plain ascii", "A", `{"model":"\u0041","id":"c1"}`, `{"model":"A","id":"c1"}`, `{"id":"c1","model":"A"}`},
 	} {
 		t.Run(tc.label, func(t *testing.T) {
 			if out := string(rewriteRespModel([]byte(tc.in), tc.name)); out != tc.want {
 				t.Errorf("stored spelling was skipped:\n in   %s\n out  %s\n want %s", tc.in, out, tc.want)
+			}
+			if out := string(rewriteRespModelMap([]byte(tc.in), tc.name)); out != tc.wantMap {
+				t.Errorf("map fallback skipped the stored spelling:\n in   %s\n out  %s\n want %s", tc.in, out, tc.wantMap)
 			}
 		})
 	}
