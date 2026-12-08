@@ -160,13 +160,16 @@ test('#60 the row opens the explained drawer — every figure under its own labe
   // The drawer's breakdown blocks are styled (labeled dl grid; Net colors
   // reach <dd> values, not just table <td>s).
   assert.match(css, /\.fairness-breakdown dl \{[\s\S]*?display: grid/);
-  assert.match(css, /\.fairness-breakdown \.net-pos \{[\s\S]*?color: var\(--green\)/);
-  assert.match(css, /\.fairness-breakdown \.net-neg \{[\s\S]*?color: var\(--red\)/);
+  // Anchored inside the rule (#182 review): an unbounded [\s\S]*? escaped the
+  // net-pos rule and matched an unrelated `color: var(--green)` elsewhere, so
+  // the pin proved existence, not the colour.
+  assert.match(css, /\.fairness-breakdown \.net-pos \{\s*color: var\(--green\);\s*\}/);
+  assert.match(css, /\.fairness-breakdown \.net-neg \{\s*color: var\(--red\);\s*\}/);
   // #60 review dedupe: the drawer rides the EXISTING utilities — the num
   // selector list and the net-color rules were extended, not copied again.
   assert.match(css, /th\.num,[\s\S]*?td\.num,[\s\S]*?\.fairness-breakdown dd \{[\s\S]*?text-align: right/,
     'drawer values ride the shared num utility — no fourth alignment copy');
-  assert.match(css, /td\.net-pos,\s*\.fairness-breakdown \.net-pos \{[\s\S]*?color: var\(--green\)/,
+  assert.match(css, /td\.net-pos,\s*\.fairness-breakdown \.net-pos \{\s*color: var\(--green\);\s*\}/,
     'one net-color rule serves table and drawer');
 });
 

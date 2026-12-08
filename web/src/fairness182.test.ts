@@ -5,8 +5,9 @@
 // ticket lost the one signal the column exists to carry.
 //
 // Two layers, both the seam the rest of the web suite already uses:
-//  - `fmtNetMoney` is a pure formatter in format.ts, so its output is asserted
-//    directly (the same seam as format.test.ts);
+//  - `fmtNetMoney` (money) and `fmtNetInt` (counts) are pure formatters in
+//    format.ts, so their output is asserted directly (the same seam as
+//    format.test.ts);
 //  - the two call sites (the table's Net cell, the drawer's Net section) live
 //    in a .tsx the runner cannot import, so they are pinned at source — and
 //    pinned to the SAME formatter, because table/drawer drift is exactly what
@@ -16,7 +17,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { fmtMoney, fmtNetMoney } from './format.ts';
+import { fmtInt, fmtMoney, fmtNetInt, fmtNetMoney } from './format.ts';
 
 const fp = readFileSync(new URL('./components/FairnessPanel.tsx', import.meta.url), 'utf8');
 const css = readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
@@ -68,6 +69,41 @@ test('fmtMoney is untouched: ordinary money never gains a + (#182 law)', () => {
   assert.equal(fmtMoney(Infinity, 'EUR'), '—');
 });
 
+// ------------------------------------------------------------------ fmtNetInt
+
+test('fmtNetInt: a positive Net count carries an explicit + (#182)', () => {
+  assert.equal(fmtNetInt(12), '+12');
+  assert.equal(fmtNetInt(3400), '+3,400', 'the thousands separator rides, the sign goes in front');
+});
+
+test('fmtNetInt: zero stays unsigned, a negative keeps its minus', () => {
+  // Same law as fmtNetMoney: only a strictly positive delta gains the sign.
+  assert.equal(fmtNetInt(0), '0');
+  assert.equal(fmtNetInt(-12), '-12');
+  assert.equal(fmtNetInt(-3400), '-3,400');
+});
+
+test('fmtNetInt: the em-dash contract survives — a dash never gains a sign', () => {
+  assert.equal(fmtNetInt(NaN), '—');
+  // Infinity IS > 0 but formats as the dash, so without the finiteness guard
+  // this line would print "+—".
+  assert.equal(fmtNetInt(Infinity), '—');
+  assert.equal(fmtNetInt(-Infinity), '—');
+});
+
+test('fmtInt is untouched: ordinary counts never gain a + (#182 law)', () => {
+  // fmtInt prints every counter in the dashboard (requests, tokens, totals).
+  // Making IT sign-positive would silently put a + on all of them, so the sign
+  // lives in a Net-specific formatter and fmtInt stays byte-identical for every
+  // other caller — the same law fmtMoney has.
+  assert.equal(fmtInt(12), '12');
+  assert.equal(fmtInt(1234567), '1,234,567');
+  assert.equal(fmtInt(0), '0');
+  assert.equal(fmtInt(-12), '-12');
+  assert.equal(fmtInt(NaN), '—');
+  assert.equal(fmtInt(Infinity), '—');
+});
+
 // ----------------------------------------------------------------- call sites
 
 test('the table Net cell prints the sign through the shared formatter', () => {
@@ -90,6 +126,21 @@ test('the drawer Net section reads its money through the SAME formatter', () => 
   assert.match(fp, /values=\{diffValues\(served, consumed\)\}[\s\S]{0,40}signed/);
 });
 
+test('the drawer signs ALL FOUR of its Net values, not only the money (#182)', () => {
+  // The section colours every value by sign and diffValues subtracts every
+  // component, so Req / In new / Out really do go negative. Signing only the
+  // money left three coloured figures reading as plain magnitudes beside a
+  // signed sibling: "Req 12 · In new 3,400 · Out 900 · Cost +1.50 EUR".
+  assert.match(
+    fp,
+    /else text = signed \? fmtNetInt\(n\) : fmtInt\(n\);/,
+    'a signed section routes its counts through fmtNetInt, an unsigned one stays fmtInt',
+  );
+  // fmtNetInt serves that one branch and nothing else — no other page may
+  // start printing a "+" on an ordinary count.
+  assert.equal((fp.match(/fmtNetInt\(/g) ?? []).length, 1, 'only the drawer count branch');
+});
+
 test('one formatter serves both Net call sites — nothing else may sign money', () => {
   // Exactly two uses: the table cell and the drawer's signed branch. A third
   // hand-rolled `+${...}` (or a plain fmtMoney left in a Net call site) dies
@@ -102,6 +153,11 @@ test('the colour stays — the sign drops the DEPENDENCY, not the reinforcement'
   assert.match(fp, /function netClass\(n: number\): string/, 'the sign class helper is still there');
   assert.match(fp, /const cls = signed && n !== null \? netClass\(n\) : undefined;/,
     'the drawer still colors signed values');
-  assert.match(css, /td\.net-pos,\s*\.fairness-breakdown \.net-pos \{[\s\S]*?color: var\(--green\)/);
-  assert.match(css, /td\.net-neg,\s*\.fairness-breakdown \.net-neg \{[\s\S]*?color: var\(--red\)/);
+  // Anchored to the rule body, not just "somewhere after the selector". An
+  // unbounded [\s\S]*? let the match leave the net-pos rule and land on any
+  // other `color: var(--green)` further down the sheet, so the pin only proved
+  // a rule named net-pos exists: replacing its colour with `inherit` passed
+  // the whole suite (#182 review). The declaration must sit inside the rule.
+  assert.match(css, /td\.net-pos,\s*\.fairness-breakdown \.net-pos \{\s*color: var\(--green\);\s*\}/);
+  assert.match(css, /td\.net-neg,\s*\.fairness-breakdown \.net-neg \{\s*color: var\(--red\);\s*\}/);
 });
