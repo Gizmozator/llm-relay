@@ -8,6 +8,7 @@
 package proxy
 
 import (
+	"context"
 	"testing"
 
 	"llm-relay/internal/db"
@@ -29,7 +30,7 @@ func TestFedShareVisibleRefusesSyntheticOnALink(t *testing.T) {
 	// the #116 gate only runs on the hub path (below, with a real db).
 	link := &FedServe{FedDirection: FedConsumed, LinkID: 3, OriginPeer: 0}
 	for _, url := range []string{"peer://4", "hub://c2", "peer://c2.4"} {
-		ok, err := fedShareVisible(nil, syntheticMember(url, 1), link)
+		ok, err := fedShareVisible(context.Background(), nil, syntheticMember(url, 1), link)
 		if err != nil {
 			t.Fatalf("%s: %v", url, err)
 		}
@@ -39,7 +40,7 @@ func TestFedShareVisibleRefusesSyntheticOnALink(t *testing.T) {
 	}
 	// LocalOnly alone still refuses (the spoke case, #24).
 	spoke := &FedServe{FedDirection: FedServed, LocalOnly: true, FedUser: "someone"}
-	if ok, err := fedShareVisible(nil, syntheticMember("hub://c1", 1), spoke); err != nil || ok {
+	if ok, err := fedShareVisible(context.Background(), nil, syntheticMember("hub://c1", 1), spoke); err != nil || ok {
 		t.Errorf("spoke serving a materialized member = %v/%v, want refused", ok, err)
 	}
 }
@@ -88,7 +89,7 @@ func TestFedShareVisibleHubBorrowedFlags(t *testing.T) {
 	// The origin peer is refused before any read (unchanged #24 rule).
 	set(1, "all")
 	originReq := &FedServe{FedDirection: FedConsumed, OriginPeer: origin}
-	if ok, err := fedShareVisible(d, syntheticMember(store.PeerBackendURL(origin), m.ID), originReq); err != nil || ok {
+	if ok, err := fedShareVisible(context.Background(), d, syntheticMember(store.PeerBackendURL(origin), m.ID), originReq); err != nil || ok {
 		t.Errorf("origin peer = %v/%v, want refused", ok, err)
 	}
 
@@ -117,7 +118,7 @@ func TestFedShareVisibleHubBorrowedFlags(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			ok, err := fedShareVisible(d, syntheticMember(store.PeerBackendURL(origin), m.ID), hub)
+			ok, err := fedShareVisible(context.Background(), d, syntheticMember(store.PeerBackendURL(origin), m.ID), hub)
 			if err != nil {
 				t.Fatal(err)
 			}

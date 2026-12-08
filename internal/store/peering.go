@@ -906,9 +906,24 @@ func PeerLinkSharedRows(ctx context.Context, db *sql.DB, linkID int64) (models, 
 // PeerLinkSharesModel is the serve-side gate: may this link use this local
 // model? (The share list replaces fed_visibility for the peering
 // principal — user allowlists are never bent to a new principal.)
-func PeerLinkSharesModel(db *sql.DB, linkID, modelID int64) (bool, error) {
+//
+// #205: the gate runs on the REQUEST's ctx — it is the one federation read on
+// the /v1 serve path, and a peer that hangs up mid-request must give its
+// pooled connection back instead of finishing a verdict nobody will act on
+// (the pool is 4; #187 did the same for every admin read).
+//
+// A cancelled ctx is NOT an answer. Only sql.ErrNoRows reads as "not shared";
+// every other failure — context.Canceled included — comes back as an error,
+// because "this model is not shared with you" is a policy verdict the request
+// never got to make. The caller keeps that distinction: proxy.fedShareVisible
+// wraps a non-nil err and handle() answers 500 for it, while the 403 is
+// reserved for a real denial — so a disconnect can never be logged or seen as
+// a revocation. (database/sql checks the ctx before it takes a connection at
+// all, so a caller that was already gone never runs the query: pinned by
+// TestPeerLinkSharesModelCancelIsNotADenial.)
+func PeerLinkSharesModel(ctx context.Context, db *sql.DB, linkID, modelID int64) (bool, error) {
 	var one int
-	err := db.QueryRow(`SELECT 1 FROM peering_share_models WHERE link_id=? AND model_id=?`,
+	err := db.QueryRowContext(ctx, `SELECT 1 FROM peering_share_models WHERE link_id=? AND model_id=?`,
 		linkID, modelID).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil

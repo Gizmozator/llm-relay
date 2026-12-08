@@ -338,7 +338,10 @@ func fedMemberFilter(fs *FedServe) func(mem store.GroupMember) bool {
 // spoke's models to the rest of the federation — that is the merged pool).
 // A non-nil err is a DB failure, NOT "not shared": the caller must answer
 // 500, because a 403 for a broken query tells the peer its access was
-// revoked when nothing of the sort happened.
+// revoked when nothing of the sort happened. A cancelled ctx lands in that
+// same arm (#205) — the peer hung up, so there is nobody to deny, and the
+// gate's read gives its pooled connection back instead of holding one of the
+// pool's four until the query finishes.
 //
 // Ticket #46: a peering-link request (fs.LinkID > 0) gates on the LINK's
 // share list instead of the fed_visibility ladder — the share list is the
@@ -347,7 +350,7 @@ func fedMemberFilter(fs *FedServe) func(mem store.GroupMember) bool {
 // depth-cap backstop: a hub never routes a partner request onward), and the
 // link case is refused by the gate itself (#77) rather than by a flag another
 // package promises to set beside LinkID.
-func fedShareVisible(db *sql.DB, mem store.GroupMember, fs *FedServe) (bool, error) {
+func fedShareVisible(ctx context.Context, db *sql.DB, mem store.GroupMember, fs *FedServe) (bool, error) {
 	if mem.Model == nil || mem.Backend == nil {
 		return false, nil
 	}
@@ -379,7 +382,10 @@ func fedShareVisible(db *sql.DB, mem store.GroupMember, fs *FedServe) (bool, err
 		return store.FedBorrowVisible(db, mem.Model.ID, fs.OriginPeer)
 	}
 	if fs.LinkID > 0 {
-		ok, err := store.PeerLinkSharesModel(db, fs.LinkID, mem.Model.ID)
+		// #205: the request's ctx rides this read (the serve path is the only
+		// reader). The two sibling gates below still take no ctx — they are
+		// #187's remaining exceptions, not this ticket's.
+		ok, err := store.PeerLinkSharesModel(ctx, db, fs.LinkID, mem.Model.ID)
 		if err != nil {
 			return false, fmt.Errorf("peering share check (model %d, link %d): %w", mem.Model.ID, fs.LinkID, err)
 		}

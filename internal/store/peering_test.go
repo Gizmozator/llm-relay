@@ -269,11 +269,11 @@ func TestPeerLinkShareListLocalOnly(t *testing.T) {
 	if err := store.SetPeerLinkShare(d, link.ID, []int64{m.ID}, nil); err != nil {
 		t.Fatal(err)
 	}
-	ok, err := store.PeerLinkSharesModel(d, link.ID, m.ID)
+	ok, err := store.PeerLinkSharesModel(context.Background(), d, link.ID, m.ID)
 	if err != nil || !ok {
 		t.Fatalf("share gate = %v/%v, want true", ok, err)
 	}
-	if ok, err := store.PeerLinkSharesModel(d, link.ID, sm.ID); err != nil || ok {
+	if ok, err := store.PeerLinkSharesModel(context.Background(), d, link.ID, sm.ID); err != nil || ok {
 		t.Fatalf("non-shared gate = %v/%v, want false", ok, err)
 	}
 	// Push set: local, enabled, owner CLEARED (usernames never cross).
