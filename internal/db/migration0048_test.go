@@ -96,7 +96,10 @@ const (
 	// in the window, with no fed_direction predicate at all. It must keep its
 	// idx_usage_ts plan: a partial index that excludes the fed rows cannot answer
 	// it, and if the planner ever thought otherwise the guard would start lying.
-	queryFedPerfWindowGuard = `SELECT COUNT(*) FROM usage_log WHERE ts >= ?`
+	// Since #213 the count runs through a subquery capped one row past the guard's
+	// bound, so the scan can stop instead of walking the whole window; the cap is
+	// the second parameter.
+	queryFedPerfWindowGuard = `SELECT COUNT(*) FROM (SELECT 1 FROM usage_log WHERE ts >= ? LIMIT ?)`
 )
 
 // planUsesIndex reports whether a plan line names the index as a whole word.
@@ -299,13 +302,16 @@ func TestMigrate0048WindowGuardStaysOnUsageTs(t *testing.T) {
 	seed0048(t, d)
 
 	const since = "2026-12-01T00:00:00Z"
-	if p := plan(t, d, queryFedPerfWindowGuard, since); planUsesIndex(p, "idx_usage_local_ts_lat") {
+	// The cap the guard would pass in production is 1 M; any bound produces the
+	// same plan shape, and this pin is about which index answers it.
+	const guardCap = 1001
+	if p := plan(t, d, queryFedPerfWindowGuard, since, guardCap); planUsesIndex(p, "idx_usage_local_ts_lat") {
 		t.Fatalf("the window-row guard already uses the overlay index before 0048: %v", p)
 	}
 	if err := Migrate(d); err != nil {
 		t.Fatal(err)
 	}
-	p := plan(t, d, queryFedPerfWindowGuard, since)
+	p := plan(t, d, queryFedPerfWindowGuard, since, guardCap)
 	if planUsesIndex(p, "idx_usage_local_ts_lat") {
 		t.Errorf("the window-row guard picked the partial overlay index; it counts rows that index excludes, so "+
 			"the count would come back low and the guard would stop refusing oversized windows: %v", p)
@@ -313,6 +319,10 @@ func TestMigrate0048WindowGuardStaysOnUsageTs(t *testing.T) {
 	if !planUsesIndex(p, "idx_usage_ts") {
 		t.Errorf("the window-row guard no longer uses idx_usage_ts; its COUNT(*) is what bounds the "+
 			"reconstruction: %v", p)
+	}
+	if !strings.Contains(strings.Join(p, "\n"), "subquery") {
+		t.Errorf("the window-row guard no longer counts a bounded subquery, so its own scan cannot stop early "+
+			"and a refused request pays for the whole window (#213): %v", p)
 	}
 }
 
@@ -384,12 +394,23 @@ func TestMigrate0048ChangesNoAnswer(t *testing.T) {
 		t.Fatal(err)
 	}
 	const since = "2026-12-01T00:00:00Z"
-	probe := []string{queryFedPerfOverlay, queryLedgerOwnPass, queryLedgerConsumedSlice,
-		queryLedgerLocalOnly, queryFedPerfWindowGuard}
+	// Each probe carries its own arguments: the window guard takes its cap as a
+	// second parameter since #213, the others are bounded by the window alone.
+	type probe struct {
+		q    string
+		args []any
+	}
+	probes := []probe{
+		{queryFedPerfOverlay, []any{since}},
+		{queryLedgerOwnPass, []any{since}},
+		{queryLedgerConsumedSlice, []any{since}},
+		{queryLedgerLocalOnly, []any{since}},
+		{queryFedPerfWindowGuard, []any{since, 1001}},
+	}
 	drain := func() []string {
 		var out []string
-		for _, q := range probe {
-			rows, err := d.Query(q, since)
+		for _, p := range probes {
+			rows, err := d.Query(p.q, p.args...)
 			if err != nil {
 				t.Fatal(err)
 			}

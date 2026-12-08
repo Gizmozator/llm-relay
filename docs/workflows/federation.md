@@ -183,6 +183,18 @@ failure. The guard's `COUNT(*)` deliberately still runs on `idx_usage_ts`: it
 counts rows the overlay index excludes, and `TestMigrate0048LeavesLedgerReadsUnplanned`
 and `TestFedPerfWindowGuardStaysOnUsageTs` keep it there.
 
+**The guard's own cost is bounded too (#213).** That ~0.5 % is the cost of a
+*served* window; when the count comes back past the cap, the guard's scan is
+the entire refused request, and an uncapped `COUNT(*)` cannot stop early — a
+ledger past the cap paid a full covering-index walk of everything it retains on
+every drawer load and *then* got the 400. The count now runs over a subquery
+capped at `fedPerfMaxWindowRows + 1`, which is all the question "more than the
+cap?" needs: on a 300 k-row ledger with an all-time window the refused load
+goes 5.17 ms → 1.42 ms at a 50 k cap and 0.065 ms at a 1 k cap
+(`fedperf213_bench_test.go`), so the refused cost tracks the cap instead of the
+window. No window's verdict moves (`TestFedPerfWindowGuardVerdictUnchanged`)
+and the plan is unchanged in kind.
+
 **What was tried and rejected (#192)**, all on the same fixture:
 
 - *Collapse the two window sorts into one shared `WINDOW` spec.* The plan does
