@@ -18,7 +18,8 @@
 // and the rewrite alters as little of the content as JSON re-encoding
 // allows — no HTML escaping (marshalNoEscape keeps <, > and & verbatim),
 // and payloads that cannot carry a model field are not even parsed
-// (modelKeyMarker).
+// (modelKeyMarker). A payload whose model fields already spell the member
+// name is not re-encoded at all: it is forwarded as it arrived (#183).
 package proxy
 
 import (
@@ -113,15 +114,17 @@ func rewriteSSEModel(line []byte, name string) []byte {
 // "response.model" (OpenAI Responses API body and stream events). Only
 // existing STRING fields are replaced — a body that does not carry one
 // gains nothing (no fabrication), and a "message"/"response" that is null,
-// a string or any other non-object falls through unchanged. Reports
-// whether anything changed.
+// a string or any other non-object falls through unchanged. A field that
+// already holds the name is left alone and does not count as a change, so a
+// chunk that needs no rewriting is reported unchanged and the caller forwards
+// the upstream bytes untouched (#183). Reports whether anything changed.
 func setModelFields(m map[string]json.RawMessage, name string) bool {
 	quoted, err := marshalNoEscape(name)
 	if err != nil {
 		return false
 	}
 	changed := false
-	if raw, ok := m["model"]; ok && isJSONString(raw) {
+	if raw, ok := m["model"]; ok && isJSONString(raw) && !modelAlreadySet(raw, quoted) {
 		m["model"] = json.RawMessage(quoted)
 		changed = true
 	}
@@ -134,7 +137,7 @@ func setModelFields(m map[string]json.RawMessage, name string) bool {
 		if json.Unmarshal(raw, &sub) != nil || sub == nil {
 			continue
 		}
-		if mr, ok := sub["model"]; !ok || !isJSONString(mr) {
+		if mr, ok := sub["model"]; !ok || !isJSONString(mr) || modelAlreadySet(mr, quoted) {
 			continue
 		}
 		sub["model"] = json.RawMessage(quoted)
@@ -144,6 +147,19 @@ func setModelFields(m map[string]json.RawMessage, name string) bool {
 		}
 	}
 	return changed
+}
+
+// modelAlreadySet reports whether a raw model value is ALREADY the bytes the
+// rewriter would write, so the field (and, if it is the only one, the whole
+// chunk) skips the re-encode (#183). The comparison is on the ENCODED bytes,
+// never on the decoded string: a stored "m\u00f6del" or "a\/b" decodes to the
+// same name the encoder would emit for "mödel" or "a/b", but the old
+// behaviour re-emitted the encoder's spelling, and a decoded compare would
+// silently keep the escaped form. Comparing bytes keeps the two cases apart —
+// and keeps the encoder's own escapes (U+2028) in the no-op set, because the
+// stored bytes are then exactly what the encoder produces.
+func modelAlreadySet(raw, quoted []byte) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), quoted)
 }
 
 // isJSONString reports whether a raw JSON value is a string literal.
