@@ -21,7 +21,24 @@ test('remote rows route Edit to the rename-only modal', () => {
 });
 
 test('Delete is blocked while catalog models reference the backend', () => {
-  assert.match(src, /disabled=\{b\.model_count > 0\}/, 'the 409 dead end must be pre-empted on the button');
+  // #202 moved the block into `deleteGuard` — the ONE value both the affordance
+  // and the arm's identity read — so the 409 dead end is still pre-empted on the
+  // button, alongside the row's own in-flight delete.
+  assert.match(
+    src,
+    /const deleteGuard = \(b: Backend\) =>\s*\n?\s*deletingIds\.has\(b\.id\) \? 'busy' : b\.model_count > 0 \? 'blocked' : undefined/,
+    'the model_count block survives, next to the in-flight block',
+  );
+  assert.match(
+    src,
+    /disabled=\{deleteGuard\(b\) !== undefined\}/,
+    'the 409 dead end must be pre-empted on the button',
+  );
+  assert.match(
+    src,
+    /identity=\{confirmKey\('delete', deleteGuard\(b\)\)\}/,
+    'and the same guard, not a separate expression, invalidates the arm',
+  );
 });
 
 test('a disabled surface (404) sets the calm state and slows the poll', () => {

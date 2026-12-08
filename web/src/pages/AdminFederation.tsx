@@ -345,15 +345,37 @@ export default function AdminFederationPage() {
     }
   };
 
+  // One guard per hub-connection row (#200) — the peer rows' `peerBusy` shape
+  // (#181), applied to the row above them. The enable toggle owns `conn-${id}`
+  // and the Delete keeps `conn-${id}-delete`; separate tags do not exclude each
+  // other at the lock level, so this affordance is what keeps the PATCH off a
+  // connection the delete already removed, and what stops a second confirm from
+  // firing a second DELETE over the first. (`connBusy` was the obvious name and
+  // is taken — it is the connection modal's save flag.)
+  const connRowBusy = (id: number) =>
+    pendingTags.has(`conn-${id}`) || pendingTags.has(`conn-${id}-delete`);
+
   const removeConn = async (c: HubConnection) => {
     try {
       await api.deleteHubConnection(c.id);
-      toast.push('success', `Hub “${connLabel(c)}” removed.`);
+      // The settings panel is a different list: it stays fire-and-forget, but it
+      // is fired as soon as the delete has landed, so a failed re-read below
+      // cannot leave a removed connection counted there.
+      settings.reload();
+      // Awaited refresh INSIDE the guarded action, same contract as the peer
+      // rows' remove (#181) and Keys' deletePeer: `reload()` only bumps a nonce,
+      // so a fire-and-forget refetch would release the guard while the row was
+      // still on screen and re-enabled. A failed re-read is a stale table, not a
+      // failed delete, so it goes to the shared helper.
+      try {
+        await conns.reloadAsync();
+        toast.push('success', `Hub “${connLabel(c)}” removed.`);
+      } catch (e: unknown) {
+        staleRefresh(toast, `Hub “${connLabel(c)}” removed`, e);
+      }
     } catch (e: unknown) {
       toast.push('error', errMsg(e));
     }
-    conns.reload();
-    settings.reload();
   };
 
   const patch = async (id: number, enabled: boolean) => {
@@ -574,7 +596,7 @@ export default function AdminFederationPage() {
                         <Toggle
                           checked={c.enabled}
                           ariaLabel={`Enable hub connection ${connLabel(c)}`}
-                          disabled={pendingTags.has(`conn-${c.id}`)}
+                          disabled={connRowBusy(c.id)}
                           onChange={(v) => withPending(`conn-${c.id}`, () => patchConn(c, v))}
                         />
                       </td>
@@ -594,10 +616,21 @@ export default function AdminFederationPage() {
                         >
                           Edit
                         </button>
+                        {/* #200: the one ConfirmButton on this page that had no
+                            guard to fold. Its identity named only the row — a
+                            constant for the button's whole life, since c.id is
+                            already fixed by the Fragment key — so an arm made
+                            here could never be invalidated, and the row's
+                            in-flight state was wired to neither `disabled` nor
+                            the identity because the action never went through
+                            withPending. Now it is the peer rows' shape: the
+                            delete runs inside the row guard, and the guard state
+                            rides both the affordance and the arm's identity. */}
                         <ConfirmButton
-                          identity={confirmKey('delete', c.id)}
+                          identity={confirmKey('delete', connRowBusy(c.id) ? 'busy' : undefined)}
                           label="Delete"
-                          onConfirm={() => removeConn(c)}
+                          disabled={connRowBusy(c.id)}
+                          onConfirm={() => withPending(`conn-${c.id}-delete`, () => removeConn(c))}
                         />
                       </td>
                     </tr>
