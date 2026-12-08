@@ -21,6 +21,7 @@ import { useFedRole } from '../fedrole';
 import { useLoad } from '../useLoad';
 import type { LoadState } from '../useLoad';
 import { useToast } from '../components/Toast';
+import { confirmKey } from './keyRows';
 import {
   Banner,
   ConfirmButton,
@@ -768,18 +769,21 @@ export default function AdminFederationPage() {
                             tunnel drops the moment the token changes and it
                             cannot dial back in until its owner pastes the new
                             one — so one click must not do it. Same shape as
-                            the peering drawer's Rotate. ConfirmButton keeps
-                            its arm in its own fiber and a fiber is reused by
-                            key. The row's own key (<Fragment key={p.id}>)
-                            already matches rotate→rotate and delete→delete by
-                            index across a poll, so no arm crosses rows here
-                            today. The action namespace on each button key is
-                            defensive: it keeps the two arms disjoint so a
-                            conditional sibling added to this cell later cannot
-                            hand one button's arm to the other — the #148 shape
-                            on the Keys page, where Revoke and Delete share a
-                            cell and the live→revoked swap handed an armed
-                            Revoke to the Delete button.
+                            the peering drawer's Rotate. ConfirmButton keeps its
+                            arm in its own fiber and a fiber is reused by key,
+                            so the key is the ONLY thing that can drop an arm:
+                            `disabled` gates the click and nothing else — the
+                            button's 3 s auto-disarm timer keeps running while
+                            it is disabled — so an arm made before the row guard
+                            landed would still be armed when the guard lifts,
+                            and the next single click would fire the action with
+                            no second confirm. The key therefore carries the
+                            guard state (confirmKey is the Keys page's helper
+                            for exactly this: "disabled clears the button, not
+                            the arm"), so the button remounts unarmed the moment
+                            the guard lands. The action prefix keeps the two arms
+                            disjoint — a Rotate arm must never surface as an
+                            armed Delete, the #148 shape from the Keys page.
                             #181 sweep: the two-step gate stops an accidental
                             click, not a second confirm while the first request
                             is still running, so both actions also run inside
@@ -788,14 +792,14 @@ export default function AdminFederationPage() {
                             shown once and make the first one unrecoverable; a
                             second delete only toasts over a gone peer. */}
                         <ConfirmButton
-                          key={`peer-${p.id}-rotate`}
+                          key={confirmKey('rotate', peerBusy(p.id) ? 'busy' : undefined)}
                           label="Rotate token"
                           title="Rotate this server's token? Its tunnel drops now and it cannot reconnect until its owner pastes the new token."
                           disabled={peerBusy(p.id)}
                           onConfirm={() => withPending(`peer-${p.id}-rotate`, () => rotate(p))}
                         />
                         <ConfirmButton
-                          key={`peer-${p.id}-delete`}
+                          key={confirmKey('delete', peerBusy(p.id) ? 'busy' : undefined)}
                           label="Delete"
                           disabled={peerBusy(p.id)}
                           onConfirm={() => withPending(`peer-${p.id}-delete`, () => remove(p))}

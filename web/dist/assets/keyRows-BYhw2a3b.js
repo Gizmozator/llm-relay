@@ -1,0 +1,1 @@
+function e(e,t){let n=[...e].sort((e,t)=>Number(e.revoked_at!==null)-Number(t.revoked_at!==null)),r=n.filter(e=>e.revoked_at!==null).length,i=t?n:n.filter(e=>e.revoked_at===null);return{rows:i,revoked:r,allHidden:i.length===0&&r>0}}function t(e){return e.revoked_at!==null&&!e.has_usage}function n(e,t){return`${e}-${t??`idle`}`}export{t as n,e as r,n as t};
