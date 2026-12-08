@@ -20,7 +20,7 @@ import { suggestFedName } from '../fedNameSuggest';
 import { useFedRole } from '../fedrole';
 import { useLoad } from '../useLoad';
 import type { LoadState } from '../useLoad';
-import { useToast } from '../components/Toast';
+import { useToast, staleRefresh } from '../components/Toast';
 import { confirmKey } from './keyRows';
 import {
   Banner,
@@ -366,11 +366,31 @@ export default function AdminFederationPage() {
     }
   };
 
+  // Both row actions await their refresh INSIDE the guarded action (#181 sweep).
+  // `reload()` only bumps a nonce in useLoad and returns synchronously, so a
+  // fire-and-forget refetch let withPending release the guard while the re-read
+  // was still in flight: the row stayed on screen, re-enabled, for a peer the
+  // server had already changed or deleted, and the enable PATCH could land on it
+  // and toast over a gone peer — the exact hazard this guard exists to close, and
+  // one the lock cannot cover on its own either, because the three tags
+  // (`peer-<id>`, `-rotate`, `-delete`) do not exclude each other at the lock
+  // level and rest on the `disabled` affordance alone. Awaiting reloadAsync makes
+  // the guard span mutation + refresh: the fresh list and the released guard
+  // arrive in the same render, so there is no window of live controls over a dead
+  // row. A failed re-read is a REFRESH failure, not a failed mutation, so it goes
+  // to the shared staleRefresh helper instead of being discarded — the Keys page's
+  // revoke / purgeKey / deletePeer contract.
   const rotate = async (p: FedPeer) => {
     try {
       const r = await api.adminRotatePeer(p.id);
+      // The token is shown once, so it is handed over as soon as it is minted —
+      // the awaited refresh below must not delay it behind a round-trip.
       setRotateToken({ name: p.name, token: r.token });
-      peers.reload();
+      try {
+        await peers.reloadAsync();
+      } catch (e: unknown) {
+        staleRefresh(toast, `Server “${p.name}” token rotated`, e);
+      }
     } catch (e: unknown) {
       toast.push('error', errMsg(e));
     }
@@ -379,9 +399,16 @@ export default function AdminFederationPage() {
   const remove = async (p: FedPeer) => {
     try {
       await api.adminDeletePeer(p.id);
-      toast.push('success', `Server “${p.name}” removed.`);
-      peers.reload();
+      // The stats panel is a different list: it stays fire-and-forget, but it is
+      // fired as soon as the delete has landed, so a failed peers re-read below
+      // cannot strand the counts of a peer that is already gone.
       stats.reload();
+      try {
+        await peers.reloadAsync();
+        toast.push('success', `Server “${p.name}” removed.`);
+      } catch (e: unknown) {
+        staleRefresh(toast, `Server “${p.name}” removed`, e);
+      }
     } catch (e: unknown) {
       toast.push('error', errMsg(e));
     }
