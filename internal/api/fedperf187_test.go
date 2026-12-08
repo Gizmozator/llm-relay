@@ -43,7 +43,9 @@ func TestFedPerfCancelledRequestIsNotAnswered(t *testing.T) {
 		t.Fatalf("live perf = %d %q, want 200 with a payload", live.Code, live.Body.String())
 	}
 
-	// The reader hangs up before the first query runs.
+	// The reader hangs up before the first query runs. A recorder nobody writes
+	// to reads 200 with an empty body, so the assertion is about the body: no
+	// answer reached a client that is not there.
 	gone := httptest.NewRecorder()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
