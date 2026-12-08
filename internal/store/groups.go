@@ -36,6 +36,22 @@ var ErrSpokeFedMember = fmt.Errorf("%w: federated models cannot be group members
 // it to 409.
 var ErrPriceSourceNotMember = fmt.Errorf("%w: price source is not a group member", ErrConflict)
 
+// ErrUnsetMemberConcurrency marks a SPOKE-role membership write (#219)
+// joining a model whose concurrency_limit was never stated (0 = unset).
+// A spoke group publishes ONE merged catalog entry whose capacity is the
+// unweighted sum of its ONLINE members' stated limits (#216), so an
+// undeclared joiner silently shrinks the number the hub admits traffic
+// on — the declaration is demanded at the door, not discovered at publish.
+// Role-scoped like ErrSpokeFedMember: the sum is a spoke-publish consumer;
+// on hub/standalone the same column is per-row admission config, policed
+// at the model door, and grouping does not own it. Fresh joins ONLY:
+// members a legacy group already held are grandfathered (#216's
+// no-migration decision) so editing their weight/position keeps working —
+// a member that LEAVES must declare to re-enter, which is how legacy
+// zeros clean themselves as members are edited. Wraps ErrConflict like
+// ErrNoEligibleMember; handlers map it to 409.
+var ErrUnsetMemberConcurrency = fmt.Errorf("%w: group members must declare a concurrency limit", ErrConflict)
+
 // nonLocalHolding is one member of a LOCAL (federated=0) group riding a
 // NON-LOCAL backend — a synthetic peer://…/hub://… row host, i.e. a
 // borrowed model (#217). GroupEnabled mirrors g.enabled so each caller
@@ -633,24 +649,39 @@ func UpdateGroup(db *sql.DB, id int64, name *string, enabled *bool, members []Gr
 			}
 			seen[mem.ModelID] = true
 			var vis, baseURL string
-			err := tx.QueryRow(`SELECT m.visibility, b.base_url FROM models m
-				JOIN backends b ON b.id=m.backend_id WHERE m.id=?`, mem.ModelID).Scan(&vis, &baseURL)
+			var conc int64
+			err := tx.QueryRow(`SELECT m.visibility, b.base_url, m.concurrency_limit FROM models m
+				JOIN backends b ON b.id=m.backend_id WHERE m.id=?`, mem.ModelID).Scan(&vis, &baseURL, &conc)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, fmt.Errorf("%w: model %d", ErrNotFound, mem.ModelID)
 			}
 			if err != nil {
 				return nil, err
 			}
+			// Pre-call membership: carried = this model was ALREADY a member
+			// of this group before the wholesale replace below ran. The
+			// capacity guard judges FRESH joins by it alone (see below);
+			// the visibility rule uses it to carry a stored record across.
+			prev, carried := was[mem.ModelID]
 			if spokeGuard {
 				if _, _, syn := SyntheticBaseURL(baseURL); syn {
 					return nil, fmt.Errorf("%w: model %d", ErrSpokeFedMember, mem.ModelID)
+				}
+				// Capacity declaration (#219), role-scoped like the guard
+				// above: a spoke group publishes its capacity as the sum of
+				// its members' stated limits (#216), so a FRESH joiner that
+				// never declared one (0 = unset) would silently shrink the
+				// published number. Members the group already held are
+				// grandfathered — #216's no-migration decision — so legacy
+				// groups stay editable; a departure ends the grandfathering.
+				if !carried && conc <= 0 {
+					return nil, fmt.Errorf("%w: model %d", ErrUnsetMemberConcurrency, mem.ModelID)
 				}
 			}
 			// Pre-join visibility: a model that was already a member of
 			// THIS group carries its stored record across the wholesale
 			// replace (its current 'internal' is the previous flip, not a
 			// pre-join state); a fresh join records what it is right now.
-			prev, carried := was[mem.ModelID]
 			if !carried {
 				prev = vis
 			}

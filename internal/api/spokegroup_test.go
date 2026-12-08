@@ -60,6 +60,11 @@ func TestSpokeGroupCRUDAndPublishView(t *testing.T) {
 		if err := store.SetModelFedVisibility(e.db, m.ID, store.FedVisAll, nil); err != nil {
 			t.Fatal(err)
 		}
+		// #219: a spoke member must state the capacity it contributes —
+		// what a real operator configures before pooling an engine.
+		if _, err := store.UpdateModelPatch(e.db, m.ID, store.ModelPatch{ConcurrencyLimit: ptrI(4)}); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// Group CRUD under the spoke role: create → members → enable, all 2xx
@@ -160,6 +165,13 @@ func TestAdminGroupPublishState(t *testing.T) {
 	off1 := newCatalogModel(t, e, "node-d", "off-a")
 	for _, m := range []*store.Model{shared1, shared2, off1} {
 		if err := store.SetModelFedVisibility(e.db, m.ID, store.FedVisAll, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// #219: every model that lands in a group below states its capacity —
+	// the spoke door refuses a fresh join that never declared one.
+	for _, m := range []*store.Model{shared1, shared2, private, off1} {
+		if _, err := store.UpdateModelPatch(e.db, m.ID, store.ModelPatch{ConcurrencyLimit: ptrI(4)}); err != nil {
 			t.Fatal(err)
 		}
 	}

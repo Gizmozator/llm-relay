@@ -6,6 +6,7 @@
 package fed_test
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -111,9 +112,11 @@ func TestSpokeGroupOneRow(t *testing.T) {
 }
 
 // TestSpokeGroupPublishValidation walks the validation matrix over one live
-// channel: duplicate names held back with the group advice, grouping fixes
-// it, mixed prices hold the group back, aligning fixes it, and all members
-// down drops the name from the hub's catalog.
+// channel: an undeclared grouping is refused at the door (#219), duplicate
+// names are held back with the group advice, grouping (once the members
+// declare their capacities) fixes it, mixed prices hold the group back,
+// aligning fixes it, and all members down drops the name from the hub's
+// catalog.
 func TestSpokeGroupPublishValidation(t *testing.T) {
 	hub := newRelay(t, "hub")
 	hub.becomeHub()
@@ -144,6 +147,33 @@ func TestSpokeGroupPublishValidation(t *testing.T) {
 	})
 	if hubHasAlias(hub, peer.ID, "gamma") != 0 {
 		t.Fatal("duplicate name materialized at the hub, want held back")
+	}
+
+	// #219 moves this fixture: it used to pin grouping two members that
+	// never stated a capacity, and the spoke door now refuses exactly that
+	// write — the published capacity is a SUM of member declarations (#216),
+	// so an undeclared pool would under-report the hub's admission number.
+	// What the test protects — the publish validation matrix — is kept whole
+	// below, and the declaration contract is RE-PINNED here: an undeclared
+	// grouping cannot even be written on a spoke.
+	refuseG, err := store.CreateGroup(spoke.db, "gamma-undeclared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateGroup(spoke.db, refuseG.ID, nil, nil, []store.GroupMemberInput{
+		{ModelID: g1.ID}, {ModelID: g2.ID},
+	}); !errors.Is(err, store.ErrUnsetMemberConcurrency) {
+		t.Fatalf("grouping undeclared members on a spoke = %v, want ErrUnsetMemberConcurrency", err)
+	}
+	if err := store.DeleteGroup(spoke.db, refuseG.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Declare what each engine contributes — the limit a real operator sets
+	// before pooling it — and the same write goes through.
+	for _, id := range []int64{g1.ID, g2.ID} {
+		if _, err := store.UpdateModelPatch(spoke.db, id, store.ModelPatch{ConcurrencyLimit: ptrI(4)}); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// The advice works: grouping publishes one entry.
