@@ -32,6 +32,12 @@ const GROUP_OPTIONS: { value: GroupBy; label: string }[] = [
   { value: 'session', label: 'Session' },
 ];
 
+// The one label lookup for a grouping (#212): the dropdown options, the
+// breakdown table's first column header and the caption's `breakdownBy` all
+// read it, so a new dimension is one edit to GROUP_OPTIONS — not a second
+// hand-maintained switch that can silently disagree with the first.
+const groupLabel = (g: GroupBy): string => GROUP_OPTIONS.find((o) => o.value === g)?.label ?? g;
+
 const PAGE_SIZE = 25;
 
 export default function UsagePage({ admin }: { admin: boolean }) {
@@ -175,9 +181,9 @@ export default function UsagePage({ admin }: { admin: boolean }) {
   }, [groupBy, daySummary.data, groupSummary.data]);
 
   // The dimension the breakdown table is grouped by, named once (#191): the
-  // panel heading and the table's own accessible name are the same string, so
-  // they cannot drift the way two copies of that lookup would.
-  const breakdownBy = GROUP_OPTIONS.find((o) => o.value === groupBy)?.label.toLowerCase() ?? groupBy;
+  // panel heading and the table's own accessible name are the same string, and
+  // both come from the one `groupLabel` lookup (#212), so nothing can drift.
+  const breakdownBy = groupLabel(groupBy).toLowerCase();
 
   const chart = useMemo(() => {
     const groups = [...(daySummary.data?.groups ?? [])].sort((a, b) =>
@@ -431,7 +437,7 @@ export default function UsagePage({ admin }: { admin: boolean }) {
                   <caption className="visually-hidden">Breakdown by {breakdownBy}</caption>
                   <thead>
                     <tr>
-                      <th scope="col">{groupByLabel(groupBy)}</th>
+                      <th scope="col">{groupLabel(groupBy)}</th>
                       <th scope="col" className="num">Requests</th>
                       <th scope="col" className="num">In new</th>
                       <th scope="col" className="num">Cached</th>
@@ -597,21 +603,3 @@ export default function UsagePage({ admin }: { admin: boolean }) {
   );
 }
 
-function groupByLabel(g: GroupBy): string {
-  switch (g) {
-    case 'day':
-      return 'Day';
-    case 'user':
-      return 'User';
-    case 'key':
-      return 'Key';
-    case 'model':
-      return 'Model';
-    case 'ip':
-      return 'Client IP';
-    case 'endpoint':
-      return 'Endpoint';
-    case 'session':
-      return 'Session';
-  }
-}
