@@ -34,7 +34,20 @@ func Open(path string) (*sql.DB, error) {
 	// does NOT wait out. All Begin() users are write paths; plain
 	// Query/QueryRow calls outside txs are unaffected and keep WAL
 	// read concurrency.
-	dsn := path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_txlock=immediate"
+	//
+	// synchronous(NORMAL): WAL's standard pairing, and the one durability
+	// trade this relay makes on purpose. SQLite's default is FULL, which
+	// fsyncs the WAL at EVERY commit — including the read-side BEGIN
+	// IMMEDIATE that _txlock forces — and the usage recorder commits twice
+	// per proxied request (the usage row, then the key touch), so that
+	// fsync is the ceiling on sustained write throughput. NORMAL fsyncs only
+	// at checkpoints: nothing is lost on a process crash or a clean restart
+	// (the OS still has the bytes), and the database cannot corrupt — only an
+	// OS crash or power loss can drop the transactions since the last WAL
+	// checkpoint. Those would be billing and fairness rows, and the operator
+	// who loses them loses less than the relay that pays an fsync per commit.
+	// Deliberate, not an oversight: see docs/userguide/deployment.md.
+	dsn := path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_txlock=immediate"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("db open: %w", err)

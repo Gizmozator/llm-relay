@@ -105,6 +105,45 @@ makes the other process's writes fail with `SQLITE_BUSY` rather than merely
 wait. The builds above are nowhere near that ceiling; a ledger hundreds of
 times larger could be.
 
+## SQLite durability
+
+The relay opens its database with `PRAGMA synchronous=NORMAL` (the DSN in
+`internal/db/db.go`). SQLite's own default is `FULL`, which flushes the WAL to
+the storage device at **every** commit. The relay commits at least twice per
+proxied request — the usage row, then the key's last-used touch — and every
+guard-checked write transaction pays it too, so on storage where a flush costs
+anything that fsync is the ceiling on the usage recorder's drain rate, and a
+recorder that falls behind fills its buffer and starts dropping usage rows.
+`NORMAL` keeps the same WAL and flushes only when SQLite checkpoints it (every
+1000 WAL pages ≈ 4 MiB by default, and once when the last connection closes).
+On the maintainer's NVMe box that moved the usage write path from ~1 000 to
+~11 000 requests/s and a fresh 47-migration startup from 84 ms to 35 ms; on a
+tmpfs scratch directory the difference was zero, because an fsync there costs
+nothing. **How much this buys you is a property of your storage, not of this
+change** — slow or non-battery-backed storage gains the most, a battery-backed
+array close to nothing.
+
+**What the trade-off is.** A process crash, a `SIGKILL`, an OOM kill, a
+container restart or a clean shutdown loses **nothing**: the bytes are already
+handed to the operating system, which writes them to the device regardless of
+`synchronous`. The database also cannot corrupt — WAL's crash safety does not
+depend on `FULL`. What can be lost is the set of transactions written **since
+the last WAL checkpoint**, and only if the **machine itself** goes down: an OS
+crash, a power cut, a hard reset, a hypervisor losing the VM. On this relay
+those transactions are billing and fairness records — the usage rows that fit
+in the last ~4 MiB of WAL (hundreds to a few thousand requests), and the
+`last_used` stamps alongside them. They are gone, not wrong: no row is
+half-written, no ledger is left inconsistent, and everything checkpointed
+before the event is intact.
+
+This is a deliberate choice, not an oversight, and it is WAL's standard
+pairing. It is fixed in the DSN and has no configuration flag: an operator who
+needs per-commit durability against a power cut gets it from storage with a
+persistent or battery-backed write cache, not from an fsync on the request
+path. The effective value is asserted by a test that reads `PRAGMA synchronous`
+back off every pooled connection (`internal/db/pragma_test.go`), so a future
+DSN edit cannot silently change it.
+
 ## Common tasks
 
 | task | command |
