@@ -106,7 +106,11 @@ func (s *Server) AdminFedPerf(w http.ResponseWriter, r *http.Request, c *auth.Cl
 		// The window-too-large guards are client-caused (ocr round): say
 		// so with an actionable 400 instead of an opaque silent 500 — a
 		// hub whose all-time served rows exceed the row cap used to get a
-		// blank page and nothing in the log.
+		// blank page and nothing in the log. Since #192 there is a third
+		// guard behind the same message (the window itself may not hand
+		// either pass more than fedPerfMaxWindowRows rows), and it reaches
+		// the operator the same way: this 400, which the drawer shows in its
+		// failed-refresh banner rather than rendering a truncated chart.
 		if errors.Is(err, store.ErrFedPerfWindow) {
 			writeErr(w, http.StatusBadRequest, "fed perf window too large — narrow the time range")
 			return
