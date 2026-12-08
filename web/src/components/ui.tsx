@@ -2,6 +2,8 @@ import { useEffect, useId, useRef, useState } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
 import { copyToClipboard } from '../format';
 import { parseNumInput } from '../numinput';
+import { ARM_WINDOW_MS, armFor, IDLE_ARM, isArmed } from './confirm';
+import type { ArmRecord } from './confirm';
 import { STATS_DAY_CHOICES, monthOffset, weekOffset, windowLabel } from '../statswindow';
 import type { StatsWindow } from '../statswindow';
 import { useToast } from './Toast'; // one-way: Toast.tsx imports only React, no cycle
@@ -210,32 +212,74 @@ export function Toggle({
   );
 }
 
-/** Two-step confirm button: first click arms it, second confirms.
- *  Like EditableNumber it surfaces failures through useToast, so it must
- *  render under ToastProvider (every call site does — App wraps the tree). */
+/**
+ * Two-step confirm button: first click arms it, second confirms.
+ * Like EditableNumber it surfaces failures through useToast, so it must
+ * render under ToastProvider (every call site does — App wraps the tree).
+ *
+ * THE RULE (#197): the arm belongs to an identity, never to this fiber.
+ *
+ * The arm lives in this component's own `useState`, and a fiber is whatever
+ * React decided to reuse: a keyed child matches the child with the same key, an
+ * unkeyed one the child at the same index, as long as the component type is the
+ * same. So the arm is stored **labelled** with the identity it was armed for
+ * (`armFor(identity)`) and `armed` is derived by comparing that label to the
+ * `identity` prop at render time. A reused fiber can then only ever be armed
+ * for the action it was armed for, whatever the call site forgot — which is why
+ * this lives in the component and not in each caller.
+ *
+ * The mechanism that made it load-bearing (#148): Revoke and Delete share one
+ * cell and exactly one of them renders, so a live→revoked reload hands React
+ * `[Revoke, -, -]` and asks for `[-, Delete, -]`. When those two buttons shared
+ * one key, React reused the armed Revoke fiber and the row offered an
+ * already-armed **Delete** — one click from a permanent purge. Namespacing the
+ * key per action fixed that cell and left the rule invisible at every other
+ * call site: a caller that passes no key reopens the hole the day someone
+ * writes the pair as one slot (`{live ? <Revoke/> : <Delete/>}`), where React
+ * matches the two by index with no key to tell them apart. `confirmKey` (in
+ * ./confirm.ts, beside this file) builds the identity from the action plus
+ * whatever must invalidate it — the in-flight guard, because `disabled` gates
+ * the click and nothing else, so an arm made before a guard landed would
+ * otherwise still be armed when it lifted (#181); or the entity id when the same
+ * button can be re-pointed at another row without remounting, as a drawer that
+ * swaps its subject does. A cell with one armable button and no guard can pass
+ * a plain action name. Full write-up: ./confirm.ts.
+ */
 export function ConfirmButton({
   onConfirm,
   label,
+  identity,
   className = 'btn small danger',
   disabled = false,
   title,
 }: {
   onConfirm: () => void | Promise<void>;
   label: string;
+  /** What this button's arm belongs to: unique among the ConfirmButtons of
+   *  one cell, and it must change whenever an arm must die. Required on
+   *  purpose — a call site that leaves it out does not compile, which is the
+   *  only place "impossible to forget" can mean anything. There is no default:
+   *  React's `useId()` would identify the fiber, and a fiber-scoped identity
+   *  is exactly the bug this prop exists to close. */
+  identity: string;
   className?: string;
   /** Blocks both the arm and the confirm (e.g. the action is in flight). */
   disabled?: boolean;
   /** Hover explanation, for actions whose blast radius needs a sentence. */
   title?: string;
 }) {
-  const [armed, setArmed] = useState(false);
+  const [arm, setArm] = useState<ArmRecord>(IDLE_ARM);
   const toast = useToast();
+  // Derived at render time rather than stored: an identity change disarms the
+  // button on the render that changes it — no effect to run, so nothing can arm
+  // after the transition, and a fiber React reused cannot re-arm it either.
+  const armed = isArmed(arm, identity);
 
   useEffect(() => {
-    if (!armed) return;
-    const t = window.setTimeout(() => setArmed(false), 3000);
+    if (arm.for === null) return;
+    const t = window.setTimeout(() => setArm(IDLE_ARM), ARM_WINDOW_MS);
     return () => window.clearTimeout(t);
-  }, [armed]);
+  }, [arm]);
 
   return (
     <button
@@ -244,7 +288,7 @@ export function ConfirmButton({
       title={title}
       onClick={() => {
         if (armed) {
-          setArmed(false);
+          setArm(IDLE_ARM);
           // Callers pass async handlers; a rejected promise would be an
           // unhandled rejection with the failure invisible. Surface it:
           // every current caller catches and toasts on its own, so this is
@@ -259,7 +303,7 @@ export function ConfirmButton({
             fail(e);
           }
         } else {
-          setArmed(true);
+          setArm(armFor(identity));
         }
       }}
     >

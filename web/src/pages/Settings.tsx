@@ -11,6 +11,7 @@ import { seedHosts, sansText } from '../tlsSans';
 import { useUserBackends } from '../userbackends';
 import { useToast, staleRefresh } from '../components/Toast';
 import { Banner, CheckboxField, ConfirmButton, CopyField, Field, Loading } from '../components/ui';
+import { confirmKey } from '../components/confirm';
 
 export default function SettingsPage() {
   const toast = useToast();
@@ -445,16 +446,26 @@ function TlsPanel() {
           ) : null}
           <div className="copy-row">
             {/* Regenerate invalidates every peer's pin, so it gets the same
-                two-step arm the Delete beside it has — a single misclick
-                used to break every federation connection at once (#50). */}
+                two-step arm the Delete beside it has — a single misclick used
+                to break every federation connection at once (#50). Both carry
+                the in-flight flag in their identity (#197): `disabled` alone
+                would leave an arm made before the request landed waiting for
+                one click when it lifts, and these two buttons share a row, so
+                the action prefix keeps the two arms disjoint. */}
             <ConfirmButton
+              identity={confirmKey('regenerate', busy ? 'busy' : undefined)}
               label={busy ? 'Working…' : 'Regenerate'}
               className="btn"
               disabled={busy}
               title="Re-issues the certificate for the host names in the box above; mints a new key pair, so every peer must re-pin the new fingerprint."
               onConfirm={() => generate(true)}
             />
-            <ConfirmButton label="Delete" onConfirm={remove} disabled={busy} />
+            <ConfirmButton
+              identity={confirmKey('delete', busy ? 'busy' : undefined)}
+              label="Delete"
+              onConfirm={remove}
+              disabled={busy}
+            />
           </div>
           <p className="dim">
             Regenerating replaces the key pair: existing connections are unaffected, but

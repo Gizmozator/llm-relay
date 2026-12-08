@@ -594,7 +594,11 @@ export default function AdminFederationPage() {
                         >
                           Edit
                         </button>
-                        <ConfirmButton label="Delete" onConfirm={() => removeConn(c)} />
+                        <ConfirmButton
+                          identity={confirmKey('delete', c.id)}
+                          label="Delete"
+                          onConfirm={() => removeConn(c)}
+                        />
                       </td>
                     </tr>
                     {expandedConn === c.id && (
@@ -797,18 +801,19 @@ export default function AdminFederationPage() {
                             cannot dial back in until its owner pastes the new
                             one — so one click must not do it. Same shape as
                             the peering drawer's Rotate. ConfirmButton keeps its
-                            arm in its own fiber and a fiber is reused by key,
-                            so the key is the ONLY thing that can drop an arm:
-                            `disabled` gates the click and nothing else — the
-                            button's 3 s auto-disarm timer keeps running while
-                            it is disabled — so an arm made before the row guard
-                            landed would still be armed when the guard lifts,
-                            and the next single click would fire the action with
-                            no second confirm. The key therefore carries the
-                            guard state (confirmKey is the Keys page's helper
-                            for exactly this: "disabled clears the button, not
-                            the arm"), so the button remounts unarmed the moment
-                            the guard lands. The action prefix keeps the two arms
+                            arm in its own fiber and a fiber is reused by key or
+                            by index, so the arm is labelled with the identity it
+                            was armed for and the button renders armed only while
+                            that label matches (#197): `disabled` gates the click
+                            and nothing else — the button's 3 s auto-disarm timer
+                            keeps running while it is disabled — so an arm made
+                            before the row guard landed would still be armed when
+                            the guard lifts, and the next single click would fire
+                            the action with no second confirm. The identity
+                            therefore carries the guard state (confirmKey is the
+                            shared helper for exactly this: "disabled clears the
+                            button, not the arm"), so the arm dies the moment the
+                            guard lands. The action prefix keeps the two arms
                             disjoint — a Rotate arm must never surface as an
                             armed Delete, the #148 shape from the Keys page.
                             #181 sweep: the two-step gate stops an accidental
@@ -819,14 +824,14 @@ export default function AdminFederationPage() {
                             shown once and make the first one unrecoverable; a
                             second delete only toasts over a gone peer. */}
                         <ConfirmButton
-                          key={confirmKey('rotate', peerBusy(p.id) ? 'busy' : undefined)}
+                          identity={confirmKey('rotate', peerBusy(p.id) ? 'busy' : undefined)}
                           label="Rotate token"
                           title="Rotate this server's token? Its tunnel drops now and it cannot reconnect until its owner pastes the new token."
                           disabled={peerBusy(p.id)}
                           onConfirm={() => withPending(`peer-${p.id}-rotate`, () => rotate(p))}
                         />
                         <ConfirmButton
-                          key={confirmKey('delete', peerBusy(p.id) ? 'busy' : undefined)}
+                          identity={confirmKey('delete', peerBusy(p.id) ? 'busy' : undefined)}
                           label="Delete"
                           disabled={peerBusy(p.id)}
                           onConfirm={() => withPending(`peer-${p.id}-delete`, () => remove(p))}

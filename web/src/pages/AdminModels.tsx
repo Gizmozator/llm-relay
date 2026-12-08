@@ -39,6 +39,7 @@ import {
   Toggle,
 } from '../components/ui';
 import { Drawer, DrawerRow } from '../components/Drawer';
+import { confirmKey } from '../components/confirm';
 import { RawEntryModal } from '../components/RawEntryModal';
 import { UserAllowlistPicker } from '../components/UserAllowlistPicker';
 import { PeerAllowlistPicker } from '../components/PeerAllowlistPicker';
@@ -1855,7 +1856,14 @@ function ModelDrawer({
       {!locked && (
         <div className="danger-zone">
           <span className="drawer-row-label">Danger zone</span>
-          <ConfirmButton label="Delete model" onConfirm={() => onDelete(m)} />
+          <ConfirmButton
+            // The identity names the model: the drawer stays mounted when
+            // another row is clicked, so an arm made here would otherwise be
+            // waiting on the next model's Delete (#197).
+            identity={confirmKey('delete', m.id)}
+            label="Delete model"
+            onConfirm={() => onDelete(m)}
+          />
           <p className="drawer-help">
             Removes this row from the catalog. The backend keeps serving the upstream model; a
             re-sync can add it back.
@@ -2023,7 +2031,14 @@ function GroupDrawer({
 
       <div className="danger-zone">
         <span className="drawer-row-label">Danger zone</span>
-        <ConfirmButton label="Delete group" onConfirm={() => onDelete(g)} />
+        <ConfirmButton
+          // The identity names the group, so an arm made for one group cannot
+          // be waiting on another group's Delete when the drawer is re-pointed
+          // without remounting (#197).
+          identity={confirmKey('delete', g.id)}
+          label="Delete group"
+          onConfirm={() => onDelete(g)}
+        />
         <p className="drawer-help">
           Deleting releases every member: their visibility flips back to public.
         </p>

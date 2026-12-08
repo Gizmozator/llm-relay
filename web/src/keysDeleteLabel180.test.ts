@@ -41,10 +41,11 @@ test('#180 the servers-row Delete shows an in-flight label while the delete runs
   );
 });
 
-test('#180 the guard-derived Delete label keeps the row guard and the arm key', () => {
+test('#180 the guard-derived Delete label keeps the row guard and the arm identity', () => {
   // The label change must not disturb the two things that make the row safe:
-  // one action per row (disabled) and a per-action arm key (#55 / #148).
+  // one action per row (disabled) and a per-action arm identity (#55 / #148,
+  // #197: the identity is what the arm is labelled with now).
   const block = peerDeleteBlock();
   assert.match(block, /disabled=\{pending\[`peer-\$\{p\.id\}`\] !== undefined\}/);
-  assert.match(block, /key=\{confirmKey\('delete', pending\[`peer-\$\{p\.id\}`\]\)\}/);
+  assert.match(block, /identity=\{confirmKey\('delete', pending\[`peer-\$\{p\.id\}`\]\)\}/);
 });
