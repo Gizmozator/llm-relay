@@ -5,7 +5,8 @@ import { Link } from 'react-router-dom';
 import { api, errMsg } from '../api';
 import { fmtAgo, fmtDateTime } from '../format';
 import { apiBaseUrl } from '../relayurl';
-import { confirmKey, keyDeletable, keyListView } from './keyRows';
+import { keyDeletable, keyListView } from './keyRows';
+import { confirmKey } from '../components/confirm';
 import { useLoad } from '../useLoad';
 import { useToast, staleRefresh } from '../components/Toast';
 import {

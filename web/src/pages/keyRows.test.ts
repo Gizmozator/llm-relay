@@ -6,7 +6,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { confirmKey, keyDeletable, keyListView } from './keyRows.ts';
+import { confirmKey } from '../components/confirm.ts';
+import { keyDeletable, keyListView } from './keyRows.ts';
 import type { ApiKey } from '../api';
 
 const key = (id: number, over: { revoked_at?: string | null; has_usage?: boolean } = {}) => ({

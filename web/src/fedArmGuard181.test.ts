@@ -13,7 +13,7 @@
 //   gate #181 exists for. Delete was one click from permanently removing the
 //   peer the same way.
 //
-// The fix folds the guard state into the key (confirmKey, the Keys page's helper
+// The fix folds the guard state into the key (confirmKey, the shared helper
 // for exactly this — "disabled clears the button, not the arm"), so the button
 // remounts unarmed when the guard lands. Pinned as a property, not a string: the
 // key expressions are read out of the source and EVALUATED under both guard
@@ -22,7 +22,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { confirmKey } from './pages/keyRows.ts';
+import { confirmKey } from './components/confirm.ts';
 
 const src = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
 const fed = src('./pages/AdminFederation.tsx');

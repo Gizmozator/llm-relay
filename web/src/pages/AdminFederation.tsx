@@ -21,7 +21,7 @@ import { useFedRole } from '../fedrole';
 import { useLoad } from '../useLoad';
 import type { LoadState } from '../useLoad';
 import { useToast, staleRefresh } from '../components/Toast';
-import { confirmKey } from './keyRows';
+import { confirmKey } from '../components/confirm';
 import {
   Banner,
   ConfirmButton,

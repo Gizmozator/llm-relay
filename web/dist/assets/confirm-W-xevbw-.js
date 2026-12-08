@@ -1,0 +1,1 @@
+function e(e,t){return`${e}-${t??`idle`}`}export{e as t};
