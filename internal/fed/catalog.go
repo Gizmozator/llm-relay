@@ -335,7 +335,7 @@ func (cc *catalogCtl) pushSucceeded() {
 // prune every federated group), decided once instead of N times.
 type hubPushData struct {
 	owners   map[int64]string
-	globals  map[int64]map[string]string
+	globals  map[int64]relayGlobals
 	groups   []store.CatalogGroup
 	groupsOK bool
 	// admin (ticket #116): the hub admin's per-row control flags for every
@@ -351,10 +351,45 @@ type hubPushData struct {
 	adminOK bool
 }
 
+// relayGlobals is one relay origin's name maps for the GlobalName stamp
+// (#215): the wire name → canonical name pair (PeerGlobalNames /
+// LinkGlobalNames) PLUS the identity-keyed mirror (…ByUID) of the same
+// rows. One origin's rows can carry the SAME wire name — #208 made two
+// same-named entries of one frame materialize side by side (the alias
+// yields to NULL, both rows keep fed_wire_name) — and a wire-only map
+// collapses on exactly that shape: both keys land on one entry, so both
+// relayed entries get the surviving row's canonical name and the
+// destination upserts them onto ONE row. The origin's model identity
+// (models.model_uid, #169) does not collide, so globalName prefers it
+// whenever the frame entry carries one.
+type relayGlobals struct {
+	byWire map[string]string
+	byUID  map[string]string
+}
+
+// globalName resolves one relayed frame entry to the hub's canonical name
+// for its materialized row: the entry's IDENTITY first when it carries one
+// (#215 — the only key that survives a same-wire pair), else the wire name
+// exactly as before. A carried identity that MISSES the map deliberately
+// does NOT fall back to the wire key: in the collision shape the wire key
+// answers with the SIBLING's canonical name, which would re-create the
+// collapse at the destination one entry at a time — worse than leaving the
+// entry unstamped (the receiving spoke builds its own namespaced name, and
+// the next push converges once the hub's row carries the identity, since
+// every upsert refreshes models.model_uid from the frame).
+func (g relayGlobals) globalName(mdl CatalogModel) (string, bool) {
+	if mdl.ModelUID != "" {
+		n, ok := g.byUID[mdl.ModelUID]
+		return n, ok
+	}
+	n, ok := g.byWire[mdl.Name]
+	return n, ok
+}
+
 func (cc *catalogCtl) hubPushData() hubPushData {
 	pre := hubPushData{
 		owners:  map[int64]string{},
-		globals: map[int64]map[string]string{},
+		globals: map[int64]relayGlobals{},
 	}
 	cc.mu.Lock()
 	origins := make([]int64, 0, len(cc.spoke)+len(cc.link))
@@ -393,14 +428,22 @@ func (cc *catalogCtl) hubPushData() hubPushData {
 // link, and the partner slug is already inside the canonical names — and
 // the globals come from the link's materialized rows (the hub is the
 // naming authority for its spokes, links included).
-func (cc *catalogCtl) originNaming(origin int64) (string, map[string]string) {
+//
+// Both naming reads (#215: the wire-keyed map AND its identity-keyed
+// mirror) succeed or fail together: a half-named origin would stamp some
+// entries and leave others plain for one push, so either read failing
+// relays WITHOUT globals under the established convention (the next push
+// corrects), same as the single-read shape before.
+func (cc *catalogCtl) originNaming(origin int64) (string, relayGlobals) {
 	if origin < 0 {
-		globals, gerr := store.LinkGlobalNames(cc.db, -origin)
-		if gerr != nil {
-			cc.mgr.opts.Log.Printf("fed: relay global names for link %d: %v (relaying without)", -origin, gerr)
-			globals = nil
+		wire, werr := store.LinkGlobalNames(cc.db, -origin)
+		uid, uerr := store.LinkGlobalNamesByUID(cc.db, -origin)
+		if werr != nil || uerr != nil {
+			cc.mgr.opts.Log.Printf("fed: relay global names for link %d: %v / %v (relaying without)",
+				-origin, werr, uerr)
+			return "", relayGlobals{}
 		}
-		return "", globals
+		return "", relayGlobals{byWire: wire, byUID: uid}
 	}
 	owner, oerr := cc.mgr.peerOwnerName(origin)
 	if oerr != nil {
@@ -410,12 +453,14 @@ func (cc *catalogCtl) originNaming(origin int64) (string, map[string]string) {
 		// the GlobalName read below.
 		cc.mgr.opts.Log.Printf("fed: owner name for origin %d: %v (relaying ownerless)", origin, oerr)
 	}
-	globals, gerr := store.PeerGlobalNames(cc.db, origin)
-	if gerr != nil {
-		cc.mgr.opts.Log.Printf("fed: relay global names for origin %d: %v (relaying without)", origin, gerr)
-		globals = nil
+	wire, werr := store.PeerGlobalNames(cc.db, origin)
+	uid, uerr := store.PeerGlobalNamesByUID(cc.db, origin)
+	if werr != nil || uerr != nil {
+		cc.mgr.opts.Log.Printf("fed: relay global names for origin %d: %v / %v (relaying without)",
+			origin, werr, uerr)
+		return owner, relayGlobals{}
 	}
-	return owner, globals
+	return owner, relayGlobals{byWire: wire, byUID: uid}
 }
 
 // fillOrigin computes one snapshot entry lazily for an origin that landed
@@ -506,7 +551,10 @@ func (cc *catalogCtl) pushHubCatalog(peerID int64, pre hubPushData) bool {
 			for _, mdl := range models {
 				mdl.Owner = owner
 				gname := ""
-				if g, ok := globals[mdl.Name]; ok {
+				// Identity-first (#215): the wire-keyed map collapses a
+				// same-wire pair onto one canonical name; the entry's own
+				// model_uid resolves its OWN row whenever it carries one.
+				if g, ok := globals.globalName(mdl); ok {
 					mdl.GlobalName = g
 					gname = g
 				}
