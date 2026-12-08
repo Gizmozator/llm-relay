@@ -33,6 +33,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -273,21 +274,25 @@ func TestMigrate207CrashMidIndexBuild(t *testing.T) {
 	// count that the kill lands inside it; the assertions below are what prove
 	// it did (a build that had finished would have committed and left the index).
 	deadline := time.Now().Add(120 * time.Second)
-	started := false
+	// #221: started is written by the reader goroutine below and polled by
+	// this one — a plain bool is a data race the moment both are live, which
+	// is what the first full-race sweep caught. The atomic makes the handoff
+	// defined without changing the polling shape.
+	var started atomic.Bool
 	go func() {
 		buf := make([]byte, 512)
 		for time.Now().Before(deadline) {
 			n, _ := out.Read(buf)
 			if n > 0 && strings.Contains(string(buf[:n]), "BUILD-STARTED") {
-				started = true
+				started.Store(true)
 				return
 			}
 		}
 	}()
-	for !started && time.Now().Before(deadline) {
+	for !started.Load() && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if !started {
+	if !started.Load() {
 		t.Fatal("helper never reported BUILD-STARTED; the crash did not land mid-build")
 	}
 	if err := cmd.Process.Kill(); err != nil {
@@ -453,10 +458,22 @@ func TestMigrate207IndexBuildSerializesWriters(t *testing.T) {
 	}
 	t.Logf("read during the build: %d rows in %v — readers are not blocked", n, time.Since(tRead).Round(time.Millisecond))
 
-	// A second writer must not get through until the build commits. Comparing
-	// the two completion times is the assertion that holds at any fixture size:
-	// a fixed "still waiting after N ms" window either passes vacuously on a big
-	// table or fails spuriously on a small one.
+	// A second writer must not get through until the build commits. There are
+	// TWO lawful outcomes and BOTH prove the write lock was held for the whole
+	// build (#221):
+	//   - the probe politely queued behind the lock and LANDED AFTER the
+	//     commit. Comparing the two completion times is the assertion that
+	//     holds at any fixture size: a fixed "still waiting after N ms"
+	//     window either passes vacuously on a big table or fails spuriously
+	//     on a small one;
+	//   - the build OUTLASTED the DSN's busy_timeout(5000) and the probe was
+	//     REFUSED with SQLITE_BUSY while the lock was still held — #207's
+	//     documented consequence of a slow build, pinned separately by
+	//     TestMigrate207WriteLockWaitsOutBusyTimeout. Under -race plus
+	//     parallel package load a 400k-row build really can outlast five
+	//     seconds, and a refusal is serialization evidence, not a violation:
+	//     the writer could not land BECAUSE the lock was held.
+	// Only a clean write LANDING DURING the build is a violation.
 	type probe struct {
 		at  time.Time
 		err error
@@ -469,19 +486,38 @@ func TestMigrate207IndexBuildSerializesWriters(t *testing.T) {
 	}()
 	bd := <-done
 	p := <-writeDone
-	if p.err != nil {
-		t.Errorf("write after the build committed: %v", p.err)
+	switch {
+	case p.err == nil:
+		// Landed clean: it must have landed AFTER the commit, and only after
+		// waiting — otherwise it slipped through a window where the lock was
+		// not held, or it never met the lock at all.
+		if p.at.Before(bd.commit) {
+			t.Errorf("a write landed %v BEFORE the index build committed — the migration does not hold the write lock",
+				bd.commit.Sub(p.at).Round(time.Millisecond))
+		}
+		if waited := p.at.Sub(tWrite); waited < 10*time.Millisecond {
+			t.Errorf("the concurrent write returned after %v — it never waited for the lock, so this proves nothing",
+				waited.Round(time.Millisecond))
+		}
+		t.Logf("build+commit %v; the concurrent write waited %v for the lock and landed after the commit",
+			bd.dur.Round(time.Millisecond), p.at.Sub(tWrite).Round(time.Millisecond))
+	default:
+		// Refused: lawful only as a LOCK refusal, and only while the build
+		// still holds the lock. Any other error means the probe failed for an
+		// unrelated reason and proves nothing. Once the build has committed
+		// (guaranteed: bd arrived before we got here), the database must
+		// accept writes again — a lock that stays stuck fails this arm.
+		msg := p.err.Error()
+		if !strings.Contains(msg, "database is locked") && !strings.Contains(msg, "SQLITE_BUSY") {
+			t.Errorf("the concurrent write failed with %v — expected SQLITE_BUSY (lock held past busy_timeout) or a clean post-commit landing", p.err)
+			break
+		}
+		if _, err := r.Exec(`INSERT INTO settings(key,value) VALUES('wt207-probe-after','1')`); err != nil {
+			t.Errorf("write after the build committed: %v", err)
+		}
+		t.Logf("build+commit %v outlasted the probe's busy_timeout; the probe was refused BUSY after %v, and the database accepted writes again after the commit",
+			bd.dur.Round(time.Millisecond), p.at.Sub(tWrite).Round(time.Millisecond))
 	}
-	if p.at.Before(bd.commit) {
-		t.Errorf("a write landed %v BEFORE the index build committed — the migration does not hold the write lock",
-			bd.commit.Sub(p.at).Round(time.Millisecond))
-	}
-	if waited := p.at.Sub(tWrite); waited < 10*time.Millisecond {
-		t.Errorf("the concurrent write returned after %v — it never waited for the lock, so this proves nothing",
-			waited.Round(time.Millisecond))
-	}
-	t.Logf("build+commit %v; the concurrent write waited %v for the lock and landed after the commit",
-		bd.dur.Round(time.Millisecond), p.at.Sub(tWrite).Round(time.Millisecond))
 }
 
 // TestMigrate207WriteLockWaitsOutBusyTimeout pins the consequence of a build
