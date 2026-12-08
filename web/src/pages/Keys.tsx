@@ -103,11 +103,26 @@ export default function KeysPage() {
       if (effectiveType === 'peer') {
         const r = await api.createPeer(trimmed);
         setShown({ title: `Server token created — ${r.peer.name}`, secret: r.token });
-        peers.reload();
+        // Await the refresh before releasing the guard (#180 follow-up): the
+        // create landed, so a failed re-read is a STALE table, not a failed
+        // create — it goes to the shared stale-refresh helper, the same
+        // contract revoke/purgeKey use. Fire-and-forget here let the reload
+        // fail silently while every retained key was revoked, so the
+        // revoked-fold branch kept asserting a count that no longer included
+        // the key just minted.
+        try {
+          await peers.reloadAsync();
+        } catch (refreshErr: unknown) {
+          staleRefresh(toast, 'Server token created', refreshErr);
+        }
       } else {
         const k = await api.createKey(trimmed);
         setShown({ title: `Key created — ${k.name}`, secret: k.key });
-        keys.reload();
+        try {
+          await keys.reloadAsync();
+        } catch (refreshErr: unknown) {
+          staleRefresh(toast, 'Key created', refreshErr);
+        }
       }
       setName('');
     } catch (err: unknown) {
@@ -277,13 +292,18 @@ export default function KeysPage() {
           // "No API keys yet" would be a lie — say what is hidden instead
           // (#148: hiding must never read as losing).
           //
-          // HAZARD (#180 review): this branch carries no refresh-failure note,
-          // so a reload that fails while every key is revoked leaves the panel
-          // asserting a count it can no longer verify. Unreachable today —
-          // nothing calls keys.reload() while allHidden and this page does not
-          // poll — but #188 adds a visibility-aware poll here and makes it
-          // live. When that lands, hoist the note out of the table branch to
-          // just above this ternary chain, gated on
+          // HAZARD (#180 review, closed in the #180 follow-up): this branch
+          // carries no inline refresh-failure note, so on its own a reload that
+          // fails while every key is revoked would leave the panel asserting a
+          // count it can no longer verify. It is guarded at the source instead:
+          // create() now awaits keys.reloadAsync() and hands a failed re-read
+          // to staleRefresh, so the folded count always travels with the shared
+          // "values shown may be stale" toast — the same contract revoke and
+          // purgeKey already keep. (An earlier note here claimed the state was
+          // unreachable because nothing reloaded while allHidden; that was
+          // wrong — create() reloads, and its reload can fail right here.) If
+          // #188's visibility-aware poll lands, hoist an inline note out of the
+          // table branch to just above this ternary chain, gated on
           // `keys.error && keys.data && keys.data.length > 0` (the
           // Backends.tsx:211/235 shape): that covers this branch and the table
           // branch from one place, and the data guard keeps it from
