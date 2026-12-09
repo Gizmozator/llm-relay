@@ -70,13 +70,19 @@ func CountBackendsByOwner(db *sql.DB, userID int64) (int, error) {
 }
 
 // CreateBackendWithOwnerCapped inserts a user-owned backend ONLY while the
-// owner is still under limit. The count and the INSERT are ONE statement:
-// a separate CountBackendsByOwner + CreateBackendWithOwner is a TOCTOU —
-// the create limiter is a token bucket that admits bursts, so N concurrent
-// POSTs all read "one below the cap" and all insert, sailing past
-// USER_BACKENDS_MAX. SQLite serializes the single statement, so the cap
-// holds under any concurrency. limit <= 0 = uncapped (delegates). Errors
-// mirror CreateBackendWithOwner plus ErrCapFull when the cap is reached.
+// owner is still under limit AND still exists. BOTH preconditions ride the
+// ONE INSERT statement. A separate CountBackendsByOwner + CreateBackendWithOwner
+// is a TOCTOU — the create limiter is a token bucket that admits bursts, so N
+// concurrent POSTs all read "one below the cap" and all insert, sailing past
+// USER_BACKENDS_MAX — and SQLite serializes the single statement, so the cap
+// holds under any concurrency. The owner-existence predicate (#250) closes
+// the same window on the FK: the UserExists check above reads one pooled
+// connection and the INSERT runs on another, so a user deleted in between
+// used to raise a raw FK violation — a 500 where the contract answers
+// ErrInvalid/400. Inside the statement the deletion can only make the INSERT
+// match zero rows; the refusal is then classified back into the two
+// documented errors. limit <= 0 = uncapped (delegates); errors mirror
+// CreateBackendWithOwner plus ErrCapFull when the cap is reached.
 func CreateBackendWithOwnerCapped(db *sql.DB, name, baseURL, apiKey string, owner int64, limit int) (*Backend, error) {
 	if limit <= 0 {
 		return CreateBackendWithOwner(db, name, baseURL, apiKey, &owner)
@@ -90,8 +96,9 @@ func CreateBackendWithOwnerCapped(db *sql.DB, name, baseURL, apiKey string, owne
 	}
 	res, err := db.Exec(`INSERT INTO backends(name, base_url, api_key, owner_user_id, created_at)
 		SELECT ?,?,?,?,?
-		WHERE (SELECT COUNT(*) FROM backends b WHERE `+ownBackendsWhere+`) < ?`,
-		name, strings.TrimRight(baseURL, "/"), nullable(apiKey), owner, now(), owner, limit)
+		WHERE EXISTS (SELECT 1 FROM users WHERE id=?)
+		  AND (SELECT COUNT(*) FROM backends b WHERE `+ownBackendsWhere+`) < ?`,
+		name, strings.TrimRight(baseURL, "/"), nullable(apiKey), owner, now(), owner, owner, limit)
 	if err != nil {
 		if isUniqueErr(err) {
 			return nil, ErrExists
@@ -103,6 +110,18 @@ func CreateBackendWithOwnerCapped(db *sql.DB, name, baseURL, apiKey string, owne
 		return nil, err
 	}
 	if n == 0 {
+		// A guard INSIDE the statement refused the write: classify which one
+		// fired so the caller keeps the documented split — owner gone (deleted
+		// after the pre-check, the #250 window) is ErrInvalid, otherwise the
+		// cap is what held. The classification read cannot reintroduce the
+		// race: the write already happened-or-not inside the statement.
+		ok, err := UserExists(db, owner)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, fmt.Errorf("%w: owner user does not exist", ErrInvalid)
+		}
 		return nil, ErrCapFull
 	}
 	id, err := res.LastInsertId()
