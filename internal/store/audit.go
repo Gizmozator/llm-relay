@@ -66,14 +66,40 @@ func writeAudit(e auditExecer, actor, action, target, detail string) error {
 // (#59: the price gate and its audit line are one unit; a gated row with no
 // audit trail is exactly the silent change the gate exists to prevent).
 // Same insert, same generation bump as InsertAudit; the table still has no
-// update or delete path anywhere. CONTRACT (#136): the statement-time bump
-// runs BEFORE the row is visible, so a page load that counts in the window
-// between the bump and the commit memoizes a too-low total at the current
-// generation — every caller MUST call bumpAuditGen once after its Commit
-// succeeds to re-invalidate the memo (the early bump stays as the
-// rollback hedge: a bump that outruns a rollback costs one extra COUNT).
+// update or delete path anywhere. CONTRACT (#136, tightened #257): the
+// statement-time bump runs BEFORE the row is visible, so a page load that
+// counts in the window between the bump and the commit memoizes a too-low
+// total at the current generation — every caller MUST commit through
+// commitAuditTx, which bumps after EVERY commit attempt, not only a
+// successful one: a COMMIT that errors AFTER applying (modernc promotes the
+// statement-Close error once the COMMIT landed; database/sql's Tx.Commit
+// does not retry and hands the error straight back) leaves the row visible
+// while an early-returning caller would skip the bump, and the too-low
+// total would then be served as exact on a quiet trail. The statement-time
+// bump stays as the rollback hedge: a bump that outruns a rollback costs one
+// extra COUNT — the same trade finding #4 made for failed inserts.
 func insertAuditTx(tx *sql.Tx, actor, action, target, detail string) error {
 	return writeAudit(tx, actor, action, target, detail)
+}
+
+// commitAuditTx commits a transaction that wrote audit rows through
+// insertAuditTx and bumps the count-memo generation whether or not the
+// commit reports success (#257). The commit is the visibility event and
+// must invalidate the memo even on an AMBIGUOUS failure: modernc.org/sqlite
+// can surface a post-apply error (its tx.exec promotes a statement-Close
+// error over a successful COMMIT, and its autocommit re-check then sees the
+// committed state, skips the rollback hedge and returns the error anyway),
+// while database/sql's Tx.Commit does not bad-conn-retry — the error goes
+// straight back to the caller. A caller that returns early on that error
+// leaves the audit row visible while the memo still holds the pre-commit
+// total at the live generation — served as "exact" until some unrelated
+// insert bumps, hours later on a quiet trail. bumpAuditGen is a bare
+// monotonic increment: an extra bump costs one recount, never correctness.
+// The caller keeps owning the error — this helper only guarantees the memo.
+func commitAuditTx(tx *sql.Tx) error {
+	err := tx.Commit()
+	bumpAuditGen()
+	return err
 }
 
 // bumpAuditGen re-bumps the memo generation after a tx that wrote an audit
@@ -84,7 +110,10 @@ func insertAuditTx(tx *sql.Tx, actor, action, target, detail string) error {
 // still matches the live generation — the too-low total would then be
 // served as "exact" until some unrelated insert bumped the generation,
 // hours later on a quiet trail. The commit is the visibility event; it must
-// invalidate the memo just like the insert does.
+// invalidate the memo just like the insert does. Since #257 the sanctioned
+// caller shape is commitAuditTx: the bump runs after every commit ATTEMPT,
+// because a commit that errors after applying made the row visible all the
+// same.
 func bumpAuditGen() {
 	auditCountMu.Lock()
 	auditGen++

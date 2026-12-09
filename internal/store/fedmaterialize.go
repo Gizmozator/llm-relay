@@ -1086,10 +1086,9 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 					return PriceGatePending, err
 				}
 			}
-			if err := tx.Commit(); err != nil {
+			if err := commitAuditTx(tx); err != nil { // #136/#257: commit + memo re-invalidation — the bump rides EVERY commit attempt, an errored one included
 				return PriceGatePending, err
 			}
-			bumpAuditGen() // #136: the audit row is visible now — re-invalidate the count memo
 			return PriceGatePending, nil
 		}
 		// Prices match the stored row: apply everything as before, and clear
@@ -1174,10 +1173,9 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 			"provider re-pushed the stored prices; serving resumed ("+priceChangeDetail(curPrice, newPrice)+")"); err != nil {
 			return PriceGateCleared, err
 		}
-		if err := tx.Commit(); err != nil {
+		if err := commitAuditTx(tx); err != nil { // #136/#257: commit + memo re-invalidation (bump even on an errored commit)
 			return PriceGateCleared, err
 		}
-		bumpAuditGen() // #136: audit row visible — re-invalidate the count memo
 		return PriceGateCleared, nil
 	}
 	// busy_threshold_pct explicit (column default is 0, cf. AddModels).
@@ -1209,10 +1207,9 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 			"re-materialized at previously accepted prices ("+PriceSet(birth)+")"); err != nil {
 			return PriceGateNone, err
 		}
-		if err := tx.Commit(); err != nil {
+		if err := commitAuditTx(tx); err != nil { // #136/#257: commit + memo re-invalidation (bump even on an errored commit)
 			return PriceGateNone, err
 		}
-		bumpAuditGen() // #136: audit row visible — re-invalidate the count memo
 		return PriceGateNone, nil
 	}
 	// #124 birth gate: the row is born price_pending=1 with the proposal in
@@ -1235,10 +1232,9 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 		"first materialization awaits price acceptance ("+PriceSet(birth)+")"); err != nil {
 		return PriceGateNone, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitAuditTx(tx); err != nil { // #136/#257: commit + memo re-invalidation (bump even on an errored commit)
 		return PriceGateNone, err
 	}
-	bumpAuditGen() // #136: audit row visible — re-invalidate the count memo
 	return PriceGateBirth, nil
 }
 

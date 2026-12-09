@@ -319,7 +319,16 @@ func upsertPrimaryConnection(q dbExec, hubURL, token, pin string) error {
 		return err
 	}
 	newName := oldName
-	if oldURL != hubURL {
+	// #257 (mirrors #136's rule in UpdateHubConnection): compare the
+	// CANONICAL forms. The incoming hubURL arrives normalized (validateHubDial
+	// trims, strips trailing slashes, lowercases the scheme) while the stored
+	// value can carry migration-era cosmetics — 0022's residue, the class the
+	// hubconns.go comment documents — and the token-patch check in
+	// PutFederationSettings normalizes BOTH sides for exactly that reason.
+	// The raw-vs-normalized compare made a cosmetic PUT look like a re-point:
+	// the last-known hub name wiped, the #151 owner name NULLed and the slug
+	// stability rule re-minted for an edit that re-pointed at nothing.
+	if normHubDialURL(oldURL) != normHubDialURL(hubURL) {
 		newName = ""
 		// #151: the hub-side owner name follows the same rule as in
 		// UpdateHubConnection — it belongs to the hub that echoed it, so a
