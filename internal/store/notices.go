@@ -370,6 +370,18 @@ func DeleteNotice(db *sql.DB, id int64) error {
 	return ErrNoticeHubRow
 }
 
+// hubNoticeBatchMax is the STORE-side mirror of the fed layer's inbound
+// frame cap (noticesWireMax in internal/fed/notices.go — the single source
+// of truth for what one push carries). The store cannot reference it: fed
+// imports store, so the dependency would invert into a cycle (and the
+// symbol is unexported anyway). The mirror exists because the row-count
+// invariant belongs HERE — ReplaceHubNotices' own "the guards live HERE"
+// rule: a hostile or buggy caller must not be able to hand the store an
+// unbounded batch just because the only known production caller clamps
+// first. Keep the two values EQUAL; noticebatch252_test.go hardcodes 32
+// and fails loudly in either drift direction.
+const hubNoticeBatchMax = 32
+
 // HubNoticeItem is one entry of a hub's `notices` frame, already validated
 // and normalized by the fed layer (severity in the enum, timestamps UTC
 // RFC3339, lengths bounded). ID is the notice's id AT THE HUB.
@@ -387,7 +399,9 @@ type HubNoticeItem struct {
 // (not incremental) is what makes deletions propagate for free and lets an
 // offline spoke catch up completely on reconnect. Scoped per connID so one
 // hub's push can never clear another hub's cache (multi-hub spoke, #24).
-// One transaction: a half-replaced cache is worse than a stale one.
+// One transaction: a half-replaced cache is worse than a stale one. A
+// batch larger than hubNoticeBatchMax is refused before anything is
+// touched — the store-side mirror of the fed wire cap (#252).
 func ReplaceHubNotices(db *sql.DB, connID int64, items []HubNoticeItem) error {
 	// The identity guards live HERE, not only in the fed normalizer: a
 	// non-positive conn id makes the DELETE match nothing (0028 forces
@@ -396,6 +410,23 @@ func ReplaceHubNotices(db *sql.DB, connID int64, items []HubNoticeItem) error {
 	// error that never names the real problem.
 	if connID <= 0 {
 		return fmt.Errorf("store: hub notice cache needs a positive conn id, got %d", connID)
+	}
+	// The count bound lives HERE for the same reason (#252): the wire cap
+	// in the fed package is a DISTANT caller's discipline, not this
+	// function's invariant — a per-row INSERT batch sized by the input
+	// alone lets any caller (today, none does; tomorrow, maybe one that
+	// should not) hold one immediate tx open for an unbounded number of
+	// rows. REFUSED, not clamped, and BEFORE the transaction opens: the
+	// fed layer already clamps + logs its wire cap with the frame's own
+	// story, a second silent truncation here would fork the two policies
+	// and hide the abuse from the log that names it — and a refused push
+	// leaves the conn's running cache untouched (reject-before-touch,
+	// the connID guard's ordering). The bound counts the INCOMING length,
+	// mirroring the wire cap's placement on raw frame entries: repeating
+	// ids cannot dress an oversized claim as a legal one.
+	if len(items) > hubNoticeBatchMax {
+		return fmt.Errorf("store: hub notice batch of %d entries exceeds the cap %d",
+			len(items), hubNoticeBatchMax)
 	}
 	tx, err := db.Begin()
 	if err != nil {
