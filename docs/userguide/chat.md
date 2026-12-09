@@ -57,11 +57,15 @@ explained rather than a frozen bubble.
   footer. The cost is the catalog-price estimate (the Models page prices);
   group models bill by the member that served, so their cost shows only
   when the model is a plain row. A token count the engine sent in a shape
-  that is not a usable number reads `–`, never `0` — unknown and genuinely
-  free must not look alike in a diagnostic tool — and that reply's cost
-  estimate is withheld rather than fabricated from nothing. A session total
-  is marked `≥` (a lower bound, not the session's number) whenever any
-  reply it covers cannot be proven exact: an unreadable count, a stream
+  that is not a usable count reads `–`, never `0` — unparseable, negative
+  or non-finite, or past the sanity ceiling that mirrors the relay's own
+  stored-meter cap (one billion tokens per row); an absurd count is
+  rejected as unknown, never clamped to a plausible lie. Unknown and
+  genuinely free must not look alike in a diagnostic tool — and that
+  reply's cost estimate is withheld rather than fabricated from nothing.
+  A session total is marked `≥` (a lower bound, not the session's number)
+  whenever any reply it covers cannot be proven exact: an unreadable or
+  implausible count, a stream
   that carried no usage object at all (a compat engine ignoring
   `include_usage`, or a connection cut right after the content), or a
   partial reply kept from a failed turn. A stream that closes on a trailing
