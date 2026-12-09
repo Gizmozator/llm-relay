@@ -31,6 +31,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"runtime/debug"
@@ -462,10 +463,20 @@ func (m *Manager) runServed(c *Conn, fs *proxy.FedServe, req *Req) {
 		case <-watchStop:
 		}
 	}()
-	if !m.registerServed(req.ID, cancel) {
+	if err := m.registerServed(req.ID, cancel); err != nil {
 		close(watchStop)
 		cancel()
-		_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: "federation serving shutting down"})
+		// The refusal answer is ONE generic string for everything except
+		// the shutdown notice this path has always carried honest (#283,
+		// the #228 generic-refusal law): the refused id rides back only
+		// in the correlation field the protocol requires, and the answer
+		// never enumerates WHICH condition fired. Anything unexpected
+		// defaults to the same generic string — it must never leak.
+		msg := "invalid or duplicate request id"
+		if errors.Is(err, errServedShutdown) {
+			msg = "federation serving shutting down"
+		}
+		_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: msg})
 		return
 	}
 	defer func() {
@@ -1267,19 +1278,51 @@ func (m *Manager) openOnTarget(target int64, id string) (<-chan Frame, func(), *
 
 // ------------------------------------------------------------- registries
 
+// Served-registry refusal reasons (#283). Both are consumed inside the
+// package by runServed's refusal mapper; neither crosses a package
+// boundary, so both stay unexported — the wire only ever sees the two
+// answers runServed maps them to.
+var (
+	// errServedShutdown: Close has begun — refuse rather than start work
+	// nobody will wait for. The requester keeps its honest notice.
+	errServedShutdown = errors.New("fed served registry shutting down")
+	// errServedDuplicate: the id is ALREADY LIVE in the served registry —
+	// the served-side twin of #228's registerTransit refusal.
+	errServedDuplicate = errors.New("fed duplicate served request id")
+)
+
 // registerServed tracks a served request's cancel and counts it on the
-// shutdown WaitGroup. It returns false once Close has begun shutdown: the
-// caller must refuse the request rather than start work nobody will wait
-// for (and adding to the WaitGroup during Close's Wait would be misuse).
-func (m *Manager) registerServed(id string, cancel context.CancelFunc) bool {
+// shutdown WaitGroup. It registers NOTHING (non-nil error) in two cases
+// (#283, mirroring registerTransit: the probe sits under the SAME lock as
+// the insert) — Close has begun shutdown, so the caller must refuse the
+// request rather than start work nobody will wait for (and adding to the
+// WaitGroup during Close's Wait would be misuse), or the id is ALREADY
+// LIVE. The pre-#283 unconditional assignment let a second Req re-using a
+// live SERVED id displace the in-flight entry: a later Cancel fired the
+// impostor's cancel while the victim's upstream generation kept running,
+// and whichever twin completed first deleted the shared slot, stranding
+// the other's cancel (onCancel/takeServed could never reach it). A
+// refused re-registration answers the requester with the one generic
+// refusal frame runServed sends; once the original completes
+// (unregisterServed) the id is free again, so id reuse after completion
+// stays legal. The empty id reaches here too — the decode boundary
+// validates only NON-empty ids (its id != "" guard exists for id-less
+// frames like pings) — and the "" key obeys the same live-id law: the
+// first registration owns it while live, every later one is refused.
+// Accounting stays balanced through refusals: a refused registration Adds
+// nothing, so no Done is ever owed for it.
+func (m *Manager) registerServed(id string, cancel context.CancelFunc) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.servedShutdown {
-		return false
+		return errServedShutdown
+	}
+	if _, dup := m.served[id]; dup {
+		return errServedDuplicate
 	}
 	m.served[id] = cancel
 	m.servedWg.Add(1)
-	return true
+	return nil
 }
 
 func (m *Manager) unregisterServed(id string) {
