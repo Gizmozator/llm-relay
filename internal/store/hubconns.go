@@ -158,7 +158,10 @@ func HubConnectionCount(q rowQuerier) (int, error) {
 func validateHubDial(hubURL, token, pin string) (string, string, string, error) {
 	hubURL = strings.TrimRight(strings.TrimSpace(hubURL), "/")
 	u, err := url.Parse(hubURL)
-	if err != nil || u.Scheme != "https" || u.Host == "" {
+	// Hostname() alongside Host: url.Parse("https://:443") yields a non-empty
+	// Host (":443") with an EMPTY hostname — the dialer would have been aimed
+	// at nothing (#227 C.51). peering.go's twin check carries the same rule.
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.Hostname() == "" {
 		return "", "", "", fmt.Errorf("%w: spoke requires an https:// hub_url — federation connections require TLS", ErrFedConfig)
 	}
 	// Reject userinfo (#71): `https://legithub.example@attacker.tld/`

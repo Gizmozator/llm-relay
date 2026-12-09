@@ -284,6 +284,22 @@ func Load() (*Config, error) {
 	// not whitespace).
 	c.PublicRelayURL = strings.TrimSpace(c.PublicRelayURL)
 	c.PublicDashboardURL = strings.TrimSpace(c.PublicDashboardURL)
+	// Shape, same as the headless block's RELAY_URL/ENGINE_URL siblings
+	// (#227 C.103): a scheme-less advertised URL boots silently and then
+	// breaks every copy button and the agent-guide interpolation — the
+	// exact late failure a boot check exists to prevent. The pair is
+	// OPTIONAL (unset = not configured), so the rule fires only on a set
+	// value; severity mirrors the siblings: refused at boot.
+	for _, u := range []struct {
+		key string
+		val string
+	}{
+		{"PUBLIC_RELAY_URL", c.PublicRelayURL}, {"PUBLIC_DASHBOARD_URL", c.PublicDashboardURL},
+	} {
+		if u.val != "" && !strings.HasPrefix(u.val, "http://") && !strings.HasPrefix(u.val, "https://") {
+			return nil, fmt.Errorf("config: %s must start with http:// or https:// (got %q)", u.key, u.val)
+		}
+	}
 	if c.JWTSecret != "" && len(c.JWTSecret) < 32 {
 		return nil, fmt.Errorf("config: JWT_SECRET must be at least 32 characters (openssl rand -hex 32)")
 	}

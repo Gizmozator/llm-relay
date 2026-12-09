@@ -138,6 +138,13 @@ func checkUserBackendURL(ctx context.Context, raw string) error {
 	if host == "" {
 		return errors.New("base_url must include a host")
 	}
+	// Defence-in-depth twin of the shape gate (#227 C.112): a userinfo
+	// credential would persist verbatim and echo into the admin views and the
+	// audit trail. REJECT, never strip (matches the hub-dial rule #71); the
+	// error names the field, never the value.
+	if u.User != nil {
+		return errors.New("base_url must not carry credentials (no user:pass@host)")
+	}
 	if ip := net.ParseIP(host); ip != nil {
 		if ipBlocked(ip) {
 			return errSSRFBlocked
@@ -229,6 +236,12 @@ func (s *Server) UserCreateBackend(w http.ResponseWriter, r *http.Request, c *au
 	in.BaseURL = strings.TrimSpace(in.BaseURL)
 	if in.Name == "" || !urlRe.MatchString(in.BaseURL) {
 		writeErr(w, http.StatusBadRequest, "name required and base_url must start with http:// or https://")
+		return
+	}
+	// The same deep gate the admin door carries (#227 C.112): userinfo must
+	// not ride through even when the SSRF resolver check is relaxed below.
+	if err := checkBackendBaseURL(in.BaseURL); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if !s.userBackendsAllowPrivate() {
@@ -325,6 +338,10 @@ func (s *Server) UserUpdateBackend(w http.ResponseWriter, r *http.Request, c *au
 		} else {
 			if !urlRe.MatchString(trimmed) {
 				writeErr(w, http.StatusBadRequest, "base_url must start with http:// or https://")
+				return
+			}
+			if err := checkBackendBaseURL(trimmed); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
 				return
 			}
 			if trimmed != cur.BaseURL && !s.userBackendsAllowPrivate() {
