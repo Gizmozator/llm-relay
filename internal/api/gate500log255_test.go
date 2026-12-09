@@ -36,7 +36,8 @@ func TestAcceptUnmappedFailureIsLogged(t *testing.T) {
 		t.Fatalf("unmapped accept failure: status %d, want 500", resp.StatusCode)
 	}
 	got := buf.String()
-	if !strings.Contains(got, "price-gate accept") || !strings.Contains(got, "no such table") {
-		t.Errorf("unmapped accept failure left no log trace (log = %q) — operators need the cause and the model id (#255)", got)
+	if !strings.Contains(got, "price-gate accept") || !strings.Contains(got, "no such table") ||
+		!strings.Contains(got, "model 42") {
+		t.Errorf("unmapped accept failure left no usable log trace (log = %q) — operators need the door, the model id and the cause (#255)", got)
 	}
 }
