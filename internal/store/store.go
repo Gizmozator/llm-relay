@@ -795,9 +795,17 @@ func CreateBackend(db *sql.DB, name, baseURL, apiKey string) (*Backend, error) {
 }
 
 // CreateBackendWithOwner inserts a backend and, when owner is non-nil, points
-// its fairness credit at that user in the same INSERT (ticket #12). A
-// non-existent owner is rejected with ErrInvalid before the row is written, so
-// a bad owner never leaves a half-configured backend behind.
+// its fairness credit at that user in the same INSERT (ticket #12). The
+// owner-existence guard RIDES THE INSERT (#285, the #250 fold shape): the
+// UserExists pre-check reads one pooled connection and the write runs on
+// another, so a user deleted in between used to raise a raw FK violation —
+// a 500 at AdminCreateBackend where the contract answers ErrInvalid/400.
+// Inside the statement the deletion can only make the INSERT match zero
+// rows, and the existence predicate is the ONLY refusal it admits (a name
+// clash still arrives as an error, and an ownerless create satisfies
+// "? IS NULL" trivially), so n==0 classifies straight back into the
+// documented error without a re-read. The pre-check stays as a fast path
+// (disclosed: its mutant survives by design).
 func CreateBackendWithOwner(db *sql.DB, name, baseURL, apiKey string, owner *int64) (*Backend, error) {
 	if owner != nil {
 		ok, err := UserExists(db, *owner)
@@ -808,13 +816,24 @@ func CreateBackendWithOwner(db *sql.DB, name, baseURL, apiKey string, owner *int
 			return nil, fmt.Errorf("%w: owner user does not exist", ErrInvalid)
 		}
 	}
-	res, err := db.Exec(`INSERT INTO backends(name, base_url, api_key, owner_user_id, created_at) VALUES(?,?,?,?,?)`,
-		name, strings.TrimRight(baseURL, "/"), nullable(apiKey), owner, now())
+	res, err := db.Exec(`INSERT INTO backends(name, base_url, api_key, owner_user_id, created_at)
+		SELECT ?,?,?,?,?
+		WHERE (? IS NULL OR EXISTS (SELECT 1 FROM users WHERE id=?))`,
+		name, strings.TrimRight(baseURL, "/"), nullable(apiKey), owner, now(), owner, owner)
 	if err != nil {
 		if isUniqueErr(err) {
 			return nil, ErrExists
 		}
 		return nil, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		// The in-statement guard refused: the owner went between the
+		// pre-check and the write (the #285 window).
+		return nil, fmt.Errorf("%w: owner user does not exist", ErrInvalid)
 	}
 	id, err := res.LastInsertId()
 	if err != nil {
@@ -841,9 +860,19 @@ func UserExists(db *sql.DB, id int64) (bool, error) {
 // SetBackendOwner points a backend's fairness credit at a user (ticket #12):
 // usage this backend's own hardware serves is credited to owner in the
 // federation ledger, mirroring how a spoke's capacity credits the peer's
-// owner. owner nil clears it (back to uncredited hub hardware). A non-existent
-// owner is ErrInvalid (the FK is the backstop; the explicit check is the clear
-// error); an unknown backend is ErrNotFound.
+// owner. owner nil clears it (back to uncredited hub hardware). The
+// owner-existence guard RIDES THE UPDATE (#285, the #250 fold shape): a
+// user deleted between the pre-check and the write used to raise a raw FK
+// violation — a 500 at the admin PATCH door where the contract splits
+// 400/404. Inside the statement the deletion can only make the UPDATE match
+// zero rows; the post-write classification read (#250's B.105 pattern — the
+// write already happened-or-not, so it cannot reintroduce the race) keeps
+// the documented split exactly: a vanished row stays ErrNotFound even when
+// the owner went with it (the pre-fold n==0 could not tell those apart
+// either), and an owner gone from a live row is ErrInvalid. A clearing
+// (owner nil) has no FK exposure — "? IS NULL" is trivially true — so its
+// n==0 is the vanished row alone. The pre-check stays as a fast path
+// (disclosed: its mutant survives by design).
 func SetBackendOwner(db *sql.DB, id int64, owner *int64) (*Backend, error) {
 	if owner != nil {
 		ok, err := UserExists(db, *owner)
@@ -854,7 +883,8 @@ func SetBackendOwner(db *sql.DB, id int64, owner *int64) (*Backend, error) {
 			return nil, fmt.Errorf("%w: owner user does not exist", ErrInvalid)
 		}
 	}
-	res, err := db.Exec(`UPDATE backends SET owner_user_id=? WHERE id=?`, owner, id)
+	res, err := db.Exec(`UPDATE backends SET owner_user_id=? WHERE id=? AND (? IS NULL OR EXISTS (SELECT 1 FROM users WHERE id=?))`,
+		owner, id, owner, owner)
 	if err != nil {
 		return nil, err
 	}
@@ -863,6 +893,27 @@ func SetBackendOwner(db *sql.DB, id int64, owner *int64) (*Backend, error) {
 		return nil, err
 	}
 	if n == 0 {
+		if owner == nil {
+			return nil, ErrNotFound
+		}
+		// Classify the guard refusal with a post-write read: row-gone keeps
+		// answering ErrNotFound exactly as the pre-fold n==0 did, owner-gone
+		// on a live row is the #285 window.
+		var bExists, oExists int
+		err := db.QueryRow(`SELECT (SELECT COUNT(*) FROM backends WHERE id=?), (SELECT COUNT(*) FROM users WHERE id=?)`,
+			id, *owner).Scan(&bExists, &oExists)
+		if err != nil {
+			return nil, err
+		}
+		if bExists == 0 {
+			return nil, ErrNotFound
+		}
+		if oExists == 0 {
+			return nil, fmt.Errorf("%w: owner user does not exist", ErrInvalid)
+		}
+		// Unreachable while the predicate holds: n==0 demanded a refuser
+		// (a same-value re-point still counts its matched row — probe-
+		// verified, #285). ErrNotFound is the honest last answer.
 		return nil, ErrNotFound
 	}
 	return BackendByID(db, id)
