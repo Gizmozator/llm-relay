@@ -1,4 +1,7 @@
-node_modules/
+# No trailing slash: the directory-only `node_modules/` form also misses a
+# symlink or plain FILE named node_modules (both read as FILEs to git and
+# slip through) — see the root .gitignore.
+node_modules
 # NOTE: dist/ is deliberately NOT ignored — the built SPA is committed so a
 # fresh clone can `go build` (go:embed all:web/dist) without a node toolchain.
 # Rebuild + commit it together with frontend changes via `make web`.
