@@ -14,9 +14,12 @@ import { fmtMoney } from '../format';
 import { useLoad } from '../useLoad';
 import { useChatPage } from '../chatpage';
 import {
+  combineDropReasons,
   createChatStreamParser,
   computeSpeeds,
   costLabel,
+  DROP_OVERFLOW_REASON,
+  DROP_TAIL_REASON,
   firstTokenMs,
   fmtMs,
   fmtSpeed,
@@ -246,7 +249,10 @@ export default function ChatPage() {
           // The parser dropped an oversized un-terminated tail (#140): the
           // "body" was not line-terminated SSE, so say the reply is
           // incomplete instead of hiding the loss behind a silent gap.
-          setError('Stream carried more than 1M characters without a line break — not an SSE stream; the oversized data was dropped.');
+          // JOIN, never replace (#279): the flush-tail drop below can fire
+          // in the SAME send, and one banner holding one reason would
+          // silently lose the other. The class member lives in chat.ts.
+          setError((prev) => combineDropReasons(prev, DROP_OVERFLOW_REASON));
         }
         if (ev.done) {
           done = true;
@@ -268,8 +274,9 @@ export default function ChatPage() {
           // tail is gone and the result says so. meta.truncated would be a
           // vacuous channel here — flush only runs when !done, so the reply
           // already reads truncated — hence the same error-banner channel
-          // the mid-stream overflow drop uses.
-          setError('The stream ended on a fragment that never parsed as a chat event — that trailing data was dropped.');
+          // the mid-stream overflow drop uses. Joins its class (#279): an
+          // overflow drop earlier in THIS send keeps its reason beside it.
+          setError((prev) => combineDropReasons(prev, DROP_TAIL_REASON));
         }
       }
       const totalMs = performance.now() - t0;
