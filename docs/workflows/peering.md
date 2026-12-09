@@ -107,8 +107,10 @@ A partner request arrives on the link channel and serves HERE like a tunneled re
 virtual `Peer: <partner>` account, `LocalOnly` (only this box's local models answer), key bucket
 `l:<linkID>` (per-link rate bucket), in-flight cap `RELAY_PEER_MAX_INFLIGHT` (default 16) per
 link — enforced in BOTH directions (requests this box opens toward the partner and requests the
-partner sends here, so a loud partner cannot pile unbounded serve work on this box; `0`/negative
-falls back to the federation default 16, it is not an off switch). Consumption stamps a `consumed` usage row on the virtual account with `fed_link_id=<link>`
+partner sends here, so a loud partner cannot pile unbounded serve work on this box; the same
+inbound gate guards the hub-spoke receive path since #225 — [federation.md](federation.md) →
+*Request tunnel path*; `0`/negative falls back to the federation default 16, it is not an off
+switch). Consumption stamps a `consumed` usage row on the virtual account with `fed_link_id=<link>`
 and `fed_user=<partner slug>`; the serving box's own users consuming the PARTNER's capacity stay
 plain local rows (the credit side of the cap). Spoke→hub→link transit meters a pair on the hub:
 `consumed` on the spoke's hub-side owner (no link stamp) + `served` on the virtual account

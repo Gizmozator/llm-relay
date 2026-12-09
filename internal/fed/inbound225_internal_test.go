@@ -117,15 +117,21 @@ func TestOnReqCapsBothDispatches(t *testing.T) {
 	// Collect: exactly the five excess frames must answer with the busy
 	// ResEnd, and NOTHING else may arrive on the wire while the cap holds
 	// (the two holders are parked; a single stray frame is a dispatch that
-	// ran past the cap). Budget 4×1s: generous against scheduling hiccups,
-	// short enough that a wedged pump (blocking acquire) fails fast.
+	// ran past the cap). Budget: 5 s overall, and two consecutive
+	// half-second silences end the wait — generous against scheduling
+	// hiccups mid-burst, yet a wedged pump (blocking acquire) or an
+	// uncapped tree (nothing ever answers busy) still fails in ~1 s.
 	want := map[string]bool{"s3": true, "p1": true, "p2": true, "n1": true, "n2": true}
 	got := map[string]bool{}
-	for attempt := 0; len(got) < len(want) && attempt < 4; attempt++ {
-		f, ok := nextFrame(client, time.Second)
+	budget := time.Now().Add(5 * time.Second)
+	silent := 0
+	for len(got) < len(want) && time.Now().Before(budget) && silent < 2 {
+		f, ok := nextFrame(client, 500*time.Millisecond)
 		if !ok {
-			break
+			silent++
+			continue
 		}
+		silent = 0
 		re, isEnd := f.(*ResEnd)
 		if !isEnd {
 			t.Fatalf("frame %T on the wire during the cap window: only the busy ResEnd may answer an over-cap dispatch, but one ran past the cap", f)

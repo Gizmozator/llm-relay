@@ -646,7 +646,8 @@ func (c *Conn) OpenRequest(id string) (<-chan Frame, func(), error) {
 // cap is a backpressure signal, never a queue (the caller answers the Req
 // with a busy error). Returns a release func to call when the served request
 // finishes, and false when the link is at its cap. A closed Conn reports
-// false (nothing to serve into).
+// false (nothing to serve into) — checked before AND after the claim
+// (#225, mirroring OpenRequest).
 func (c *Conn) TryAcquireInbound() (func(), bool) {
 	select {
 	case <-c.closed:
@@ -655,6 +656,21 @@ func (c *Conn) TryAcquireInbound() (func(), bool) {
 	}
 	select {
 	case c.inSem <- struct{}{}:
+		// Re-check (#225, the shape OpenRequest's scan-3 #138 re-check
+		// set): if the Conn closed between the pre-check and taking the
+		// slot, both cases above were ready and select could still pick
+		// the slot — handing a serving token to a dead Conn. Release it
+		// and report nothing to serve into; a close that lands after the
+		// re-check is a live race the caller's Done()-select contract
+		// already covers.
+		select {
+		case <-c.closed:
+			<-c.inSem
+			return nil, false
+		default:
+		}
+	case <-c.closed:
+		return nil, false
 	default:
 		return nil, false
 	}
