@@ -28,10 +28,12 @@ func retryAfter(wait time.Duration) string {
 
 // RateLimitLogin wraps the login handler with tier 1: a per-source-IP token
 // bucket guarding both password guessing and the bcrypt CPU each attempt
-// buys. A successful login (200) resets the bucket, so legitimate users are
-// never locked out by their own activity. The per-(IP, username) failure
-// backoff (tier 2) lives in Login itself — only the handler knows the
-// username and which outcomes were credential failures.
+// buys. A success (any 2xx — login answers 200, signup 201) resets the
+// bucket, so legitimate users are never locked out by their own activity.
+// The band is deliberately 2xx and NOT "anything below 4xx": a 3xx from a
+// misconfigured proxy is not a success signal (#231). The per-(IP, username)
+// failure backoff (tier 2) lives in Login itself — only the handler knows
+// the username and which outcomes were credential failures.
 func (s *Server) RateLimitLogin(next func(http.ResponseWriter, *http.Request)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := ratelimit.SourceIP(r, s.TrustProxy)
@@ -47,7 +49,7 @@ func (s *Server) RateLimitLogin(next func(http.ResponseWriter, *http.Request)) h
 		}
 		limitRecorder := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next(limitRecorder, r)
-		if limitRecorder.status == http.StatusOK {
+		if limitRecorder.status >= 200 && limitRecorder.status < 300 {
 			s.loginLimiter().Reset(key)
 		}
 	})

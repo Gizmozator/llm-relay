@@ -8,7 +8,7 @@ In-process token buckets (`ratelimit.Store`, `StoreMax=65536` buckets, TTL sweep
 
 | tier | guards | key | rate/burst env `RATELIMIT_*` | notes |
 |---|---|---|---|---|
-| 1a Login | `POST /api/auth/login`, `POST /api/signup` | src IP | `LOGIN_RATE/BURST` 0.2/10 | 200 response resets bucket |
+| 1a Login | `POST /api/auth/login`, `POST /api/signup` | src IP | `LOGIN_RATE/BURST` 0.2/10 | 2xx response resets bucket (signup answers 201 — a bare-200-only refund locked honest households out, #231) |
 | 1b Connect | `/federation/v1/*` (PeerAuth), `/remote/v1/connect` (RemoteAuth), shared store | src IP | `CONNECT_RATE/BURST` 0.2/10 | success consumes a credit, **no reset** — time is the only refill, so one valid token cannot subsidize a failed-lookup flood from its own IP (#74); the peering gate (`PeerConnectLimit`) shares the store and never reset it |
 | 2 Lockout | login failures | IP+NUL+username | `LOGIN_LOCK_AFTER`=5, `LOGIN_LOCK_SECONDS`=30 | see below |
 | 3a V1IP | public `/v1/` pre-auth (`PathPrefix` scope; `/mcp` rides the same bucket — its authKey pays a hash + DB lookup per request, #40; `/healthz` + machine channels exempt) | src IP | `V1_IP_RATE/BURST` 100/200 | |

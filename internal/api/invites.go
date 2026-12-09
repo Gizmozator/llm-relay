@@ -180,8 +180,8 @@ func undoSignup(s *Server, user *store.User) {
 
 // Signup serves POST /api/signup — the public, invite-gated registration
 // (ticket #25). No auth; the route wraps it in RateLimitLogin, so code
-// guessing shares the per-IP login budget (the wrapper resets the bucket
-// only on a bare 200; signup answers 201, so a success never refills it).
+// guessing shares the per-IP login budget (the wrapper refunds on any 2xx,
+// so a successful 201 signup restores the full budget — #231).
 // Registration is closed without a live code: the invite gate runs before
 // the username is even looked at, so a caller without one cannot probe
 // usernames or burn bcrypt on the attempt.
