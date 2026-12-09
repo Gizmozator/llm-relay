@@ -255,6 +255,12 @@ func (s *Server) ChatCompletions(w http.ResponseWriter, r *http.Request, c *auth
 		"stream":   true,
 	})
 	if err != nil {
+		// Sibling parity (#255): every other failure exit of this handler
+		// logs before its 500. Unreachable through HTTP today — the guard
+		// above already forced in.Messages through the same JSON validation
+		// the marshal repeats — but a loosened guard must not cost the
+		// operator the trace on exactly the path that needs it.
+		log.Printf("api: chat forward marshal failed: %v", err)
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
