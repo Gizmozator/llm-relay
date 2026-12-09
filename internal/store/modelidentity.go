@@ -124,6 +124,12 @@ func modelIdentityForeign(q rowQuerier, uid string, backendID int64) (bool, erro
 // empty uid is vacuously OK (nothing claimed, nothing to refuse) and writes
 // nothing.
 //
+// The pairing is STRUCTURAL, not conventional (#223 ocr): a non-nil error is
+// ALWAYS returned with false, so a verdict-first reader can never mistake a
+// failed durable write for an accepted claim and cache a UUID the durable
+// table does not hold. true is returned only when the row was recorded (or
+// there was nothing to record).
+//
 // The local creation paths (store.go) do NOT go through here: they mint a
 // fresh UUID from newModelUID, which cannot collide with a peer's claim.
 func upsertFedModelIdentity(q dbExec, uid string, modelID, backendID int64) (bool, error) {
@@ -137,5 +143,8 @@ func upsertFedModelIdentity(q dbExec, uid string, modelID, backendID int64) (boo
 	if foreign {
 		return false, nil
 	}
-	return true, upsertModelIdentity(q, uid, modelID)
+	if err := upsertModelIdentity(q, uid, modelID); err != nil {
+		return false, err
+	}
+	return true, nil
 }
