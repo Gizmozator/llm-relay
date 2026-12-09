@@ -351,7 +351,7 @@ func (m *Manager) serveFrame(c *Conn, peer *store.Peer, origin int64, connID int
 	// panic never double-answers.
 	defer func() {
 		if r := recover(); r != nil {
-			m.opts.Log.Printf("fed: serve %s panicked: %v\n%s", req.ID, r, debug.Stack())
+			m.opts.Log.Printf("fed: serve %q panicked: %v\n%s", req.ID, r, debug.Stack())
 			_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: "internal error"})
 		}
 	}()
@@ -402,7 +402,7 @@ func (m *Manager) servePeerFrame(c *Conn, linkID int64, req *Req) {
 	// recover, and the link lookup runs before runServed's own guard.
 	defer func() {
 		if r := recover(); r != nil {
-			m.opts.Log.Printf("fed peering: serve %s panicked: %v\n%s", req.ID, r, debug.Stack())
+			m.opts.Log.Printf("fed peering: serve %q panicked: %v\n%s", req.ID, r, debug.Stack())
 			_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: "internal error"})
 		}
 	}()
@@ -518,7 +518,7 @@ func (m *Manager) runServed(c *Conn, fs *proxy.FedServe, req *Req) {
 			// and this frame crosses the tunnel to the peer — the peer gets
 			// a generic string; the full value (with stack) stays in the
 			// local log, server-side only (#84, mirroring the remote side).
-			m.opts.Log.Printf("fed: served request %s panicked: %v\n%s", req.ID, r, debug.Stack())
+			m.opts.Log.Printf("fed: served request %q panicked: %v\n%s", req.ID, r, debug.Stack())
 			_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: "internal error"})
 			return
 		}
@@ -573,7 +573,7 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 	var release func() // the target's in-flight slot, once OpenRequest holds it
 	defer func() {
 		if r := recover(); r != nil {
-			m.opts.Log.Printf("fed: transit %s panicked: %v\n%s", req.ID, r, debug.Stack())
+			m.opts.Log.Printf("fed: transit %q panicked: %v\n%s", req.ID, r, debug.Stack())
 			m.unregisterTransit(req.ID)
 			if release != nil {
 				release()
@@ -798,7 +798,7 @@ func (m *Manager) pumpTransit(from *Conn, fromPeer int64, req *Req, ch <-chan Fr
 	// process. Runs before the cleanup defer above (LIFO).
 	defer func() {
 		if r := recover(); r != nil {
-			m.opts.Log.Printf("fed: transit pump %s panicked: %v\n%s", req.ID, r, debug.Stack())
+			m.opts.Log.Printf("fed: transit pump %q panicked: %v\n%s", req.ID, r, debug.Stack())
 			if from != nil && !from.Closed() {
 				// Generic on the wire (#84): the panic value stays in the
 				// log line above, never crosses the tunnel to the requester.
@@ -968,19 +968,19 @@ func (m *Manager) meterTransit(fromPeer, targetPeer int64, mt *transitMeter) {
 		tok, ok = proxy.ExtractUsage(endpoint, mt.tail.bytes())
 	}
 	if !ok {
-		m.opts.Log.Printf("fed: transit %s: no usage in response, no ledger rows", mt.path)
+		m.opts.Log.Printf("fed: transit %q: no usage in response, no ledger rows", mt.path)
 		return
 	}
 	var in struct {
 		Model string `json:"model"`
 	}
 	if err := json.Unmarshal(mt.reqBody, &in); err != nil || in.Model == "" {
-		m.opts.Log.Printf("fed: transit %s: request model name unreadable, no ledger rows", mt.path)
+		m.opts.Log.Printf("fed: transit %q: request model name unreadable, no ledger rows", mt.path)
 		return
 	}
 	mdl, err := store.FedPeerModel(m.db, targetPeer, in.Model)
 	if err != nil || mdl == nil {
-		m.opts.Log.Printf("fed: transit %s: no materialized row for %q on peer %d: %v",
+		m.opts.Log.Printf("fed: transit %q: no materialized row for %q on peer %d: %v",
 			mt.path, in.Model, targetPeer, err)
 		return
 	}
@@ -1082,19 +1082,19 @@ func (m *Manager) meterTransitLink(fromPeer, linkID int64, mt *transitMeter) {
 		tok, ok = proxy.ExtractUsage(endpoint, mt.tail.bytes())
 	}
 	if !ok {
-		m.opts.Log.Printf("fed peering: transit %s: no usage in response, no ledger rows", mt.path)
+		m.opts.Log.Printf("fed peering: transit %q: no usage in response, no ledger rows", mt.path)
 		return
 	}
 	var in struct {
 		Model string `json:"model"`
 	}
 	if err := json.Unmarshal(mt.reqBody, &in); err != nil || in.Model == "" {
-		m.opts.Log.Printf("fed peering: transit %s: request model name unreadable, no ledger rows", mt.path)
+		m.opts.Log.Printf("fed peering: transit %q: request model name unreadable, no ledger rows", mt.path)
 		return
 	}
 	mdl, err := store.LinkModel(m.db, linkID, in.Model)
 	if err != nil || mdl == nil {
-		m.opts.Log.Printf("fed peering: transit %s: no materialized row for %q on link %d: %v",
+		m.opts.Log.Printf("fed peering: transit %q: no materialized row for %q on link %d: %v",
 			mt.path, in.Model, linkID, err)
 		return
 	}

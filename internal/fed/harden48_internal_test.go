@@ -308,7 +308,7 @@ func TestTransitFrameRecoverAnswersRequester(t *testing.T) {
 		served: map[string]context.CancelFunc{}, transit: map[string]*transitRoute{}}
 	m.transitFrame(9, 1, &Req{T: TReq, ID: "r1", TargetPeer: 7,
 		Path: "/v1/chat/completions", Body: []byte(`{"model":"m"}`)})
-	if !strings.Contains(buf.String(), "transit r1 panicked") {
+	if !strings.Contains(buf.String(), `transit "r1" panicked`) {
 		t.Fatalf("no recover logged:\n%s", buf.String())
 	}
 	if m.takeTransit("r1") != nil {
@@ -351,7 +351,7 @@ func TestTransitPumpRecover(t *testing.T) {
 	ch <- &ResBody{T: TResBody, ID: "r1", Data: []byte(`{"usage":{"prompt_tokens":5,"completion_tokens":2}}`)}
 	ch <- &ResEnd{T: TResEnd, ID: "r1"}
 	m.pumpTransit(from, 9, req, ch, nil, nil, mt, release) // synchronous
-	if !strings.Contains(buf.String(), "transit pump r1 panicked") {
+	if !strings.Contains(buf.String(), `transit pump "r1" panicked`) {
 		t.Fatalf("no pump recover logged:\n%s", buf.String())
 	}
 	if m.takeTransit("r1") != nil {
