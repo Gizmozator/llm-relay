@@ -166,10 +166,27 @@ func (m *Manager) mutatePeerLinks(fn func(map[int64]*peerLinkState)) {
 	m.peerLinks.Store(&next)
 }
 
+// setPeerLinkConn publishes linkID's channel. When it REPLACES a live
+// one, the displaced conn is closed AFTER the registry write, off-lock
+// (#234): dropped without Close it is an orphan — clearPeerLinkConn's
+// identity check (which must keep a dying old channel from evicting the
+// fresh one) makes it unreachable by its own death path, by kick, and by
+// closePeerLinksAndWait, so a partner holding both sockets leaks a
+// websocket + pumps per replacement. Close is safe here: it takes no
+// registry lock (never deadlocks against the mutate) and the orphan's
+// death path then hits the same identity check and no-ops, so the async
+// close cannot evict the new entry either.
 func (m *Manager) setPeerLinkConn(linkID int64, c *Conn, partnerName, ver string) {
+	var old *Conn
 	m.mutatePeerLinks(func(s map[int64]*peerLinkState) {
+		if st, ok := s[linkID]; ok {
+			old = st.conn
+		}
 		s[linkID] = &peerLinkState{linkID: linkID, conn: c, partnerName: partnerName, version: ver}
 	})
+	if old != nil && old != c {
+		go old.Close(websocket.StatusNormalClosure, "superseded")
+	}
 }
 
 // clearPeerLinkConn drops the entry only if it still names c (a replaced
