@@ -554,6 +554,19 @@ func completionTextStats(endpoint string, body []byte) (chars, words int64) {
 	return chars, words
 }
 
+// requestBodyChars counts the RUNES of a request body — the unit
+// EstimateTokens' prompt parameter takes. Every text-measuring helper in
+// this package counts runes (utf8.RuneCountInString: moderationsInputChars,
+// completionTextStats, flattenContent), while the pre-#257 fallbacks passed
+// int64(len(body)) — BYTES of the whole request JSON — so a UTF-8 multibyte
+// payload (CJK) inflated its prompt estimate up to ~3×. Only the UNIT
+// aligns: whole-body coarseness (the JSON envelope included) is the
+// fallback's designed bluntness, unchanged — an ASCII body meters
+// identically before and after (bytes == runes there).
+func requestBodyChars(body []byte) int64 {
+	return int64(utf8.RuneCountInString(string(body)))
+}
+
 // EstimateTokens is the fallback when upstream reports no usage: ~4 chars per
 // token, plus a word-count floor for short completions.
 func EstimateTokens(promptChars, completionTextChars, completionWords int64) pricing.Tokens {
