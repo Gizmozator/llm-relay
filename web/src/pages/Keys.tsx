@@ -217,8 +217,19 @@ export default function KeysPage() {
     if (!begin(`peer-${id}`, 'rotate')) return;
     try {
       const r = await api.rotateMyPeer(id);
+      // The token is shown once, so it is handed over as soon as it is minted —
+      // the awaited refresh below must not delay it behind a round-trip.
       setShown({ title: `Token rotated — ${peerName}`, secret: r.token });
-      peers.reload();
+      // Awaited refresh INSIDE the guard, deletePeer's exact ordering (#141):
+      // end() in the finally releases the row only once the re-read settles, so
+      // a second action cannot interleave with it, and a failed re-read is a
+      // stale table said out loud through the shared helper — not a discarded
+      // promise over a row that still shows the pre-rotate token state.
+      try {
+        await peers.reloadAsync();
+      } catch (e: unknown) {
+        staleRefresh(toast, 'Server token rotated', e);
+      }
     } catch (err: unknown) {
       toast.push('error', errMsg(err));
     } finally {
