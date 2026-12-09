@@ -191,9 +191,16 @@ func rewriteRespModel(body []byte, name string) []byte {
 	// duplicate the lexical marker count cannot see (#224: the scan refuses
 	// past maxScanDepth while encoding/json still decodes and folds the body,
 	// so the raw bytes would ride out with both keys and a first-wins client
-	// would read the earlier one) — force the collapse. Marker-only refusals
-	// keep the lexical guard: for them it is exact, and forcing there would
-	// re-encode payloads the defect never touched.
+	// would read the earlier one) — force the collapse. The probe is
+	// deliberately BROAD: it is a bare \u006 Contains that fires on any
+	// in-band escape anywhere in the body, string values included ("\u006e"
+	// for 'n' is something upstream encoders do emit), so a clean deep body
+	// whose only escapes sit in values pays the re-encode too — a deliberate
+	// fail-safe on the refusal branch, not a claim that the probe sees
+	// duplicates. Do NOT narrow the band to the letters of "model": smuggling
+	// payloads escape arbitrary letters, and a narrower probe re-opens #224.
+	// Marker-only refusals keep the lexical guard: for them it is exact, and
+	// forcing there would re-encode payloads the defect never touched.
 	return rewriteRespModelMapForce(body, name, hasEscapedModelAttributeProbe(body))
 }
 
