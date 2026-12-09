@@ -61,6 +61,22 @@ const (
 // any "Federation - <x>" / "Peer: <x>" name could shadow a real identity —
 // those names are not enumerable at signup time. Matching is exact-case for
 // the same reason the fold is: labels are compared as strings.
+//
+// Residual reach, quantified and adjudicated document-only (#257): the rule
+// gates every API username writer (signup, admin create, both rename
+// paths), but NOT the env bootstrap — cmd/llm-relay/main.go deliberately
+// does not mirror it (ADMIN_USERNAME is the operator's own word on an empty
+// database, and refusing to boot would be the harsher failure than a Usage
+// page that folds two buckets) — and accounts created before #150 shipped
+// (v0.5.0) can still squat a reserved label. If one exists WITH usage rows,
+// summarizeByUser folds its buckets into the identity row while the id-keyed
+// fairness ledger keeps them apart: the two pages disagree, this ticket's
+// closing class. No such row is known, and none is detectable from here.
+// The repair needs no code: renaming the account through any validated
+// writer re-folds every historical bucket at once, because labels resolve
+// from the users table at READ time — which is why a defensive read-side
+// fold or a data migration were rejected as disproportionate to a
+// self-service, operator-owned state.
 func ReservedUserLabel(name string) bool {
 	switch {
 	case name == SpokeFedUser, name == FedVirtualUser, name == DeletedUserLabel:
