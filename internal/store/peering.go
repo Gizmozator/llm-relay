@@ -801,6 +801,11 @@ func PeerLinkShare(ctx context.Context, db *sql.DB, linkID int64) (modelIDs, gro
 	if err := mrows.Err(); err != nil {
 		return nil, nil, err
 	}
+	// #267: close between the phases even though exhaustion already released
+	// the connection (database/sql closes drained rows at io.EOF) — the tx
+	// sibling peerLinkShareTx has always done this, and an explicit close
+	// keeps the one-connection-at-a-time shape textual, not just semantic.
+	mrows.Close()
 	grows, err := db.QueryContext(ctx, `SELECT group_id FROM peering_share_groups WHERE link_id=? ORDER BY group_id`, linkID)
 	if err != nil {
 		return nil, nil, err
@@ -849,6 +854,7 @@ func PeerLinkShareCandidates(ctx context.Context, db *sql.DB) (models, groups []
 	if err := mrows.Err(); err != nil {
 		return nil, nil, err
 	}
+	mrows.Close() // #267: explicit phase boundary — see PeerLinkShare
 	grows, err := db.QueryContext(ctx, `SELECT id, name, enabled FROM model_groups
 		WHERE federated=0 ORDER BY name`)
 	if err != nil {
@@ -891,6 +897,7 @@ func PeerLinkSharedRows(ctx context.Context, db *sql.DB, linkID int64) (models, 
 	if err := mrows.Err(); err != nil {
 		return nil, nil, err
 	}
+	mrows.Close() // #267: explicit phase boundary — see PeerLinkShare
 	grows, err := db.QueryContext(ctx, `SELECT g.id, g.name, g.enabled FROM model_groups g
 		JOIN peering_share_groups s ON s.group_id=g.id WHERE s.link_id=? ORDER BY g.name`, linkID)
 	if err != nil {
