@@ -22,7 +22,8 @@ itself can never become the DoS, and every denial carries a truthful
 
 Behaviour notes:
 
-- **Login**: a successful login resets the per-IP bucket; five consecutive
+- **Login**: a successful login (or signup — any 2xx answer) resets the
+  per-IP bucket; five consecutive
   failures for one (IP, username) pair lock that pair out for 30 s,
   doubling per additional failure up to 15 min — the correct password is
   refused with 429 until the window passes, then works again.
