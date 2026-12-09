@@ -1,6 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { api, errMsg, getToken } from '../api';
+import {
+  api,
+  authHeaders,
+  CHAT_STREAM_IDLE_TIMEOUT_MS,
+  errMsg,
+  handleUnauthorized,
+  startIdleWatchdog,
+} from '../api';
 import type { ApiKey, PublicModel } from '../api';
 import { fmtMoney } from '../format';
 import { useLoad } from '../useLoad';
@@ -146,6 +153,17 @@ export default function ChatPage() {
 
     const ctrl = new AbortController();
     abortRef.current = ctrl;
+    // Idle deadline (#246): a hung socket must not hang the send forever,
+    // and a long honest generation must not be cut off mid-flight — so the
+    // bound is on SILENCE, re-armed per chunk (the proxy keepalives an idle
+    // stream every 20 s, so anything alive keeps resetting it). Expiry
+    // aborts the controller; the catch below tells the stall apart from a
+    // deliberate cancel.
+    let wentSilent = false;
+    const watchdog = startIdleWatchdog(() => {
+      wentSilent = true;
+      ctrl.abort();
+    });
     const t0 = performance.now();
     let ttftMs = 0;
     let usage: ChatUsage | null = null;
@@ -160,7 +178,7 @@ export default function ChatPage() {
       const resp = await fetch('/api/chat/completions', {
         method: 'POST',
         headers: {
-          Authorization: 'Bearer ' + (getToken() ?? ''),
+          ...authHeaders(), // token-aware, omitted when signed out — the shared policy (#246)
           'Content-Type': 'application/json',
         },
         signal: ctrl.signal,
@@ -171,6 +189,7 @@ export default function ChatPage() {
           messages: wire,
         }),
       });
+      watchdog.touch(); // response headers arrived: the connect phase is over, re-arm for the body
       if (!resp.ok) {
         let msg = `request failed (${resp.status})`;
         try {
@@ -179,6 +198,10 @@ export default function ChatPage() {
         } catch {
           /* non-JSON error body: keep the status line */
         }
+        // An expired session mid-chat is the same story as everywhere else:
+        // wipe it and fall through to login — a bare "request failed (401)"
+        // that leaves the dead session in storage is the drift #246 removes.
+        if (resp.status === 401) handleUnauthorized();
         setError(msg);
         setMessages(rollbackTurn); // roll back the turn (empty placeholder only)
         // The prompt died with the turn — put it back so a retry is a click,
@@ -194,6 +217,7 @@ export default function ChatPage() {
       let done = false;
       while (reader) {
         const { value, done: rdDone } = await reader.read();
+        watchdog.touch(); // bytes arrived (or clean EOF): re-arm the idle deadline (#246)
         if (rdDone) break;
         const ev = parse.push(dec.decode(value, { stream: true }));
         // TTFT stops at the first token of ANY kind (#89): reasoning
@@ -247,13 +271,21 @@ export default function ChatPage() {
         })),
       );
     } catch (e) {
-      if (ctrl.signal.aborted) return; // intentional cancel (Clear / unmount): no error, no rollback noise
-      setError(errMsg(e));
+      if (ctrl.signal.aborted && !wentSilent) return; // intentional cancel (Clear / unmount): no error, no rollback noise
+      // A watchdog expiry surfaces as OUR stall story, not the browser's
+      // generic abort text (#246). The rollback below still applies: a
+      // streamed partial was metered, an empty turn is dropped.
+      setError(
+        wentSilent
+          ? `Stream stalled — nothing for over ${Math.round(CHAT_STREAM_IDLE_TIMEOUT_MS / 1000)} s; the connection timed out.`
+          : errMsg(e),
+      );
       setMessages(rollbackTurn); // keep a streamed partial (it was metered), drop an empty turn
       // Same restore as the !ok path: the failed send's prompt returns to
       // the box unless a newer draft already occupies it (#140).
       setInput((cur) => (cur === '' ? text : cur));
     } finally {
+      watchdog.stop(); // never leave a stray timer behind the settled send (#246)
       if (abortRef.current === ctrl) abortRef.current = null;
       setSending(false);
     }

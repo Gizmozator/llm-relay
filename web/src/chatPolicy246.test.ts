@@ -21,9 +21,30 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import {
+  ApiError,
+  authHeaders,
+  handleUnauthorized,
+  request,
+  setUnauthorizedHandler,
+  startIdleWatchdog,
+} from './api.ts';
 
 const page = readFileSync(new URL('./pages/Chat.tsx', import.meta.url), 'utf8');
 const api = readFileSync(new URL('./api.ts', import.meta.url), 'utf8');
+
+// The session helpers read localStorage at call time, so a minimal stub is
+// installed before any of them runs (node has neither localStorage nor a real
+// server — api.test.ts documents the pattern). The key names are the storage
+// contract itself: a rename here must fail the suite, not silently drift.
+const store = new Map<string, string>();
+(globalThis as Record<string, unknown>).localStorage = {
+  getItem: (k: string) => store.get(k) ?? null,
+  setItem: (k: string, v: string) => void store.set(k, v),
+  removeItem: (k: string) => void store.delete(k),
+};
+const TOKEN_KEY = 'llmrel…oken';
+const USER_KEY = 'llmrel…user';
 
 /** Slice the source between two literal markers (fails loudly if moved). */
 function between(src: string, start: string, end: string): string {
@@ -160,4 +181,108 @@ test('the idle deadline is a SILENCE window, sized against the proxy keepalive (
   assert.ok(m, 'constant must be spelled as a number literal');
   const ms = Number(m[1].replace(/_/g, ''));
   assert.ok(ms > 20_000, `the idle window (${ms} ms) must exceed the proxy keepalive interval (20 s) or honest streams die (#246)`);
+  // The factory's DEFAULT must be the chat window — falling back to the
+  // 30 s JSON default would silently tighten the semantics this file pins
+  // (format-sensitive pin, disclosed: a reformat of the signature kills it).
+  assert.match(
+    api,
+    /idleMs: number = CHAT_STREAM_IDLE_TIMEOUT_MS/,
+    'startIdleWatchdog must default to the chat idle window, not the JSON-request default (#246)',
+  );
+});
+
+// ---- helper behaviour (rides with the fix: the helpers do not exist pre-fix,
+// the #229 forced-inversion shape — the source pins above were the RED) ----
+
+test('authHeaders omits the header with no session — never an empty bearer (#246)', () => {
+  store.clear();
+  assert.deepEqual(authHeaders(), {}, 'no token must mean NO Authorization header, not "Bearer " + ""');
+  store.set(TOKEN_KEY, 'tok123');
+  assert.deepEqual(authHeaders(), { Authorization: 'Bearer tok123' });
+  store.clear();
+});
+
+test('handleUnauthorized wipes the session and runs the handler exactly once (#246)', () => {
+  store.set(TOKEN_KEY, 'tok123');
+  store.set(USER_KEY, '{"id":1}');
+  let calls = 0;
+  const prev = setUnauthorizedHandler(() => {
+    calls += 1;
+  });
+  try {
+    handleUnauthorized();
+    assert.equal(calls, 1, 'the installed handler must run exactly once per 401');
+    assert.equal(store.has(TOKEN_KEY), false, 'the stored token must be wiped');
+    assert.equal(store.has(USER_KEY), false, 'the stored user record must be wiped');
+  } finally {
+    setUnauthorizedHandler(prev); // restore, never leave a spy wired to the global path (#140)
+  }
+  store.clear();
+});
+
+test('request() keeps its 401 contract through the extracted helper (#246)', async () => {
+  // Behavior-preservation proof for the extraction: the typed client's 401
+  // branch must keep its exact contract — same status, same message, handler
+  // run once, session wiped — now that the pair lives in handleUnauthorized().
+  store.set(TOKEN_KEY, 'tok123');
+  let calls = 0;
+  const prev = setUnauthorizedHandler(() => {
+    calls += 1;
+  });
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ error: { message: 'nope' } }), { status: 401 })) as unknown as typeof fetch;
+  try {
+    await assert.rejects(
+      request('GET', '/api/anything'),
+      (e: unknown) => e instanceof ApiError && e.status === 401 && /Session expired/.test(e.message),
+    );
+    assert.equal(calls, 1, 'the extraction must not change how often the handler runs');
+    assert.equal(store.has(TOKEN_KEY), false, 'request() 401 must still wipe the session');
+  } finally {
+    globalThis.fetch = realFetch;
+    setUnauthorizedHandler(prev);
+  }
+  store.clear();
+});
+
+test('the idle watchdog fires on silence, re-arms on touch, and dies on stop (#246)', async () => {
+  // Real timers, generous margins (windows 100 ms, sleeps 2.5-3x) so loaded
+  // CI does not flip the semantics; the whole test stays under a second.
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  // Fires when untouched — the hung-socket arm.
+  let fired = 0;
+  let wd = startIdleWatchdog(() => {
+    fired += 1;
+  }, 100);
+  await sleep(300);
+  assert.equal(fired, 1, 'a watchdog nobody touches must fire exactly once');
+  wd.stop();
+
+  // touch() re-arms: the honest-stream arm. Silence shorter than the window
+  // never fires, and the window restarts from the LAST touch — this is what
+  // keeps a long generation alive past any total-duration cap.
+  fired = 0;
+  wd = startIdleWatchdog(() => {
+    fired += 1;
+  }, 100);
+  for (let i = 0; i < 3; i++) {
+    await sleep(40);
+    wd.touch();
+  }
+  assert.equal(fired, 0, 're-arming within the window must reset the deadline');
+  await sleep(300);
+  assert.equal(fired, 1, 'after the last touch the deadline must expire');
+  wd.stop();
+
+  // stop() makes the handle inert: no late fire, touch after stop is a no-op.
+  fired = 0;
+  wd = startIdleWatchdog(() => {
+    fired += 1;
+  }, 100);
+  wd.stop();
+  wd.touch();
+  await sleep(300);
+  assert.equal(fired, 0, 'a stopped watchdog must never fire');
 });
