@@ -231,3 +231,22 @@ test('#279 scope: accumulation is per-send — send() clears the banner before s
   // the cross-send leak the per-send setError('') exists to prevent.
   assert.ok(page.includes("setError('')"), 'send() must clear the banner at start (#279)');
 });
+
+// ---- the join policy itself (rides with the fix) --------------------------
+
+test('#279 combineDropReasons: empty passthrough, dedup, distinct join', () => {
+  const join = seam['combineDropReasons'] as ((prev: string, next: string) => string) | undefined;
+  assert.equal(typeof join, 'function', 'the pure leaf must exist (#279)');
+  assert.equal(join!('', 'tail story'), 'tail story', 'an empty previous banner passes the reason through');
+  assert.equal(join!('overflow story', ''), 'overflow story', 'an empty incoming reason keeps the banner');
+  assert.equal(join!('same', 'same'), 'same', 'the identical reason reads ONCE — no compounding');
+  assert.equal(join!('  padded  ', ' same '), 'padded same', 'whitespace trims before comparing');
+  assert.equal(join!('A story.', 'B story.'), 'A story. B story.', 'distinct reasons join in arrival order, single space');
+  // The shipped member texts join into one readable banner, not a stack.
+  const a = seam['DROP_OVERFLOW_REASON'] as string;
+  const b = seam['DROP_TAIL_REASON'] as string;
+  const joined = join!(a, b);
+  assert.ok(joined.startsWith(a) && joined.includes(b), 'the double-fault banner carries both members whole');
+  assert.ok(joined.includes(`${a} ${b}`), 'the join point is a single space between the two sentences');
+  assert.equal(join!(joined, a), joined, 'a later repeat of a reason already inside the banner does not compound');
+});

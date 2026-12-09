@@ -54,6 +54,38 @@ export interface ChatStreamParser {
  *  (buf.length), the unit the buffer actually grows in. */
 export const MAX_LINE_CHARS = 1_048_576;
 
+/** The TWO member texts of the chat page's drop-banner class (#279): each
+ *  says streamed data was lost and why. Exported so the page cannot grow a
+ *  third spelling — membership in the class IS these constants plus
+ *  combineDropReasons, and both drop paths ride all three. */
+export const DROP_OVERFLOW_REASON =
+  'Stream carried more than 1M characters without a line break — not an SSE stream; the oversized data was dropped.';
+export const DROP_TAIL_REASON =
+  'The stream ended on a fragment that never parsed as a chat event — that trailing data was dropped.';
+
+/**
+ * Join two drop reasons into ONE banner text (#279). Both drop paths can
+ * fire in the SAME send — a >1M un-terminated run mid-push, then a stream
+ * that ends on an unparseable tail — and the banner channel holds one
+ * string: an unconditional second set silently REPLACED the first reason.
+ * DEDUP-JOIN: a reason already stated reads once — identity OR containment
+ * (the overflow cap re-arms, so a pathological stream raises it repeatedly,
+ * and a future reordering cannot compound a reason already inside the
+ * banner) — distinct ones concatenate in arrival order with a single space.
+ * Deliberately SCOPED to the drop class:
+ * every other setError on the page keeps overwrite semantics, because
+ * appending across classes would compound unrelated stories (a deadline
+ * notice glued to a dropped tail) — the hazard the scoping exists to
+ * avoid. Pure: node --test pins it without a DOM harness.
+ */
+export function combineDropReasons(prev: string, next: string): string {
+  const p = prev.trim();
+  const n = next.trim();
+  if (p === '') return n;
+  if (n === '' || p.includes(n)) return p;
+  return `${p} ${n}`;
+}
+
 /** A wire token count is only a count when it is a usable non-negative
  *  number (#251). Absent, null, "", booleans, NaN, ±Infinity and negatives
  *  are UNKNOWN: the old `Number(x) || 0` mapped every one of them to a
