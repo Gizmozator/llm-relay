@@ -1207,7 +1207,31 @@ export function setUnauthorizedHandler(fn: () => void): () => void {
   return prev;
 }
 
+/** The ONE 401 policy: wipe the stored session, then run the installed
+ *  unauthorized handler (the auth provider boots the app back to /login).
+ *  Extracted from request()'s own branch (#246) so a surface that hand-rolls
+ *  its fetch — dashboard chat's stream, which cannot ride request() because
+ *  request() JSON-parses — logs out through the SAME implementation instead
+ *  of drifting into a bare "request failed (401)" that never ends the
+ *  session. */
+export function handleUnauthorized(): void {
+  clearSession();
+  onUnauthorized();
+}
+
 // ---------- fetch core ----------
+
+/** Build the Authorization headers under the shared policy: the header is
+ *  present ONLY when a token exists. A hand-rolled `'Bearer ' + (getToken()
+ *  ?? '')` sends an EMPTY bearer with no session, where this omits the
+ *  header entirely (#246). Content-Type stays with the caller: request()
+ *  adds it for JSON bodies, a raw fetch declares its own. */
+export function authHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {};
+  const token = getToken();
+  if (token) headers['Authorization'] = 'Bearer ' + token;
+  return headers;
+}
 
 type Query = Record<string, string | number | undefined | null>;
 
@@ -1228,6 +1252,80 @@ export const BENCHMARK_TIMEOUT_MS = 11 * 60_000;
 /** CSV export budget: the export streams up to 50 000 rows; generous, but
  *  the raw-fetch path must not hang the Export button forever either. */
 export const EXPORT_TIMEOUT_MS = 5 * 60_000;
+
+/** Dashboard-chat IDLE deadline (#246) — a SILENCE window, not a total cap,
+ *  and it governs ONLY the POST-header phase: once response headers have
+ *  reached the browser the relay is streaming, and while upstream is silent
+ *  it injects a ": keepalive" SSE comment at least every 20 s (proxy.go
+ *  keepaliveInterval), so an honest generation emits bytes every ≤20 s no
+ *  matter how long it runs — and any FIXED TOTAL bound (the
+ *  AbortSignal.timeout shape) would kill slow-but-alive replies, the
+ *  honest-arm trap class of #229/#235. Six missed keepalives of total
+ *  silence AFTER headers means the socket died mid-stream; it never means
+ *  the model is thinking. The value is also generous against the product's
+ *  own patience: ordinary endpoints die at 30 s (DEFAULT_REQUEST_TIMEOUT_MS),
+ *  so two minutes of NOTHING is already far above what a dashboard call
+ *  tolerates anywhere else. The PRE-header phase — admission queue walk,
+ *  dial/TLS, upstream header wait — has no keepalive guarantee at all and is
+ *  bounded separately by {@link CHAT_CONNECT_TIMEOUT_MS}. */
+export const CHAT_STREAM_IDLE_TIMEOUT_MS = 120_000;
+
+/** Dashboard-chat CONNECT budget (#246 review round): the ceiling on TOTAL
+ *  silence before the first response header reaches the browser. Nothing is
+ *  keepalived pre-header — the proxy writes nothing until copyStream's first
+ *  flush — and two DESIGNED phases can be silent for minutes there: the
+ *  admission queue walk (server-capped by QUEUE_MAX_WAIT_SECONDS, default
+ *  300 s, env-tunable — internal/config/config.go, admission.MaxWait bounds
+ *  the WHOLE walk via proxy.go's admissionDeadline) and the upstream leg
+ *  (dial + TLS handshake, 10 s each; the response-header wait itself is
+ *  unbounded server-side). 360 s ≈ the 300 s queue cap + dial/TLS + walk
+ *  margin, hardcoded per the DEFAULT_REQUEST_TIMEOUT_MS precedent — no new
+ *  config surface. COUPLING (honest residual): an operator raising
+ *  QUEUE_MAX_WAIT_SECONDS above ~340 s can push an honest queued completion
+ *  past this budget, and an engine holding headers forever dies here — this
+ *  is a BOUND on pre-header silence, not a liveness proof. */
+export const CHAT_CONNECT_TIMEOUT_MS = 360_000;
+
+/** The two-phase stream deadline for a chat completion (#246 review round):
+ *  armed on creation with the CONNECT budget, switched to the per-chunk IDLE
+ *  window by headersArrived() when the response headers land, re-armed by
+ *  touch() whenever a chunk arrives, fires onExpire() once the ACTIVE phase's
+ *  silence exceeds its budget, and goes inert on stop() — which the consumer
+ *  MUST call when the stream settles, or a timer outlives the send.
+ *  Deliberately NOT an AbortSignal.timeout: that shape bounds TOTAL duration
+ *  and aborts the response body mid-generation. Both budgets are
+ *  parameterizable so the phase boundaries are unit-testable without real
+ *  minute-long waits. */
+export function startStreamDeadline(
+  onExpire: () => void,
+  connectMs: number = CHAT_CONNECT_TIMEOUT_MS,
+  idleMs: number = CHAT_STREAM_IDLE_TIMEOUT_MS,
+): { headersArrived(): void; touch(): void; stop(): void } {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let stopped = false;
+  let budget = connectMs;
+  const arm = () => {
+    if (stopped) return;
+    if (timer !== null) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      onExpire();
+    }, budget);
+  };
+  arm();
+  return {
+    headersArrived: () => {
+      budget = idleMs;
+      arm();
+    },
+    touch: arm,
+    stop: () => {
+      stopped = true;
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+    },
+  };
+}
 
 /** The abort shapes AbortSignal.timeout produces (TimeoutError in browsers,
  *  AbortError on some engines/paths). */
@@ -1270,9 +1368,7 @@ function withQuery(path: string, query?: Query): string {
 export async function request<T>(method: string, path: string, opts: RequestOptions = {}): Promise<T> {
   const url = withQuery(path, opts.query);
 
-  const headers: Record<string, string> = {};
-  const token = getToken();
-  if (token) headers['Authorization'] = 'Bearer ' + token;
+  const headers = authHeaders(); // the shared token-aware build (#246)
   if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
 
   // AbortSignal.timeout (ticket #41): without a deadline a hung socket
@@ -1297,8 +1393,7 @@ export async function request<T>(method: string, path: string, opts: RequestOpti
   }
 
   if (res.status === 401 && !path.endsWith('/auth/login') && !opts.noSessionClear) {
-    clearSession();
-    onUnauthorized();
+    handleUnauthorized(); // the ONE logout path — chat's raw fetch calls it too (#246)
     throw new ApiError('Session expired — please log in again.', 401);
   }
 
