@@ -215,9 +215,11 @@ func assertNoPublicModelName(q txLike, name string) error {
 	return assertNoPublicModelNameExcept(q, name, nil)
 }
 
-// assertNoPublicModelNameExcept is the same check with an exemption set (ids
-// of models that just left the group in the same transaction: their public
-// visibility is the call's own doing, not an external claim).
+// assertNoPublicModelNameExcept is the same check with an exemption set: ids
+// whose rows are the group's own business — current members, plus departures
+// this call's restore left NON-public (#233). A row restored TO public is an
+// external claim and is deliberately NOT exemptable here; callers build the
+// set (UpdateGroup is the only one).
 func assertNoPublicModelNameExcept(q txLike, name string, except map[int64]bool) error {
 	var n int
 	var err error
@@ -797,17 +799,36 @@ func UpdateGroup(db *sql.DB, id int64, name *string, enabled *bool, members []Gr
 			return nil, err
 		}
 	}
-	// Exemption set for both ownership checks below: departing members
-	// (was) PLUS current members. A current member's row belongs to the
-	// group — membership keeps it internal, but the admin visibility editor
-	// may re-expose it (the plan's "admin may re-expose"); that row is not
-	// an external claim on the group's name, and counting it would wedge
-	// the enable path over the group's own member (409 "group name taken"
-	// for a row the group legitimately owns). External public same-name
-	// rows — e.g. an AddModels import — still block.
+	// Exemption set for both ownership checks below: current members PLUS
+	// departed members whose FINAL visibility this call left non-public.
+	// A current member's row belongs to the group — membership keeps it
+	// internal, but the admin visibility editor may re-expose it (the plan's
+	// "admin may re-expose"); that row is not an external claim on the
+	// group's name, and counting it would wedge the enable path over the
+	// group's own member (409 "group name taken" for a row the group
+	// legitimately owns). A DEPARTED member is exempt only while the restore
+	// left it hidden (#233): the old law exempted every departed id from the
+	// raw `was` key set, so one call renaming the group onto a departing
+	// member's name slipped past both checks and committed a serving group
+	// shadowing a public same-name row — the very state "External public
+	// same-name rows ... still block" documents as refused, and the two-call
+	// flow (drop first, rename second) already refused. Final visibility,
+	// read from the row, is the law — not the recorded pre-join value: a
+	// #136 departure from an exposed pool goes public despite an internal
+	// record and must block like any other public claim. External public
+	// same-name rows — e.g. an AddModels import — still block.
 	except := map[int64]bool{}
 	for mid := range was {
-		except[mid] = true
+		var vis string
+		if err := tx.QueryRow(`SELECT visibility FROM models WHERE id=?`, mid).Scan(&vis); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue // member row gone: cannot shadow a name, exemption moot
+			}
+			return nil, err
+		}
+		if vis != "public" {
+			except[mid] = true
+		}
 	}
 	mrows, err := tx.Query(`SELECT model_id FROM model_group_members WHERE group_id=?`, id)
 	if err != nil {
@@ -830,12 +851,12 @@ func UpdateGroup(db *sql.DB, id int64, name *string, enabled *bool, members []Gr
 	// that renames onto a public model's name AND claims that model as a
 	// member in the same call must pass (the member is internal by then);
 	// a rename that would shadow a still-public model fails here, not only
-	// at enable time. Departing members (was) are exempt for the same
-	// reason as the post-condition below: their public visibility is this
-	// call's own flip — typical when members carry the group's future
-	// name — not an external claim. A no-op rename (UI PUT echoing the
-	// current name) is not a transition and must pass even when the group
-	// already shadows a public same-name import row.
+	// at enable time. A departure is exempt only while its restore leaves it
+	// non-public (#233): a member restored TO public is an external claim on
+	// the new name again — "this call's own flip" produced that publicity,
+	// but the guard exists to refuse exactly the resulting shadow. A no-op
+	// rename (UI PUT echoing the current name) is not a transition and must
+	// pass even when the group already shadows a public same-name import row.
 	if name != nil && strings.TrimSpace(*name) != prevName {
 		if err := assertNoPublicModelNameExcept(tx, strings.TrimSpace(*name), except); err != nil {
 			return nil, err
@@ -881,10 +902,10 @@ func UpdateGroup(db *sql.DB, id int64, name *string, enabled *bool, members []Gr
 	// Only then does a public same-name model go from resolvable to
 	// silently shadowed; a group that stays unable to serve shadows
 	// nothing (ResolveTarget's fall-through keeps the model resolvable),
-	// so edits on it must pass. Departing and current members (except) are
-	// exempt: their rows are the group's own, and the fall-through handles
-	// the resulting shadow deterministically (group wins while it has an
-	// eligible member, the model while it does not).
+	// so edits on it must pass. Current members and departures restored to
+	// hidden (except, #233) are exempt: those rows are the group's own, and
+	// the fall-through handles the resulting shadow deterministically (group
+	// wins while it has an eligible member, the model while it does not).
 	var finalName string
 	var finalEnabled int
 	if err := tx.QueryRow(`SELECT name, enabled FROM model_groups WHERE id=?`, id).Scan(&finalName, &finalEnabled); err != nil {
