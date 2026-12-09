@@ -36,6 +36,17 @@ func (s *Server) AdminListInvites(w http.ResponseWriter, r *http.Request, c *aut
 	writeJSON(w, http.StatusOK, map[string]any{"invites": invites})
 }
 
+// inviteNow is the guard's clock (#266): the injected InviteNow seam when a
+// test set one, the wall clock otherwise. The single reader keeps the seam's
+// blast radius at exactly the expiry decision it hardens — no other handler
+// consults it.
+func (s *Server) inviteNow() time.Time {
+	if s.InviteNow != nil {
+		return s.InviteNow()
+	}
+	return time.Now()
+}
+
 func (s *Server) AdminCreateInvite(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	var in struct {
 		Label     *string `json:"label"`
@@ -74,7 +85,9 @@ func (s *Server) AdminCreateInvite(w http.ResponseWriter, r *http.Request, c *au
 		// ~0.99 s into it — and the store stamps its own now() at INSERT,
 		// so the code was dead-on-arrival whenever the insert landed after
 		// the second rolled over (a busy SQLite needs no malice at all).
-		now := time.Now().UTC()
+		// The clock is read through the InviteNow seam (#266) so the
+		// boundary verdict is deterministic under test; nil = wall clock.
+		now := s.inviteNow().UTC()
 		t = t.UTC().Truncate(time.Second)
 		if !t.After(now.Add(time.Second)) {
 			writeErr(w, http.StatusBadRequest, "expires_at must be in the future")
