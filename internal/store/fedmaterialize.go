@@ -683,9 +683,11 @@ type FedModelInput struct {
 	// materialized model, it stores what the wire carries. The upsert
 	// matches an existing row on it FIRST (a canonical-name change then
 	// follows the identity instead of orphaning it), and writes it to
-	// models.model_uid + model_identity in the same tx. "" = the frame
-	// carries no identity (a pre-#169 sender): no UUID arm, no identity
-	// row — today's name/alias/legacy matching, byte for byte.
+	// models.model_uid + model_identity in the same tx — verdict-aware
+	// since #223: a UUID already claimed by another backend's row (#171)
+	// is refused and lands in NEITHER (the row keeps no cache identity).
+	// "" = the frame carries no identity (a pre-#169 sender): no UUID arm,
+	// no identity row — today's name/alias/legacy matching, byte for byte.
 	ModelUID string
 }
 
@@ -817,6 +819,15 @@ func UpsertFedModel(db *sql.DB, backendID int64, in FedModelInput) error {
 // identity: today's name/alias/legacy matching, byte for byte. The UUID
 // arm is also exempt from the alias-arm rename-hijack guard — a row
 // reached by its own UUID belongs to the frame by construction.
+//
+// Both identity writes are VERDICT-AWARE (#223): a UUID already claimed by
+// a row on another backend (#171) is refused silently, and the refusal
+// strips the cache column too — the insert arms below are born
+// model_uid NULL, the update arms keep whatever identity the row already
+// carries. proxy.record stamps the cache column onto every usage row, so
+// a refused claim cached there would resolve the claiming peer's traffic
+// through the victim's identity in every identity-keyed fold; stripped,
+// the frame degrades to a pre-#169 frame end to end.
 //
 // The gate is receiver-side and role-agnostic: it lands on every materialized
 // row, on a hub (peer://) and on a spoke (hub://) alike — the local admin of
@@ -981,10 +992,22 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 		// identity outlived the row; this is the row it points back to) —
 		// and the UPDATE arms below write the cache column. A frame with no
 		// UUID (pre-#169 sender) writes neither: today's behaviour.
-		if in.ModelUID != "" {
-			if err := upsertFedModelIdentity(tx, in.ModelUID, rowID, backendID); err != nil {
-				return PriceGateNone, err
-			}
+		//
+		// #223: verdict-aware. A REFUSED claim (the UUID belongs to a row
+		// on another backend, #171) must not touch the cache column either:
+		// cacheUID stays NULL below, COALESCE keeps whatever identity the
+		// row legitimately carries, and the frame degrades to a pre-#169
+		// frame EVERYWHERE — durable table and cache alike. Caching a
+		// refused claim would let proxy.record stamp it onto every usage
+		// row, and every identity-keyed fold would then resolve the
+		// claiming peer's traffic through the identity it targets.
+		recorded, uerr := upsertFedModelIdentity(tx, in.ModelUID, rowID, backendID)
+		if uerr != nil {
+			return PriceGateNone, uerr
+		}
+		cacheUID := any(nullable(in.ModelUID))
+		if !recorded {
+			cacheUID = nil
 		}
 		// #168: a row the per-backend prune disabled because the provider
 		// stopped advertising it is RE-ENABLED here — the provider is
@@ -1032,7 +1055,7 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 				in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit, in.BusyThresholdPct,
 				capV, defV,
 				nullable(wantAlias), wire, fpMode, fpSchedule, fpLimit, fpSlots,
-				b2i(in.ServerOwned), provOnline, inMods, outMods, nullable(in.ModelUID),
+				b2i(in.ServerOwned), provOnline, inMods, outMods, cacheUID,
 				in.PriceIn, in.PriceOut, in.PriceCacheRead, in.PriceCacheWrite, rowID); err != nil {
 				return PriceGatePending, err
 			}
@@ -1099,7 +1122,7 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 				in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit, in.BusyThresholdPct,
 				capV, defV,
 				nullable(wantAlias), wire, fpMode, fpSchedule, fpLimit, fpSlots,
-				b2i(in.ServerOwned), provOnline, inMods, outMods, nullable(in.ModelUID), rowID); err != nil {
+				b2i(in.ServerOwned), provOnline, inMods, outMods, cacheUID, rowID); err != nil {
 				return PriceGatePending, err
 			}
 			return PriceGatePending, tx.Commit()
@@ -1117,7 +1140,7 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 			in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit, in.BusyThresholdPct,
 			capV, defV,
 			nullable(wantAlias), wire, fpMode, fpSchedule, fpLimit, fpSlots,
-			b2i(in.ServerOwned), provOnline, inMods, outMods, nullable(in.ModelUID), rowID); err != nil {
+			b2i(in.ServerOwned), provOnline, inMods, outMods, cacheUID, rowID); err != nil {
 			return PriceGateNone, err
 		}
 		// #128 rename-after-accept: this arm renames the row when the frame
@@ -1234,15 +1257,38 @@ const insertMaterializedModelCols = `INSERT INTO models(backend_id, upstream_mod
 // (models.model_uid) and the durable table (model_identity, refreshed to
 // this row's id) in the SAME tx. A frame with no UUID (pre-#169 sender)
 // writes neither: the row's model_uid stays NULL, exactly as before.
+//
+// #223: both writes are verdict-aware. A UUID already claimed by a row on
+// ANOTHER backend (#171) is REFUSED, and the refusal now strips the cache
+// column too: the verdict is read before the INSERT (the cache column
+// rides the INSERT itself) and a refused claim is recorded NOWHERE — the
+// row is born model_uid NULL, exactly like a pre-#169 frame. Caching the
+// claimed UUID would let proxy.record stamp it onto every usage row, and
+// every identity-keyed fold would resolve the claiming peer's traffic
+// through the identity it targets.
 func insertMaterializedModel(tx *sql.Tx, backendID int64, in FedModelInput,
 	wantAlias, wire string, fpMode, fpSchedule string, fpLimit, fpSlots, capV, defV int64,
 	provOnline int, inMods, outMods string, gated bool) error {
+	// #223: the claim verdict, read up front because the cache column is
+	// one of the INSERT's own values. A refused claim records nothing:
+	// recordUID "" flows to the cache column as NULL and to the identity
+	// upsert below as its no-op empty-uid case.
+	recordUID := in.ModelUID
+	if in.ModelUID != "" {
+		foreign, ferr := modelIdentityForeign(tx, in.ModelUID, backendID)
+		if ferr != nil {
+			return ferr
+		}
+		if foreign {
+			recordUID = ""
+		}
+	}
 	args := []any{backendID, in.UpstreamModel, in.Name, in.PriceIn, in.PriceOut, in.PriceCacheRead,
 		in.PriceCacheWrite, in.ContextLength, in.BenchTokPerS, in.ConcurrencyLimit,
 		orDefault(in.BusyThresholdPct, 80), capV, defV,
 		nullable(wantAlias), wire,
 		fpMode, fpSchedule, fpLimit, fpSlots, b2i(in.ServerOwned), provOnline, inMods, outMods,
-		nullable(in.ModelUID)}
+		nullable(recordUID)}
 	q := insertMaterializedModelCols
 	if gated {
 		q += `1,?,?,?,?)`
@@ -1258,7 +1304,12 @@ func insertMaterializedModel(tx *sql.Tx, backendID int64, in FedModelInput,
 	if err != nil {
 		return err
 	}
-	return upsertFedModelIdentity(tx, in.ModelUID, id, backendID)
+	// recordUID "" = nothing to record: a pre-#169 frame (no claim) or a
+	// refused one (#223). An accepted claim re-runs the #171 guard inside
+	// the same tx — a redundant-but-safe SELECT; the verdict cannot change
+	// mid-transaction.
+	_, err = upsertFedModelIdentity(tx, recordUID, id, backendID)
+	return err
 }
 
 // readPriceProposal loads one row's gate state for Accept: the stored

@@ -114,18 +114,37 @@ func modelIdentityForeign(q rowQuerier, uid string, backendID int64) (bool, erro
 // is the safe degradation — a lying peer loses identity stability for itself
 // and cannot touch anyone else's.
 //
+// The bool verdict (#223) bounds where else the claim may surface: false means
+// the UUID was REFUSED, and the caller must keep it out of the
+// models.model_uid cache column as well. The cache column is what
+// proxy.record stamps onto every usage row (ModelUID: m.ModelUID), so
+// caching a refused claim re-opens through the stamp exactly the attribution
+// theft the durable guard closes — every LEFT JOIN model_identity fold would
+// resolve the claiming peer's traffic through the identity it targets. An
+// empty uid is vacuously OK (nothing claimed, nothing to refuse) and writes
+// nothing.
+//
+// The pairing is STRUCTURAL, not conventional (#223 ocr): a non-nil error is
+// ALWAYS returned with false, so a verdict-first reader can never mistake a
+// failed durable write for an accepted claim and cache a UUID the durable
+// table does not hold. true is returned only when the row was recorded (or
+// there was nothing to record).
+//
 // The local creation paths (store.go) do NOT go through here: they mint a
 // fresh UUID from newModelUID, which cannot collide with a peer's claim.
-func upsertFedModelIdentity(q dbExec, uid string, modelID, backendID int64) error {
+func upsertFedModelIdentity(q dbExec, uid string, modelID, backendID int64) (bool, error) {
 	if uid == "" {
-		return nil
+		return true, nil
 	}
 	foreign, err := modelIdentityForeign(q, uid, backendID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if foreign {
-		return nil
+		return false, nil
 	}
-	return upsertModelIdentity(q, uid, modelID)
+	if err := upsertModelIdentity(q, uid, modelID); err != nil {
+		return false, err
+	}
+	return true, nil
 }
