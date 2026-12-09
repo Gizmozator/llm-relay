@@ -14,6 +14,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"time"
 
 	"llm-relay/internal/auth"
 	"llm-relay/internal/store"
@@ -153,6 +154,16 @@ func csvRow(r *store.UsageRow) []string {
 // deployment creates.
 var exportSlots = make(chan struct{}, 2)
 
+// exportWriteDeadline bounds how long ONE export response may sit blocked
+// in its final w.Write (#229). Generous on purpose: a capped 50k-row CSV
+// finishes in seconds even on a slow link, while a peer that stops reading
+// (slowloris) would otherwise hold one of the two export slots for as long
+// as it likes — two of those 429 the export feature for everyone. Package-
+// level so the regression pin can shorten it; the only override anywhere is
+// test-local save/restore — there is deliberately NO config or env surface
+// for this.
+var exportWriteDeadline = 60 * time.Second
+
 // UsageRequestsExport serves the CSV export of the same query: every
 // matching row (newest first) as text/csv, capped at store.RequestsExportCap
 // rows. When the cap bites, the response carries X-Export-Truncated (plus
@@ -175,7 +186,9 @@ var exportSlots = make(chan struct{}, 2)
 // logged-in user — or one script in a loop — could stack unbounded
 // ~40 MB builds until the box swapped. The semaphore below turns that
 // into an honest 429; size 2 sits above honest human use (one dashboard
-// tab, maybe two) and far below memory trouble.
+// tab, maybe two) and far below memory trouble. The final write is also
+// TIME-bounded (#229): a reader that stalls mid-download loses the rest of
+// the file at exportWriteDeadline instead of pinning its slot forever.
 func (s *Server) UsageRequestsExport(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	// One slot per in-flight export; try-acquire, never queue (a waiting
 	// client would hold its request open for an unbounded second export).
@@ -227,12 +240,28 @@ func (s *Server) UsageRequestsExport(w http.ResponseWriter, r *http.Request, c *
 		fmt.Sprintf(`attachment; filename="usage-requests-%s_%s.csv"`, f.From, f.To))
 	w.Header().Set("X-Total-Count", strconv.FormatInt(total, 10))
 	w.Header().Set("X-Export-Truncated", strconv.FormatBool(truncated))
+	// #229: bound the write instead of trusting the reader. The server runs
+	// with NO blanket WriteTimeout — deliberate, SSE must survive (see
+	// cmd/llm-relay/main.go) — so this per-response deadline is the only
+	// thing between a 0-byte reader and an export slot held forever: the
+	// write dies at expiry, the deferred release hands the slot back, and
+	// the note path below is what an honest operator sees. The slot stays
+	// held across build AND write on purpose — releasing before the write
+	// would re-open the unbounded-buffer memory hole the semaphore exists
+	// to close. An exotic ResponseWriter that cannot take a deadline is
+	// logged and served as before: the export routes ride the plain-HTTP
+	// admin listener only (HTTP/1.x, where every real writer supports it),
+	// so today this branch is unreachable in production.
+	if derr := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(exportWriteDeadline)); derr != nil {
+		log.Printf("api: usage export: write deadline unavailable (%v), serving unbounded", derr)
+	}
 	if _, werr := w.Write(buf.Bytes()); werr != nil {
 		// Headers (and maybe part of the body) are already on the wire:
 		// the status cannot change, so the file itself carries the honest
 		// note — same comment-line style as the truncation note — and the
 		// log carries the real cause for the operator. (On a client
-		// disconnect this write goes nowhere; the log is what remains.)
+		// disconnect OR an expired #229 write deadline this write goes
+		// nowhere; the log is what remains.)
 		log.Printf("api: usage export stream failed after %d rows: %v", streamed, werr)
 		fmt.Fprintf(w, "# incomplete: export stopped after %d rows (%v)\n", streamed, werr)
 		return
