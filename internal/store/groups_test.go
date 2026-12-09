@@ -1146,11 +1146,14 @@ func TestRenameWithDepartingNameCarrier(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Rename onto the members' name while one of them departs in the same
-	// call: the departing member's public flip is the call's own doing and
-	// must not block the rename.
+	// call: the departure restores m1 to its recorded pre-join 'public', so
+	// the group would commit as a serving shadow over a public same-name
+	// row — #233 corrected the old "the flip is the call's own doing"
+	// exemption: a restored-public departure is an external claim and must
+	// block (pinned in depth in rename233_test.go).
 	if _, err := store.UpdateGroup(d, g.ID, ptr("qwen3-coder"), nil,
-		[]store.GroupMemberInput{{ModelID: m2.ID, Weight: 1}}); err != nil {
-		t.Fatalf("rename onto departing member's name: %v", err)
+		[]store.GroupMemberInput{{ModelID: m2.ID, Weight: 1}}); !errors.Is(err, store.ErrExists) {
+		t.Errorf("rename onto departing-public carrier: err = %v, want ErrExists (409)", err)
 	}
 	// An external public same-name model (not a member) still blocks.
 	g2, err := store.CreateGroup(d, "pool2")
