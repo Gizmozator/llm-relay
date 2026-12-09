@@ -38,6 +38,16 @@
 // emitted: the splice's construction means the output differs from the input
 // only inside the spans it rewrote, and json.Valid means those bytes are JSON,
 // so no bug in the splice's own scanner can put a malformed chunk on the wire.
+//
+// THE REFUSAL BRANCH IS NOT BLIND (#224). The map fallback's duplicate guard is
+// lexical — it counts the literal "model" marker — so on a payload the scan
+// refused (past maxScanDepth, or malformed) an escaped duplicate could survive:
+// encoding/json still decodes such a body and folds "mo\u0064el" into "model",
+// last-wins, and when the folded value already equalled the stamp the raw bytes
+// went out with BOTH keys — a first-wins client reading the attacker's earlier
+// value. Since #224 the entry points re-check the escape probe on the refusal
+// path and force the collapse when it fires, so a repeated stamped key reaches
+// the client on neither path in any depth band.
 package proxy
 
 import (
@@ -80,6 +90,19 @@ var modelKeyMarker = []byte(`"model"`)
 // Contains.
 var escapedModelAttributeProbe = []byte(`\u006`)
 
+// hasEscapedModelAttributeProbe reports whether the payload carries the escape
+// probe at all. It is the admission's second half asked SEPARATELY from
+// admitsScan, because admitsScan must keep its marker-first short circuit on
+// the hot path (#203): a payload the marker admits never pays for the probe
+// there. The refusal branch of the rewrite is the one place that needs the
+// answer without the short circuit — the structural scan has refused and the
+// lexical duplicate count is the only guard left, and it is blind to escaped
+// spellings (#224) — and that branch is already paying a decode and a
+// re-encode, so the extra Contains is noise beside it.
+func hasEscapedModelAttributeProbe(payload []byte) bool {
+	return bytes.Contains(payload, escapedModelAttributeProbe)
+}
+
 // admitsScan is the prefilter (#31's gate, widened by #203): whether a payload
 // can carry a field the rewrite stamps, and is therefore worth looking inside.
 // Two cheap lexical halves decide admission; the structural scan decides what
@@ -98,7 +121,10 @@ var escapedModelAttributeProbe = []byte(`\u006`)
 //
 // The marker half runs first and short-circuits, so every payload the old
 // prefilter admitted is admitted by exactly the same code path as before; the
-// probe half runs only for the payloads the marker missed.
+// probe half runs only for the payloads the marker missed. Callers that need
+// to know whether escaped spellings may be present WITHOUT the short circuit
+// (the rewrite's refusal branch, #224) ask hasEscapedModelAttributeProbe
+// separately instead of widening this gate.
 func admitsScan(payload []byte) bool {
 	if i := skipWS(payload, 0); i >= len(payload) || payload[i] != '{' {
 		return false
@@ -158,7 +184,15 @@ func rewriteRespModel(body []byte, name string) []byte {
 	case spliceDuplicate:
 		return rewriteRespModelMapForce(body, name, true)
 	}
-	return rewriteRespModelMap(body, name)
+	// spliceNo: the scan refused, so nothing has verified this payload
+	// structurally. If the escape probe fired, an escaped spelling may hide a
+	// duplicate the lexical marker count cannot see (#224: the scan refuses
+	// past maxScanDepth while encoding/json still decodes and folds the body,
+	// so the raw bytes would ride out with both keys and a first-wins client
+	// would read the earlier one) — force the collapse. Marker-only refusals
+	// keep the lexical guard: for them it is exact, and forcing there would
+	// re-encode payloads the defect never touched.
+	return rewriteRespModelMapForce(body, name, hasEscapedModelAttributeProbe(body))
 }
 
 // rewriteRespModelMap is the map round-trip: parse the whole body into
@@ -172,9 +206,13 @@ func rewriteRespModelMap(body []byte, name string) []byte {
 }
 
 // rewriteRespModelMapForce is the map round-trip with the duplicate flag forced
-// on: the splice's structural scan found a repeated stamped key that the lexical
-// marker guard cannot see (an escaped key spelling, #183's documented gap), so
-// the collapse must run whether or not the marker count noticed anything.
+// on: the collapse must run whether or not the marker count noticed anything.
+// Two callers force it. The splice's structural scan found a repeated stamped
+// key that the lexical marker guard cannot see (an escaped key spelling, #183's
+// documented gap). And (#224) the scan REFUSED the payload while the escape
+// probe fired: nothing structural vouches for the body and the marker count is
+// the only duplicate guard left, so its blindness to escaped spellings is not
+// trusted there.
 func rewriteRespModelMapForce(body []byte, name string, force bool) []byte {
 	var m map[string]json.RawMessage
 	if json.Unmarshal(body, &m) != nil || m == nil {
@@ -219,7 +257,10 @@ func rewriteSSEModel(line []byte, name string) []byte {
 	case spliceDuplicate:
 		return rewriteSSEModelMapForce(line, name, true)
 	}
-	return rewriteSSEModelMap(line, name)
+	// spliceNo: the same #224 reconciliation as in rewriteRespModel — force
+	// the collapse when the escape probe fired, keep the lexical guard for
+	// marker-only refusals.
+	return rewriteSSEModelMapForce(line, name, hasEscapedModelAttributeProbe(payload))
 }
 
 // ssePayload splits one SSE line into the JSON payload behind its `data:`
@@ -703,7 +744,10 @@ func keyIs(raw []byte, want string) bool {
 // never a wrong attribution. The check is lexical, so a duplicate whose earlier
 // key spells "model" with a unicode escape inside the key is not caught here —
 // the splice's structural scan is what sees that one (#198), and it forces this
-// path to collapse through rewriteRespModelMapForce. Pinned by
+// path to collapse through rewriteRespModelMapForce. A body the scan REFUSES
+// while carrying the escape probe never leans on this count alone: the entry
+// points force the collapse for it too (#224), because past maxScanDepth the
+// scan cannot see the escaped spelling and this count cannot either. Pinned by
 // TestRewriteDuplicateModelKeyIsCollapsed, TestRewriteNestedDuplicateOnRewriteBranchIsCollapsed
 // and TestRewriteSSENestedDuplicateOnRewriteBranchIsCollapsed.
 func setModelFields(m map[string]json.RawMessage, name string) (changed bool, located int) {
