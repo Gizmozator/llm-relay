@@ -144,7 +144,43 @@ FED_PKG := ./internal/fed
 # ghcr image publish on v* tags — the -race sweep schedule stays an operator
 # habit). RACE_PKGS references FED_PKG so the fed-alone rule
 # cannot drift from the race list.
+#
+# #220 re-measured the "should internal/db join the raced set?" question with
+# numbers instead of opinions: db under -race costs ~225 s per sweep (its two
+# #207 pins own ~190 s of that even after they started sharing one 400k-row
+# seed), against ~17 s unraced. Adding db to RACE_PKGS would tax EVERY commit
+# ~208 s to move a guarantee the nightly sweep already gives within a day —
+# and #221's two full-race-only reds in db are exactly the proof that the
+# sweep catches what the selective set defers. Decision: db STAYS OUT.
+# Revisit only with new numbers.
 RACE_PKGS := $(FED_PKG) ./internal/admission ./internal/proxy ./internal/remote ./internal/store ./internal/ratelimit
+
+# #220 review round 3 — scheduling fix for the post-merge writer-pin red.
+# 461df9de's raced||plain overlap let internal/db's PLAIN phase run beside
+# four race-instrumented binaries, and #221's writer pin
+# (TestMigrate207IndexBuildSerializesWriters) went RED intermittently with
+# contradictory diagnostics at once: a build+commit measuring 191 ms —
+# versus the 7.4-7.7 s builds the BUSY arm was pinned on — and one write
+# stamped both BEFORE and AFTER the commit. The pin's two-arm logic keys on
+# wall-clock stamps milliseconds apart; in plain mode its whole body is
+# ~200 ms (warm page cache over the shared 400k-row template), and CPU
+# starvation skews each stamp independently. Standalone it is green on every
+# tree tried (orchestrator experiments: 2/2 on the merged content, 2/2 on
+# wt/220) — load-induced, not a merge regression. Fix: ISOLATED_PKGS runs
+# ALONE between the fed phase and the overlap — the #32 pattern applied to
+# db's timing-critical plain window (~17 s of critical path, accepted).
+# db STAYS OUT of RACE_PKGS (the decision above stands); this isolates its
+# SCHEDULING, not its instrumentation. Untaken seams: overlapping the raced
+# set with itself (same contention, less gain); isolating every
+# timing-sensitive package (the exposure audit found none other failing, and
+# each serial phase taxes every commit); dropping the overlap entirely
+# (regresses ci 144->164 s to solve one package's problem); pin-side
+# hardening (#222/#266 track that, and the pin is not at fault — it is
+# correctly strict; the scheduling was the defect). BOTH targets run this
+# phase ONE binary at a time: a multi-entry list passed bare to `go test`
+# would run its members concurrently via go's -p bound, silently breaking
+# the ALONE contract (round 4, OCR [5]).
+ISOLATED_PKGS := ./internal/db
 
 # Shared package-set preamble for BOTH test targets — ONE normalization for
 # one contract (review #43): go list prints MODULE paths
@@ -155,10 +191,10 @@ PKGSETS_SH := mod="$$(go list -m)"; fed="$$mod/$(patsubst ./%,%,$(FED_PKG))"; al
 
 # The #32 contract holds in BOTH test targets: fed runs alone, first, under
 # -race; .NOTPARALLEL stays. The guards go beyond non-emptiness (review #43):
-# every declared FED_PKG/RACE_PKGS entry must EXIST in the module (a
-# renamed/mistyped path fails LOUD instead of silently shrinking the raced
-# set), and fed+raced+plain must PARTITION the package list (nothing lost,
-# nothing double-counted).
+# every declared FED_PKG/ISOLATED_PKGS/RACE_PKGS entry must EXIST in the
+# module (a renamed/mistyped path fails LOUD instead of silently shrinking a
+# set), and fed+isolated+raced+plain must PARTITION the package list
+# (nothing lost, nothing double-counted) — matching the guard's own message.
 test: ## run unit tests (selective -race; test-full-race for the full sweep)
 	set -eu; \
 	$(PKGSETS_SH); \
@@ -167,9 +203,16 @@ test: ## run unit tests (selective -race; test-full-race for the full sweep)
 	for r in $$race_pkgs; do \
 	  printf '%s\n' "$$all" | grep -qxF "$$r" || { echo "make test: RACE_PKGS entry '$$r' is not a package of this module — a renamed/mistyped path would silently shrink the raced set; fix the Makefile"; exit 1; }; \
 	done; \
+	iso_pkgs=""; for r in $(patsubst ./%,%,$(ISOLATED_PKGS)); do iso_pkgs="$$iso_pkgs $$mod/$$r"; done; \
+	for r in $$iso_pkgs; do \
+	  printf '%s\n' "$$all" | grep -qxF "$$r" || { echo "make test: ISOLATED_PKGS entry '$$r' is not a package of this module — fix the Makefile"; exit 1; }; \
+	  case " $$race_pkgs " in *" $$r "*) echo "make test: '$$r' is declared both ISOLATED_PKGS and RACE_PKGS — ambiguous scheduling (alone vs overlapped); fix the Makefile"; exit 1;; esac; \
+	done; \
 	go test -race $$fed; \
+	if [ -n "$$iso_pkgs" ]; then for p in $$iso_pkgs; do go test "$$p"; done; fi; \
 	race_rest=""; plain=""; \
 	for p in $$(printf '%s\n' "$$all" | grep -vFx "$$fed"); do \
+	  case " $$iso_pkgs " in *" $$p "*) continue ;; esac; \
 	  case " $$race_pkgs " in \
 	    *" $$p "*) race_rest="$$race_rest $$p" ;; \
 	    *) plain="$$plain $$p" ;; \
@@ -180,20 +223,61 @@ test: ## run unit tests (selective -race; test-full-race for the full sweep)
 	n_all=$$(printf '%s\n' "$$all" | wc -l); \
 	set -- $$race_rest; n_race=$$#; \
 	set -- $$plain; n_plain=$$#; \
+	set -- $$iso_pkgs; n_iso=$$#; \
 	set -- $$race_pkgs; n_declared=$$#; \
-	[ $$((n_race + n_plain + 1)) -eq $$n_all ] || { echo "make test: fed+raced+plain do not partition the package list (all=$$n_all fed=1 raced=$$n_race plain=$$n_plain) — a package was lost or double-counted; refusing a partial run"; exit 1; }; \
+	[ $$((n_race + n_plain + n_iso + 1)) -eq $$n_all ] || { echo "make test: fed+isolated+raced+plain do not partition the package list (all=$$n_all fed=1 isolated=$$n_iso raced=$$n_race plain=$$n_plain) — a package was lost or double-counted; refusing a partial run"; exit 1; }; \
 	[ $$n_race -eq $$((n_declared - 1)) ] || { echo "make test: raced set lost a declared package (declared=$$n_declared incl. fed, found=$$n_race besides fed)"; exit 1; }; \
-	go test -race $$race_rest && go test $$plain
+	race_log=$$(mktemp); plain_log=$$(mktemp); \
+	trap "rm -f $$race_log $$plain_log" EXIT; \
+	go test -race $$race_rest >"$$race_log" 2>&1 & race_pid=$$!; \
+	go test $$plain >"$$plain_log" 2>&1 & plain_pid=$$!; \
+	st_race=0; st_plain=0; \
+	wait "$$race_pid" || st_race=$$?; \
+	wait "$$plain_pid" || st_plain=$$?; \
+	echo "--- raced set ($$race_rest) ---"; cat "$$race_log"; \
+	echo "--- plain set ($$plain) ---"; cat "$$plain_log"; \
+	[ "$$st_race" -eq 0 ] || exit "$$st_race"; \
+	exit "$$st_plain"
 
-# test-full-race is the pre-#43 contract — every package under -race, fed
-# alone first — on the SAME package-set machinery as `test`. Nightly gate.
+# #220: THREE ordered phases, quiet-then-overlapped: (1) fed alone under
+# -race (#32); (2) ISOLATED_PKGS alone, plain (review round 3: db's #207
+# writer pin runs on a ~200 ms plain-mode body whose millisecond-apart
+# stamps skew under CPU contention — it gets fed's treatment); (3) the raced
+# and plain sets — DISJOINT package lists — concurrently, each buffered to
+# its own log and printed in order (raced first) so a failure dump stays
+# readable, failing the target if either fails. Nothing timing-critical ever
+# overlaps anything; the overlap is strictly between phase-3's two sets. The
+# headroom claim is CALIBRATED, not absolute: measured on the 32-core dev box
+# both phases fit side by side with room to spare; a smaller runner may slow
+# the overlap's wall-clock but never its correctness — the timing-critical
+# packages are isolated by design, so contention can cost speed, never flip a
+# pin. (.NOTPARALLEL below keeps `make -j ci` from stepping on all three.)
+
+# test-full-race — every package under -race in the SAME quiet-then-rest order
+# as `test`: both targets honour ISOLATED_PKGS (round 4 closed the gap — the
+# nightly used to run db's timing-critical writer pin beside every raced
+# binary, while the RACE_PKGS record cites "#221's two full-race-only reds in
+# db" as its rationale). Phases: fed alone → each ISOLATED pkg alone,
+# sequentially (one binary at a time) → the rest concurrently under go's own
+# -p bound, with the rest EXCLUDING the isolated entries so nothing runs
+# twice. Nightly gate. Cost: db's raced window (~219 s) becomes serial
+# instead of hiding inside the pool — nightly 330 s -> 403 s (+73 s,
+# measured round 4); accepted.
 test-full-race: ## run ALL unit tests with -race (nightly / pre-release sweep)
 	set -eu; \
 	$(PKGSETS_SH); \
 	printf '%s\n' "$$all" | grep -qxF "$$fed" || { echo "make test-full-race: FED_PKG '$(FED_PKG)' is not a package of this module — fix the Makefile"; exit 1; }; \
-	rest="$$(printf '%s\n' "$$all" | grep -vFx "$$fed")"; \
+	iso_pkgs=""; for r in $(patsubst ./%,%,$(ISOLATED_PKGS)); do iso_pkgs="$$iso_pkgs $$mod/$$r"; done; \
+	for r in $$iso_pkgs; do \
+	  printf '%s\n' "$$all" | grep -qxF "$$r" || { echo "make test-full-race: ISOLATED_PKGS entry '$$r' is not a package of this module — fix the Makefile"; exit 1; }; \
+	done; \
+	rest="$$all"; \
+	for r in $$iso_pkgs; do rest=$$(printf '%s\n' "$$rest" | grep -vFx "$$r"); done; \
+	rest="$$(printf '%s\n' "$$rest" | grep -vFx "$$fed")"; \
 	[ -n "$$rest" ] || { echo "make test-full-race: excluding $$fed left NO packages — refusing to pass CI with zero tests"; exit 1; }; \
-	go test -race $$fed && go test -race $$rest
+	go test -race $$fed; \
+	if [ -n "$$iso_pkgs" ]; then for p in $$iso_pkgs; do go test -race "$$p"; done; fi; \
+	go test -race $$rest
 
 # Ticket #32 review: `make -j ci` must not overlap steps — vet compiling the
 # whole tree (or the second test step) next to the isolated fed run

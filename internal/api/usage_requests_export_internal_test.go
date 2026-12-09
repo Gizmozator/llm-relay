@@ -14,8 +14,8 @@ import (
 	"testing"
 
 	"llm-relay/internal/auth"
-	"llm-relay/internal/db"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 // failWriter records everything written but reports a write error once the
@@ -41,13 +41,7 @@ func (f *failWriter) Write(p []byte) (int, error) {
 }
 
 func TestUsageRequestsExportIncompleteNote(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/export.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "export.db")
 	defer d.Close()
 	u, err := store.CreateUser(d, "alice", "", "hash", "user")
 	if err != nil {
@@ -83,13 +77,7 @@ func TestUsageRequestsExportIncompleteNote(t *testing.T) {
 // answer honestly with 429 + Retry-After when both slots are busy, and
 // release its slot on return.
 func TestUsageRequestsExportConcurrencyCap(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/export-cap.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "export-cap.db")
 	defer d.Close()
 	u, err := store.CreateUser(d, "alice", "", "hash", "user")
 	if err != nil {

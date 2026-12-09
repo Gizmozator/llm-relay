@@ -9,8 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"llm-relay/internal/db"
 	"llm-relay/internal/proxy"
+	"llm-relay/internal/testfixture"
 )
 
 // Item 9: "usage":{} (some gateways emit it on error paths) must read as
@@ -65,13 +65,7 @@ func TestClientRefusesRedirects(t *testing.T) {
 // must answer 500 (and log), not 401 — an "invalid API key" for a broken
 // database sends the operator chasing the wrong problem.
 func TestAuthKeyDBErrorIs500(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/closed.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "closed.db")
 	h := proxy.New(d, nil, false)
 	req := httptest.NewRequest("GET", "/v1/models", nil)
 	req.Header.Set("Authorization", "Bearer sk-0123456789abcdef")

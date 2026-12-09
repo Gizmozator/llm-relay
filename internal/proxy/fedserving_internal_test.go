@@ -11,8 +11,8 @@ import (
 	"context"
 	"testing"
 
-	"llm-relay/internal/db"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 func syntheticMember(baseURL string, modelID int64) store.GroupMember {
@@ -49,14 +49,7 @@ func TestFedShareVisibleRefusesSyntheticOnALink(t *testing.T) {
 // its own origin — AND the admin's flags must admit that peer (enabled AND
 // fed_visibility all/allowlist-with-peer). The row's own state decides.
 func TestFedShareVisibleHubBorrowedFlags(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/sharegate.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
+	d := testfixture.Migrated(t, "sharegate.db")
 	mkPeer := func(name string) int64 {
 		u, err := store.CreateUser(d, name, "", "hash", "user")
 		if err != nil {

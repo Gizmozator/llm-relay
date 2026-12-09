@@ -10,18 +10,12 @@ import (
 	"time"
 
 	"llm-relay/internal/auth"
-	"llm-relay/internal/db"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 func TestLiveBucketsFixedClock(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/live.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "live.db")
 	defer d.Close()
 
 	seed := func(ts string, prompt, completion, cost int64) {
@@ -74,13 +68,7 @@ func TestLiveBucketsFixedClock(t *testing.T) {
 }
 
 func TestBusyByModelFixedClock(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/busy.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "busy.db")
 	defer d.Close()
 
 	seed := func(ts string, latency int64, model string) {
@@ -122,13 +110,7 @@ func TestBusyByModelFixedClock(t *testing.T) {
 }
 
 func TestBusyByModelScoping(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/busy2.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "busy2.db")
 	defer d.Close()
 
 	u1, err := store.CreateUser(d, "one", "", "hash", "user")
@@ -162,13 +144,7 @@ func TestBusyByModelScoping(t *testing.T) {
 }
 
 func TestLiveBucketsScoping(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/live2.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "live2.db")
 	defer d.Close()
 
 	u1, err := store.CreateUser(d, "one", "", "hash", "user")
@@ -212,13 +188,7 @@ func TestLiveBucketsScoping(t *testing.T) {
 // dashboard needs no group-aware query, only the group name in
 // model_requested (plan 2026-11-22, task 4).
 func TestSummarizeUsageModelGroupRollup(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/rollup.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "rollup.db")
 	defer d.Close()
 
 	seed := func(modelID int64, requested, upstream string, prompt, cost int64) {
@@ -287,13 +257,7 @@ func TestSummarizeUsageModelGroupRollup(t *testing.T) {
 // bounds byte-identically (callers that do not send an offset are
 // unaffected).
 func TestSummarizeUsageDayLocalMidnight(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/localday.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "localday.db")
 	defer d.Close()
 
 	seed := func(ts string) {
@@ -423,13 +387,7 @@ func fedSeed(t *testing.T, d *sql.DB) string {
 // when the row names one — and only rows whose local key row is gone
 // print "(deleted key)".
 func TestSummarizeUsageKeyGroupOrigins(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/keyorigins.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "keyorigins.db")
 	defer d.Close()
 	peerName := fedSeed(t, d)
 
@@ -463,13 +421,7 @@ func TestSummarizeUsageKeyGroupOrigins(t *testing.T) {
 // federation row to the bare "federation" marker — the same rule the detail
 // route enforces by zeroing fed_peer.
 func TestSummarizeUsageKeyGroupScopedNoPeerName(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/keyscoped.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "keyscoped.db")
 	defer d.Close()
 	peerName := fedSeed(t, d)
 
@@ -512,13 +464,7 @@ func TestSummarizeUsageKeyGroupScopedNoPeerName(t *testing.T) {
 // and fed_peer names the hosting peer, so the frontend never has to
 // guess the origin from the username.
 func TestUsageDetailKeyOriginSignals(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/keydetail.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "keydetail.db")
 	defer d.Close()
 	peerName := fedSeed(t, d)
 

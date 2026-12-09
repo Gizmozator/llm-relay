@@ -20,22 +20,15 @@ import (
 
 	"llm-relay/internal/api"
 	"llm-relay/internal/auth"
-	"llm-relay/internal/db"
 	"llm-relay/internal/ratelimit"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 // loginEnv is a minimal login-only deployment with caller-chosen tier limits.
 func loginEnv(t *testing.T, limits *ratelimit.Config, trustProxy bool) (*api.Server, *httptest.Server) {
 	t.Helper()
-	d, err := db.Open(t.TempDir() + "/rl.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "rl.db")
 	hash, _ := auth.HashPassword("goodpass123")
 	if _, err := store.CreateUser(d, "alice", "", hash, "user"); err != nil {
 		t.Fatal(err)
@@ -195,14 +188,7 @@ func TestLoginXFFHonoredWithTrust(t *testing.T) {
 // T4: the admin API throttles per user (not per socket): user A draining
 // the bucket does not lock out user B, and the denial carries Retry-After.
 func TestAdminPerUserLimit(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/adm.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "adm.db")
 	tok := func(user, pass string) string {
 		h, _ := auth.HashPassword(pass)
 		u, err := store.CreateUser(d, user, "", h, "user")

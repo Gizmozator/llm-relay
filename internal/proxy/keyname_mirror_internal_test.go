@@ -6,22 +6,14 @@
 package proxy
 
 import (
-	"path/filepath"
 	"testing"
 
-	"llm-relay/internal/db"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 func TestFedMirrorRowCarriesNoKeyName(t *testing.T) {
-	d, err := db.Open(filepath.Join(t.TempDir(), "mirror.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "mirror.db")
 
 	host, err := store.CreateUser(d, "host", "", "h-host", "user")
 	if err != nil {

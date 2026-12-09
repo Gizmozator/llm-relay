@@ -16,7 +16,7 @@ import (
 
 	"modernc.org/sqlite"
 
-	"llm-relay/internal/db"
+	"llm-relay/internal/testfixture"
 )
 
 var (
@@ -47,14 +47,7 @@ func (c intCountingConn) QueryContext(ctx context.Context, query string, args []
 
 func intMigratedDB(t *testing.T) *sql.DB {
 	t.Helper()
-	d, err := db.Open(t.TempDir() + "/int.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "int.db")
 	return d
 }
 

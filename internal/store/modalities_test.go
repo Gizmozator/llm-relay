@@ -14,20 +14,13 @@ import (
 	"strings"
 	"testing"
 
-	"llm-relay/internal/db"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 func newModalityDB(t *testing.T) *sql.DB {
 	t.Helper()
-	d, err := db.Open(t.TempDir() + "/mod.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "mod.db")
 	return d
 }
 

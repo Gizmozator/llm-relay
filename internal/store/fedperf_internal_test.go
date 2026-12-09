@@ -12,17 +12,11 @@ import (
 	"time"
 
 	"llm-relay/internal/auth"
-	"llm-relay/internal/db"
+	"llm-relay/internal/testfixture"
 )
 
 func TestFedPerfRowGuardAborts(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/fedperf-guard.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "fedperf-guard.db")
 	defer d.Close()
 
 	hash, _ := auth.HashPassword("pass1234")
@@ -63,13 +57,7 @@ func TestFedPerfRowGuardAborts(t *testing.T) {
 // drift between the two silently drops both live-telemetry folds. If someone
 // edits the mint format without the constant (or vice versa), this fails.
 func TestFedPerfLabelsRoundTripThroughExportedLayout(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/fedperf-layout.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "fedperf-layout.db")
 	defer d.Close()
 
 	hash, _ := auth.HashPassword("pass1234")

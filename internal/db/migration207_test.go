@@ -27,12 +27,14 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -84,9 +86,20 @@ const idx207Name = "idx_usage_local_ts_lat"
 // spread over the span the way a live ledger's do.
 func seed207(b testing.TB, d *sql.DB, rows, spanDays int) {
 	b.Helper()
+	if err := seed207Into(d, rows, spanDays); err != nil {
+		b.Fatal(err)
+	}
+}
+
+// seed207Into is the seeding body, returning the first failure instead of
+// calling Fatal. The shared-template builder runs it inside sync.Once, where
+// a Fatalf would Goexit out of the Once with seeded207Err unset — every
+// LATER pin would then fail on "opening template" instead of the real cause
+// (#220 review round). Direct callers keep the Fatal wrapper above.
+func seed207Into(d *sql.DB, rows, spanDays int) error {
 	if _, err := d.Exec(`INSERT OR IGNORE INTO users(id,username,pass_hash,role,created_at)
 		VALUES(1,'host','h','user','2026-01-01T00:00:00Z')`); err != nil {
-		b.Fatal(err)
+		return err
 	}
 	base := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC).Add(-time.Duration(spanDays) * 24 * time.Hour)
 	spanSecs := int64(time.Duration(spanDays) * 24 * time.Hour / time.Second)
@@ -106,9 +119,10 @@ func seed207(b testing.TB, d *sql.DB, rows, spanDays int) {
 			       (n*65537) % 3000 + 50, 200,
 			       CASE WHEN (n*2654435761) % 100 < 78 THEN '' ELSE 'served' END
 			FROM c`, off+1, off+n, base.Unix(), spanSecs); err != nil {
-			b.Fatalf("seed %d..%d: %v", off+1, off+n, err)
+			return fmt.Errorf("seed %d..%d: %w", off+1, off+n, err)
 		}
 	}
+	return nil
 }
 
 // seed207FromEnv sizes the fixtures: WT207_ROWS / WT207_SPAN_DAYS, defaulting
@@ -126,6 +140,113 @@ func seed207FromEnv() (int, int) {
 		}
 	}
 	return rows, span
+}
+
+// The shared-seed fixture (#220). The crash and writer-lock pins below each
+// used to build the SAME starting state for themselves — migrate, seed 400k
+// rows, drop the overlay index — and the seed dominates both under -race
+// (measured: ~112 s per 400k-row seed on the 32-core box, against ~8 s for
+// the CREATE INDEX each pin then needs). The scale itself is load-bearing and
+// is NOT reduced: the crash pin needs a build long enough for the SIGKILL to
+// land mid-flight, and the writer pin needs a build that outlasts
+// busy_timeout (#221 made both pins load-proof at this size).
+//
+// So the build is shared, not shrunk: seeded207Template materialises the
+// fixture ONCE per test binary and every pin gets a byte-copy of it in its
+// own temp dir. The copy is the same table the pins built before — same
+// deterministic seed207 values, same (rows, span), same dropped index — so
+// every assertion below still runs against the same 400k-row ledger.
+const (
+	seeded207Rows = 400_000
+	seeded207Span = 365
+)
+
+var (
+	seeded207Once sync.Once
+	seeded207Dir  string
+	seeded207Err  error
+)
+
+// seeded207Template copies the shared migrated+seeded+index-dropped fixture
+// to dst (a path inside the caller's own temp dir) and returns nothing; the
+// caller opens dst as usual.
+func seeded207Template(t *testing.T, dst string) {
+	t.Helper()
+	seeded207Once.Do(func() {
+		dir, err := os.MkdirTemp("", "llm-relay-207-seeded-")
+		if err != nil {
+			seeded207Err = err
+			return
+		}
+		path := filepath.Join(dir, "seeded.db")
+		d, err := Open(path)
+		if err != nil {
+			seeded207Err = err
+			os.RemoveAll(dir)
+			return
+		}
+		if err := Migrate(d); err != nil {
+			d.Close()
+			seeded207Err = err
+			os.RemoveAll(dir)
+			return
+		}
+		// Capture, never Fatal inside the Once: a Goexit here would mark the
+		// Once done with seeded207Err unset and turn every later pin's
+		// failure into a confusing "opening template" (#220 review round).
+		if err := seed207Into(d, seeded207Rows, seeded207Span); err != nil {
+			d.Close()
+			seeded207Err = err
+			os.RemoveAll(dir)
+			return
+		}
+		if _, err := d.Exec(`DROP INDEX IF EXISTS ` + idx207Name); err != nil {
+			d.Close()
+			seeded207Err = err
+			os.RemoveAll(dir)
+			return
+		}
+		// Fold the WAL so a plain copy of the .db is the whole database.
+		if _, err := d.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+			d.Close()
+			seeded207Err = err
+			os.RemoveAll(dir)
+			return
+		}
+		if err := d.Close(); err != nil {
+			seeded207Err = err
+			os.RemoveAll(dir)
+			return
+		}
+		seeded207Dir = dir
+	})
+	if seeded207Err != nil {
+		t.Fatalf("seeded 207 template: %v", seeded207Err)
+	}
+	src, err := os.Open(filepath.Join(seeded207Dir, "seeded.db"))
+	if err != nil {
+		t.Fatalf("seeded 207 template: opening: %v", err)
+	}
+	defer src.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		t.Fatalf("seeded 207 template: creating %s: %v", dst, err)
+	}
+	if _, err := io.Copy(out, src); err != nil {
+		out.Close()
+		t.Fatalf("seeded 207 template: copying to %s: %v", dst, err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatalf("seeded 207 template: closing %s: %v", dst, err)
+	}
+}
+
+// cleanupSeeded207 removes the shared template; TestMain (main_test.go) calls
+// it after the suite so repeated runs do not leak ~100 MiB into the temp dir.
+func cleanupSeeded207() {
+	if seeded207Dir != "" {
+		os.RemoveAll(seeded207Dir)
+	}
 }
 
 func median207(ts []float64) float64 {
@@ -222,7 +343,7 @@ func TestMigrate207CrashMidIndexBuild(t *testing.T) {
 		crashHelper207()
 		return
 	}
-	rows, span := 400_000, 365
+	rows, span := seeded207Rows, seeded207Span
 	if v := os.Getenv("WT207_CRASH_ROWS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			rows = n
@@ -233,19 +354,25 @@ func TestMigrate207CrashMidIndexBuild(t *testing.T) {
 
 	// A migrated database with a grown usage_log, closed cleanly before the
 	// child takes it over — so the only unclean thing in the story is the kill.
-	d, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	seed207(t, d, rows, span)
-	if _, err := d.Exec(`DROP INDEX IF EXISTS ` + idx207Name); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.Close(); err != nil {
-		t.Fatal(err)
+	// At the default size that fixture is a byte-copy of the shared seeded
+	// template (#220); a WT207_CRASH_ROWS override still seeds a private one.
+	if rows == seeded207Rows && span == seeded207Span {
+		seeded207Template(t, path)
+	} else {
+		d, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := Migrate(d); err != nil {
+			t.Fatal(err)
+		}
+		seed207(t, d, rows, span)
+		if _, err := d.Exec(`DROP INDEX IF EXISTS ` + idx207Name); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	ready := filepath.Join(dir, "ready")
@@ -404,22 +531,17 @@ func crashHelper207() {
 // ledger, so the assertion is about the migration, not about a synthetic lock.
 func TestMigrate207IndexBuildSerializesWriters(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "lock.db")
+	// The shared #207 fixture (#220): migrated, 400k rows seeded, overlay
+	// index dropped — byte-for-byte the starting state this pin used to build
+	// for itself. 0048 ships the index, so the build under test still starts
+	// from the state the migration ran on: rebuilding it over those rows is
+	// the same CREATE INDEX boot would have done.
+	seeded207Template(t, path)
 	d, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer d.Close()
-	if err := Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	// 0048 ships this index, so the build under test has to start from the state
-	// the migration ran on: drop it and rebuild it, which is the same CREATE INDEX
-	// over the same rows that boot would have done.
-	if _, err := d.Exec(`DROP INDEX IF EXISTS ` + idx207Name); err != nil {
-		t.Fatal(err)
-	}
-	rows, span := 400_000, 365
-	seed207(t, d, rows, span)
 
 	tx, err := d.Begin() // _txlock=immediate: the write lock is taken here
 	if err != nil {

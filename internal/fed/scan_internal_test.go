@@ -17,9 +17,9 @@ import (
 
 	"github.com/coder/websocket"
 
-	"llm-relay/internal/db"
 	"llm-relay/internal/proxy"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 // waitTimeout mirrors fedWaitTimeout (wait_test.go, package fed_test):
@@ -220,14 +220,7 @@ func TestCloseAllAndWaitHealthyPumpNotReportedStuck(t *testing.T) {
 
 func scanDB(t *testing.T) *sql.DB {
 	t.Helper()
-	d, err := db.Open(t.TempDir() + "/scan.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "scan.db")
 	return d
 }
 

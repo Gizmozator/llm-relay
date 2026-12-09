@@ -18,9 +18,9 @@ import (
 	"time"
 
 	"llm-relay/internal/auth"
-	"llm-relay/internal/db"
 	"llm-relay/internal/proxy"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 	"llm-relay/internal/usage"
 )
 
@@ -64,14 +64,7 @@ type groupHarness struct {
 
 func newGroupHarness(t *testing.T) *groupHarness {
 	t.Helper()
-	d, err := db.Open(t.TempDir() + "/test.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "test.db")
 	hash, _ := auth.HashPassword("x")
 	user, err := store.CreateUser(d, "bob", "", hash, "user")
 	if err != nil {

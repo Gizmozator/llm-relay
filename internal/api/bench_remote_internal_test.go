@@ -19,8 +19,8 @@ import (
 	"time"
 
 	"llm-relay/internal/auth"
-	"llm-relay/internal/db"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 	"llm-relay/internal/version"
 )
 
@@ -54,14 +54,7 @@ func (t *tunnelController) RoundTrip(req *http.Request) (*http.Response, error) 
 // newBenchDB makes a migrated db holding one remote backend with one model.
 func newBenchDB(t *testing.T) (*sql.DB, *store.Backend) {
 	t.Helper()
-	d, err := db.Open(t.TempDir() + "/bench.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "bench.db")
 	b, _, err := store.CreateRemoteBackend(d, "test_backend")
 	if err != nil {
 		t.Fatal(err)

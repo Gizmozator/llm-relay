@@ -9,17 +9,11 @@ import (
 	"strconv"
 	"testing"
 
-	"llm-relay/internal/db"
+	"llm-relay/internal/testfixture"
 )
 
 func TestSummarizeUsageGroupCap(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/cap.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "cap.db")
 	defer d.Close()
 
 	old := usageGroupCap
@@ -62,13 +56,7 @@ func TestSummarizeUsageGroupCap(t *testing.T) {
 // (truncated=true) while totals stay exact. Five DISTINCT users here, so this
 // pins the plain contract; the fold interaction is the sibling test below.
 func TestSummarizeUsageUserGroupCap(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/cap-user.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "cap-user.db")
 	defer d.Close()
 
 	old := usageGroupCap
@@ -106,13 +94,7 @@ func TestSummarizeUsageUserGroupCap(t *testing.T) {
 // the list is short. This is the pinned behaviour (docs/api-contract.md,
 // group_by=user); changing it must change that line too.
 func TestSummarizeUsageUserGroupCapFoldsPartially(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/cap-fold.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "cap-fold.db")
 	defer d.Close()
 
 	old := usageGroupCap

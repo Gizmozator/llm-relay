@@ -6,18 +6,12 @@ package store_test
 import (
 	"testing"
 
-	"llm-relay/internal/db"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 func TestModelBusyThresholdDefault(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/m.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "m.db")
 	defer d.Close()
 
 	b, err := store.CreateBackend(d, "eng", "http://127.0.0.1:1", "")
@@ -47,13 +41,7 @@ func TestModelBusyThresholdDefault(t *testing.T) {
 // A failed prefill pass (nil PP) must update TG and bench_at while leaving
 // the previously stored PP measurement intact.
 func TestUpdateModelBenchKeepsPP(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/bench.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "bench.db")
 	defer d.Close()
 
 	b, err := store.CreateBackend(d, "eng", "http://127.0.0.1:1", "")
@@ -86,13 +74,7 @@ func TestUpdateModelBenchKeepsPP(t *testing.T) {
 // entered — including a deliberate 0 ("no speed"), which the measured path's
 // floor-at-1 would turn into a fake 1 tok/s reading.
 func TestUpdateModelMetaBenchVerbatim(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/meta.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "meta.db")
 	defer d.Close()
 
 	b, err := store.CreateBackend(d, "eng", "http://127.0.0.1:1", "")

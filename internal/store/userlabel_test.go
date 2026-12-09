@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"llm-relay/internal/db"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 // fedIdentities is the seeded set behind every label test: one hub connection
@@ -332,13 +332,7 @@ func TestReservedUserLabel(t *testing.T) {
 // deliberately left open on that path because sql.DB.Close waits for in-flight
 // queries and would block forever.
 func TestCursorLabelingNeverQueriesUnderAnOpenCursor(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/cursor.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "cursor.db")
 	d.SetMaxOpenConns(1)
 	// Every non-user band the labeler has to resolve by name: a hub connection
 	// and a peering link, so loadNames has real work to do.

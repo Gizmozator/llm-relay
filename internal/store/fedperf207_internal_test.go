@@ -22,18 +22,11 @@ import (
 	"strings"
 	"testing"
 
-	"llm-relay/internal/db"
+	"llm-relay/internal/testfixture"
 )
 
 func TestFedPerfLocalOverlayUsesCoveringIndex(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/overlay-plan.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "overlay-plan.db")
 
 	q, args := fedPerfLocalSQL(3600, "2026-11-01T00:00:00Z", "")
 	rows, err := d.Query("EXPLAIN QUERY PLAN "+q, args...)
@@ -78,14 +71,7 @@ func TestFedPerfLocalOverlayUsesCoveringIndex(t *testing.T) {
 // index-only count over the plain rows only would under-report and stop refusing
 // oversized windows.
 func TestFedPerfWindowGuardStaysOnUsageTs(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/overlay-guard.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "overlay-guard.db")
 	rows, err := d.Query(`EXPLAIN QUERY PLAN SELECT COUNT(*) FROM usage_log WHERE ts >= ?`, "2026-11-01T00:00:00Z")
 	if err != nil {
 		t.Fatal(err)
@@ -120,14 +106,7 @@ func TestFedPerfWindowGuardStaysOnUsageTs(t *testing.T) {
 // guard the row is folded into bucket 0 of the axis and shows up as traffic at
 // the epoch.
 func TestFedPerfLocalOverlayIgnoresUndateableRows(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/overlay-junkts.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "overlay-junkts.db")
 	if _, err := d.Exec(`INSERT OR IGNORE INTO users(id,username,pass_hash,role,created_at)
 		VALUES(1,'host','h','user','t')`); err != nil {
 		t.Fatal(err)

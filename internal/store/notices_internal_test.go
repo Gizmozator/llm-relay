@@ -10,17 +10,11 @@ import (
 	"fmt"
 	"testing"
 
-	"llm-relay/internal/db"
+	"llm-relay/internal/testfixture"
 )
 
 func TestCreateNoticeSingleClockSample(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/clock.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "clock.db")
 	defer d.Close()
 
 	// Fill the cap with ten active local notices that ALL share one
