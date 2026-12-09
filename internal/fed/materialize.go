@@ -791,7 +791,15 @@ func (m *materializer) setPeerOnline(peerID int64, online bool) {
 // rides ONE hub connection (peer://c<conn>.<peer>): a spoke received a
 // StatusFrame about a third spoke from THIS hub, so only this connection's
 // copy of that peer goes offline (ticket #24).
+//
+// Under the materializer lock (#236, the #37 rule): a Status frame lands on
+// a pump while a dying channel's dialer goroutine may be flipping this same
+// row — an unlocked write interleaves with hubFrame's trailing
+// SetBackendEnabled(true) and the persisted flag can end up lying about the
+// channel's state.
 func (m *materializer) connPeerOnline(connID, peerID int64, online bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if err := store.SetConnPeerBackendEnabled(m.db, connID, peerID, online); err != nil {
 		m.logf("fed: set conn %d peer %d backend online=%v: %v", connID, peerID, online, err)
 	}
@@ -801,7 +809,12 @@ func (m *materializer) connPeerOnline(connID, peerID int64, online bool) {
 // backend as it rides ONE hub connection (peer://c<conn>.p<link>, ticket
 // #46): a spoke received a Status frame about one of its hub's peering
 // links, so only this connection's copy of that partner's catalog flips.
+//
+// Under the materializer lock (#236): same interleave as connPeerOnline —
+// linkFrame re-enables this row under the same lock at its tail.
 func (m *materializer) connPeerLinkOnline(connID, linkID int64, online bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if err := store.SetConnPeerLinkBackendEnabled(m.db, connID, linkID, online); err != nil {
 		m.logf("fed peering: set conn %d link %d backend online=%v: %v", connID, linkID, online, err)
 	}
@@ -810,7 +823,15 @@ func (m *materializer) connPeerLinkOnline(connID, linkID int64, online bool) {
 // connOffline disables the synthetic backends riding ONE hub connection
 // (ticket #24: that channel died or was disabled — the other hubs stay
 // reachable). Rows are kept so model ids survive the reconnect.
+//
+// Under the materializer lock (#236): this runs on the DIALER goroutine's
+// death path while a pump may be stalled inside hubFrame/linkFrame for the
+// same connection — unlocked, the disable can land before the applier's
+// trailing enable and persist enabled=1 with the channel down (UI lies;
+// routing selects dead tunnels). Mirrors linkOffline's #138 rule.
 func (m *materializer) connOffline(connID int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if err := store.SetConnSyntheticBackendsEnabled(m.db, connID, false); err != nil {
 		m.logf("fed: disable conn %d synthetic backends: %v", connID, err)
 	}
@@ -819,7 +840,13 @@ func (m *materializer) connOffline(connID int64) {
 // connOnline re-enables the synthetic backends riding ONE hub connection
 // (the channel came back up; the next catalog frames re-materialize what
 // still exists).
+//
+// Under the materializer lock (#236): the mirror of connOffline — a dying
+// attempt's late disable must not land after this enable and leave the rows
+// offline while the new channel is up.
 func (m *materializer) connOnline(connID int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if err := store.SetConnSyntheticBackendsEnabled(m.db, connID, true); err != nil {
 		m.logf("fed: enable conn %d synthetic backends: %v", connID, err)
 	}
