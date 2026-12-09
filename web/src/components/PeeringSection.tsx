@@ -59,12 +59,13 @@ export default function PeeringSection() {
   };
 
   // Rotate answers with the mint-once token, so it bypasses act(): the
-  // token must reach the modal even though the list reload follows. It still
-  // keeps act()'s sequence — mutate → await the refetch → then hand over —
-  // inside the busyId guard, so the row stays disabled until the fresh list
-  // lands: the old fire-and-forget links.reload() released the guard while the
-  // re-read was in flight, leaving a stale row live (#248, the act() invariant
-  // comment above; the AdminFederation Servers row's rotate is the same shape).
+  // token must reach the modal even though the list reload follows. Inside
+  // the busyId guard it still runs act()'s awaited-refresh core, in the
+  // order the hand-over dictates — mutate → hand over the token → await the
+  // refetch — so the row stays disabled until the fresh list lands: the old
+  // fire-and-forget links.reload() released the guard while the re-read was
+  // in flight, leaving a stale row live (#248, the act() invariant comment
+  // above; the AdminFederation Servers row's rotate is the same shape).
   const rotate = async (l: PeerLink) => {
     setBusyId((b) => ({ ...b, [l.id]: true }));
     try {
