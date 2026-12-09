@@ -242,18 +242,32 @@ func (f *FedRowAdmin) WithheldFor(destPeer int64) bool {
 
 // adminRestriction orders two rows for the FedBorrowedAdmin key-collision
 // merge (#136): a price-pending row (never serves, withheld from every
-// destination) is the strictest, a disabled row next, a plain enabled row
-// the loosest. Keeping the stricter entry fails toward the admin's veto —
+// destination) is the strictest, a disabled row next, then the enabled rows
+// ranked by their fed_visibility band — 'off'/owner/unknown (fail closed,
+// exactly like fedBorrowVisible's default arm) is the strictest enabled
+// band, then 'allowlist', then 'all' the loosest (#249: an admin veto on
+// EITHER colliding row must survive the merge — ranking only
+// pending/disabled/enabled left two enabled rows tied, and the tie fell to
+// row order, so a looser row's id could silently override the stricter
+// row's veto). Keeping the stricter entry fails toward the admin's veto —
 // the worst outcome is a row that stays withheld until its own key is read,
-// never one the admin pulled back that gets relayed anyway.
+// never one the admin pulled back that gets relayed anyway. Rows fully
+// tied (same band, e.g. two allowlists with different peer sets) keep the
+// scan's deterministic id-order fallback.
 func adminRestriction(f *FedRowAdmin) int {
 	switch {
 	case f.PricePending:
-		return 2
+		return 4
 	case !f.Enabled:
-		return 1
-	default:
+		return 3
+	}
+	switch f.Vis {
+	case FedVisAll:
 		return 0
+	case FedVisAllowlist:
+		return 1
+	default: // 'off', 'owner' (never set on a borrowed row), unknown: fail closed
+		return 2
 	}
 }
 
@@ -308,8 +322,11 @@ func FedBorrowedAdmin(db *sql.DB) (map[int64]map[string]*FedRowAdmin, error) {
 		// model), so row A's wire name may equal row B's canonical name. The
 		// map drives a visibility decision, so a silent last-row-wins could
 		// re-advertise a row the admin disabled or withheld. Keep the MORE
-		// RESTRICTIVE entry on a collision (see adminRestriction); the scan is
-		// id-ordered, so the merge is deterministic whatever SQLite returns.
+		// RESTRICTIVE entry on a collision (see adminRestriction — the rank
+		// covers the fed_visibility band too, #249, so an off/allowlist veto
+		// on EITHER row survives); the scan is id-ordered, so fully-tied rows
+		// (same band) fall back to a deterministic winner — the later,
+		// higher-id row — whatever SQLite returns.
 		put := func(key string) {
 			if cur, ok := out[origin][key]; ok && adminRestriction(cur) > adminRestriction(f) {
 				return

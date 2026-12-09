@@ -409,6 +409,19 @@ func TestFedBorrowedAdminSnapshot(t *testing.T) {
 	if _, err := d.Exec(`UPDATE models SET fed_wire_name='wire' WHERE id=?`, wireRow.ID); err != nil {
 		t.Fatal(err)
 	}
+	// #249: a wire/canonical collision between two ENABLED rows of one
+	// origin — row A (lower id) carries the admin's veto (fed_visibility
+	// 'off') and its WIRE name is the collision key W; row B (higher id)
+	// is plain 'all' and its canonical name is W. The merged entry for W
+	// must keep the stricter restriction: row order must never decide
+	// visibility.
+	vetoRow := newModel("veto-row")
+	setFlags(t, d, vetoRow.ID, 1, "off")
+	if _, err := d.Exec(`UPDATE models SET fed_wire_name='collide' WHERE id=?`, vetoRow.ID); err != nil {
+		t.Fatal(err)
+	}
+	allRow := newModel("collide")
+	setFlags(t, d, allRow.ID, 1, "all")
 	// Rows that must NOT enter the snapshot: local + spoke-side conn form.
 	borrowRow(t, d, "http://engine:8080", "local")
 	borrowRow(t, d, store.PeerBackendURLVia(3, origin), "spoke-side")
@@ -442,10 +455,116 @@ func TestFedBorrowedAdminSnapshot(t *testing.T) {
 			t.Errorf("wire row key %q missing or not withheld", k)
 		}
 	}
+	// #249: the collision key W resolves to the STRICTER restriction — the
+	// admin's off on the lower-id row outranks the higher-id row's 'all',
+	// for EVERY destination. Fails pre-fix: the merge ranked only
+	// pending/disabled/enabled, so the two enabled rows tied and the later
+	// (higher-id) row won — the vetoed name relayed on the stranger's
+	// 'all'.
+	if f := byOrigin["collide"]; f == nil {
+		t.Fatal("collision key missing")
+	} else if f.WithheldFor(dest) != true || f.WithheldFor(other) != true {
+		t.Errorf("admin veto on the lower-id row was overridden (survivor vis %q): collision entry relayed", f.Vis)
+	}
+	// The veto row's own canonical key still resolves to itself.
+	if f := byOrigin["veto-row"]; f == nil || f.WithheldFor(dest) != true {
+		t.Error("veto row's canonical key missing or not withheld")
+	}
 	// A nil entry (frame raced materialization) relays.
 	var none *store.FedRowAdmin
 	if none.WithheldFor(dest) {
 		t.Error("missing row must relay, not withhold")
+	}
+}
+
+// #249: inside the enabled band the collision merge ranks fed_visibility
+// — allowlist outranks all (fail-closed, matching fedBorrowVisible's
+// default arm) — a disabled row outranks every enabled band, and rows
+// FULLY tied keep the deterministic id-order fallback (the scan is
+// ORDER BY m.id, so the HIGHER id wins an equality: an accepted residual
+// for e.g. two allowlists with different peer sets — both candidates are
+// equally restrictive, no veto is lost, only the peer-set pick is order).
+func TestFedBorrowedAdminCollisionRankTiers(t *testing.T) {
+	d := borrowDB(t)
+	dest := borrowPeer(t, d, "dest")
+	other := borrowPeer(t, d, "other")
+	origin := borrowPeer(t, d, "origin")
+	be, err := store.CreateBackend(d, store.PeerBackendURL(origin), store.PeerBackendURL(origin), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newModel := func(name string) *store.Model {
+		m, err := store.CreateModel(d, be.ID, "up-"+name, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	setWire := func(modelID int64, wire string) {
+		t.Helper()
+		if _, err := d.Exec(`UPDATE models SET fed_wire_name=? WHERE id=?`, wire, modelID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Tier: an allowlist row (lower id, NO peers listed) collides with an
+	// 'all' row (higher id) on the allowlist row's wire name. The stricter
+	// restriction must win the key: withheld from every destination, not
+	// relayed on the stranger's 'all'.
+	alRow := newModel("tier-al")
+	setFlags(t, d, alRow.ID, 1, store.FedVisAllowlist)
+	setWire(alRow.ID, "tier-key")
+	allRow := newModel("tier-key")
+	setFlags(t, d, allRow.ID, 1, store.FedVisAll)
+
+	// Band: a disabled row (lower id, 'all') collides with an enabled
+	// allowlist row (higher id) that LISTS dest. Disabled outranks every
+	// enabled band: the key stays withheld even for the listed peer.
+	disRow := newModel("band-dis")
+	setFlags(t, d, disRow.ID, 0, store.FedVisAll)
+	setWire(disRow.ID, "band-key")
+	listedRow := newModel("band-key")
+	setFlags(t, d, listedRow.ID, 1, store.FedVisAllowlist)
+	allowPeer(t, d, listedRow.ID, dest)
+
+	// Fallback: two allowlist rows with DIFFERENT peer sets, fully tied on
+	// rank. The higher id (later in the scan) must win deterministically —
+	// the lower row's listing is the accepted residual, not a leak.
+	lowRow := newModel("tie-low")
+	setFlags(t, d, lowRow.ID, 1, store.FedVisAllowlist)
+	allowPeer(t, d, lowRow.ID, dest)
+	setWire(lowRow.ID, "tie-key")
+	highRow := newModel("tie-key")
+	setFlags(t, d, highRow.ID, 1, store.FedVisAllowlist)
+	allowPeer(t, d, highRow.ID, other)
+
+	snap, err := store.FedBorrowedAdmin(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byOrigin := snap[origin]
+	if byOrigin == nil {
+		t.Fatalf("origin %d missing from snapshot: %v", origin, snap)
+	}
+	if f := byOrigin["tier-key"]; f == nil {
+		t.Fatal("tier collision key missing")
+	} else if f.WithheldFor(dest) != true || f.WithheldFor(other) != true {
+		t.Errorf("allowlist tier must outrank 'all' (survivor vis %q): unlisted key relayed", f.Vis)
+	}
+	if f := byOrigin["band-key"]; f == nil {
+		t.Fatal("band collision key missing")
+	} else if f.WithheldFor(dest) != true {
+		t.Error("disabled row must outrank the enabled allowlist row even for a listed peer")
+	}
+	if f := byOrigin["tie-key"]; f == nil {
+		t.Fatal("tie collision key missing")
+	} else {
+		if f.WithheldFor(other) != false {
+			t.Error("the higher-id row must win the full tie (its peer set decides)")
+		}
+		if f.WithheldFor(dest) != true {
+			t.Error("the lower-id row's listing must NOT survive the full tie (accepted residual)")
+		}
 	}
 }
 
