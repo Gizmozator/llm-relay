@@ -1,4 +1,4 @@
-import{n as e}from"./chunk-YDNE64FV-B8mXOw2F.js";import{a as t,s as n}from"./index-U0_eVdZN.js";import{V as r,X as i,d as a,i as o,o as s,t as c}from"./ui-B7Jpgzuu.js";import{a as l}from"./relayurl-Ckqmk_T6.js";import{n as u}from"./auth-BE9RIkQf.js";var d=`# llm-relay — remote-backend connector: expose one local engine to a relay
+import{n as e}from"./chunk-YDNE64FV-B8mXOw2F.js";import{a as t,s as n}from"./index-yBoKEiQu.js";import{V as r,X as i,d as a,i as o,o as s,t as c}from"./ui-B7Jpgzuu.js";import{a as l}from"./relayurl-Ckqmk_T6.js";import{n as u}from"./auth-BE9RIkQf.js";var d=`# llm-relay — remote-backend connector: expose one local engine to a relay
 # over an outbound WebSocket. No published ports, no volumes, no state.
 # Copy this file and .env.example (as .env) onto the machine that runs your
 # engine, fill in .env, then:  docker compose up -d

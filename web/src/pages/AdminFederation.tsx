@@ -441,13 +441,31 @@ export default function AdminFederationPage() {
     }
   };
 
-  const patch = async (id: number, enabled: boolean) => {
+  // The peer enable toggle, on the same span as this page's conn toggle
+  // (#200) and its own rotate/remove (#181): the PATCH AND its re-read live
+  // inside withPending's critical section, so the guard does not release until
+  // the refreshed list lands. The old fire-and-forget `peers.reload()` released
+  // the tag the moment the PATCH resolved: the Toggle kept rendering the
+  // PRE-PATCH `enabled` value, and a second click PATCHed off a value the
+  // server had already changed — it could flip the channel back. A failed
+  // re-read is a stale table, not a failed toggle, so it goes to the shared
+  // helper — and only when the PATCH itself landed, because a failed PATCH has
+  // already toasted its real error (patchConn's contract, #200).
+  const patch = async (p: FedPeer, enabled: boolean) => {
+    let patched = true;
     try {
-      await api.adminPatchPeer(id, enabled);
-      peers.reload();
+      await api.adminPatchPeer(p.id, enabled);
     } catch (e: unknown) {
+      patched = false;
       toast.push('error', errMsg(e));
-      peers.reload();
+    }
+    // Re-read on the failure path too: a PATCH that failed after committing
+    // server-side is exactly when the table has to be current before its
+    // controls are live again.
+    try {
+      await peers.reloadAsync();
+    } catch (e: unknown) {
+      if (patched) staleRefresh(toast, `Server “${p.name}” updated`, e);
     }
   };
 
@@ -900,7 +918,7 @@ export default function AdminFederationPage() {
                           checked={p.enabled}
                           ariaLabel={`Enable server ${p.name}`}
                           disabled={peerBusy(p.id)}
-                          onChange={(v) => withPending(`peer-${p.id}`, () => patch(p.id, v))}
+                          onChange={(v) => withPending(`peer-${p.id}`, () => patch(p, v))}
                         />
                       </td>
                       <td className="actions">

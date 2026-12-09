@@ -58,6 +58,23 @@ export default function AdminNoticesPage() {
     }
   };
 
+  // The modal's save, on remove()'s contract (#248): the write landed, so the
+  // success toast waits for the re-read and a FAILED re-read is a stale table
+  // said out loud through the shared helper. The old inline handler fired the
+  // nonce-bump refetch and forgot it: it claimed "Notice updated." over rows
+  // the server had already moved past, and a failed refresh vanished with no
+  // note at all. The trailing period is trimmed for the helper's sentence
+  // ("Notice updated, but the view could not refresh…").
+  const save = async (msg: string) => {
+    setEditing(null);
+    try {
+      await notices.reloadAsync();
+      toast.push('success', msg);
+    } catch (e: unknown) {
+      staleRefresh(toast, msg.replace(/\.$/, ''), e);
+    }
+  };
+
   return (
     <div className="page">
       <div className="page-head">
@@ -86,11 +103,7 @@ export default function AdminNoticesPage() {
           key={editing === 'new' ? 'new' : editing.id}
           initial={editing === 'new' ? null : editing}
           onClose={() => setEditing(null)}
-          onSaved={(msg) => {
-            setEditing(null);
-            toast.push('success', msg);
-            notices.reload();
-          }}
+          onSaved={save}
         />
       )}
     </div>
