@@ -1124,13 +1124,16 @@ function PriceGateSection({
   const defaults = priceNoticeDefaults(m, currency);
   const [title, setTitle] = useState(defaults.title);
   const [body, setBody] = useState(defaults.body);
-  // A newer proposal landing while the drawer is open re-prefills the text.
-  const proposalKey = `${m.pending_price_in}|${m.pending_price_out}|${m.pending_price_cache_read}|${m.pending_price_cache_write}`;
+  // Re-prefill when the prefilled TEXT changes: a newer proposal landing
+  // while the drawer is open, a currency switch, or a birth<->change flip
+  // (the pending AND stored prices feed the wording itself). The old
+  // proposal-only key left the previous notice body standing next to
+  // recomputed defaults, quoting stale amounts (#258). The deps are the
+  // strings being written, so equal text never clobbers an admin's edit.
   useEffect(() => {
     setTitle(defaults.title);
     setBody(defaults.body);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [proposalKey]);
+  }, [defaults.title, defaults.body]);
   const hasProposal = m.pending_price_in != null;
   const accept = async () => {
     setBusy(true);

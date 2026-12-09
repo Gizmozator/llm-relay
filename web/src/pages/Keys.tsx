@@ -45,8 +45,12 @@ export default function KeysPage() {
   const isHub = fedRole.data?.role === 'hub';
   // The server-token table only means something on a hub, or once a token
   // exists (the render gate below, and the poll reads the same value so the
-  // two cannot drift).
-  const showServers = isHub || (peers.data?.length ?? 0) > 0;
+  // two cannot drift). A FAILED peers load joins the disjuncts: the gate's
+  // job is hiding the EMPTY list, never the error — on a spoke-only relay
+  // whose first myPeers() failed, the panel's error Banner was unreachable
+  // (#258). While the error stands the gate stays true, so the poll keeps
+  // retrying and the panel recovers on its own.
+  const showServers = isHub || (peers.data?.length ?? 0) > 0 || peers.error != null;
 
   // Both tables here carry a live clock and neither had one: a key's "Last
   // used" is the whole answer to "did the app take the key I just pasted?",
