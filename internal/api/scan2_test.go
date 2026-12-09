@@ -251,14 +251,62 @@ func TestScan2UserPatchDisabledEchoAllowed(t *testing.T) {
 
 // [ocr 13] The margin fix must not over-reject: an expiry a couple of
 // seconds out survives truncation strictly ahead of the current second.
+//
+// Hardened (#266): the old body computed exp from the wall clock and let
+// the handler sample its OWN clock microseconds later — acceptance hinged
+// on floor(now_test+2s) staying strictly past now_handler+1s, i.e. on the
+// two reads landing within 1-frac(now_test) of each other. A single stall
+// straddling a second boundary reddened the pin twice this run (loadavg
+// 3.93 and 1.39 — the low-load occurrence proved load was never the
+// trigger). The law is unchanged and now deterministic: the InviteNow seam
+// places every clock read, so the boundary arithmetic — not the schedule
+// — decides the verdict. Arms: acceptance at the worst-case phase (the
+// position that killed main), the adverse interleave itself (handler clock
+// advanced past the boundary → the #135 refusal working as law), and the
+// strict-equality edge with its still-accepted neighbour.
 func TestScan2InviteNextSecondAccepted(t *testing.T) {
 	e := newTestEnv(t, nil)
-	exp := time.Now().UTC().Add(2 * time.Second).Format(time.RFC3339)
-	resp := e.do(t, "POST", "/api/admin/invites", `{"label":"soon","expires_at":"`+exp+`"}`, login(t, e))
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("invite expiring in 2s = %d, want 201", resp.StatusCode)
+	tok := login(t, e)
+	mint := func(label, exp string, want int) {
+		t.Helper()
+		resp := e.do(t, "POST", "/api/admin/invites", `{"label":"`+label+`","expires_at":"`+exp+`"}`, tok)
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("%s: invite exp=%s = %d, want %d", label, exp, resp.StatusCode, want)
+		}
 	}
+
+	// A fixed base second — the guard's verdict is translation-invariant,
+	// so pinning at a fixed instant removes the wall clock from the pin
+	// without touching a bound. Arm 1 sits at the WORST-CASE phase:
+	// 0.999999s into the second, where the old pin's margin shrank to ~1µs
+	// and any stall flipped it. exp is the old formula verbatim (same
+	// instant +2s, RFC3339-floored): t = sec+2s must beat sec+1.999999s
+	// strictly, so a next-second expiry is accepted, never over-rejected.
+	sec := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	worst := sec.Add(999999 * time.Microsecond)
+	exp := worst.Add(2 * time.Second).Format(time.RFC3339)
+	e.api.InviteNow = func() time.Time { return worst }
+	mint("worst-phase", exp, http.StatusCreated)
+
+	// Arm 2 — the adverse interleave behind both gate reds, forced open:
+	// the IDENTICAL request, but the handler's clock has crossed the
+	// boundary second (+1ms — the stalled box between the two reads). The
+	// expiry IS dead at the handler's clock, so the #135 refusal is the
+	// correct verdict: the old pin's red was this timing mode, not a
+	// semantics regression.
+	e.api.InviteNow = func() time.Time { return sec.Add(time.Second + time.Millisecond) }
+	mint("adverse-stall", exp, http.StatusBadRequest)
+
+	// Arm 3 — strictness edge: a FULL second of margin means strictly past
+	// now+1s. Handler clock exactly ON an integer second, exp exactly one
+	// second beyond it: equal is refused (a >= off-by-one would mint it).
+	e.api.InviteNow = func() time.Time { return sec }
+	mint("exact-margin", sec.Add(time.Second).Format(time.RFC3339), http.StatusBadRequest)
+	// …while the next REPRESENTABLE expiry still mints (RFC3339 truncates
+	// sub-seconds, so sec+2s is the nearest step past the equality): the
+	// margin does not over-tighten into refusal.
+	mint("just-past-margin", sec.Add(2*time.Second).Format(time.RFC3339), http.StatusCreated)
 }
 
 // [review follow-up] Server-side pin of the web batch's #58: allow_private
