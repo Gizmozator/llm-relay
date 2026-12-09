@@ -39,9 +39,15 @@ func newRequestID() string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		// crypto/rand does not fail on Linux; a failing reader must not
-		// take the tunnel down, so fall back to a fixed prefix — the
-		// duplicate-id rejection in OpenRequest turns a real collision
-		// into a clean error, never a crossed stream.
+		// take the tunnel down, so fall back to a fixed id. The fallback
+		// DEGRADES safety rather than preserving it (#236): OpenRequest's
+		// duplicate rejection is PER-CONN, but the hub's transit registry
+		// keys request ids across the shared transit space and silently
+		// OVERWRITES a colliding id (registerTransit) — two spokes minting
+		// this constant concurrently can cross streams instead of erroring
+		// cleanly. Unreachable in practice (the entropy source does not
+		// fail on the supported platforms): the trade is liveness over
+		// uniqueness on a path that cannot fire.
 		return "deadbeefdeadbeefdeadbeefdeadbee0"
 	}
 	return hex.EncodeToString(b[:])
