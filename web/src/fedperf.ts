@@ -30,18 +30,35 @@ export function perfHeadline(
 }
 
 /**
+ * toBucketArray is this module's wire-seam normaliser (#286): every payload
+ * array read folds through here FIRST, so a field that drifted into a
+ * non-array (string, number, boolean, object, array-like — the #141 drift-law
+ * class that motivated #265) projects to NO points instead of throwing a
+ * render-phase TypeError on `.map`/`.some`. Same rule as LineChart's
+ * toValues; the nullish-only `?? []` guard it replaces covered null and
+ * undefined alone and was the defect. Adjudicated semantics (#286):
+ * normalise THEN map — the series helpers keep their nullish-to-NaN gap
+ * contract INSIDE real arrays, and a drifted field projects to zero points,
+ * never parsed into invented buckets.
+ */
+export function toBucketArray<T>(values: readonly T[] | null | undefined): T[] {
+  return Array.isArray(values) ? (values as T[]) : [];
+}
+
+/**
  * latencySeries projects one aligned latency-bucket array onto a stat for
  * LineChart. Empty buckets (null) become NaN, which Chart.js draws as a gap
  * rather than a misleading 0-latency spike. A bucket that is present but
  * missing the requested stat (backend version skew) is a gap too — the
  * contract is "gaps are NaN", never `undefined` leaking into the dataset —
- * and a missing array projects to no points at all (attack scan).
+ * and a missing OR non-array field (API drift, #286) projects to no points
+ * at all instead of throwing during render (attack scan).
  */
 export function latencySeries(
   latency: (FedPerfLatency | null)[] | null | undefined,
   stat: LatencyStat,
 ): number[] {
-  return (latency ?? []).map((l) => {
+  return toBucketArray(latency).map((l) => {
     // Nullish bucket (null per contract, undefined on API drift): a gap,
     // never a throw during render (ocr round).
     const v = l === null || l === undefined ? NaN : l[stat];
@@ -54,10 +71,10 @@ export function latencySeries(
  * headroom arrays: CPU %, RAM bytes) for LineChart. Same gap contract as
  * latencySeries: a null bucket (no sample) or a non-finite value on API
  * drift becomes NaN — a gap on the chart, never a misleading 0 — and a
- * missing array projects to no points at all.
+ * missing or non-array field (#286) projects to no points at all.
  */
 export function numericSeries(values: (number | null)[] | null | undefined): number[] {
-  return (values ?? []).map((v) => (typeof v === 'number' && Number.isFinite(v) ? v : NaN));
+  return toBucketArray(values).map((v) => (typeof v === 'number' && Number.isFinite(v) ? v : NaN));
 }
 
 /**
@@ -97,9 +114,10 @@ export function linkLatencyCaption(
   if (!peers.some((p) => p.link_live === true)) return null;
   // A bucket that EXISTS counts as a sample — presence proves the ring was
   // recording; whether its stats are finite is the chart's problem, not the
-  // caption's (chosen semantics, review #61).
+  // caption's (chosen semantics, review #61). A drifted non-array field
+  // (#286) reads as NO sample proven: the caption degrades, the view lives.
   const hasSample = peers.some((p) =>
-    (p.link_latency ?? []).some((b) => b !== null && b !== undefined),
+    toBucketArray(p.link_latency).some((b) => b !== null && b !== undefined),
   );
   if (hasSample) return null;
   // "20 s" mirrors the fed.Options.PingInterval default (internal/fed) —
