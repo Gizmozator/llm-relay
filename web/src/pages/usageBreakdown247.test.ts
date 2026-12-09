@@ -208,3 +208,163 @@ test('#247 the grouping stamp rides the payload identity, before paint, and gate
   );
   assert.match(page, /error: groupSummary\.error,/, 'the verdict must be fed the feed’s own error');
 });
+
+// ── OCR round (#247, post-approval pass) ─────────────────────────────────
+// The two blocks below pin the adjudicated findings: the day arm's error
+// feed (medium/bug — groupSummary.error is structurally null in day mode,
+// so a failed daySummary REFRESH rendered the buckets as fresh beneath the
+// summary panel's banner) and the stamp effect's house disable comment.
+
+/** One rendered state of the selection, as the spy sees it. */
+interface Selection {
+  dayArm: boolean;
+  groupBy: string;
+  daySummary: { error: string | null; data: unknown };
+  groupSummary: { error: string | null; data: unknown };
+  loadedBy: string | null;
+  tableGroups: unknown[];
+}
+
+/**
+ * The SHIPPED feed-selection + verdict statements, extracted from the page
+ * and EVALUATED against a spy `breakdownView`: the spy records the exact
+ * feed object the component builds and defers the verdict to the real
+ * helper (also evaluated from source). Pre-fix the extractor anchors on
+ * `const breakdown =` and the spy captures the blind feed; post-fix it
+ * anchors on `const breakdownError` and captures the fed one. Same
+ * statements, same injection — the difference the assertions see is the
+ * page's own.
+ */
+const evalSelection = (): ((s: Selection) => { captured: Feed; verdict: string }) => {
+  const start = page.indexOf('const breakdownError') >= 0 ? page.indexOf('const breakdownError') : at(page, 'const breakdown = breakdownView(', 'the verdict statement');
+  // Search for the CALL from `start` on — the first `breakdownView(` in the
+  // file is the helper's own declaration, not the panel's call.
+  const callStart = page.indexOf('breakdownView(', start);
+  assert.ok(callStart >= start, 'the verdict statement calls the helper');
+  const objOpen = page.indexOf('{', callStart);
+  const close = matchBrace(page, objOpen);
+  const end = page.indexOf(');', close);
+  assert.ok(end >= close, 'the verdict statement ends with the object close');
+  const stmt = page.slice(start, end + 2);
+  const realView = evalView();
+  const run = new Function(
+    'dayArm',
+    'groupBy',
+    'daySummary',
+    'groupSummary',
+    'loadedBy',
+    'tableGroups',
+    'breakdownView',
+    `${stmt}\nreturn breakdown;`,
+  );
+  return (s: Selection) => {
+    let captured: Feed | null = null;
+    const verdict = run(
+      s.dayArm,
+      s.groupBy,
+      s.daySummary,
+      s.groupSummary,
+      s.loadedBy,
+      s.tableGroups,
+      (feed: Feed) => {
+        captured = feed;
+        return realView(feed);
+      },
+    ) as string;
+    assert.ok(captured, 'the spy saw the feed the component builds');
+    return { captured: captured as Feed, verdict };
+  };
+};
+
+test('#247 OCR: the day arm reports the FEED’S own error — a failed day refresh must not render the buckets as fresh', () => {
+  // The mechanism, leg by leg against real source: the day-mode loader
+  // short-circuits to Promise.resolve(null) (`rangeInvalid || groupBy ===
+  // 'day'`), useLoad clears error on EVERY dep run, so groupSummary.error
+  // is structurally null while the day tab is open — yet the day arm's
+  // rows come from daySummary.data. The outer gate catches only the
+  // no-data cases; a failed daySummary REFRESH with retained data reached
+  // the ladder with error=null and the table read as fresh beneath the
+  // summary panel's banner (worded about the SUMMARY, never the buckets).
+  const select = evalSelection();
+  const buckets = { groups: [{ key: 'd1' }] };
+  const dayFailure: Selection = {
+    dayArm: true,
+    groupBy: 'day',
+    daySummary: { error: 'upstream exploded', data: buckets },
+    groupSummary: { error: null, data: null },
+    loadedBy: 'user',
+    tableGroups: [{}, {}, {}],
+  };
+  // CONTROL: the pre-fix wiring fed groupSummary.error unconditionally —
+  // replayed here, it is BLIND to this scenario (the dead note).
+  const preFixErrorFeed = (s: Selection): string | null => s.groupSummary.error;
+  assert.equal(preFixErrorFeed(dayFailure), null, 'control: the pre-fix error feed is structurally null on the day tab');
+  // The shipped selection must report the feed whose rows are on screen.
+  const day = select(dayFailure);
+  assert.equal(
+    day.captured.error,
+    'upstream exploded',
+    'the day arm must be fed daySummary.error — the rows on screen belong to that feed',
+  );
+  assert.equal(day.verdict, 'rows', 'the buckets are kept (the note rides the fed error in the JSX, pinned below)');
+  // The arm exemption survives the fix: a switch INTO day is never
+  // stale-dimensioned (daySummary's deps never carry groupBy).
+  assert.equal(day.captured.staleDimension, false, 'the day arm stays exempt from the dimension gate');
+  // Healthy day tab: no error rides in, verdict unchanged.
+  const healthy = select({ ...dayFailure, daySummary: { error: null, data: buckets } });
+  assert.equal(healthy.captured.error, null);
+  assert.equal(healthy.verdict, 'rows');
+  // Non-day arms are UNCHANGED by the fix: the feed is groupSummary.error.
+  const nonDay = select({
+    dayArm: false,
+    groupBy: 'user',
+    daySummary: { error: null, data: null },
+    groupSummary: { error: 'upstream exploded', data: buckets },
+    loadedBy: 'user',
+    tableGroups: [{}, {}],
+  });
+  assert.equal(nonDay.captured.error, 'upstream exploded');
+  assert.equal(nonDay.verdict, 'rows');
+  // …and the dimension gate still fires on them through the same statements.
+  const switched = select({
+    dayArm: false,
+    groupBy: 'model',
+    daySummary: { error: null, data: null },
+    groupSummary: { error: null, data: buckets },
+    loadedBy: 'user',
+    tableGroups: [{}, {}],
+  });
+  assert.equal(switched.captured.staleDimension, true);
+  assert.equal(switched.verdict, 'loading');
+});
+
+test('#247 OCR: every message the panel renders reads the fed error, and the stamp omission carries the house disable', () => {
+  // The error input follows the arm selection — one value, three render
+  // sites, so the verdict and the notes can never disagree about WHO failed.
+  assert.match(
+    page,
+    /const breakdownError = dayArm \? daySummary\.error : groupSummary\.error;/,
+    'the fed error must be the arm-selected feed error, declared once',
+  );
+  assert.match(page, /error: breakdownError,/, 'the verdict must be fed the arm-selected error');
+  assert.match(page, /<Banner>\{breakdownError\}<\/Banner>/, 'the bare-banner arm must speak the fed error');
+  const noteGates = page.match(/\{breakdownError && \(/g) ?? [];
+  assert.equal(
+    noteGates.length,
+    2,
+    'BOTH kept-content arms (rows + retained-empty) must gate their Refresh-failed note on the fed error',
+  );
+  assert.doesNotMatch(
+    page,
+    /\{groupSummary\.error && \(/,
+    'no breakdown note may read groupSummary directly again — the day arm would go mute',
+  );
+  // Finding 1: the deliberate dep omission names itself with the house
+  // disable, verbatim the useLoad.ts:141 / Drawer.tsx:180 / ui.tsx:162 /
+  // AdminModels.tsx:359 form — last line before the deps close.
+  assert.match(
+    page,
+    /setLoadedBy\(groupBy\);\n\s+\/\/ eslint-disable-next-line react-hooks\/exhaustive-deps\n\s+\}, \[groupSummary\.data\]\);/,
+    'the stamp effect must carry the house eslint-disable for the omitted groupBy dep',
+  );
+});
