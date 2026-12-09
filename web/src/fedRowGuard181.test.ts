@@ -91,7 +91,7 @@ test('#181 the in-flight tags stay namespaced per action and never collide with 
   );
   assert.match(
     fed,
-    /onChange=\{\(v\) => withPending\(`peer-\$\{p\.id\}`, \(\) => patch\(p\.id, v\)\)\}/,
+    /onChange=\{\(v\) => withPending\(`peer-\$\{p\.id\}`, \(\) => patch\(p, v\)\)\}/,
     'the enable toggle keeps its own tag untouched',
   );
 });
