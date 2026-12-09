@@ -23,11 +23,15 @@
 // in migration207_test.go for the same reason at 400k-row scale.
 //
 // Packages that use testfixture should call Cleanup from TestMain so repeated
-// runs do not leak the template directory into the OS temp dir.
+// runs do not leak the template directory into the OS temp dir. Cleanup also
+// RETIRES the cache: there are no rebuild semantics — sync.Once cannot be
+// reset — so a mid-suite Cleanup makes later Migrated calls fail loudly with
+// "template unavailable" instead of mysteriously reusing stale paths.
 package testfixture
 
 import (
 	"database/sql"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -84,8 +88,31 @@ func build() {
 		tmplErr = err
 		return
 	}
+	// Single-file property: the TRUNCATE checkpoint above folds the WAL back
+	// into template.db, so after a clean Close neither sidecar may carry
+	// content. A busy checkpoint leaves frames behind — and its status arrives
+	// in a row this code discards — which would silently yield a template
+	// missing migrated content (#220 round 4, OCR [3]). Fail loudly instead.
+	if err := assertSingleFile(path); err != nil {
+		os.RemoveAll(dir)
+		tmplErr = err
+		return
+	}
 	tmplDir = dir
 	tmplDB = path
+}
+
+// assertSingleFile fails when a NON-EMPTY -wal/-shm sidecar survives next to
+// path: those bytes belong in the main file once the checkpoint folded them,
+// and copying path alone would lose them. Empty or absent sidecars are
+// benign leftovers of the close sequence.
+func assertSingleFile(path string) error {
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if fi, err := os.Stat(path + suffix); err == nil && fi.Size() > 0 {
+			return fmt.Errorf("%s survived non-empty (%d bytes) after checkpoint+Close — busy WAL; a copy of the main file alone would be an incomplete template", path+suffix, fi.Size())
+		}
+	}
+	return nil
 }
 
 // Migrated returns an open database at a fresh copy of the shared migrated
@@ -97,6 +124,13 @@ func Migrated(t testing.TB, name string) *sql.DB {
 	once.Do(build)
 	if tmplErr != nil {
 		t.Fatalf("testfixture: building the migrated template: %v", tmplErr)
+	}
+	if tmplDir == "" {
+		// Cleanup has run: the cache is process-lifetime and sync.Once cannot
+		// be reset, so there is nothing to rebuild from. Say exactly that —
+		// falling through would surface as a misleading no-such-file from a
+		// stale template path.
+		t.Fatal("testfixture: template unavailable — Cleanup() has run; the cache is process-lifetime")
 	}
 	if name == "" {
 		name = "test.db"
@@ -130,11 +164,16 @@ func copyFile(src, dst string) error {
 	return out.Close()
 }
 
-// Cleanup removes the template directory. Safe to call when no template was
-// built (a test binary that never calls Migrated, or a re-exec'd child that
-// takes an early branch, for example).
+// Cleanup removes the template directory and RETIRES the cache: later
+// Migrated calls fail loudly ("template unavailable") because sync.Once
+// cannot be reset — there are deliberately no rebuild semantics. Idempotent,
+// and safe to call when no template was ever built (a test binary that never
+// calls Migrated, or a re-exec'd child that takes an early branch, for
+// example). Call it from TestMain after m.Run(), never mid-suite.
 func Cleanup() {
 	if tmplDir != "" {
 		os.RemoveAll(tmplDir)
 	}
+	tmplDir = ""
+	tmplDB = ""
 }
