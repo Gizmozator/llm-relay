@@ -26,8 +26,24 @@ import (
 // hub's own set is bounded by store.NoticeCap; this is the spoke-side guard
 // against a hostile or buggy hub flooding the cache (the frame byte size is
 // already capped by ReadLimit — this bounds the ROW COUNT). Excess entries
-// are dropped with a log; the next push is authoritative anyway.
+// are dropped with a log; the next push is authoritative anyway. The store
+// mirrors this number (store.hubNoticeBatchMax) so the ingest boundary keeps
+// its own invariant even if this clamp is ever bypassed (#252).
 const noticesWireMax = 32
+
+// noticeExpiryHorizon bounds how far ahead a hub-supplied expires_at may
+// claim (#252): an entry expiring beyond now+this is dropped exactly like
+// an unparseable one. Justification against the existing expiry semantics:
+// notices are operational announcements (maintenance windows, incidents —
+// hours to days), the hub re-pushes its set on every change, and the local
+// API already demands a FUTURE expiry with no ceiling, so a YEAR covers
+// any legitimately scheduled announcement (even an annual window posted
+// months ahead) while refusing the 9999-12-31 class that would otherwise
+// sit in the spoke cache until the hub's next set-replace. Compared as
+// parsed INSTANTS (time.After against a UTC now), so offsets and calendar
+// arithmetic never enter the verdict; PAST expiries are deliberately NOT
+// dropped here — they are inert at read time and the sweep collects them.
+const noticeExpiryHorizon = 365 * 24 * time.Hour
 
 // noticesCtl owns the hub-side debounced push loop. Spokes never push, so
 // there is no spoke-side state: the frame handler writes straight to the
@@ -76,9 +92,14 @@ func (nc *noticesCtl) stop() {
 	// sql.DB the moment Close returns (residual: after-close query errors,
 	// and the "no post-shutdown work" promise would be a lie). pushAll
 	// holds pushMu for its whole run and only takes nc.mu briefly, so
-	// acquiring it here waits for exactly that push — bounded (every send
-	// is SendTimeout-bounded). No lock inversion: stop never holds nc.mu
-	// while acquiring pushMu, and pushAll's order is pushMu → nc.mu.
+	// acquiring it here waits for exactly that push. The wait IS bounded,
+	// but NOT by the sends alone (the #218 honest-bound standard): the
+	// ListLocalActiveNotices read runs BEFORE any send and carries no
+	// deadline of its own — bounded in practice by the DSN's
+	// busy_timeout(5000) plus query time — and the send phase is capped at
+	// ~one peer's sendBudget by the per-iteration stopped re-check (scan-3
+	// #138), not the sum over peers. No lock inversion: stop never holds
+	// nc.mu while acquiring pushMu, and pushAll's order is pushMu → nc.mu.
 	nc.pushMu.Lock()
 	nc.pushMu.Unlock()
 }
@@ -291,8 +312,10 @@ func (m *Manager) onNotices(c *Conn, connID int64, f Frame) {
 // locally, and timestamps are re-stamped as UTC RFC3339 — a hostile or
 // broken expires_at that never compares as expired would otherwise poison
 // the cache with a permanent row. created_at unreadable → now (order
-// degrades, content survives); expires_at unreadable → the entry is
-// dropped (its lifetime claim is untrustworthy).
+// degrades, content survives); expires_at unreadable OR claiming a lifetime
+// past noticeExpiryHorizon → the entry is dropped (its lifetime claim is
+// untrustworthy — a well-formed 9999-12-31 is just as permanent as an
+// unparseable one until the hub's next set-replace, #252).
 func normalizeHubNotice(n Notice) (store.HubNoticeItem, bool) {
 	if n.ID <= 0 {
 		return store.HubNoticeItem{}, false
@@ -311,6 +334,14 @@ func normalizeHubNotice(n Notice) (store.HubNoticeItem, bool) {
 	if n.ExpiresAt != "" {
 		e, err := time.Parse(time.RFC3339, n.ExpiresAt)
 		if err != nil {
+			return store.HubNoticeItem{}, false
+		}
+		// The horizon verdict reads the parsed instant against the wall
+		// clock directly — no seam: the pins sit years/days clear of the
+		// boundary, so no verdict here is clock-phase sensitive (the #266
+		// invite law needed a seam because ITS verdict hinged on
+		// sub-second interleave; this one does not — see the test file).
+		if e.After(time.Now().UTC().Add(noticeExpiryHorizon)) {
 			return store.HubNoticeItem{}, false
 		}
 		it.ExpiresAt = e.UTC().Format(time.RFC3339)
