@@ -82,6 +82,12 @@ func CreateRemoteBackend(db *sql.DB, name string) (*Backend, string, error) {
 
 // RotateRemoteToken replaces a remote backend's connect token and returns
 // the new raw token (shown once). ErrInvalid for a non-remote backend.
+// The verify above reads one pooled connection and the UPDATE runs on
+// another, so the remote-scheme guard ALSO rides the UPDATE's WHERE (#250):
+// a backend converted to local in between makes the UPDATE match zero rows
+// instead of minting an inert rb- hash onto a row that no longer serves the
+// remote protocol, and the miss is classified back into the documented
+// ErrNotFound-vs-ErrInvalid split.
 func RotateRemoteToken(db *sql.DB, id int64) (string, error) {
 	b, err := BackendByID(db, id)
 	if err != nil {
@@ -94,7 +100,8 @@ func RotateRemoteToken(db *sql.DB, id int64) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	res, err := db.Exec(`UPDATE backends SET remote_token_hash=? WHERE id=?`, hash, id)
+	res, err := db.Exec(`UPDATE backends SET remote_token_hash=? WHERE id=? AND base_url LIKE ?`,
+		hash, id, RemoteScheme+"://%")
 	if err != nil {
 		return "", err
 	}
@@ -103,7 +110,17 @@ func RotateRemoteToken(db *sql.DB, id int64) (string, error) {
 		return "", err
 	}
 	if n == 0 {
-		return "", ErrNotFound
+		// The row-scoped UPDATE carried the scheme guard itself: zero rows
+		// means the backend vanished or stopped being remote between the
+		// verify and this write. Classify for the caller's 404-vs-400 split.
+		b, err := BackendByID(db, id)
+		if errors.Is(err, ErrNotFound) {
+			return "", ErrNotFound
+		}
+		if err != nil {
+			return "", err
+		}
+		return "", fmt.Errorf("%w: backend %q is not a remote backend", ErrInvalid, b.Name)
 	}
 	return plain, nil
 }
