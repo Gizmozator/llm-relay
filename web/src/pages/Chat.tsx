@@ -25,6 +25,7 @@ import {
   patchLastAssistant,
   replyCostMicro,
   rollbackTurn,
+  sessionTotals,
   usageLabel,
 } from '../chat';
 import type { ChatUsage } from '../chat';
@@ -320,27 +321,11 @@ export default function ChatPage() {
     setMessages([]);
   };
 
-  const totals = useMemo(() => {
-    let prompt = 0;
-    let completion = 0;
-    let cost = 0;
-    let costKnown = true;
-    let tokensKnown = true; // every reported count was readable (#251)
-    for (const m of messages) {
-      if (m.role !== 'assistant' || !m.meta) continue;
-      if (m.meta.usage) {
-        // An unknown count contributes 0 to the sum but marks the total a
-        // LOWER BOUND (the footer prints ≥) — silently treating unreadable
-        // as zero would recreate #251's defect at the aggregate level.
-        prompt += m.meta.usage.prompt ?? 0;
-        completion += m.meta.usage.completion ?? 0;
-        if (m.meta.usage.prompt === undefined || m.meta.usage.completion === undefined) tokensKnown = false;
-      }
-      if (m.meta.costMicro === null) costKnown = false;
-      else cost += m.meta.costMicro;
-    }
-    return { prompt, completion, cost, costKnown, tokensKnown };
-  }, [messages]);
+  // The fold itself is a pure leaf in chat.ts (#251 round 2): the footer's
+  // "never render a partial sum as exact" contract was untestable while it
+  // lived inside this useMemo — sessionTotals(msgs) returns the same sums
+  // and known flags, pinned by behavior without a DOM harness.
+  const totals = useMemo(() => sessionTotals(messages), [messages]);
 
   if (!chatOn) {
     return (

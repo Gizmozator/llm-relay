@@ -193,3 +193,107 @@ test('#251 wiring: unknown counts render distinctly from zero on the page', () =
   assert.ok(page.includes('replyCostMicro('), 'the cost estimate must go through replyCostMicro');
   assert.ok(page.includes('tokensKnown'), 'session totals must mark a partial sum');
 });
+
+// ---- session totals (#251 round 2): the aggregate fold --------------------
+//
+// Round 1's honesty stopped at the transcript: the fold that prints the
+// SESSION sums lived inside Chat.tsx's useMemo — outside the pure leaves, so
+// no arm could reach it — and guarded everything behind `if (m.meta.usage)`.
+// A reply whose stream carried NO usage object then contributed 0 while
+// leaving tokensKnown true: an exact-looking sum folding silent replies in
+// as free, right next to a money path that already withheld
+// (replyCostMicro(null) → null → costKnown false). Reachability is routine:
+// a compat engine ignoring the relay's forced include_usage (the proxy can
+// set stream_options.include_usage but cannot force third-party compliance —
+// this page exists to probe such backends), or a stream cut right after
+// content (the proxy answers 200 on clean EOF, so the reply settles with
+// meta.usage null). Round 2 extracted the fold into chat.ts so these arms
+// pin its BEHAVIOR; the wiring pin below keeps the page riding it.
+
+test('#251r2 sessionTotals: a reply whose stream carried NO usage is UNKNOWN, never a folded zero', () => {
+  const t = chat.sessionTotals([
+    { role: 'user', content: 'hi' },
+    { role: 'assistant', content: 'hello', meta: { usage: null, costMicro: null } },
+  ]);
+  // RED pre-fix: the gate skips the null-usage reply entirely — the sum
+  // stays "exact" (tokensKnown true) with the silent reply folded in as 0.
+  assert.equal(t.tokensKnown, false, 'a usage-less settled reply must mark the session sum ≥');
+  assert.equal(t.costKnown, false); // the money half was already honest (round 1)
+  assert.equal(t.prompt, 0); // contributes nothing definite either way
+  assert.equal(t.completion, 0);
+});
+
+test('#251r2 sessionTotals: readable counts stay summed beside an unknown one — the mix is ≥, not exact', () => {
+  const t = chat.sessionTotals([
+    { role: 'assistant', content: 'a', meta: { usage: { prompt: 10, completion: 5 }, costMicro: 7 } },
+    { role: 'assistant', content: 'b', meta: { usage: null, costMicro: null } },
+  ]);
+  assert.equal(t.prompt, 10);
+  assert.equal(t.completion, 5);
+  assert.equal(t.cost, 7);
+  // RED pre-fix: tokensKnown stays true — the readable reply masks the silent one.
+  assert.equal(t.tokensKnown, false);
+  assert.equal(t.costKnown, false);
+});
+
+test('#251r2 sessionTotals: a GENUINE zero usage stays exact — unknown must not become always-≥', () => {
+  const t = chat.sessionTotals([
+    { role: 'assistant', content: 'a', meta: { usage: { prompt: 0, completion: 0 }, costMicro: 0 } },
+  ]);
+  assert.equal(t.tokensKnown, true, 'the engine said 0 — that IS the count');
+  assert.equal(t.costKnown, true);
+  assert.equal(t.prompt, 0);
+  assert.equal(t.completion, 0);
+  assert.equal(t.cost, 0);
+});
+
+test('#251r2 sessionTotals: ONE unreadable count inside a present usage still lower-bounds (round-1 law preserved)', () => {
+  const t = chat.sessionTotals([
+    { role: 'assistant', content: 'a', meta: { usage: { completion: 5 }, costMicro: null } },
+  ]);
+  assert.equal(t.completion, 5); // the readable half still sums
+  assert.equal(t.prompt, 0);
+  assert.equal(t.tokensKnown, false);
+  assert.equal(t.costKnown, false); // replyCostMicro withholds on the missing prompt
+});
+
+test('#251r2 sessionTotals: a rollback-truncated partial marks the sum ≥ — tokens AND money', () => {
+  // Scope decision (round 2): rollbackTurn KEEPS a streamed partial and marks
+  // it truncated:true, but the failed turn never wrote a meta — its counts
+  // were metered server-side and never reached the browser. Skipping it (the
+  // pre-round-2 shape) folds a real reply into the sum as a silent 0: the
+  // same conflation as the null-usage class. The truncated mark separates it
+  // from the IN-FLIGHT placeholder churn-free — placeholders are born with
+  // neither meta nor truncated, so a mid-stream send never prints a transient ≥.
+  const t = chat.sessionTotals([
+    { role: 'user', content: 'q' },
+    { role: 'assistant', content: 'partial answer', truncated: true },
+  ]);
+  // RED pre-fix: `!m.meta` skips it entirely — both flags stay true.
+  assert.equal(t.tokensKnown, false);
+  assert.equal(t.costKnown, false);
+});
+
+test('#251r2 sessionTotals: the IN-FLIGHT placeholder does NOT churn the flags mid-stream', () => {
+  const t = chat.sessionTotals([
+    { role: 'user', content: 'q1' },
+    { role: 'assistant', content: 'a1', meta: { usage: { prompt: 3, completion: 4 }, costMicro: 2 } },
+    { role: 'user', content: 'q2' },
+    { role: 'assistant', content: '', thinking: false }, // streaming now: no meta, no truncated
+  ]);
+  // Dies if the undefined-meta class is flagged wholesale: every send would
+  // transiently print ≥ while its own reply streams.
+  assert.equal(t.tokensKnown, true);
+  assert.equal(t.costKnown, true);
+  assert.equal(t.prompt, 3);
+  assert.equal(t.completion, 4);
+  assert.equal(t.cost, 2);
+});
+
+test('#251r2 wiring: the session fold RIDES the extracted helper — the inline loop is gone', () => {
+  // Tie-to-call shape (#246 lesson): a bare identifier could survive a fold
+  // nobody computes with. The page must compute totals THROUGH sessionTotals
+  // and must not grow the inline accumulator back.
+  assert.match(page, /sessionTotals\(messages\)/, 'the page must ride the pure fold');
+  assert.ok(!page.includes('let tokensKnown'), 'the inline fold must not come back into the component');
+});

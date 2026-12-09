@@ -340,6 +340,52 @@ export function replyCostMicro(
   return estimateCostMicro(priceIn, priceOut, usage.prompt, usage.completion);
 }
 
+/** One transcript entry the session fold reads (#251 round 2): the list
+ *  helpers' minimal shape plus the settled-reply meta, so the page's ChatMsg
+ *  satisfies it without an import cycle. `meta` exists only once a stream
+ *  has settled or been rolled back; a retained partial carries rollbackTurn's
+ *  `truncated` mark and never a meta. */
+export interface SessionMsgLike extends ChatMsgLike {
+  meta?: {
+    /** null when the stream carried NO usage object at all (#251 round 2) */
+    usage: ChatUsage | null;
+    costMicro: number | null;
+  } | null;
+}
+
+/** The session sums the footer prints, plus the flags that qualify them:
+ *  both known flags start true and drop the moment any settled reply leaves
+ *  a count unreadable — a partial sum must never print as exact (#251). */
+export interface SessionTotals {
+  prompt: number;
+  completion: number;
+  cost: number;
+  costKnown: boolean;
+  tokensKnown: boolean;
+}
+
+export function sessionTotals(msgs: SessionMsgLike[]): SessionTotals {
+  let prompt = 0;
+  let completion = 0;
+  let cost = 0;
+  let costKnown = true;
+  let tokensKnown = true; // every reported count was readable (#251)
+  for (const m of msgs) {
+    if (m.role !== 'assistant' || !m.meta) continue;
+    if (m.meta.usage) {
+      // An unknown count contributes 0 to the sum but marks the total a
+      // LOWER BOUND (the footer prints ≥) — silently treating unreadable
+      // as zero would recreate #251's defect at the aggregate level.
+      prompt += m.meta.usage.prompt ?? 0;
+      completion += m.meta.usage.completion ?? 0;
+      if (m.meta.usage.prompt === undefined || m.meta.usage.completion === undefined) tokensKnown = false;
+    }
+    if (m.meta.costMicro === null) costKnown = false;
+    else cost += m.meta.costMicro;
+  }
+  return { prompt, completion, cost, costKnown, tokensKnown };
+}
+
 /** The per-reply token readout (#251): an unreadable count prints the house
  *  unknown dash — the same glyph fmtSpeed/fmtMs use for "no reading" —
  *  never a coerced 0 and never the literal "undefined". A diagnostic tool
