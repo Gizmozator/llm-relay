@@ -2,6 +2,7 @@
 package api
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -540,6 +541,19 @@ func (s *Server) currencySetting() (string, bool) {
 	return cur, true
 }
 
+// infoTLSTimeout bounds the /api/info fingerprint read (#243). The request
+// context alone cannot: it carries no deadline of its own (the same gap
+// remoteProbeTimeout documents), so a client that never hangs up — a script,
+// a monitor, a stuck tab — would park the handler, and its place in the
+// pool's conn-acquisition queue, for as long as a wedge lasts. 5 s sits
+// orders of magnitude above any healthy single-row read and well inside the
+// dashboard's 30 s client abort (web/src/api.ts DEFAULT_REQUEST_TIMEOUT_MS,
+// #41), so a wedged pool degrades to the documented tls_fingerprint_error
+// flag and self-heals on the next call instead of spinning forever. The
+// r.Context() parent keeps the client-disconnect wake: hanging up frees the
+// queued read immediately instead of waiting out the bound.
+var infoTLSTimeout = 5 * time.Second
+
 // Info exposes the public endpoint URLs (for copy buttons in the UI) and the
 // install currency.
 func (s *Server) Info(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
@@ -584,7 +598,15 @@ func (s *Server) Info(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	// Absent only when no cert exists (a CA-cert / proxied hub); a real
 	// lookup failure is logged, not silently rendered as "no cert" (which
 	// would tell a spoke admin to skip hub_pin on a transient DB error).
-	switch t, err := store.RemoteTLSGet(s.DB); {
+	// The read rides the request context under its own deadline (#243):
+	// this endpoint is re-fired by every dashboard page load, and the
+	// context-free form parked the handler exactly the way #49's certCache
+	// comment warns ("a pool-exhaustion wedge cannot park the single-flight
+	// leader forever"). Expiry or cancel lands the tls_fingerprint_error
+	// branch below — an honest 200, never a hang.
+	ctx, cancel := context.WithTimeout(r.Context(), infoTLSTimeout)
+	defer cancel()
+	switch t, err := store.RemoteTLSGetContext(ctx, s.DB); {
 	case err == nil:
 		out["tls_fingerprint"] = t.Fingerprint
 	case errors.Is(err, store.ErrNotFound):
