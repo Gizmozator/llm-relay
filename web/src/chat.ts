@@ -380,7 +380,11 @@ export function sessionTotals(msgs: SessionMsgLike[]): SessionTotals {
       // but never reached this browser, so they are UNKNOWN on BOTH axes —
       // skipping it folded a real reply into the sum as a silent 0. The
       // truncated discriminator keeps the flags churn-free: a mid-stream
-      // send never transiently prints ≥ over its own placeholder.
+      // send never transiently prints ≥ over its own placeholder. Residual,
+      // stated honestly: the discriminator RIDES rollbackTurn's mark — a
+      // future class of settled messages carrying NEITHER meta NOR truncated
+      // would be skipped as if the turn never happened, so any new producer
+      // of meta-less settled messages must set the mark (or give them meta).
       if (m.truncated) {
         tokensKnown = false;
         costKnown = false;
