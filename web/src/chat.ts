@@ -54,6 +54,22 @@ export interface ChatStreamParser {
  *  (buf.length), the unit the buffer actually grows in. */
 export const MAX_LINE_CHARS = 1_048_576;
 
+/** Per-value sanity ceiling for wire token counts (#281): MIRRORS the
+ *  server's own stored-token bound, maxRowTokens = 1_000_000_000
+ *  (internal/store/usage.go, #40 — "two-plus orders of magnitude above
+ *  the largest conceivable single honest request"). A count above the
+ *  ceiling is REJECTED AS UNKNOWN (undefined), NEVER clamped: this page
+ *  exists to expose lying backends, and rewriting 1e308 to 1e9 would
+ *  fabricate a plausible lie — the sin #251 outlawed — while undefined
+ *  rides the shipped honesty machinery for free (usageLabel prints the
+ *  dash, replyCostMicro withholds, sessionTotals marks the sum ≥).
+ *  Deliberately NOT applied to the SUM: per-value rejection composes —
+ *  one absurd reply among fifty lower-bounds the total without
+ *  discarding the forty-nine readable ones. Deliberately NOT
+ *  MaxMemberWeight (1e12): that is the #241 bench-rate ceiling, wrong
+ *  unit semantics — the token-specific quantity is the 1e9 above. */
+export const MAX_USAGE_TOKENS = 1_000_000_000;
+
 /** The TWO member texts of the chat page's drop-banner class (#279): each
  *  says streamed data was lost and why. Exported so the page cannot grow a
  *  third spelling — membership in the class IS these constants plus
@@ -87,15 +103,23 @@ export function combineDropReasons(prev: string, next: string): string {
 }
 
 /** A wire token count is only a count when it is a usable non-negative
- *  number (#251). Absent, null, "", booleans, NaN, ±Infinity and negatives
- *  are UNKNOWN: the old `Number(x) || 0` mapped every one of them to a
- *  readable 0 (and `true` to 1, `"1e400"` to Infinity). Stringified numbers
- *  are accepted — compat upstreams send them. Finite non-negative floats
- *  pass through; every downstream consumer divides only behind a >0 guard
- *  (computeSpeeds) or clamps (estimateCostMicro). */
+ *  number (#251) at or below the sanity ceiling (#281). Absent, null, "",
+ *  booleans, NaN, ±Infinity and negatives are UNKNOWN: the old
+ *  `Number(x) || 0` mapped every one of them to a readable 0 (and `true`
+ *  to 1, `"1e400"` to Infinity). Stringified numbers are accepted —
+ *  compat upstreams send them — and the ceiling binds that path
+ *  identically. Finite non-negative floats pass through up to
+ *  MAX_USAGE_TOKENS; beyond it the count is absurd-but-finite garbage
+ *  (two 1e308 replies rendered the session footer "Infinity in" with both
+ *  honesty flags still true, #281) and is rejected as UNKNOWN, never
+ *  clamped — a clamp would fabricate a plausible lie. Every downstream
+ *  consumer divides only behind a >0 guard (computeSpeeds) or clamps
+ *  (estimateCostMicro). */
 function tokenCount(v: unknown): number | undefined {
   const n = typeof v === 'string' && v.trim() !== '' ? Number(v) : v;
-  return typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : undefined;
+  return typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= MAX_USAGE_TOKENS
+    ? n
+    : undefined;
 }
 
 /**
