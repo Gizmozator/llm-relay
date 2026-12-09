@@ -101,6 +101,10 @@ read or save (**#161**). A reading slower than half a token per second still sto
 `1`, never `0`: `0` means *no speed measured*, so a `0` would make a measured-slow
 model indistinguishable from a never-measured one — a dash in the speed column, a
 group's published speed range pulled down to `0`, and a `0` published onward to spokes.
+A reading far faster than any real engine — an upstream whose usage block claims absurd
+token counts — clamps at the shared member-weight ceiling (**1e12**, **#241**), the
+same bound the manual speed cells and the federation wire enforce, so a measured speed
+can never seed a group weight the editor cannot save.
 A speed you **type in yourself** (the model drawer's speed cells) is your configured
 number and is stored exactly as entered — rounding applies only to what the relay
 measures.

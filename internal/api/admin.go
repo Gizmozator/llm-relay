@@ -1901,6 +1901,16 @@ func (s *Server) benchStreamRun(ctx context.Context, b *store.Backend, body map[
 // measured one, in the speed column, in a group's published speed range, and on
 // the wire to spokes. The slowest honest answer is therefore 1.
 //
+// The ceiling is the other half of the same story (#241): the numerator is
+// the upstream's OWN usage JSON, so a buggy or hostile engine can report
+// completion/prompt counts that drive the rate past the shared weight ceiling
+// — and the typed admin door refuses such values while the federation wire
+// path quarantines them, so an unbounded measured door would be the lone
+// outlier, seeding blank group member weights that every blank-weight group
+// edit then refuses (#166). Rates above store.MaxMemberWeight clamp to it.
+// Clamping cannot touch an honest measurement: real engines sit around
+// 1e2-1e4 tok/s, many orders of magnitude below the 1e12 ceiling.
+//
 // Group weights are NOT the reason: the weight-seed path already floors a
 // non-positive bench to 1 (see the `weight <= 0` guard in the group PATCH), so
 // a 0 bench could never reach the member editor as a 0 weight.
@@ -1916,6 +1926,14 @@ func roundBenchTokPerS(v float64) float64 {
 	// division is finite), but the comparison costs nothing and is total.
 	if !(r >= 1) {
 		return 1
+	}
+	// The ceiling (#241): clamp to the SHARED constant — the same bound
+	// store.MemberWeightInBounds applies at the typed admin door and the
+	// federation wire door — never a re-derived 1e12 (one ceiling in the
+	// tree, #95/#106). +Inf needs this arm: it passes the floor guard and
+	// would otherwise store as a speed no door accepts.
+	if r > store.MaxMemberWeight {
+		return store.MaxMemberWeight
 	}
 	return r
 }
