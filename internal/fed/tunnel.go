@@ -238,6 +238,20 @@ func ResponseStatus(code int) int {
 // RoundTripFed answers one peer:// or hub:// request (proxy.FedTransport).
 // Errors here are dial-class: the proxy's group walk retries the next
 // member on them (plan: the in-flight cap surfaces as a failover signal).
+//
+// BODY CONTRACT (#235): req.Body must be a FULLY BUFFERED reader. The
+// sender-side slot is opened before the body read below, and that read
+// carries no context and no deadline — safe only because every production
+// caller guarantees completeness up front: the proxy handler reads and caps
+// the wire body pre-routing and the walk forwards bytes.NewReader(fwdBody);
+// the fed serve side rebuilds from wire-frame bytes; transit pumps frames
+// (no HTTP at all). A caller that handed over a LIVE body would let a slow
+// client pin a slot for as long as its body stalls — MaxInflight of those
+// exhaust the channel's capacity for everyone. Pinned both ways in
+// bodydrip235_test.go: the e2e witness shows today's wiring cannot be
+// dripped into, and the unit witness quantifies what a live body would do
+// if one ever arrived. Do not remove the callers' pre-buffering without
+// re-running those pins.
 func (m *Manager) RoundTripFed(req *http.Request) (*http.Response, error) {
 	tun, err := m.tunnelRoute(req.URL)
 	if err != nil {
