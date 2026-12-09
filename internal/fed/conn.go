@@ -646,7 +646,8 @@ func (c *Conn) OpenRequest(id string) (<-chan Frame, func(), error) {
 // cap is a backpressure signal, never a queue (the caller answers the Req
 // with a busy error). Returns a release func to call when the served request
 // finishes, and false when the link is at its cap. A closed Conn reports
-// false (nothing to serve into).
+// false (nothing to serve into) — checked before AND after the claim
+// (#225, mirroring OpenRequest).
 func (c *Conn) TryAcquireInbound() (func(), bool) {
 	select {
 	case <-c.closed:
@@ -655,11 +656,41 @@ func (c *Conn) TryAcquireInbound() (func(), bool) {
 	}
 	select {
 	case c.inSem <- struct{}{}:
+		// Re-check (#225, the shape OpenRequest's scan-3 #138 re-check
+		// set): if the Conn closed between the pre-check and taking the
+		// slot, both cases above were ready and select could still pick
+		// the slot — handing a serving token to a dead Conn. Release it
+		// and report nothing to serve into; a close that lands after the
+		// re-check is a live race the caller's Done()-select contract
+		// already covers.
+		select {
+		case <-c.closed:
+			c.refundInboundSlot()
+			return nil, false
+		default:
+		}
+	case <-c.closed:
+		return nil, false
 	default:
 		return nil, false
 	}
 	var once sync.Once
 	return func() { once.Do(func() { <-c.inSem }) }, true
+}
+
+// refundInboundSlot gives a just-taken inbound slot back WITHOUT waiting:
+// tokens are fungible, so a concurrent release (or anything else draining
+// the channel) may already have consumed the element this call added, and
+// a plain receive would then park forever — on the read pump, stalling
+// frame dispatch and pong draining until the pinger tears a live channel
+// down as "dead". Skipping the drain on an already-dead Conn loses at
+// most one inbound slot, which is harmless; hanging is not. Non-blocking
+// by construction; pinned by TestRefundInboundSlotCannotBlock.
+func (c *Conn) refundInboundSlot() {
+	select {
+	case <-c.inSem:
+	default:
+	}
 }
 
 // routeInflight decodes and delivers a frame to the registry entry for id.

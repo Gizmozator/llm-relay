@@ -269,8 +269,34 @@ func (w *servedWriter) Write(p []byte) (int, error) {
 
 func (w *servedWriter) Flush() {}
 
+// spawnCapped dispatches one received Req's work behind the conn's inbound
+// cap (#225): the hub-spoke receive path gets the same admission the
+// peering path has carried since #46 M6 — acquire BEFORE spawning, and a
+// full cap is a busy answer, never a queue (the far end's own retry is the
+// queue). Without it a valid-token spoke that pipelines Req frames faster
+// than they are served spawns unbounded serve/transit goroutines (each a
+// DB owner lookup, possibly an upstream generation) against the pool.
+// EVERY spawn site in onReq goes through here; missing one reopens half
+// the hole. The slot releases when run returns: for a served frame that is
+// the whole stream (mirroring onPeerReq); a transit frame's slot covers
+// dispatch-to-forward, its answer pump riding the target's own in-flight
+// slot exactly as before.
+func spawnCapped(c *Conn, req *Req, run func()) {
+	release, ok := c.TryAcquireInbound()
+	if !ok {
+		_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID,
+			Error: "federation at its in-flight cap; retry"})
+		return
+	}
+	go func() {
+		defer release()
+		run()
+	}()
+}
+
 // onReq handles a tunneled request on the receiving side. connID is the
 // spoke's hub-connection row the request arrived on (0 on a hub channel).
+// Every dispatch is admission-controlled: see spawnCapped (#225).
 func (m *Manager) onReq(c *Conn, peer *store.Peer, connID int64, f Frame) {
 	req, ok := f.(*Req)
 	if !ok {
@@ -293,7 +319,7 @@ func (m *Manager) onReq(c *Conn, peer *store.Peer, connID int64, f Frame) {
 	}
 	switch {
 	case req.TargetPeer == 0:
-		go m.serveFrame(c, peer, origin, connID, req)
+		spawnCapped(c, req, func() { m.serveFrame(c, peer, origin, connID, req) })
 	case peer != nil && req.TargetPeer == peer.ID:
 		// Loop guard: never route a request back to where it came from.
 		_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: "loop guard: request returned to its origin"})
@@ -302,9 +328,9 @@ func (m *Manager) onReq(c *Conn, peer *store.Peer, connID int64, f Frame) {
 		// PEERING links (TargetPeer = -linkID, the negative band no spoke
 		// id ever occupies). The hub is the only side that knows the link;
 		// transitFrame routes negative targets onto the link channel.
-		go m.transitFrame(peer.ID, origin, req)
+		spawnCapped(c, req, func() { m.transitFrame(peer.ID, origin, req) })
 	case peer != nil:
-		go m.transitFrame(peer.ID, origin, req)
+		spawnCapped(c, req, func() { m.transitFrame(peer.ID, origin, req) })
 	default:
 		// A spoke never transits (it has no other spokes).
 		_ = c.Send(&ResEnd{T: TResEnd, ID: req.ID, Error: "spoke cannot transit requests"})
