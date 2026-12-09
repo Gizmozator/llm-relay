@@ -29,10 +29,13 @@ local.mk
 # web/dist is committed (go:embed needs it on a fresh clone); `make web`
 # refreshes it. No rule above ignores it: the only dist rule is `/dist/`,
 # which is root-anchored and never matches web/dist — so this negation is
-# currently inert. It is kept as a guard: if a future unanchored `dist/` rule
-# is added, git cannot re-include files under an excluded directory, so that
-# rule must be paired with `!web/dist/**` — a bare `!web/dist/` alone would
-# silently untrack the bundle and go:embed would ship it stale.
+# currently inert. It is kept as a guard: if a future unanchored `dist/`
+# rule is ever added, it excludes the web/dist directory itself, and git
+# never descends into an excluded directory — a content-scoped `!web/dist/**`
+# can then never re-include the bundle (verified: the files stay ignored).
+# Only the bare directory negation below works: `!web/dist/` re-includes
+# the directory itself, so its contents stay committable instead of going
+# stale inside go:embed.
 !web/dist/
 # make css staging files: base.css.tmp is the UNSCRUBBED upstream copy (it may
 # name the private style host), so a failed/interrupted fetch must never leave
