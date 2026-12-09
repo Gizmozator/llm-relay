@@ -4,6 +4,8 @@
 package proxy
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"testing"
@@ -193,5 +195,63 @@ func TestSessionKeyNormalization(t *testing.T) {
 	s.Mark(long)
 	if !s.Recent(long) {
 		t.Error("Recent must find the id Mark stored (shared normalization)")
+	}
+}
+
+// #226: namespace-injectivity pin. Normalization hashed ONLY over-length ids
+// and prefixed them "h:", so a client-minted RAW id of exactly "h:"+64 hex
+// chars (66 B, under any plausible cap) passed through sessionKey verbatim
+// and landed on the SAME tracker entry as the unrelated over-length session
+// whose digest is that string — crossing drain/tracking state between two
+// clients (and usage rows, since the normalized key IS the persisted
+// session_id). A raw key must never be able to present as another key's
+// hash: the forged id below must not resolve to the long session's entry,
+// and marking it must create its OWN entry instead of riding the victim's.
+func TestSessionKeyNamespaceCollision(t *testing.T) {
+	long := strings.Repeat("L", 300) // over-length under any historical cap
+	sum := sha256.Sum256([]byte(long))
+	forged := "h:" + hex.EncodeToString(sum[:])
+
+	s := NewSessionTracker()
+	s.Mark(long)
+	if !s.Recent(long) {
+		t.Fatal("precondition: the over-length session must be tracked")
+	}
+
+	// The core collision: the digest string itself, presented as a raw id.
+	if s.Recent(forged) {
+		t.Error("raw h:+64hex id resolved to the over-length session's entry — namespaces cross (#226)")
+	}
+
+	// The storage-level crossing: marking the forged raw id must add its own
+	// entry, not refresh/merge into the session whose key hashes to it.
+	s.mu.Lock()
+	before := len(s.seen)
+	s.mu.Unlock()
+	s.Mark(forged)
+	s.mu.Lock()
+	after := len(s.seen)
+	s.mu.Unlock()
+	if after != before+1 {
+		t.Errorf("marking the forged raw id changed entries %d -> %d, want its own new entry (+1) (#226)", before, after)
+	}
+
+	// Converse: a second over-length session's digest must not make the
+	// first session (or anything else) recent, and distinct raw keys must
+	// stay distinct both ways.
+	long2 := strings.Repeat("M", 300)
+	sum2 := sha256.Sum256([]byte(long2))
+	forged2 := "h:" + hex.EncodeToString(sum2[:])
+	s2 := NewSessionTracker()
+	s2.Mark(long)
+	if s2.Recent(forged2) {
+		t.Error("an untracked session's digest resolved as recent (#226)")
+	}
+	s2.Mark(long2)
+	if !s2.Recent(long) || !s2.Recent(long2) {
+		t.Error("two distinct over-length sessions must each keep their own entry")
+	}
+	if s2.Recent(forged) {
+		t.Error("the first session's digest, sent raw, resolved to an entry (#226)")
 	}
 }
