@@ -3,6 +3,8 @@
 package proxy_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -68,10 +70,15 @@ func TestDrainGate(t *testing.T) {
 	}
 
 	// usage_log fallback: a session with a recent row but no memory entry
-	// (relay restarted while draining) still passes.
+	// (relay restarted while draining) still passes. The planted row carries
+	// the NORMALIZED session id: since #226 a client-supplied id is stored
+	// as its "h:"+SHA-256 digest, and that is what the gate's DB bind looks
+	// up for a header session.
+	dbSum := sha256.Sum256([]byte("s-db"))
 	err := store.InsertUsage(h.db, &store.UsageEvent{
-		TS: time.Now().UTC().Format(time.RFC3339), UserID: 1, SessionID: "s-db",
-		Endpoint: "chat", ModelRequ: "pub-model", LatencyMS: 100, Status: 200,
+		TS: time.Now().UTC().Format(time.RFC3339), UserID: 1,
+		SessionID: "h:" + hex.EncodeToString(dbSum[:]),
+		Endpoint:  "chat", ModelRequ: "pub-model", LatencyMS: 100, Status: 200,
 	})
 	if err != nil {
 		t.Fatal(err)

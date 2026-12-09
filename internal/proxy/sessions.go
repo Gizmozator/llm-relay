@@ -22,10 +22,10 @@ var drainSessionWindow = 15 * time.Minute
 //   - cardinality: at most sessionMax ids; over the cap the oldest-marked
 //     entries are evicted (one pop per insert — the ordering structure
 //     makes eviction O(1), so no low-water batching is needed).
-//   - key size: ids longer than sessionKeyMax are replaced by their
-//     SHA-256 digest, so a flood of megabyte headers cannot grow the map
-//     in bytes per entry. Mark and Recent normalize identically, so the
-//     hashed form is a deterministic per-session identity.
+//   - key size: EVERY id collapses to its fixed-width 66-byte "h:"+SHA-256
+//     hex digest (#226), so a flood of megabyte headers cannot grow the map
+//     in bytes per entry at all. Mark and Recent normalize identically, so
+//     the digest is a deterministic per-session identity.
 //
 // The ordering structure is an LRU list keyed by last-mark time (#40
 // review round): one element per tracked session, so bookkeeping is
@@ -39,16 +39,27 @@ var drainSessionWindow = 15 * time.Minute
 // AND the only entry the age sweep needs to look at (if the front has not
 // expired, nothing has), so both bounds hold with no sort, no sweep scan,
 // and exact oldest-last-mark eviction order.
-const (
-	sessionMax    = 65536
-	sessionKeyMax = 128
-)
+const sessionMax = 65536
 
-// sessionKey normalizes one client-supplied session id for storage.
+// sessionKey normalizes one session id to the single namespaced storage
+// form: "h:" + the lowercase-hex SHA-256 digest of the raw id. EVERY id is
+// hashed, whatever its length or shape (#226): the previous scheme kept ids
+// ≤ 128 bytes verbatim and hashed only the over-length ones, so a
+// client-minted RAW id of exactly "h:"+64 hex chars (66 B, under that cap)
+// passed through verbatim and landed on the same entry as the unrelated
+// over-length session whose digest that string names — crossing tracking,
+// drain and usage-row identity between two clients. With one representation
+// for every input, raw keys never enter the derived namespace and any
+// cross-form collision reduces to a SHA-256 collision. Client-supplied
+// header ids are also PERSISTED in this form (the proxy seam stores them
+// as usage_log.session_id, retention defaults to forever), so the digest
+// recipe must stay stable: never change it without a migration note.
+//
+// Applied EXACTLY ONCE per request path: Mark/Recent normalize internally,
+// and the proxy seam normalizes once for the usage row — a caller must
+// never hand an already-normalized key to Mark/Recent (the digest would be
+// taken a second time and split the tracker from the usage rows).
 func sessionKey(session string) string {
-	if len(session) <= sessionKeyMax {
-		return session
-	}
 	sum := sha256.Sum256([]byte(session))
 	return "h:" + hex.EncodeToString(sum[:])
 }
@@ -79,6 +90,9 @@ func NewSessionTracker() *SessionTracker {
 // Mark records session activity now: move (or insert) at the back of the
 // LRU, then enforce both bounds from the front — expired entries (age)
 // and the cardinality cap. Every step is O(1) amortized on the hot path.
+// session is the RAW client-supplied or derived conversation id: the
+// normalization happens HERE, exactly once (#226) — never pass an
+// already-normalized key.
 func (s *SessionTracker) Mark(session string) {
 	if s == nil || session == "" {
 		return
@@ -117,7 +131,8 @@ func (s *SessionTracker) Mark(session string) {
 	}
 }
 
-// Recent reports whether the session was active within the window.
+// Recent reports whether the session was active within the window. Like
+// Mark it takes the RAW session id and normalizes exactly once (#226).
 func (s *SessionTracker) Recent(session string) bool {
 	if s == nil || session == "" {
 		return false

@@ -5,7 +5,9 @@ package proxy_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -565,12 +567,17 @@ func TestGroupRetryUpdatesInFlight(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("live member never reached — retry did not happen?")
 	}
+	// #226: in-flight rows carry the NORMALIZED session id — the raw pin
+	// "pin" is stored (and tracked) as its "h:"+SHA-256 digest.
+	pinSum := sha256.Sum256([]byte("pin"))
+	pinKey := "h:" + hex.EncodeToString(pinSum[:])
+
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		var shown string
 		var shownID int64
 		for _, s := range gh.ph.Flight.List(0) {
-			if s.Session == "pin" {
+			if s.Session == pinKey {
 				shown, shownID = s.Model, s.ModelID
 			}
 		}

@@ -155,34 +155,48 @@ func TestProxySessionHeaderAndDerive(t *testing.T) {
 		map[string]string{"X-Session-Id": "explicit-sess"})
 	resp.Body.Close()
 	row := h.usageRow(t)
-	if row.SessionID == nil || *row.SessionID != "explicit-sess" {
-		t.Errorf("session = %v, want explicit-sess", row.SessionID)
+	// #226: the explicit header persists as the namespaced digest — every
+	// id collapses to its "h:"+SHA-256 form, none stays verbatim.
+	sum := sha256.Sum256([]byte("explicit-sess"))
+	want := "h:" + hex.EncodeToString(sum[:])
+	if row.SessionID == nil || *row.SessionID != want {
+		t.Errorf("session = %v, want the digest %q (#226)", row.SessionID, want)
 	}
 }
 
-// #72: X-Session-Id is client-controlled and uncapped (Go's 1 MiB header
-// default is the only bound) and lands in usage_log.session_id — retention
-// defaults to forever, so a megabyte id is a megabyte row per request. The
-// persisted id must be the sessions tracker's bounded sessionKey() form:
-// ids ≤128 B verbatim (dashboards group on them), longer ones collapsed to
-// the same stable SHA-256 digest the tracker uses.
+// #72/#226: X-Session-Id is client-controlled and uncapped (Go's 1 MiB
+// header default is the only bound) and lands in usage_log.session_id —
+// retention defaults to forever, so a megabyte id is a megabyte row per
+// request. The persisted id must be the sessions tracker's bounded
+// sessionKey() form, and since #226 that normalization is total: EVERY id —
+// whatever its length or shape — collapses to the same stable "h:"+SHA-256
+// digest the tracker uses, so even a digest-shaped raw id gets its own row
+// instead of riding the session whose key hashes to that string.
 func TestProxyOversizedSessionIdBounded(t *testing.T) {
 	h := newHarness(t, chatUpstream(t))
+	digest := func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		return "h:" + hex.EncodeToString(sum[:])
+	}
 	huge := strings.Repeat("x", 200_000)
-	sum := sha256.Sum256([]byte(huge))
-	wantHuge := "h:" + hex.EncodeToString(sum[:])
-	boundary := strings.Repeat("b", 128) // exactly sessionKeyMax: stays verbatim
+	wantHuge := digest(huge)
+	boundary := strings.Repeat("b", 128) // the old cap's exact boundary: now collapses too
+	wantBoundary := digest(boundary)
+	forged := wantHuge // a client minting the over-length id's digest as a RAW id
+	wantForged := digest(forged)
 
 	for i := 0; i < 2; i++ {
 		resp := h.post(t, "/v1/chat/completions", `{"model":"pub-model","messages":[{"role":"user","content":"x"}]}`,
 			map[string]string{"X-Session-Id": huge})
 		resp.Body.Close()
 	}
-	resp := h.post(t, "/v1/chat/completions", `{"model":"pub-model","messages":[{"role":"user","content":"x"}]}`,
-		map[string]string{"X-Session-Id": boundary})
-	resp.Body.Close()
+	for _, sid := range []string{boundary, forged} {
+		resp := h.post(t, "/v1/chat/completions", `{"model":"pub-model","messages":[{"role":"user","content":"x"}]}`,
+			map[string]string{"X-Session-Id": sid})
+		resp.Body.Close()
+	}
 
-	// Wait for the recorder to flush all three rows.
+	// Wait for the recorder to flush all four rows.
 	var rows []store.UsageRow
 	deadline := time.Now().Add(3 * time.Second)
 	for {
@@ -191,16 +205,16 @@ func TestProxyOversizedSessionIdBounded(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(rows) == 3 || time.Now().After(deadline) {
+		if len(rows) == 4 || time.Now().After(deadline) {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if len(rows) != 3 {
-		t.Fatalf("usage rows = %d, want 3", len(rows))
+	if len(rows) != 4 {
+		t.Fatalf("usage rows = %d, want 4", len(rows))
 	}
 
-	var hugeSeen, boundarySeen int
+	var hugeSeen, boundarySeen, forgedSeen int
 	for _, r := range rows {
 		if r.SessionID == nil {
 			t.Fatalf("row %d has no session_id", r.ID)
@@ -208,11 +222,12 @@ func TestProxyOversizedSessionIdBounded(t *testing.T) {
 		switch *r.SessionID {
 		case wantHuge:
 			hugeSeen++
-		case boundary:
+		case wantBoundary:
 			boundarySeen++
+		case wantForged:
+			forgedSeen++
 		default:
-			t.Errorf("row %d session_id = %d bytes, want the collapsed digest or the 128-byte id verbatim",
-				r.ID, len(*r.SessionID))
+			t.Errorf("row %d session_id = %d bytes, want a collapsed digest", r.ID, len(*r.SessionID))
 		}
 	}
 	// Both oversized requests collapsed to the SAME digest: bounded and
@@ -222,7 +237,12 @@ func TestProxyOversizedSessionIdBounded(t *testing.T) {
 		t.Errorf("rows with the collapsed digest = %d, want 2 (oversized id not normalized, or unstable)", hugeSeen)
 	}
 	if boundarySeen != 1 {
-		t.Errorf("rows with the 128-byte id verbatim = %d, want 1", boundarySeen)
+		t.Errorf("rows with the 128-byte id's digest = %d, want 1 (#226: nothing stays verbatim)", boundarySeen)
+	}
+	// #226: the forged digest-as-raw-id landed on its OWN row — riding the
+	// huge session's identity instead would make hugeSeen 3 and this 0.
+	if forgedSeen != 1 {
+		t.Errorf("rows with the forged id's own digest = %d, want 1 (raw h:+64hex crossed the hashed namespace, #226)", forgedSeen)
 	}
 }
 

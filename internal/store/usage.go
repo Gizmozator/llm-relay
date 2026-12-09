@@ -617,15 +617,16 @@ var usageGroupCap = 10_000
 // full-scan aggregate — the same rationale StreamUsageRequests documents.
 //
 // The bucket list is capped (scan2 #74): group_by=session/ip buckets on
-// client-influenced values (session_id is the client's X-Session-Id as the
-// proxy seam bounded it — ≤128 B verbatim, a longer id collapsed to its
-// h:<sha256> digest — so every key is small while their NUMBER is whatever
-// the client mints), so a caller can mint unbounded distinct buckets over a
-// wide range — one UsageGroup per bucket, all materialized and JSON-encoded.
-// The cap bounds the materialized set; `truncated` says the honest truth
-// when it bit (totals stay exact — they are a separate aggregate). Day
-// buckets cannot exceed the retention bound (≤3650), so the cap only ever
-// bites the unbounded dimensions.
+// client-influenced values (ids supplied via X-Session-Id collapse at the
+// proxy seam — since #226 to a fixed-width h:<sha256> digest; rows written
+// before #226 stayed verbatim under the old cap, and server-derived ids
+// are fixed-shape chat:/derive forms — so every key is small while their
+// NUMBER is whatever the client mints), so a caller can mint unbounded
+// distinct buckets over a wide range — one UsageGroup per bucket, all
+// materialized and JSON-encoded. The cap bounds the materialized set;
+// `truncated` says the honest truth when it bit (totals stay exact — they
+// are a separate aggregate). Day buckets cannot exceed the retention bound
+// (≤3650), so the cap only ever bites the unbounded dimensions.
 //
 // group_by=user is answered by summarizeByUser: its labels are resolved in
 // Go, because a usage row's user is not always a users row (#150).

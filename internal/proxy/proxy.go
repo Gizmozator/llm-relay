@@ -649,7 +649,8 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	}
 	// The session key uses the REQUESTED name: for a group that is the group
 	// name, so affinity (and metering) stays stable across membership edits.
-	session := r.Header.Get("X-Session-Id")
+	sessionRaw := r.Header.Get("X-Session-Id")
+	session := sessionRaw
 	if session == "" {
 		if ci != nil {
 			// Dashboard chat (#87, night scan): the browser resends the whole
@@ -667,17 +668,18 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	} else {
 		// #72: the header is client-controlled and uncapped (Go's 1 MiB
 		// header default is the only bound) and this value is persisted
-		// verbatim into usage_log.session_id — retention defaults to
-		// forever, so a megabyte id is a megabyte row, forever. Normalize
-		// with the sessions tracker's own sessionKey(): ids ≤ sessionKeyMax
-		// stay verbatim (dashboards group on them), longer ones collapse to
-		// the same stable SHA-256 digest the tracker uses, so the metered
-		// id, the affinity key, the drain SessionRecent bind and the
-		// in-memory tracker all agree. This is the single seam for every
-		// usage row: direct clients, fed-served requests (fed/serve.go
-		// rebuilds the http.Request and re-enters this handler) and edge
-		// tunnels all stamp their session here.
-		session = sessionKey(session)
+		// into usage_log.session_id — retention defaults to forever, so a
+		// megabyte id is a megabyte row, forever. Normalize with the
+		// sessions tracker's own sessionKey(). #226 made that normalization
+		// total: EVERY id — not just over-length ones — collapses to its
+		// stable "h:"+SHA-256 digest, so a raw id can never masquerade as
+		// another key's digest and cross their entries. The metered id, the
+		// affinity key, the drain SessionRecent bind and the in-memory
+		// tracker all agree. This is the single storage seam for every usage
+		// row: direct clients, fed-served requests (fed/serve.go rebuilds
+		// the http.Request and re-enters this handler) and edge tunnels all
+		// stamp their session here.
+		session = sessionKey(sessionRaw)
 	}
 
 	// #137: the drain gate must judge CONVERSATIONS, not affinity keys.
@@ -695,8 +697,18 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	// new — harmless here: the chat page resends the full context every
 	// turn, so moving to a healthy backend loses nothing.
 	drainID := session
-	if ci != nil && r.Header.Get("X-Session-Id") == "" {
+	if ci != nil && sessionRaw == "" {
 		drainID = DeriveSession(endpoint, body, key.ID, peek.Model)
+	}
+	// #226: the tracker normalizes internally (and exactly once), so Mark/
+	// Recent must receive the RAW conversation id — handing them the
+	// already-normalized `session` would digest the digest a second time
+	// and split the tracker's entries from the usage rows. For generated
+	// ids (chat, derive) the raw form IS drainID; only the header path
+	// differs: raw header here, stored digest in `session`.
+	trackID := drainID
+	if sessionRaw != "" {
+		trackID = sessionRaw
 	}
 
 	// Group requests fan out over the group's members: hard exclusions
@@ -779,8 +791,11 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	// conversation. Memory first; usage_log covers a relay restart while
 	// draining. An empty session id (not conversation-shaped) is a new
 	// session by definition. Dashboard chat runs this on the
-	// conversation-scoped drainID, not the stable affinity id (#137).
-	if backend.Draining && !h.Sessions.Recent(drainID) {
+	// conversation-scoped drainID, not the stable affinity id (#137). The
+	// tracker consults the RAW id (it normalizes itself, #226); the DB
+	// fallback binds the normalized storage form, which is what the usage
+	// rows carry.
+	if backend.Draining && !h.Sessions.Recent(trackID) {
 		old, dbErr := store.SessionRecent(r.Context(), h.DB, drainID, time.Now().Add(-drainSessionWindow))
 		if dbErr != nil {
 			log.Printf("relay: drain session lookup failed: %v", dbErr)
@@ -792,7 +807,7 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 			return
 		}
 	}
-	h.Sessions.Mark(drainID)
+	h.Sessions.Mark(trackID)
 
 	// Counted in-flight until the handler returns: the stream is fully
 	// copied (or the body read) before this deferred Leave runs. The record
