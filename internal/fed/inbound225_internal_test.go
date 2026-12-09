@@ -174,9 +174,13 @@ func TestOnReqCapsBothDispatches(t *testing.T) {
 // re-check closes (close landing between the pre-check and the claim) is
 // unreachable from outside a select, the same standing #138's OpenRequest
 // re-check shipped in with (conn.go's own comment is the proof); the
-// re-check's guard is the mirrored shape + review. This pin does kill a
-// future refactor that drops EITHER closed-check, and locks the token
-// accounting (len(inSem) returns to zero on release).
+// re-check's guard is the mirrored shape + review. What the pin kills is
+// the WHOLE closed-handling machinery — pre-check, re-check, the claim
+// select's closed case and the token hand-back together — not any single
+// component: each lone drop was probed and SURVIVES, the redundant parts
+// still answering false on a dead conn (that redundancy is exactly why the
+// re-check ships reasoned-only). It does lock the token accounting
+// (len(inSem) returns to zero on release).
 func TestTryAcquireInboundClosedConnRefuses(t *testing.T) {
 	ws, _ := wsPair(t)
 	opts := hardenOpts()
