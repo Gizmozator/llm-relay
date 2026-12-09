@@ -11,6 +11,7 @@ can tell which member of a pool answered.
 Usage: mock-engine.py <port> <model-id> [model-id ...]
 """
 import json
+import socket  # socket.timeout is TimeoutError only since py3.10 — catch both (#253)
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -71,12 +72,28 @@ class Handler(BaseHTTPRequestHandler):
     def _drain(self, n):
         # HTTP/1.1 keep-alive hygiene: a request body left unread is parsed
         # as the next request on the reused connection. Read it all out
-        # before answering on every early-return path.
+        # before answering on every early-return path. False when the peer
+        # stalled past Handler.timeout (#253): the connection is already
+        # marked for close and the caller must not answer into it.
         while n > 0:
-            chunk = self.rfile.read(min(n, 65536))
+            try:
+                chunk = self.rfile.read(min(n, 65536))
+            except (TimeoutError, socket.timeout):
+                # A stalled body must never ride on as an escape (#253):
+                # pre-3.10 interpreters can dump a traceback into the
+                # transcript via handle_error, and ≥3.10 hide ANY
+                # TimeoutError inside handle_one_request (cpython#99777) —
+                # routing it to the log_message this class suppresses, so
+                # the stall was SILENT. Name it once, directly on stderr
+                # (the override only touches log_message), and close.
+                print(f"mock-engine: request body stalled mid-drain "
+                      f"past {self.timeout}s — closing connection", file=sys.stderr)
+                self.close_connection = True
+                return False
             if not chunk:
                 break
             n -= len(chunk)
+        return True
 
     def do_GET(self):
         if self.path == "/v1/models":
@@ -99,11 +116,25 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": {"message": "bad Content-Length"}})
             return
         if self.path != "/v1/chat/completions":
-            self._drain(n)
+            if not self._drain(n):
+                return  # stalled peer: connection already marked for close
             self._json(404, {"error": {"message": "not found"}})
             return
         try:
-            req = json.loads(self.rfile.read(n) or b"{}")
+            body = self.rfile.read(n)
+        except (TimeoutError, socket.timeout):
+            # Handler.timeout fired mid-body (#253): a client that declares
+            # a body and then stalls must produce ONE named line, never a
+            # traceback via handle_error (older interpreters) and never
+            # silence (≥3.10 route it to the suppressed log_message —
+            # cpython#99777). Same direct-stderr rule as _drain.
+            print(f"mock-engine: request body read timed out past {self.timeout}s "
+                  "(client declared a body and stalled) — closing connection",
+                  file=sys.stderr)
+            self.close_connection = True
+            return
+        try:
+            req = json.loads(body or b"{}")
         except (json.JSONDecodeError, UnicodeDecodeError):
             self._json(400, {"error": {"message": "bad json"}})
             return

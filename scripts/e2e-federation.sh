@@ -45,6 +45,28 @@ bad() { FAIL=$((FAIL+1)); FAILED+=("$1"); say "FAIL  $1${2:+ — $2}"; }
 # stderr so they never pollute a captured function's stdout.
 die() { FATAL=1; say "FATAL: $*" >&2; exit 1; }
 
+# wait_bounded PID [SECS] — the caller has ALREADY sent SIGTERM; wait up to
+# SECS (default 5) for the child to exit, escalate to SIGKILL if it did
+# not, then reap. ONE implementation shared by the cleanup trap and the
+# step-(d) restart, so neither can wedge the run: a bare `wait` after
+# `kill` blocks forever on a child that ignores SIGTERM (#253 — the very
+# invariant the cleanup loop below states for itself).
+wait_bounded() {
+  # Two separate declarations ON PURPOSE: bash expands a whole `local`
+  # statement before assigning ANY of its words, so chaining
+  # `secs=... deadline=$((SECONDS + secs))` in one line reads `secs`
+  # unbound under set -u (or, worse, silently resolves a same-named
+  # global — caught during #253 verification on bash 5.3).
+  local p=$1 secs=${2:-5}
+  local deadline=$((SECONDS + secs))
+  while kill -0 "$p" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.2; done
+  if kill -0 "$p" 2>/dev/null; then
+    say "note: pid $p ignored SIGTERM — sending SIGKILL"
+    kill -9 "$p" 2>/dev/null
+  fi
+  wait "$p" 2>/dev/null
+}
+
 CLEANED=0
 cleanup() {
   [ "$CLEANED" -eq 1 ] && return
@@ -53,16 +75,11 @@ cleanup() {
   # First SIGTERM: relays flush logs and close the WS channel cleanly.
   for p in "${PIDS[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done
   # Bounded wait, then escalate: a wedged child must not hang the script
-  # forever (an unwaited `wait` would).
-  local deadline=$((SECONDS + 5))
+  # forever (an unwaited `wait` would). Same helper the step-(d) kill uses
+  # (#253) — one implementation, no call site can regress to a bare wait.
   for p in "${PIDS[@]:-}"; do
     [ -n "$p" ] || continue
-    while kill -0 "$p" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.2; done
-    if kill -0 "$p" 2>/dev/null; then
-      say "note: pid $p ignored SIGTERM — sending SIGKILL"
-      kill -9 "$p" 2>/dev/null
-    fi
-    wait "$p" 2>/dev/null
+    wait_bounded "$p" 5
   done
   # Keep the evidence when anything went wrong; the printed pointers must
   # not point into a deleted directory.
@@ -358,7 +375,7 @@ wait_for 'b: both spoke calls metered on the hub (usage counted)' 15 metered_on_
 # ---- d: spoke process dies → models vanish from the hub --------------------
 # hub_lacks proves the catalog request itself succeeded (200 + .data array)
 # before asserting absence — a hub outage must FAIL the check, not pass it.
-kill "$SPOKE_PID" 2>/dev/null; wait "$SPOKE_PID" 2>/dev/null
+kill "$SPOKE_PID" 2>/dev/null; wait_bounded "$SPOKE_PID" 5
 wait_for 'd: spoke offline → mock-a disappears from /v1/models' 30 hub_lacks mock-a
 
 # ---- e: spoke restarts → models return; peer disable drops the channel ----
