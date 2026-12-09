@@ -1289,13 +1289,17 @@ export const CHAT_CONNECT_TIMEOUT_MS = 360_000;
 /** The two-phase stream deadline for a chat completion (#246 review round):
  *  armed on creation with the CONNECT budget, switched to the per-chunk IDLE
  *  window by headersArrived() when the response headers land, re-armed by
- *  touch() whenever a chunk arrives, fires onExpire() once the ACTIVE phase's
- *  silence exceeds its budget, and goes inert on stop() — which the consumer
- *  MUST call when the stream settles, or a timer outlives the send.
- *  Deliberately NOT an AbortSignal.timeout: that shape bounds TOTAL duration
- *  and aborts the response body mid-generation. Both budgets are
- *  parameterizable so the phase boundaries are unit-testable without real
- *  minute-long waits. */
+ *  touch() whenever a chunk arrives, and fires onExpire() exactly once when
+ *  the ACTIVE phase's silence exceeds its budget. Expiry is TERMINAL (#276):
+ *  the factory sets its own stopped flag BEFORE invoking onExpire(), so a
+ *  later touch()/headersArrived() — including one made re-entrantly from
+ *  inside the handler — can never re-arm it and onExpire() never fires twice
+ *  for one handle; stop() after a natural expiry is an idempotent no-op.
+ *  The handle also goes inert on stop(), which the consumer MUST call when
+ *  the stream settles, or a timer outlives the send. Deliberately NOT an
+ *  AbortSignal.timeout: that shape bounds TOTAL duration and aborts the
+ *  response body mid-generation. Both budgets are parameterizable so the
+ *  phase boundaries are unit-testable without real minute-long waits. */
 export function startStreamDeadline(
   onExpire: () => void,
   connectMs: number = CHAT_CONNECT_TIMEOUT_MS,
@@ -1309,6 +1313,10 @@ export function startStreamDeadline(
     if (timer !== null) clearTimeout(timer);
     timer = setTimeout(() => {
       timer = null;
+      // Expiry is TERMINAL (#276): the flag is set BEFORE the handler runs,
+      // so a re-entrant or late touch()/headersArrived() cannot re-arm a
+      // second fire — once-firing is structural, not consumer sequencing.
+      stopped = true;
       onExpire();
     }, budget);
   };
