@@ -239,10 +239,13 @@ export default function UsagePage({ admin }: { admin: boolean }) {
   // along. useLayoutEffect, not useEffect (#141, AdminFedPerf's stated
   // reasoning): a passive effect runs AFTER the browser paints, so the
   // frame a fresh payload lands on would paint rows still stamped with
-  // the previous grouping.
+  // the previous grouping. The omission is deliberate and carries the
+  // house eslint-disable (the useLoad.ts:141 / Drawer.tsx:180 / ui.tsx:162
+  // / AdminModels.tsx:359 form) so no reader has to reconstruct why.
   const [loadedBy, setLoadedBy] = useState<GroupBy | null>(null);
   useLayoutEffect(() => {
     setLoadedBy(groupBy);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [groupSummary.data]);
 
   const detail = useLoad(
@@ -274,8 +277,18 @@ export default function UsagePage({ admin }: { admin: boolean }) {
   // labels; every other dimension reads groupSummary, whose retained
   // payload CAN belong to the previous grouping while the refetch runs.
   const dayArm = groupBy === 'day';
+  // The error input follows the ARM SELECTION (ocr round): the rows on
+  // screen belong to one of the two feeds, and so must their failure. In
+  // day mode groupSummary's loader short-circuits to null and useLoad
+  // clears error on every dep run, so groupSummary.error is structurally
+  // silent there — feeding it unconditionally rendered a failed daySummary
+  // REFRESH as fresh buckets beneath the summary panel's banner (worded
+  // about the SUMMARY, never the table). First-load day failures stay
+  // unreachable through here: the outer gate banners them away while no
+  // data is on screen.
+  const breakdownError = dayArm ? daySummary.error : groupSummary.error;
   const breakdown = breakdownView({
-    error: groupSummary.error,
+    error: breakdownError,
     hasData: (dayArm ? daySummary.data : groupSummary.data) !== null,
     rowCount: tableGroups.length,
     staleDimension: !dayArm && loadedBy !== groupBy,
@@ -524,15 +537,15 @@ export default function UsagePage({ admin }: { admin: boolean }) {
             {breakdown === 'loading' ? (
               <Loading />
             ) : breakdown === 'error' ? (
-              <Banner>{groupSummary.error}</Banner>
+              <Banner>{breakdownError}</Banner>
             ) : breakdown === 'empty' ? (
               <>
                 {/* Retained zero rows are still retained data (#50 ocr),
                     the breakdown arm of the detail panel's policy: a failed
                     REFRESH says so beside the empty state — a failed FIRST
                     load already took the banner arm above. */}
-                {groupSummary.error && (
-                  <Banner>Refresh failed — this empty result may be stale. {groupSummary.error}</Banner>
+                {breakdownError && (
+                  <Banner>Refresh failed — this empty result may be stale. {breakdownError}</Banner>
                 )}
                 <Empty label="No usage in this range." />
               </>
@@ -542,37 +555,37 @@ export default function UsagePage({ admin }: { admin: boolean }) {
                     a failed refetch keeps the rows and says what happened;
                     an in-flight refetch says nothing (#115) — the buckets
                     update in place. */}
-                {groupSummary.error && (
-                  <Banner>Refresh failed — showing the last loaded buckets. {groupSummary.error}</Banner>
+                {breakdownError && (
+                  <Banner>Refresh failed — showing the last loaded buckets. {breakdownError}</Banner>
                 )}
                 <div className="table-scroll">
-                <table>
-                  <caption className="visually-hidden">Breakdown by {breakdownBy}</caption>
-                  <thead>
-                    <tr>
-                      <th scope="col">{groupLabel(groupBy)}</th>
-                      <th scope="col" className="num">Requests</th>
-                      <th scope="col" className="num">In new</th>
-                      <th scope="col" className="num">Cached</th>
-                      <th scope="col" className="num">Cache write</th>
-                      <th scope="col" className="num">Out</th>
-                      <th scope="col" className="num">Cost</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {tableGroups.map((g) => (
-                      <tr key={g.key || '(none)'}>
-                        <td>{g.label || g.key || '(none)'}</td>
-                        <td className="num">{fmtInt(g.requests)}</td>
-                        <td className="num">{fmtInt(inNewTokens(g))}</td>
-                        <td className="num">{fmtInt(g.cached_tokens)}</td>
-                        <td className="num">{fmtInt(g.cache_write_tokens)}</td>
-                        <td className="num">{fmtInt(g.completion_tokens)}</td>
-                        <td className="num money">{money(g.cost_micro)}</td>
+                  <table>
+                    <caption className="visually-hidden">Breakdown by {breakdownBy}</caption>
+                    <thead>
+                      <tr>
+                        <th scope="col">{groupLabel(groupBy)}</th>
+                        <th scope="col" className="num">Requests</th>
+                        <th scope="col" className="num">In new</th>
+                        <th scope="col" className="num">Cached</th>
+                        <th scope="col" className="num">Cache write</th>
+                        <th scope="col" className="num">Out</th>
+                        <th scope="col" className="num">Cost</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {tableGroups.map((g) => (
+                        <tr key={g.key || '(none)'}>
+                          <td>{g.label || g.key || '(none)'}</td>
+                          <td className="num">{fmtInt(g.requests)}</td>
+                          <td className="num">{fmtInt(inNewTokens(g))}</td>
+                          <td className="num">{fmtInt(g.cached_tokens)}</td>
+                          <td className="num">{fmtInt(g.cache_write_tokens)}</td>
+                          <td className="num">{fmtInt(g.completion_tokens)}</td>
+                          <td className="num money">{money(g.cost_micro)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
               </>
             )}

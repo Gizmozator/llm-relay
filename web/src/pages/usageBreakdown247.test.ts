@@ -188,9 +188,11 @@ test('#247 the grouping stamp rides the payload identity, before paint, and gate
   // useLayoutEffect, not useEffect (#141, AdminFedPerf's stated reasoning):
   // a passive effect runs AFTER the browser paints, so the frame a fresh
   // payload lands on would paint rows still stamped with the old grouping.
+  // (The OCR round added the house eslint-disable for the omitted dep —
+  // tolerated here, pinned strictly by the block below.)
   assert.match(
     page,
-    /useLayoutEffect\(\(\) => \{\n\s+setLoadedBy\(groupBy\);\n\s+\}, \[groupSummary\.data\]\);/,
+    /useLayoutEffect\(\(\) => \{\n\s+setLoadedBy\(groupBy\);\n(?:\s+\/\/ eslint-disable-next-line react-hooks\/exhaustive-deps\n)?\s+\}, \[groupSummary\.data\]\);/,
     'the stamp must land with the payload, before paint, keyed on the payload identity alone — groupBy is deliberately NOT a dep (stamping on the switch would bless the old rows as the new dimension’s)',
   );
   // The trust inputs: the payload feeding the CURRENT heading, and the gate
@@ -206,7 +208,7 @@ test('#247 the grouping stamp rides the payload identity, before paint, and gate
     /hasData: \(dayArm \? daySummary\.data : groupSummary\.data\) !== null,/,
     'the trust input must be the payload the CURRENT heading names',
   );
-  assert.match(page, /error: groupSummary\.error,/, 'the verdict must be fed the feed’s own error');
+  assert.match(page, /error: breakdownError,/, 'the verdict must be fed the arm-selected feed’s error (ocr round)');
 });
 
 // ── OCR round (#247, post-approval pass) ─────────────────────────────────
