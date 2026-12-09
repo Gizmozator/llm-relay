@@ -267,7 +267,11 @@ func checkClamped(t *testing.T, field string, stored, raw float64) {
 // literal — both store 1e12 today — so this source pin catches the drift risk
 // (source-pin idiom, as pricegate's catalog kick and store's shared-predicate
 // pin). It fails when the clamp is missing entirely AND when it re-derives the
-// number.
+// number. Comments are stripped first: prose about the ceiling (this fix's own
+// docs mention 1e12) must not fake or break the pin. Known blind spot: an
+// exotic re-derivation spelling (math.Pow(10, 12)) slips the literal check —
+// but only alongside a retained store.MaxMemberWeight reference, i.e. harmless
+// redundancy, not drift.
 func TestBenchCeilingConsultsSharedConstant(t *testing.T) {
 	src, err := os.ReadFile("admin.go")
 	if err != nil {
@@ -283,10 +287,20 @@ func TestBenchCeilingConsultsSharedConstant(t *testing.T) {
 		t.Fatal("roundBenchTokPerS body not terminated by a column-0 closing brace")
 	}
 	fn := s[i : i+j]
-	if !strings.Contains(fn, "store.MaxMemberWeight") {
+	// Strip line comments (the function carries none, and no string literal in
+	// it can contain "//" — the strip is exact for this shape).
+	var code []string
+	for _, ln := range strings.Split(fn, "\n") {
+		if k := strings.Index(ln, "//"); k >= 0 {
+			ln = ln[:k]
+		}
+		code = append(code, ln)
+	}
+	body := strings.Join(code, "\n")
+	if !strings.Contains(body, "store.MaxMemberWeight") {
 		t.Error("roundBenchTokPerS does not clamp to store.MaxMemberWeight — the measured door would stay the outlier of the one-ceiling invariant (#241)")
 	}
-	if strings.Contains(fn, "1e12") {
+	if strings.Contains(body, "1e12") {
 		t.Error("roundBenchTokPerS re-derives the 1e12 literal — consult store.MaxMemberWeight instead (one ceiling, #95/#106)")
 	}
 }
