@@ -16,6 +16,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -24,6 +25,17 @@ import (
 	"strings"
 	"time"
 )
+
+// ErrBadInput marks the caller-input-shaped rejections (malformed host, no
+// hosts, over MaxHosts). Its message IS the classic "tlscert:" prefix, so a
+// wrapped rejection renders byte-identically to the pre-sentinel era — the
+// wire loses nothing by classifying. Everything Generate returns WITHOUT
+// this sentinel is an internal fault (keygen, serial, x509 build/marshal):
+// unreachable on Linux today (#236's crypto/rand law), which is exactly why
+// the admin handler classifies STRUCTURALLY instead of relying on that
+// coincidence (#255) — a future fallible step inside Generate cannot
+// silently reappear as a client 400 carrying internal error text.
+var ErrBadInput = errors.New("tlscert")
 
 // Validity is deliberately long (10 years): these certs are pinned by
 // fingerprint, not chained, so expiry is an operator choice, not a
@@ -135,12 +147,12 @@ func splitHosts(hosts []string) (dns []string, ips []net.IP, err error) {
 			dns = append(dns, lower)
 			continue
 		}
-		return nil, nil, fmt.Errorf("tlscert: %q is neither a valid IP nor a DNS name", h)
+		return nil, nil, fmt.Errorf("%w: %q is neither a valid IP nor a DNS name", ErrBadInput, h)
 	}
 	if n := len(dns) + len(ips); n == 0 {
-		return nil, nil, fmt.Errorf("tlscert: at least one host (DNS name or IP) is required")
+		return nil, nil, fmt.Errorf("%w: at least one host (DNS name or IP) is required", ErrBadInput)
 	} else if n > MaxHosts {
-		return nil, nil, fmt.Errorf("tlscert: %d hosts, maximum %d", n, MaxHosts)
+		return nil, nil, fmt.Errorf("%w: %d hosts, maximum %d", ErrBadInput, n, MaxHosts)
 	}
 	return dns, ips, nil
 }
