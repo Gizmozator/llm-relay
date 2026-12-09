@@ -36,6 +36,15 @@ const PALETTE = [
 const SINGLE_COLOR = PALETTE[0];
 const SINGLE_FILL = 'rgba(56, 189, 248, 0.12)';
 
+// API drift (#61/#141): the props are typed number[], but series values reach
+// this component from parsed wire payloads nothing validated. ONE normaliser,
+// shared by BOTH effects and every values read: a missing or non-array field
+// becomes an empty series — the same shape the datasets are born with —
+// instead of a blank/broken chart or an in-effect throw depending on which
+// effect ran last (#265). chartSummary applies the identical rule, so the
+// a11y summary and the canvas cannot disagree about a drifted payload.
+const toValues = (v: unknown): number[] => (Array.isArray(v) ? (v as number[]) : []);
+
 // Dataset descriptors, one definition each (ticket #41): the create and the
 // update effect used to carry two hand-copied versions of the same object,
 // which is how they would drift.
@@ -97,7 +106,7 @@ export default function LineChart({ labels, values, label, format, series, legen
     // A series whose values is missing/not an array (API drift, the #61 case)
     // counts as empty here — pointRadii iterates each entry and would throw
     // from inside the effect, taking the whole chart down (#141).
-    const [r0, h0] = pointRadii((series ?? []).map((s) => (Array.isArray(s.values) ? s.values : [])));
+    const [r0, h0] = pointRadii((series ?? []).map((s) => toValues(s.values)));
     chartRef.current = new Chart(canvas, {
       type: 'line',
       data: {
@@ -169,21 +178,23 @@ export default function LineChart({ labels, values, label, format, series, legen
       // Sparse rule (#61): points appear while the densest series is still
       // sparse (see pointdensity.ts) — recomputed with every data refresh, so
       // a chart grows out of the point look as samples accumulate.
-      // Same non-array guard as the create effect (#141).
-      const [r, h] = pointRadii(src.map((s) => (Array.isArray(s.values) ? s.values : [])));
+      // One normaliser for every values read in both effects (toValues, #265):
+      // the radii below AND the dataset writes — before #265 only the radii
+      // computation was guarded here and the datasets could carry the raw prop.
+      const [r, h] = pointRadii(src.map((s) => toValues(s.values)));
       if (chart.data.datasets.length !== src.length) {
-        chart.data.datasets = src.map((s, i) => multiDataset(s.label, i, s.values, r, h));
+        chart.data.datasets = src.map((s, i) => multiDataset(s.label, i, toValues(s.values), r, h));
       } else {
         src.forEach((s, i) => {
           chart.data.datasets[i].label = s.label;
-          chart.data.datasets[i].data = s.values;
+          chart.data.datasets[i].data = toValues(s.values);
           chart.data.datasets[i].pointRadius = r;
           chart.data.datasets[i].pointHoverRadius = h;
         });
       }
     } else {
       chart.data.datasets[0].label = label ?? '';
-      chart.data.datasets[0].data = values ?? [];
+      chart.data.datasets[0].data = toValues(values);
     }
     // Legend visibility rides the update effect (#41, see create effect).
     if (chart.options.plugins?.legend) {
