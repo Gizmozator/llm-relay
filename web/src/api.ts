@@ -1876,9 +1876,7 @@ export async function downloadUsageRequestsCsv(
 ): Promise<{ truncated: boolean; total: number; incomplete: boolean }> {
   const path = admin ? '/api/admin/usage/requests/export' : '/api/usage/requests/export';
   const url = withQuery(path, q);
-  const headers: Record<string, string> = {};
-  const token = getToken();
-  if (token) headers['Authorization'] = 'Bearer ' + token;
+  const headers = authHeaders(); // the shared token-aware build — the export rides it too (#246/#277)
   // The export streams up to 50 000 rows, so it gets its own generous
   // budget — but not no budget: a hung fetch used to wedge the Export
   // button's busy state forever (#41 ocr round).
@@ -1892,8 +1890,7 @@ export async function downloadUsageRequestsCsv(
     throw new ApiError('Network error — the server is not reachable.', 0);
   }
   if (res.status === 401) {
-    clearSession();
-    onUnauthorized();
+    handleUnauthorized(); // the ONE logout path — the same helper request() and Chat ride (#246/#277)
     throw new ApiError('Session expired — please log in again.', 401);
   }
   if (!res.ok) {
