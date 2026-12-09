@@ -37,6 +37,6 @@ The `q` search is a **bounded admin-page scan, by design** — the cost is accep
 
 - **one admin-only reader** — `QueryAudit` has exactly one caller, the admin-gated `GET /api/admin/audit`;
 - **paged** — `page` is 1-based, `page_size` defaults to 50 and caps at 500 (larger is a `400`), and an offset at or past the filtered total returns an empty page instead of walking `OFFSET`;
-- **the `COUNT(*)` that sizes every page is memoized** (since #42) — one COUNT per insert burst rather than one per page load, invalidated exactly on insert.
+- **the `COUNT(*)` that sizes every page is memoized** (since #42) — one COUNT per insert burst rather than one per page load, invalidated exactly on insert, and on every commit attempt of a tx that wrote audit rows — an apply-then-erroring COMMIT included (#257: the row is visible however the commit reports itself, so the memo must die with it).
 
 SQLite's `case_sensitive_like` stays at its default (off), which is also why even the `category` prefix filter reads the covering index instead of seeking it. That is a narrow index read on a query that already runs on one admin page, so it is left alone too.
