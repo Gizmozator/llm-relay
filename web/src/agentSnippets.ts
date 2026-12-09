@@ -27,6 +27,16 @@ const EMPTY: AgentSnippets = {
   chatCurl: '',
 };
 
+/** POSIX shell single-quote wrap (#227): everything between the quotes is
+ *  literal, except a single quote itself — which closes the literal, is
+ *  escaped ('\') and reopens it. The relay root is operator-configured text
+ *  that lands in curl snippets operators paste into THEIR shells; unquoted,
+ *  metacharacters in it ($(…), backticks, ;) would execute there. Only the
+ *  shell-pasted lines take this — the MCP config is JSON, guideUrl a link. */
+export function shQuoted(value: string): string {
+  return `'${value.split("'").join("'\\''")}'`;
+}
+
 /** Builds every snippet from the relay's public root ('' ⇒ all empty, the
  *  page then shows its own "not configured" affordance). */
 export function agentSnippets(relayUrlValue: string | null | undefined): AgentSnippets {
@@ -50,10 +60,10 @@ export function agentSnippets(relayUrlValue: string | null | undefined): AgentSn
   return {
     guideUrl: apiUrl(relay, 'agent-guide'),
     mcpConfig,
-    utilizationCurl: `curl -s ${apiUrl(relay, 'utilization')} \\\n  -H "${AUTH_HEADER}"`,
-    modelsCurl: `curl -s ${apiUrl(relay, 'models')} \\\n  -H "${AUTH_HEADER}"`,
+    utilizationCurl: `curl -s ${shQuoted(apiUrl(relay, 'utilization'))} \\\n  -H "${AUTH_HEADER}"`,
+    modelsCurl: `curl -s ${shQuoted(apiUrl(relay, 'models'))} \\\n  -H "${AUTH_HEADER}"`,
     chatCurl:
-      `curl -s ${apiUrl(relay, 'chat/completions')} \\\n  -H "${AUTH_HEADER}"` +
+      `curl -s ${shQuoted(apiUrl(relay, 'chat/completions'))} \\\n  -H "${AUTH_HEADER}"` +
       ' \\\n  -H "Content-Type: application/json"' +
       " \\\n  -d '{\n    \"model\": \"halogen-flash\",\n    \"messages\": [{ \"role\": \"user\", \"content\": \"Hello!\" }],\n    \"max_tokens\": 100\n  }'",
   };

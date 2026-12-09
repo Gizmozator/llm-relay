@@ -59,3 +59,62 @@ test('no public URL configured ⇒ every snippet is empty', () => {
     });
   }
 });
+
+// #227 C.276: the relay root is operator-configured text that lands in curl
+// snippets operators paste into THEIR shells. Unquoted, metacharacters in it
+// ($(…), backticks, ;, quotes) execute there — command injection via a
+// config value. The snippets must carry the root as a POSIX single-quoted
+// literal: wrapped in '…', every embedded ' closed-escaped-reopened as '\''.
+// The fixture root is deliberately hostile but generic (example.fi only).
+const META_ROOT = `https://relay.example.fi/a';echo pwned #`;
+
+/** Independent re-derivation of the POSIX quoting contract (not the app's
+ *  code path): wrap in single quotes, each embedded ' becomes '\''. */
+function posixQuote(u: string): string {
+  return `'${u.split("'").join("'\\''")}'`;
+}
+
+test('a metacharacter relay root rides the curl snippets as a quoted literal', () => {
+  const s = agentSnippets(META_ROOT);
+  const util = posixQuote(`${META_ROOT}/v1/utilization`);
+  const models = posixQuote(`${META_ROOT}/v1/models`);
+  const chat = posixQuote(`${META_ROOT}/v1/chat/completions`);
+
+  // Full-shape equality on one snippet pins the whole line, quoting included.
+  assert.equal(
+    s.utilizationCurl,
+    'curl -s ' + util + ' \\' + '\n' + '  -H "' + AUTH_HEADER + '"',
+  );
+  assert.ok(s.modelsCurl.includes(models), `models curl lacks the quoted URL: ${s.modelsCurl}`);
+  assert.ok(s.chatCurl.includes(chat), `chat curl lacks the quoted URL: ${s.chatCurl}`);
+
+  for (const curl of [s.utilizationCurl, s.modelsCurl, s.chatCurl]) {
+    // The injection payload appears exactly once, and always in escaped form
+    // (preceded by the '\''+'; that terminates-and-reopens the literal) —
+    // never as live shell syntax.
+    const idx = curl.indexOf('echo pwned');
+    assert.ok(idx > 0, `payload missing from snippet: ${curl}`);
+    assert.equal(curl.lastIndexOf('echo pwned'), idx, `payload duplicated: ${curl}`);
+    assert.ok(
+      curl.slice(0, idx).endsWith("'\\'';"),
+      `payload not inside an escaped quote: ${curl}`,
+    );
+    // And the raw unquoted form must not appear anywhere.
+    for (const url of [
+      `${META_ROOT}/v1/utilization`,
+      `${META_ROOT}/v1/models`,
+      `${META_ROOT}/v1/chat/completions`,
+    ]) {
+      assert.ok(!curl.includes(' ' + url), `unquoted URL interpolation: ${curl}`);
+    }
+  }
+
+  // Non-shell contexts stay UNQUOTED: the MCP config is JSON (a backslash-
+  // quote mess there would be a different bug), guideUrl is a markdown link.
+  const parsed = JSON.parse(s.mcpConfig) as {
+    mcpServers: { 'llm-relay': { url: string } };
+  };
+  assert.equal(parsed.mcpServers['llm-relay'].url, `${META_ROOT}/mcp`);
+  assert.equal(s.guideUrl, `${META_ROOT}/v1/agent-guide`);
+});
+

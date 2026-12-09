@@ -38,7 +38,10 @@ private LAN ranges and localhost stay allowed (the user's engine usually
 *is* on the local network). `user_backends_allow_private` (Settings, off by
 default) drops that block entirely. The check runs at write time against the
 resolved addresses — a guard rail for trusted deployments, not a hard
-boundary. Creation is additionally rate-limited per user (the login tier's
+boundary. Separately from the resolver check, a `base_url` carrying userinfo
+credentials (`user:pass@host`) is refused on every backend door (#227): it
+would persist verbatim and echo into the admin views and the audit trail.
+Creation is additionally rate-limited per user (the login tier's
 sizing: burst 10, one sustained per 5 s) and capped by
 `USER_BACKENDS_MAX` (default 5 per user; negative = unlimited). Upstream keys
 are stored exactly like admin-created backends and never echoed back.

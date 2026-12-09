@@ -15,6 +15,7 @@ import (
 	"math/rand"
 	"net"
 	"net/http"
+	"net/url"
 	"reflect"
 	"regexp"
 	"strconv"
@@ -400,6 +401,24 @@ func (s *Server) AdminDeleteUser(w http.ResponseWriter, r *http.Request, c *auth
 
 var urlRe = regexp.MustCompile(`^https?://[^ ]+$`)
 
+// checkBackendBaseURL is the deep gate behind urlRe (#227 C.112): base_urls
+// persist verbatim and echo into the admin views and the audit trail, so a
+// userinfo credential ("user:pass@host") must never ride along. Posture:
+// REJECT — never strip-and-persist (a stored value the operator did not type
+// is a surprise), matching the hub-dial rule (#71) and peering's userinfo
+// pin. Hostname() also catches the host-less "https://:443" the regex
+// accepts. The error names the field; it never echoes the value back.
+func checkBackendBaseURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return errors.New("base_url must start with http:// or https:// and include a host")
+	}
+	if u.User != nil {
+		return errors.New("base_url must not carry credentials (no user:pass@host)")
+	}
+	return nil
+}
+
 // backendView is a store.Backend plus the live reachability verdict from the
 // shared health cache (re-probed at most once per TTL). The stored
 // last_probe_* fields only change when the admin presses Probe, so the page
@@ -450,6 +469,10 @@ func (s *Server) AdminCreateBackend(w http.ResponseWriter, r *http.Request, c *a
 	in.BaseURL = strings.TrimSpace(in.BaseURL)
 	if in.Name == "" || !urlRe.MatchString(in.BaseURL) {
 		writeErr(w, http.StatusBadRequest, "name required and base_url must start with http:// or https://")
+		return
+	}
+	if err := checkBackendBaseURL(in.BaseURL); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	// owner_user_id 0 (or absent) means "no owner"; a positive id is validated
@@ -542,6 +565,12 @@ func (s *Server) AdminUpdateBackend(w http.ResponseWriter, r *http.Request, c *a
 	if in.BaseURL != nil && !urlRe.MatchString(*in.BaseURL) {
 		writeErr(w, http.StatusBadRequest, "base_url must start with http:// or https://")
 		return
+	}
+	if in.BaseURL != nil {
+		if err := checkBackendBaseURL(*in.BaseURL); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	if in.Name != nil {
 		trimmed := strings.TrimSpace(*in.Name)
