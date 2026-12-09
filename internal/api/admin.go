@@ -52,12 +52,12 @@ func (s *Server) AdminCreateUser(w http.ResponseWriter, r *http.Request, c *auth
 		return
 	}
 	in.Username = strings.TrimSpace(in.Username)
-	if in.Username == "" || len(in.Password) < 8 {
-		writeErr(w, http.StatusBadRequest, "username required; password must be at least 8 characters")
+	if in.Username == "" || len(in.Password) < minPassBytes {
+		writeErr(w, http.StatusBadRequest, errCreateUserFormPassShort)
 		return
 	}
 	if len(in.Password) > maxPassBytes {
-		writeErr(w, http.StatusBadRequest, "password must be at most 72 bytes")
+		writeErr(w, http.StatusBadRequest, errPasswordTooLong)
 		return
 	}
 	// The shared username gate (#83 cap, #135 reserved actors) — the same
@@ -173,12 +173,12 @@ func (s *Server) AdminUpdateUser(w http.ResponseWriter, r *http.Request, c *auth
 	// other admin (both checks pass, both edits land, no admin is left).
 	var hash *string
 	if in.Password != nil {
-		if len(*in.Password) < 8 {
-			writeErr(w, http.StatusBadRequest, "password must be at least 8 characters")
+		if len(*in.Password) < minPassBytes {
+			writeErr(w, http.StatusBadRequest, errPasswordTooShort)
 			return
 		}
 		if len(*in.Password) > maxPassBytes {
-			writeErr(w, http.StatusBadRequest, "password must be at most 72 bytes")
+			writeErr(w, http.StatusBadRequest, errPasswordTooLong)
 			return
 		}
 		h, err := auth.HashPassword(*in.Password)

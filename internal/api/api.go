@@ -198,6 +198,15 @@ func decode(r *http.Request, v any) error {
 // hash function, so reject it as plain input validation instead.
 const maxPassBytes = 72
 
+// minPassBytes is the policy floor on every dashboard password writer (the
+// env bootstrap mirrors the same floor in cmd). Both password bounds are
+// BYTE counts — Go len() on the raw string, and bcrypt's wall is bytes too —
+// which is why the rejection texts below say "bytes": #140 settled the same
+// question client-side ("password policy mirrors the server's byte rule"),
+// and the old "at least 8 characters" floors contradicted both the check
+// and the client (#255).
+const minPassBytes = 8
+
 // maxUsernameBytes bounds the username at every writer (#83): the public
 // signup and admin user create, and — since #134 — the two rename paths
 // (self-service PATCH /api/me and admin PATCH /api/admin/users/{id}),
@@ -224,6 +233,15 @@ var (
 	errUsernameTooLong    = fmt.Sprintf("username must be at most %d bytes", maxUsernameBytes)
 	errDisplayNameTooLong = fmt.Sprintf("display name must be at most %d bytes", maxDisplayNameBytes)
 	errKeyNameTooLong     = fmt.Sprintf("key name must be at most %d bytes", maxKeyNameBytes)
+	// The password-bound siblings (#255): the self-service change, the
+	// create-form pair shared by admin user create and invite redemption,
+	// and the admin-update standalone. All five derive from minPassBytes /
+	// maxPassBytes — no writer bakes a number a future bump would strand.
+	errNewPasswordTooShort     = fmt.Sprintf("new password must be at least %d bytes", minPassBytes)
+	errNewPasswordTooLong      = fmt.Sprintf("new password must be at most %d bytes", maxPassBytes)
+	errCreateUserFormPassShort = fmt.Sprintf("username required; password must be at least %d bytes", minPassBytes)
+	errPasswordTooShort        = fmt.Sprintf("password must be at least %d bytes", minPassBytes)
+	errPasswordTooLong         = fmt.Sprintf("password must be at most %d bytes", maxPassBytes)
 )
 
 // validateUsername is the shared username gate for every writer: signup and
@@ -872,12 +890,12 @@ func (s *Server) ChangePassword(w http.ResponseWriter, r *http.Request, c *auth.
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	if len(in.NewPassword) < 8 {
-		writeErr(w, http.StatusBadRequest, "new password must be at least 8 characters")
+	if len(in.NewPassword) < minPassBytes {
+		writeErr(w, http.StatusBadRequest, errNewPasswordTooShort)
 		return
 	}
 	if len(in.NewPassword) > maxPassBytes {
-		writeErr(w, http.StatusBadRequest, "new password must be at most 72 bytes")
+		writeErr(w, http.StatusBadRequest, errNewPasswordTooLong)
 		return
 	}
 	hash, err := store.PasswordHashByUserID(s.DB, c.UserID)
