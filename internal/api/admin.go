@@ -608,11 +608,13 @@ func (s *Server) AdminUpdateBackend(w http.ResponseWriter, r *http.Request, c *a
 		return
 	}
 	// Apply the owner change last (its own single UPDATE): the field update
-	// above already committed, and the owner is validated, so this only fails
-	// on a vanished row. Re-read through it so the response carries the owner.
-	// A failure here must NOT skip the audit/catalog announce: the field
-	// update is committed either way, and a committed change may never sit
-	// unaudited (same rule as AdminUpdateUser) — record the change, then
+	// above already committed. The owner passed the up-front existence check
+	// above, but the store's in-statement guard (#285) can still refuse —
+	// the user deleted in the window — and a vanished row is its own answer;
+	// both classify below. Re-read through it so the response carries the
+	// owner. A failure here must NOT skip the audit/catalog announce: the
+	// field update is committed either way, and a committed change may never
+	// sit unaudited (same rule as AdminUpdateUser) — record the change, then
 	// surface the owner error.
 	var ownerErr error
 	if in.OwnerUserID != nil {
@@ -668,9 +670,17 @@ func (s *Server) AdminUpdateBackend(w http.ResponseWriter, r *http.Request, c *a
 	}
 	if ownerErr != nil {
 		// The committed field change is now announced + audited; report the
-		// owner failure honestly (the field half did land).
-		if errors.Is(ownerErr, store.ErrNotFound) {
+		// owner failure honestly (the field half did land). The 400 arm is
+		// the #285 fold reaching the door: the store's in-statement guard
+		// classifies a mid-window owner deletion as ErrInvalid, and the
+		// contract (api-contract.md:145) has always promised 400 for it —
+		// the same message the up-front check answers.
+		switch {
+		case errors.Is(ownerErr, store.ErrNotFound):
 			writeErr(w, http.StatusNotFound, "backend not found")
+			return
+		case errors.Is(ownerErr, store.ErrInvalid):
+			writeErr(w, http.StatusBadRequest, "owner user does not exist")
 			return
 		}
 		writeErr(w, http.StatusInternalServerError, "backend update failed")
