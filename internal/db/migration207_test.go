@@ -409,7 +409,15 @@ func TestMigrate207CrashMidIndexBuild(t *testing.T) {
 	go func() {
 		buf := make([]byte, 512)
 		for time.Now().Before(deadline) {
-			n, _ := out.Read(buf)
+			n, err := out.Read(buf)
+			// #222 (#221's N1): stop on a Read error. If the child dies
+			// before printing BUILD-STARTED the pipe EOFs, and without this
+			// guard the loop spins on immediate-EOF reads until the deadline,
+			// burning a core on a run that is already doomed. Passing-path
+			// safe: a successful marker read has err == nil.
+			if err != nil {
+				return
+			}
 			if n > 0 && strings.Contains(string(buf[:n]), "BUILD-STARTED") {
 				started.Store(true)
 				return
@@ -522,6 +530,19 @@ func crashHelper207() {
 	_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
 }
 
+// busyRefused207 reports whether err is the driver's SQLITE_BUSY refusal.
+// #222 (#221's N4): both lock pins must speak ONE vocabulary, and it must be
+// the precise one. modernc.org/sqlite emits "database is locked (5)
+// (SQLITE_BUSY)", so either phrase here matches the real driver text;
+// SQLITE_LOCKED's table-level "database table is locked" contains neither,
+// so a table lock is never misread as a busy refusal. The loose substrings
+// ("BUSY"/"locked") the busy-timeout pin used to match admit exactly that
+// wrong reading — retired here in favour of this one matcher.
+func busyRefused207(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "database is locked") || strings.Contains(msg, "SQLITE_BUSY")
+}
+
 // TestMigrate207IndexBuildSerializesWriters measures what a live box can do
 // while the build runs. db.Migrate runs before any listener accepts traffic, so
 // the relay itself serves nothing during the build — but the file is open to
@@ -561,10 +582,21 @@ func TestMigrate207IndexBuildSerializesWriters(t *testing.T) {
 		if _, err := tx.Exec(idx207Partial); err != nil {
 			t.Errorf("index build: %v", err)
 		}
+		// #222 (#221's N2): stamp the commit BEFORE calling it. SQLite
+		// releases the WAL write lock during commit finalization, so a stamp
+		// taken after Commit returns leaves a [lock-release .. stamp] window
+		// in which a queued probe could land cleanly and trip the ordering
+		// guard below as a false RED. Stamping first is strictly better
+		// geometry with no lost true positives: a healthy immediate-tx holds
+		// the lock from Begin through finalization, so no clean landing can
+		// precede commit-start; a violating product (lock never held,
+		// released early, Begin late) lands mid-build — still before
+		// commit-start.
+		commitAt := time.Now()
 		if err := tx.Commit(); err != nil {
 			t.Errorf("index commit: %v", err)
 		}
-		done <- build{time.Since(start), time.Now()}
+		done <- build{time.Since(start), commitAt}
 	}()
 
 	// A second connection: reads must still work (that is what WAL is for).
@@ -612,7 +644,9 @@ func TestMigrate207IndexBuildSerializesWriters(t *testing.T) {
 	case p.err == nil:
 		// Landed clean: it must have landed AFTER the commit, and only after
 		// waiting — otherwise it slipped through a window where the lock was
-		// not held, or it never met the lock at all.
+		// not held, or it never met the lock at all. bd.commit is the stamp
+		// taken at commit-START (#222): a landing after commit-complete
+		// necessarily follows it, so the earlier stamp loses no true positive.
 		if p.at.Before(bd.commit) {
 			t.Errorf("a write landed %v BEFORE the index build committed — the migration does not hold the write lock",
 				bd.commit.Sub(p.at).Round(time.Millisecond))
@@ -629,16 +663,19 @@ func TestMigrate207IndexBuildSerializesWriters(t *testing.T) {
 		// unrelated reason and proves nothing. Once the build has committed
 		// (guaranteed: bd arrived before we got here), the database must
 		// accept writes again — a lock that stays stuck fails this arm.
-		msg := p.err.Error()
-		if !strings.Contains(msg, "database is locked") && !strings.Contains(msg, "SQLITE_BUSY") {
+		if !busyRefused207(p.err) {
 			t.Errorf("the concurrent write failed with %v — expected SQLITE_BUSY (lock held past busy_timeout) or a clean post-commit landing", p.err)
 			break
 		}
 		if _, err := r.Exec(`INSERT INTO settings(key,value) VALUES('wt207-probe-after','1')`); err != nil {
 			t.Errorf("write after the build committed: %v", err)
+		} else {
+			// #222 (#221's N3): claim acceptance only when the check passed.
+			// The unconditional form used to contradict its own Errorf above
+			// on the failure path — observed live in #221's mutC log.
+			t.Logf("build+commit %v outlasted the probe's busy_timeout; the probe was refused BUSY after %v, and the database accepted writes again after the commit",
+				bd.dur.Round(time.Millisecond), p.at.Sub(tWrite).Round(time.Millisecond))
 		}
-		t.Logf("build+commit %v outlasted the probe's busy_timeout; the probe was refused BUSY after %v, and the database accepted writes again after the commit",
-			bd.dur.Round(time.Millisecond), p.at.Sub(tWrite).Round(time.Millisecond))
 	}
 }
 
@@ -681,7 +718,7 @@ func TestMigrate207WriteLockWaitsOutBusyTimeout(t *testing.T) {
 	if werr == nil {
 		t.Fatal("a write went through while another connection held the write lock")
 	}
-	if !strings.Contains(werr.Error(), "BUSY") && !strings.Contains(werr.Error(), "locked") {
+	if !busyRefused207(werr) {
 		t.Errorf("write failed with %v, want SQLITE_BUSY", werr)
 	}
 	if waited < 4*time.Second || waited > 8*time.Second {
