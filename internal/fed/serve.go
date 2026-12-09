@@ -599,6 +599,16 @@ func (m *Manager) transitFrame(fromPeer, origin int64, req *Req) {
 	// in order. Unregister on every early refusal below: nothing is in
 	// flight then.
 	route := m.registerTransit(req.ID, req.TargetPeer)
+	if route == nil {
+		// #228: malformed or already-live id — refuse honestly and leave
+		// nothing registered (same idiom as the loop guard above: there
+		// is no route to unwind and no target slot to release). The error
+		// is generic: the refused id rides back only in the correlation
+		// field the protocol requires, JSON-escaped like every frame.
+		_ = m.hub.Send(fromPeer, &ResEnd{T: TResEnd, ID: req.ID,
+			Error: "invalid or duplicate request id"})
+		return
+	}
 	// Fairness red limit (ticket #26 review): transit IS consumption —
 	// meterTransit charges the consumed row to exactly this account (the
 	// origin peer's hub-side owner), so the hub's own limit must gate it
@@ -1285,11 +1295,29 @@ func (m *Manager) takeServed(id string) context.CancelFunc {
 	return m.served[id]
 }
 
+// registerTransit records one in-flight hub transit. It returns nil —
+// registering NOTHING — in two cases (#228, mirroring OpenRequest's
+// per-connection duplicate probe): the id is not fit for the wire
+// (validWireRequestID refuses control characters and oversized ids before
+// they can poison the registry or a log line), or the id is ALREADY LIVE.
+// The pre-#228 unconditional overwrite let a second frame re-using a live
+// transit id displace the in-flight entry: the impostor inherited the
+// victim's Cancel routing, and the victim's cleanup deleted the impostor —
+// the two streams crossed. A refused re-registration answers the requester
+// with an honest error frame (transitFrame); once the original completes
+// (unregisterTransit) the id is free again, so id reuse after completion
+// stays legal.
 func (m *Manager) registerTransit(id string, target int64) *transitRoute {
+	if !validWireRequestID(id) {
+		return nil
+	}
 	r := &transitRoute{target: target}
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, dup := m.transit[id]; dup {
+		return nil
+	}
 	m.transit[id] = r
-	m.mu.Unlock()
 	return r
 }
 

@@ -34,6 +34,37 @@ const ReadLimit = 6 << 20
 // multiplexes req/res streams over the one channel).
 const MaxInflight = 16
 
+// MaxRequestIDLen bounds a wire-supplied request id (#228): every honest
+// issuer mints 128-bit lowercase hex (newRequestID in tunnel.go and the
+// remote registry), so 128 bytes leaves 4× headroom while keeping a map
+// key and a log line bounded. An id past the cap is refused, never
+// truncated — a clipped id would silently name a DIFFERENT request.
+const MaxRequestIDLen = 128
+
+// validWireRequestID reports whether a wire-supplied request id is fit to
+// enter the registries, the handlers and the logs (#228). Allowed: the
+// alphanumerics plus - _ . : ~ (the uuid/slug seams and the short ids the
+// package's own fixtures use). Refused: every control character (newline,
+// ANSI escapes — the log-forging class), spaces, quotes, backslashes and
+// all non-ASCII (terminal-spoofing codepoints like U+202E ride there),
+// the empty id, and anything past MaxRequestIDLen. Nothing honest needs a
+// refused byte: ids cross the wire only as newRequestID output.
+func validWireRequestID(id string) bool {
+	if len(id) == 0 || len(id) > MaxRequestIDLen {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '-' || c == '_' || c == '.' || c == ':' || c == '~':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // ErrClosed is returned by Send once the channel is gone.
 var ErrClosed = errors.New("fed channel closed")
 
@@ -501,6 +532,18 @@ func (c *Conn) Serve(ctx context.Context) error {
 			c.Close(websocket.StatusUnsupportedData, "bad frame")
 			return err
 		}
+		// #228: sanitize the wire-supplied request id AT THE DECODE
+		// BOUNDARY — before it can reach the inflight registry, a
+		// handler, or a log line raw. An id outside the minted charset
+		// (or oversized) is a per-frame drop with the id %-quoted, the
+		// same never-kill-the-channel philosophy as the unknown-type and
+		// t-consistency guards below. Honest ids are 32-byte lowercase
+		// hex (newRequestID) and pass untouched; id-less frames (ping/
+		// pong/status) have nothing to validate.
+		if id != "" && !validWireRequestID(id) {
+			c.opts.Log.Printf("fed: dropping frame %q: invalid request id %q", typ, id)
+			continue
+		}
 		// Request-id routed frames (task 3's res/res_body/res_end) go to
 		// the opener's channel; the registry decides before handlers do.
 		if id != "" && c.routeInflight(id, typ, data) {
@@ -746,7 +789,7 @@ func (c *Conn) routeInflight(id, typ string, data []byte) bool {
 	case route.ch <- f:
 	case <-c.closed:
 	case <-route.gone:
-		c.opts.Log.Printf("fed: request %s: consumer gone — dropping the frame, not the channel", id)
+		c.opts.Log.Printf("fed: request %q: consumer gone — dropping the frame, not the channel", id)
 	case <-grace.C:
 		// The consumer's release may have run at (almost) the same moment
 		// the grace timer expired: both cases are then ready and select
@@ -756,9 +799,9 @@ func (c *Conn) routeInflight(id, typ string, data []byte) bool {
 		// exists to avoid (scan-3 #138).
 		select {
 		case <-route.gone:
-			c.opts.Log.Printf("fed: request %s: consumer gone — dropping the frame, not the channel", id)
+			c.opts.Log.Printf("fed: request %q: consumer gone — dropping the frame, not the channel", id)
 		default:
-			c.opts.Log.Printf("fed: request %s: consumer drained nothing within %v — dropping the channel, not blaming the peer", id, c.opts.PongTimeout)
+			c.opts.Log.Printf("fed: request %q: consumer drained nothing within %v — dropping the channel, not blaming the peer", id, c.opts.PongTimeout)
 			c.Close(websocket.StatusInternalError, "request consumer stalled")
 		}
 	}
