@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { collectErrors, diffErrorFeed } from '../errorFeed';
 import { api } from '../api';
 import type { AdminUser, GroupBy, UsageDetail, UsageSummary } from '../api';
@@ -59,6 +59,54 @@ void GROUP_OPTIONS_ARE_EXHAUSTIVE;
 // exhaustive above), not a second hand-maintained switch that can silently
 // disagree with the first.
 const groupLabel = (g: GroupBy): string => GROUP_OPTIONS.find((o) => o.value === g)?.label ?? g;
+
+// The breakdown panel's render decision as ONE pure function (#247), so the
+// ladder is testable without a DOM and the two defects this panel carried
+// cannot come back quietly:
+//   (a) useLoad keeps `data` across a dep change (its documented contract
+//       since #41), so a grouping switch briefly holds the PREVIOUS
+//       dimension's buckets while the refetch runs — and the heading and
+//       column header flip with `groupBy` the instant the select moves.
+//       Rendering whatever payload happens to exist under whichever label
+//       is current mislabels the rows (usernames under a "by key" heading).
+//   (b) the error arm had no `!data` guard (the detail panel's does), so a
+//       failed REFETCH replaced a fully-populated table with a bare banner
+//       — against the #50-ocr policy this same file documents for the
+//       detail panel: "a failed refetch keeps the rows and says what
+//       happened".
+// `staleDimension` arrives precomputed because WHICH payload feeds the table
+// is component knowledge (the day arm reads daySummary, whose deps never
+// carry groupBy — a switch cannot stale its labels); the verdict itself is
+// pure. There is no `loading` input on purpose: it adds no decision the
+// hasData/error/stale triple does not already make — with nothing on screen
+// there is no honest row to show, which IS the loading state (#115: an
+// in-flight refetch OVER retained same-dimension data stays silent).
+type BreakdownView = 'loading' | 'error' | 'empty' | 'rows';
+
+interface BreakdownFeed {
+  /** The selected feed's failure — day arm: daySummary.error, otherwise
+   *  groupSummary.error — null while healthy. */
+  error: string | null;
+  /** A payload exists for the dimension the heading names. */
+  hasData: boolean;
+  /** Buckets that payload would put in the table. */
+  rowCount: number;
+  /** The retained payload arrived under a DIFFERENT grouping. */
+  staleDimension: boolean;
+}
+
+function breakdownView(feed: BreakdownFeed): BreakdownView {
+  const trust = feed.hasData && !feed.staleDimension;
+  // Nothing trustworthy on screen: a failure says so (bare banner), any
+  // other emptiness is the load state — never another dimension's rows.
+  if (feed.error && !trust) return 'error';
+  if (!trust) return 'loading';
+  // Trustworthy payload: it is KEPT across a failed refetch, and the
+  // component says so beside it (#50-ocr, mirrored from the detail panel);
+  // zero rows stay zero.
+  if (feed.rowCount === 0) return 'empty';
+  return 'rows';
+}
 
 const PAGE_SIZE = 25;
 
@@ -183,6 +231,24 @@ export default function UsagePage({ admin }: { admin: boolean }) {
     [admin, from, to, userId, keyFilter, groupBy, modelFilter, rangeInvalid, tzOffset],
   );
 
+  // Which grouping the RETAINED breakdown payload arrived under (#247).
+  // Stamped when a payload LANDS: the dep is the payload IDENTITY, and
+  // groupBy is deliberately NOT a dep — stamping on the switch itself
+  // would bless the previous dimension's rows as the new dimension's,
+  // which is the defect. A switch away and BACK before the refetch lands
+  // stays correct for free: the retained rows were this grouping's all
+  // along. useLayoutEffect, not useEffect (#141, AdminFedPerf's stated
+  // reasoning): a passive effect runs AFTER the browser paints, so the
+  // frame a fresh payload lands on would paint rows still stamped with
+  // the previous grouping. The omission is deliberate and carries the
+  // house eslint-disable (the useLoad.ts:141 / Drawer.tsx:180 / ui.tsx:162
+  // / AdminModels.tsx:359 form) so no reader has to reconstruct why.
+  const [loadedBy, setLoadedBy] = useState<GroupBy | null>(null);
+  useLayoutEffect(() => {
+    setLoadedBy(groupBy);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [groupSummary.data]);
+
   const detail = useLoad(
     () =>
       rangeInvalid
@@ -206,6 +272,28 @@ export default function UsagePage({ admin }: { admin: boolean }) {
   // panel heading and the table's own accessible name are the same string, and
   // both come from the one `groupLabel` lookup (#212), so nothing can drift.
   const breakdownBy = groupLabel(groupBy).toLowerCase();
+
+  // One verdict for the whole panel (#247): the day arm reads daySummary —
+  // whose deps never carry groupBy — so a grouping switch cannot stale its
+  // labels; every other dimension reads groupSummary, whose retained
+  // payload CAN belong to the previous grouping while the refetch runs.
+  const dayArm = groupBy === 'day';
+  // The error input follows the ARM SELECTION (ocr round): the rows on
+  // screen belong to one of the two feeds, and so must their failure. In
+  // day mode groupSummary's loader short-circuits to null and useLoad
+  // clears error on every dep run, so groupSummary.error is structurally
+  // silent there — feeding it unconditionally rendered a failed daySummary
+  // REFRESH as fresh buckets beneath the summary panel's banner (worded
+  // about the SUMMARY, never the table). First-load day failures stay
+  // unreachable through here: the outer gate banners them away while no
+  // data is on screen.
+  const breakdownError = dayArm ? daySummary.error : groupSummary.error;
+  const breakdown = breakdownView({
+    error: breakdownError,
+    hasData: (dayArm ? daySummary.data : groupSummary.data) !== null,
+    rowCount: tableGroups.length,
+    staleDimension: !dayArm && loadedBy !== groupBy,
+  });
 
   const chart = useMemo(() => {
     const groups = [...(daySummary.data?.groups ?? [])].sort((a, b) =>
@@ -447,42 +535,60 @@ export default function UsagePage({ admin }: { admin: boolean }) {
                 totals above stay exact; narrow the range to see the rest.
               </Banner>
             )}
-            {groupSummary.loading && !groupSummary.data ? (
+            {breakdown === 'loading' ? (
               <Loading />
-            ) : groupSummary.error ? (
-              <Banner>{groupSummary.error}</Banner>
-            ) : tableGroups.length === 0 ? (
-              <Empty label="No usage in this range." />
+            ) : breakdown === 'error' ? (
+              <Banner>{breakdownError}</Banner>
+            ) : breakdown === 'empty' ? (
+              <>
+                {/* Retained zero rows are still retained data (#50 ocr),
+                    the breakdown arm of the detail panel's policy: a failed
+                    REFRESH says so beside the empty state — a failed FIRST
+                    load already took the banner arm above. */}
+                {breakdownError && (
+                  <Banner>Refresh failed — this empty result may be stale. {breakdownError}</Banner>
+                )}
+                <Empty label="No usage in this range." />
+              </>
             ) : (
-              <div className="table-scroll">
-                <table>
-                  <caption className="visually-hidden">Breakdown by {breakdownBy}</caption>
-                  <thead>
-                    <tr>
-                      <th scope="col">{groupLabel(groupBy)}</th>
-                      <th scope="col" className="num">Requests</th>
-                      <th scope="col" className="num">In new</th>
-                      <th scope="col" className="num">Cached</th>
-                      <th scope="col" className="num">Cache write</th>
-                      <th scope="col" className="num">Out</th>
-                      <th scope="col" className="num">Cost</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {tableGroups.map((g) => (
-                      <tr key={g.key || '(none)'}>
-                        <td>{g.label || g.key || '(none)'}</td>
-                        <td className="num">{fmtInt(g.requests)}</td>
-                        <td className="num">{fmtInt(inNewTokens(g))}</td>
-                        <td className="num">{fmtInt(g.cached_tokens)}</td>
-                        <td className="num">{fmtInt(g.cache_write_tokens)}</td>
-                        <td className="num">{fmtInt(g.completion_tokens)}</td>
-                        <td className="num money">{money(g.cost_micro)}</td>
+              <>
+                {/* The #50-ocr policy the detail panel documents, mirrored:
+                    a failed refetch keeps the rows and says what happened;
+                    an in-flight refetch says nothing (#115) — the buckets
+                    update in place. */}
+                {breakdownError && (
+                  <Banner>Refresh failed — showing the last loaded buckets. {breakdownError}</Banner>
+                )}
+                <div className="table-scroll">
+                  <table>
+                    <caption className="visually-hidden">Breakdown by {breakdownBy}</caption>
+                    <thead>
+                      <tr>
+                        <th scope="col">{groupLabel(groupBy)}</th>
+                        <th scope="col" className="num">Requests</th>
+                        <th scope="col" className="num">In new</th>
+                        <th scope="col" className="num">Cached</th>
+                        <th scope="col" className="num">Cache write</th>
+                        <th scope="col" className="num">Out</th>
+                        <th scope="col" className="num">Cost</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody>
+                      {tableGroups.map((g) => (
+                        <tr key={g.key || '(none)'}>
+                          <td>{g.label || g.key || '(none)'}</td>
+                          <td className="num">{fmtInt(g.requests)}</td>
+                          <td className="num">{fmtInt(inNewTokens(g))}</td>
+                          <td className="num">{fmtInt(g.cached_tokens)}</td>
+                          <td className="num">{fmtInt(g.cache_write_tokens)}</td>
+                          <td className="num">{fmtInt(g.completion_tokens)}</td>
+                          <td className="num money">{money(g.cost_micro)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
             )}
           </section>
         </>
