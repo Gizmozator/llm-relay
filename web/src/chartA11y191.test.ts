@@ -38,11 +38,15 @@ test('#191 the summary is built from the props the chart draws, not a copy', () 
   assert.match(chart, /const summary = chartSummary\(\{ labels, values, series, label, format, multi \}\);/);
   assert.ok(!/chartSummary\([^)]*slice/.test(chart), 'the summary was handed a different window');
   assert.ok(!/chartSummary\([^)]*chartRef/.test(chart), 'the summary reads the chart instance');
-  // And those same props are what the update effect hands Chart.js: if either
-  // side starts transforming them, the two halves can disagree again.
+  // And those same props are what the update effect hands Chart.js —
+  // normalised through toValues since #265, which applies the IDENTICAL
+  // rule chartSummary folds with (Array.isArray, non-array -> []), so both
+  // halves read the same props AND drift the same way: they cannot disagree
+  // about a drifted payload. If either side starts transforming differently,
+  // the two halves can disagree again — re-pin here deliberately.
   assert.match(chart, /chart\.data\.labels = labels;/);
-  assert.match(chart, /chart\.data\.datasets\[0\]\.data = values \?\? \[\];/);
-  assert.match(chart, /chart\.data\.datasets\[i\]\.data = s\.values;/);
+  assert.match(chart, /chart\.data\.datasets\[0\]\.data = toValues\(values\);/);
+  assert.match(chart, /chart\.data\.datasets\[i\]\.data = toValues\(s\.values\);/);
 });
 
 test('#191 the point list is a sibling of the canvas, not its child', () => {
