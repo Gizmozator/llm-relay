@@ -1288,6 +1288,14 @@ tr.row-click {
 .notice-dismiss:hover {
   opacity: 1;
 }
+/* Keyboard focus must be visible (WCAG 2.4.7): .notice-dismiss and
+   .notice-more strip border and background like every other custom control
+   in this file, so each carries the explicit accent ring (.btn, .toast-x
+   idiom) instead of leaning on the UA default. */
+.notice-dismiss:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 .notice-more {
   align-self: flex-start;
   border: none;
@@ -1299,6 +1307,10 @@ tr.row-click {
 }
 .notice-more:hover {
   color: var(--accent);
+}
+.notice-more:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .loading {

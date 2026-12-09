@@ -34,6 +34,17 @@
 //   `kind`) on name alone; a group display name equal to a model name
 //   yields DUPLICATE keys, and React mis-reconciles across the 10 s poll.
 //   LIVE :217 (undrifted, exactly one `<tr key=` site in the file).
+//   REACHABILITY, verified in the server before pinning: the SHIPPED
+//   payload cannot actually collide — store.ListPublicCatalog (groups.go
+//   :1150-1158) skips any model row whose name equals an advertised group
+//   name or another model row's (models are only UNIQUE(backend_id,name),
+//   0010:37, so this dedup is load-bearing), and model_groups.name is
+//   globally UNIQUE (0010:76) with the app layer refusing cross-namespace
+//   name clashes (ErrExists family, #233). So every name in one
+//   /api/models payload is unique today: the defect arm below is a
+//   HARDENING pin — the client key must not LEAN on a remote invariant
+//   this endpoint never documents as a guarantee — not a reachable-bug
+//   reproduction. The fix stands on that honest scope.
 //
 // NON-COVERAGE, verified not assumed: chartA11y191 reads styles.css ONLY
 // for .visually-hidden; chartA11y211/chartsummary191/211 read LineChart/

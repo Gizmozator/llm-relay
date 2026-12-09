@@ -213,8 +213,13 @@ export default function ModelsPage() {
                   const num = (v: number, fmt: (n: number) => string) =>
                     !isGroup && v ? fmt(v) : '—';
                   const r = m.ranges;
+                  // The row key is namespaced by kind: groups and models
+                  // arrive as ONE flat list and their names come from
+                  // separate namespaces — a group displayed under a model's
+                  // name would duplicate the bare m.name key and React
+                  // mis-reconciles the two rows across the 10 s poll (#258).
                   return (
-                    <tr key={m.name}>
+                    <tr key={`${m.kind}:${m.name}`}>
                       <td className="mono">
                         {m.name}
                         {isGroup && (
