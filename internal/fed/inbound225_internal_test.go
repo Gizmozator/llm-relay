@@ -216,3 +216,71 @@ func TestTryAcquireInboundClosedConnRefuses(t *testing.T) {
 		t.Fatalf("the closing window leaked %d inbound tokens", n)
 	}
 }
+
+// TestRefundInboundSlotCannotBlock is the hang-detector pin behind the
+// round-2 finding on #225: the re-check's token hand-back used to be a
+// plain `<-c.inSem` — an unconditional receive on a buffered channel
+// whose tokens are fungible. A concurrent release consuming the slot the
+// re-check meant to hand back leaves that receive with nothing to take:
+// it parks forever, ON THE READ PUMP, stalling dispatch and pong
+// draining until the pinger tears a live channel down as "dead".
+//
+// Why the pin drives the extracted helper directly: the re-check branch
+// is only reachable when the Conn closes between the pre-check and the
+// claim select — a sub-microsecond window no outside driver can force
+// deterministically (the pre-check short-circuits every already-closed
+// call, and the whole function otherwise returns in microseconds). So
+// the pin pins the two testable properties separately and deterministically:
+//  1. the refund OPERATION cannot block on a drained channel — this is
+//     where the old code hung (mutant-proven: reverting the helper body
+//     to a bare `<-c.inSem` fails this pin on the bound below); and
+//  2. TryAcquireInbound as a whole returns promptly on a conn that is
+//     both closed and drained (regression fence against a future
+//     re-inline of a blocking op).
+//
+// The wiring between them — the re-check calling the helper — is one
+// visible line in the diff; everything reachable from outside is pinned.
+func TestRefundInboundSlotCannotBlock(t *testing.T) {
+	ws, _ := wsPair(t)
+	opts := hardenOpts()
+	opts.InflightCap = 1
+	c := NewConn(ws, opts)
+
+	// Occupy the single slot through the real acquire path …
+	rel, ok := c.TryAcquireInbound()
+	if !ok || rel == nil {
+		t.Fatalf("fresh conn refused the first inbound slot (ok=%v)", ok)
+	}
+	// … then steal its element beyond accounting: physically zero in
+	// inSem while the captured release still owes one back. This is the
+	// pathological world a stray drainer can create. NB: rel is never
+	// called below — on a drained channel its own receive would block,
+	// which is exactly the hazard class this pin fences.
+	select {
+	case <-c.inSem:
+	default:
+		t.Fatalf("the acquire path left no element in inSem to steal")
+	}
+
+	close(c.closed)
+
+	const hangBound = 10 * time.Second // a HANG bound, never a perf margin
+	done := make(chan struct{})
+	go func() { defer close(done); c.refundInboundSlot() }()
+	select {
+	case <-done:
+	case <-time.After(hangBound):
+		t.Fatalf("refundInboundSlot blocked on a drained inSem: a stolen " +
+			"slot must never wedge the caller (the read pump with it)")
+	}
+
+	// Regression fence: the whole function stays prompt on a conn that
+	// is both closed and drained, whatever branch the claim select picks.
+	acq := make(chan struct{})
+	go func() { defer close(acq); _, _ = c.TryAcquireInbound() }()
+	select {
+	case <-acq:
+	case <-time.After(hangBound):
+		t.Fatalf("TryAcquireInbound blocked on a closed+drained conn")
+	}
+}

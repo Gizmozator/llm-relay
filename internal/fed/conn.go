@@ -665,7 +665,7 @@ func (c *Conn) TryAcquireInbound() (func(), bool) {
 		// already covers.
 		select {
 		case <-c.closed:
-			<-c.inSem
+			c.refundInboundSlot()
 			return nil, false
 		default:
 		}
@@ -676,6 +676,21 @@ func (c *Conn) TryAcquireInbound() (func(), bool) {
 	}
 	var once sync.Once
 	return func() { once.Do(func() { <-c.inSem }) }, true
+}
+
+// refundInboundSlot gives a just-taken inbound slot back WITHOUT waiting:
+// tokens are fungible, so a concurrent release (or anything else draining
+// the channel) may already have consumed the element this call added, and
+// a plain receive would then park forever — on the read pump, stalling
+// frame dispatch and pong draining until the pinger tears a live channel
+// down as "dead". Skipping the drain on an already-dead Conn loses at
+// most one inbound slot, which is harmless; hanging is not. Non-blocking
+// by construction; pinned by TestRefundInboundSlotCannotBlock.
+func (c *Conn) refundInboundSlot() {
+	select {
+	case <-c.inSem:
+	default:
+	}
 }
 
 // routeInflight decodes and delivers a frame to the registry entry for id.
