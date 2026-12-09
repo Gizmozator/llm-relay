@@ -585,10 +585,28 @@ func SetPeerLinkState(db *sql.DB, id int64, state string) error {
 	}
 }
 
-// TouchPeerLink records liveness bookkeeping (channel sweep).
+// TouchPeerLink records liveness bookkeeping (channel sweep). The identity
+// columns follow the empty-means-UNCHANGED rule (#232): every caller feeds
+// this the sanitized fed_name/version of the partner's handshake, and a frame
+// that omits the field (fed_name is omitempty on the wire — a legal shape
+// for a conforming partner) sanitizes to "". An unconditional write would
+// let ONE such handshake blank a previously stored name, and the link's
+// slug — PeerLinkSlug(partner_name), the namespace every materialized row
+// and every relayed global name derives from — would move on the next push,
+// renaming entries the spokes already know. Treating empty as "no new
+// information" keeps the last-known identity; a NON-empty report still
+// overwrites (the rule is preserve-on-omission, never frozen). The guard
+// rides INSIDE the single UPDATE (#250 lineage): one statement, no
+// check-then-act window, and every current and future caller is covered at
+// the one choke point — TouchPeerLink is the only writer of partner_name
+// (the admin API never patches it). last_seen/updated_at are liveness, not
+// identity: they always land.
 func TouchPeerLink(db *sql.DB, id int64, lastSeen, version, partnerName string) error {
-	res, err := db.Exec(`UPDATE peering_links SET last_seen=?, version=?, partner_name=?, updated_at=? WHERE id=?`,
-		lastSeen, version, partnerName, now(), id)
+	res, err := db.Exec(`UPDATE peering_links SET last_seen=?,
+		version=CASE WHEN ?='' THEN version ELSE ? END,
+		partner_name=CASE WHEN ?='' THEN partner_name ELSE ? END,
+		updated_at=? WHERE id=?`,
+		lastSeen, version, version, partnerName, partnerName, now(), id)
 	if err != nil {
 		return err
 	}
