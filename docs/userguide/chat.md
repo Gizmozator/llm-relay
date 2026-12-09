@@ -82,9 +82,14 @@ This is the same stance as the rest of the relay → [privacy](privacy.md).
 - Long conversations resend their whole context every turn, so prompt
   tokens grow quadratically — the footer totals are there so you notice.
 - Revoked keys are not offered; a key revoked mid-session is refused.
-- A reply that goes completely silent for over two minutes is declared a
-  dead connection and stopped with a stall message — the relay keeps live
-  streams alive with keepalives, so an actually-working model is never cut
-  off mid-generation, however long it runs. An expired session mid-chat
-  logs you out like everywhere else in the dashboard →
-  [sessions](sessions.md).
+- Two deadlines guard a turn, and they mean different things. Once the
+  reply's headers have arrived the relay keepalives the stream (a comment
+  at least every 20 s while the model works), so going completely silent
+  for over two minutes MID-reply means the connection is dead — it stops
+  with a stall message. An actually-working model is never cut off
+  mid-generation, however long it runs. Before the first byte, nothing is
+  keepalived: the request may be legitimately queued behind a busy model
+  (the server caps that wait at five minutes), so the browser gives up
+  only after six minutes with no answer and says so, rather than hanging
+  forever. An expired session mid-chat logs you out like everywhere else
+  in the dashboard → [sessions](sessions.md).

@@ -3,10 +3,11 @@ import type { ReactNode } from 'react';
 import {
   api,
   authHeaders,
+  CHAT_CONNECT_TIMEOUT_MS,
   CHAT_STREAM_IDLE_TIMEOUT_MS,
   errMsg,
   handleUnauthorized,
-  startIdleWatchdog,
+  startStreamDeadline,
 } from '../api';
 import type { ApiKey, PublicModel } from '../api';
 import { fmtMoney } from '../format';
@@ -153,14 +154,17 @@ export default function ChatPage() {
 
     const ctrl = new AbortController();
     abortRef.current = ctrl;
-    // Idle deadline (#246): a hung socket must not hang the send forever,
-    // and a long honest generation must not be cut off mid-flight — so the
-    // bound is on SILENCE, re-armed per chunk (the proxy keepalives an idle
-    // stream every 20 s, so anything alive keeps resetting it). Expiry
-    // aborts the controller; the catch below tells the stall apart from a
-    // deliberate cancel.
+    // Two-phase deadline (#246 review round): a hung socket must not hang
+    // the send forever, and neither an honestly QUEUED request (the admission
+    // walk can legitimately wait minutes, server-capped at 300 s) nor a long
+    // generation may be cut off. Phase 1 bounds total silence before the
+    // first response header; phase 2 re-arms per chunk — the proxy
+    // keepalives a streaming reply every ≤20 s, so anything alive keeps
+    // resetting it. Expiry aborts the controller; the catch below tells the
+    // stall apart from a deliberate cancel.
     let wentSilent = false;
-    const watchdog = startIdleWatchdog(() => {
+    let gotHeaders = false;
+    const watchdog = startStreamDeadline(() => {
       wentSilent = true;
       ctrl.abort();
     });
@@ -189,7 +193,12 @@ export default function ChatPage() {
           messages: wire,
         }),
       });
-      watchdog.touch(); // response headers arrived: the connect phase is over, re-arm for the body
+      // Phase switch (#246 review): the response headers just reached the
+      // browser — from here the relay is streaming and keepalives the stream
+      // every ≤20 s, so the deadline narrows from the connect budget to the
+      // per-chunk idle window.
+      gotHeaders = true;
+      watchdog.headersArrived();
       if (!resp.ok) {
         let msg = `request failed (${resp.status})`;
         try {
@@ -272,12 +281,16 @@ export default function ChatPage() {
       );
     } catch (e) {
       if (ctrl.signal.aborted && !wentSilent) return; // intentional cancel (Clear / unmount): no error, no rollback noise
-      // A watchdog expiry surfaces as OUR stall story, not the browser's
-      // generic abort text (#246). The rollback below still applies: a
-      // streamed partial was metered, an empty turn is dropped.
+      // A deadline expiry surfaces as OUR story, not the browser's generic
+      // abort text (#246): which phase expired decides which message is
+      // honest — pre-header means the relay never answered (queued or wedged),
+      // post-header means the stream died mid-reply. The rollback below still
+      // applies: a streamed partial was metered, an empty turn is dropped.
       setError(
         wentSilent
-          ? `Stream stalled — nothing for over ${Math.round(CHAT_STREAM_IDLE_TIMEOUT_MS / 1000)} s; the connection timed out.`
+          ? gotHeaders
+            ? `Stream stalled — nothing for over ${Math.round(CHAT_STREAM_IDLE_TIMEOUT_MS / 1000)} s; the connection timed out.`
+            : `The relay did not answer within ${Math.round(CHAT_CONNECT_TIMEOUT_MS / 1000)} s — the request may be queued behind a busy model, or the connection is wedged.`
           : errMsg(e),
       );
       setMessages(rollbackTurn); // keep a streamed partial (it was metered), drop an empty turn

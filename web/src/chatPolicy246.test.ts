@@ -8,14 +8,19 @@
 //
 // BLIND SPOTS (disclosed, #241 discipline):
 // - These pins prove the wiring EXISTS under stable identifiers; they cannot
-//   execute the JSX, so they cannot prove the watchdog is armed at the right
-//   MOMENTS — the touch-count pin below is the coarse proxy (arm-once would
-//   silently become a total-duration cap, the #229/#235 honest-arm trap).
+//   execute the JSX. The per-chunk re-arm is pinned TIED TO the read
+//   (`await reader.read(); watchdog.touch();`), not merely counted — moving
+//   touch() out of the reader loop (which would silently degrade the idle
+//   window into a total-duration cap) is visible to the pattern. What the
+//   pins still ASSUME: that headersArrived() is the only call that flips the
+//   phase, and that nothing else in the component re-arms the deadline —
+//   the factory semantics behind both are unit-tested at the bottom of this
+//   file with injected budgets.
 // - Helper BEHAVIOR (no-token omits the header, 401 runs the logout path
-//   exactly once, the idle deadline re-arms per touch) is unit-tested at the
-//   bottom of this file. Those tests cannot run pre-fix — the helpers do not
-//   exist yet (the #229 forced-inversion shape); the source pins above are
-//   the pre-fix RED.
+//   exactly once, the two-phase deadline fires/re-arms/goes inert on BOTH
+//   boundaries) is unit-tested at the bottom of this file. Those tests
+//   cannot run pre-fix — the helpers do not exist yet (the #229
+//   forced-inversion shape); the source pins above are the pre-fix RED.
 // - Renames fail closed by design: every marker below is a literal identifier,
 //   and a moved/renamed helper kills the pin instead of vacuously passing.
 import test from 'node:test';
@@ -27,7 +32,7 @@ import {
   handleUnauthorized,
   request,
   setUnauthorizedHandler,
-  startIdleWatchdog,
+  startStreamDeadline,
 } from './api.ts';
 
 const page = readFileSync(new URL('./pages/Chat.tsx', import.meta.url), 'utf8');
@@ -53,10 +58,6 @@ function between(src: string, start: string, end: string): string {
   const b = src.indexOf(end, a);
   assert.notEqual(b, -1, `end marker missing: ${end}`);
   return src.slice(a, b);
-}
-
-function count(haystack: string, needle: string): number {
-  return haystack.split(needle).length - 1;
 }
 
 // ---- 1. the manual auth build is GONE -------------------------------------
@@ -130,65 +131,81 @@ test('api.ts keeps ONE 401 implementation: request() itself calls the helper (#2
   );
 });
 
-// ---- 4. the stream carries an idle deadline, re-armed per chunk ------------
+// ---- 4. the stream carries a TWO-PHASE deadline, re-armed per chunk --------
 
-test('Chat bounds the stream with an idle watchdog, re-armed (#246)', () => {
+test('Chat bounds the stream with a two-phase deadline, re-armed per chunk (#246)', () => {
   assert.match(
     page,
-    /import \{[^}]*\bstartIdleWatchdog\b[^}]*\} from '\.\.\/api';/,
-    'Chat.tsx must import the idle watchdog factory from ../api (#246)',
+    /import \{[^}]*\bstartStreamDeadline\b[^}]*\} from '\.\.\/api';/,
+    'Chat.tsx must import the two-phase deadline factory from ../api (#246)',
   );
   assert.match(
     page,
     /import \{[^}]*\bCHAT_STREAM_IDLE_TIMEOUT_MS\b[^}]*\} from '\.\.\/api';/,
-    'the stall message must quote the shared constant, not a second copy of the number (#246)',
+    'the stall message must quote the shared idle constant, not a second copy of the number (#246)',
   );
-  // Arm-once would silently turn the idle deadline into a TOTAL-duration cap —
-  // the honest-arm trap (#229/#235): long generations would die mid-flight.
-  // Two arms minimum: one covering the connect phase, one re-armed per chunk
-  // on the body. A single touch() means the re-arm was dropped.
-  assert.ok(
-    count(page, 'watchdog.touch()') >= 2,
-    `the watchdog must be re-armed after headers AND per body chunk (found ${count(page, 'watchdog.touch()')} arms — one arm is a total-duration cap, which kills honest slow generations) (#246)`,
+  assert.match(
+    page,
+    /import \{[^}]*\bCHAT_CONNECT_TIMEOUT_MS\b[^}]*\} from '\.\.\/api';/,
+    'the no-answer message must quote the shared connect constant (#246 review round)',
+  );
+  // The phase switch must ride header arrival: the flag that makes the catch
+  // message honest and the factory call that narrows the budget are pinned
+  // together, right where the fetch resolved. A switch moved anywhere else
+  // times the wrong phase against the wrong budget.
+  assert.match(
+    page,
+    /gotHeaders = true;\s*watchdog\.headersArrived\(\);/,
+    'the connect→idle phase switch must be pinned to response-header arrival (#246)',
+  );
+  // F-2 hardening: the re-arm must be TIED TO THE READ. A count-based pin
+  // passed even with both touches moved out of the reader loop (the body
+  // silently degrading to a total-duration cap — the honest-arm trap). This
+  // pattern only matches touch() directly under await reader.read().
+  assert.match(
+    page,
+    /await reader\.read\(\);\s*watchdog\.touch\(\);/,
+    'the per-chunk re-arm must sit directly under await reader.read() — anywhere else the idle deadline degrades to a total-duration cap (#246)',
   );
   assert.ok(
     page.includes('watchdog.stop()'),
-    'the watchdog must be stopped when the send settles — a stray timer outliving the stream aborts nothing but leaks (#246)',
+    'the deadline must be stopped when the send settles — a stray timer outlives the send (#246)',
   );
   assert.match(
     page,
     /ctrl\.signal\.aborted && !wentSilent/,
-    'a watchdog expiry must surface as the stall message, not ride the silent intentional-cancel return (#246)',
+    'a deadline expiry must surface as the stall message, not ride the silent intentional-cancel return (#246)',
   );
 });
 
-test('the idle deadline is a SILENCE window, sized against the proxy keepalive (#246)', () => {
-  assert.match(
-    api,
-    /export const CHAT_STREAM_IDLE_TIMEOUT_MS = [\d_]+;/,
-    'the chat idle window must be an exported constant next to the other timeout budgets (#246)',
+test('the deadlines are sized honestly: idle above the keepalive, connect above the queue cap (#246)', () => {
+  const constMs = (name: string): number => {
+    const m = new RegExp(`export const ${name} = ([\\d_]+);`).exec(api);
+    assert.ok(m, `${name} must be exported as a number literal`);
+    return Number(m[1].replace(/_/g, ''));
+  };
+  // Semantic honesty pin 1: the idle window must sit far ABOVE the proxy's
+  // 20 s SSE keepalive (proxy.go keepaliveInterval) — below it, an
+  // alive-but-idle stream would be killed and the "hung socket dies" promise
+  // becomes a lie in the other direction.
+  const idle = constMs('CHAT_STREAM_IDLE_TIMEOUT_MS');
+  assert.ok(idle > 20_000, `the idle window (${idle} ms) must exceed the proxy keepalive interval (20 s) or honest streams die (#246)`);
+  // Semantic honesty pin 2 (review round): the connect budget must outlast
+  // the server's ADMISSION cap — QUEUE_MAX_WAIT_SECONDS defaults to 300 s
+  // (internal/config/config.go) and admission.MaxWait bounds the whole
+  // candidate walk (proxy.go admissionDeadline) — plus dial/TLS margin.
+  // Below that, an honestly queued completion dies pre-header.
+  const connect = constMs('CHAT_CONNECT_TIMEOUT_MS');
+  assert.ok(
+    connect >= 300_000 + 20_000,
+    `the connect budget (${connect} ms) must cover the 300 s default admission walk plus dial/TLS margin, or honest queued completions die before headers (#246)`,
   );
-  assert.match(
-    api,
-    /export function startIdleWatchdog\(/,
-    'the watchdog factory must be an exported, unit-testable policy of api.ts (#246)',
-  );
-  // Semantic honesty pin: the window must sit far ABOVE the proxy\'s 20 s SSE
-  // keepalive (proxy.go keepaliveInterval) — below it, an alive-but-idle
-  // stream would be killed and the "hung socket dies" promise becomes a lie
-  // in the other direction. 6x the interval = 120 s; anything <= 20 s fails.
-  const m = /export const CHAT_STREAM_IDLE_TIMEOUT_MS = ([\d_]+);/.exec(api);
-  assert.ok(m, 'constant must be spelled as a number literal');
-  const ms = Number(m[1].replace(/_/g, ''));
-  assert.ok(ms > 20_000, `the idle window (${ms} ms) must exceed the proxy keepalive interval (20 s) or honest streams die (#246)`);
-  // The factory's DEFAULT must be the chat window — falling back to the
-  // 30 s JSON default would silently tighten the semantics this file pins
-  // (format-sensitive pin, disclosed: a reformat of the signature kills it).
-  assert.match(
-    api,
-    /idleMs: number = CHAT_STREAM_IDLE_TIMEOUT_MS/,
-    'startIdleWatchdog must default to the chat idle window, not the JSON-request default (#246)',
-  );
+  // The factory defaults must BE these constants — falling back to the 30 s
+  // JSON default would silently tighten the semantics this file pins
+  // (format-sensitive pins, disclosed: a reformat of the signature kills them).
+  assert.match(api, /export function startStreamDeadline\(/, 'the deadline factory must be an exported, unit-testable policy of api.ts (#246)');
+  assert.match(api, /connectMs: number = CHAT_CONNECT_TIMEOUT_MS/, 'the factory must default to the chat connect budget (#246)');
+  assert.match(api, /idleMs: number = CHAT_STREAM_IDLE_TIMEOUT_MS/, 'the factory must default to the chat idle window, not the JSON-request default (#246)');
 });
 
 // ---- helper behaviour (rides with the fix: the helpers do not exist pre-fix,
@@ -246,43 +263,79 @@ test('request() keeps its 401 contract through the extracted helper (#246)', asy
   store.clear();
 });
 
-test('the idle watchdog fires on silence, re-arms on touch, and dies on stop (#246)', async () => {
-  // Real timers, generous margins (windows 100 ms, sleeps 2.5-3x) so loaded
-  // CI does not flip the semantics; the whole test stays under a second.
+test('phase 1 bounds pre-header silence, and silence inside its budget survives (#246)', async () => {
+  // Real timers with 3-4x margins so loaded CI does not flip the semantics;
+  // the injectable budgets keep the whole test well under a second — no
+  // minute-long waits to prove a minute-shaped contract.
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-  // Fires when untouched — the hung-socket arm.
+  // Inside budget: an honestly queued or slow-to-answer request keeps its
+  // chance — the connect phase must NOT fire early.
   let fired = 0;
-  let wd = startIdleWatchdog(() => {
+  let wd = startStreamDeadline(() => {
     fired += 1;
-  }, 100);
-  await sleep(300);
-  assert.equal(fired, 1, 'a watchdog nobody touches must fire exactly once');
+  }, 400, 50);
+  await sleep(100);
+  assert.equal(fired, 0, 'silence inside the connect budget must not fire');
   wd.stop();
 
-  // touch() re-arms: the honest-stream arm. Silence shorter than the window
-  // never fires, and the window restarts from the LAST touch — this is what
-  // keeps a long generation alive past any total-duration cap.
+  // Beyond budget: the pre-header hang dies — the socket that never answers.
   fired = 0;
-  wd = startIdleWatchdog(() => {
+  wd = startStreamDeadline(() => {
     fired += 1;
-  }, 100);
+  }, 100, 50_000);
+  await sleep(300);
+  assert.equal(fired, 1, 'pre-header silence past the connect budget must fire exactly once');
+  wd.stop();
+});
+
+test('the phase switch happens exactly at headersArrived() (#246)', async () => {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  // Size-SWAPPED budgets make the boundary observable fast: the connect
+  // budget is huge, the idle window tiny. A 150 ms quiet spell cannot fire
+  // before the switch (still on the long connect budget) and MUST fire after
+  // it (now on the short idle window) — so the fire timing proves the switch
+  // happened at headersArrived() and nowhere else.
+  let fired = 0;
+  const wd = startStreamDeadline(() => {
+    fired += 1;
+  }, 60_000, 100);
+  await sleep(150);
+  assert.equal(fired, 0, 'pre-switch silence runs on the CONNECT budget — a 150 ms quiet spell must not fire');
+  wd.headersArrived();
+  await sleep(250);
+  assert.equal(fired, 1, 'post-switch silence runs on the IDLE window — it must fire');
+  wd.stop();
+});
+
+test('post-header idle semantics: touch re-arms, untouched dies, stop is inert (#246)', async () => {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  // The honest-stream arm: chunks (or keepalives) arriving inside the window
+  // reset the deadline — a long generation survives past any total-duration
+  // cap.
+  let fired = 0;
+  let wd = startStreamDeadline(() => {
+    fired += 1;
+  }, 60_000, 100);
+  wd.headersArrived();
   for (let i = 0; i < 3; i++) {
     await sleep(40);
     wd.touch();
   }
-  assert.equal(fired, 0, 're-arming within the window must reset the deadline');
+  assert.equal(fired, 0, 're-arming within the idle window must reset the deadline');
   await sleep(300);
-  assert.equal(fired, 1, 'after the last touch the deadline must expire');
+  assert.equal(fired, 1, 'after the last touch the idle deadline must expire');
   wd.stop();
 
-  // stop() makes the handle inert: no late fire, touch after stop is a no-op.
+  // stop() makes the handle inert: no late fire, touch/headersArrived no-op.
   fired = 0;
-  wd = startIdleWatchdog(() => {
+  wd = startStreamDeadline(() => {
     fired += 1;
-  }, 100);
+  }, 100, 100);
   wd.stop();
   wd.touch();
+  wd.headersArrived();
   await sleep(300);
-  assert.equal(fired, 0, 'a stopped watchdog must never fire');
+  assert.equal(fired, 0, 'a stopped deadline must never fire');
 });
