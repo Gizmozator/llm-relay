@@ -86,9 +86,20 @@ const idx207Name = "idx_usage_local_ts_lat"
 // spread over the span the way a live ledger's do.
 func seed207(b testing.TB, d *sql.DB, rows, spanDays int) {
 	b.Helper()
+	if err := seed207Into(d, rows, spanDays); err != nil {
+		b.Fatal(err)
+	}
+}
+
+// seed207Into is the seeding body, returning the first failure instead of
+// calling Fatal. The shared-template builder runs it inside sync.Once, where
+// a Fatalf would Goexit out of the Once with seeded207Err unset — every
+// LATER pin would then fail on "opening template" instead of the real cause
+// (#220 review round). Direct callers keep the Fatal wrapper above.
+func seed207Into(d *sql.DB, rows, spanDays int) error {
 	if _, err := d.Exec(`INSERT OR IGNORE INTO users(id,username,pass_hash,role,created_at)
 		VALUES(1,'host','h','user','2026-01-01T00:00:00Z')`); err != nil {
-		b.Fatal(err)
+		return err
 	}
 	base := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC).Add(-time.Duration(spanDays) * 24 * time.Hour)
 	spanSecs := int64(time.Duration(spanDays) * 24 * time.Hour / time.Second)
@@ -108,9 +119,10 @@ func seed207(b testing.TB, d *sql.DB, rows, spanDays int) {
 			       (n*65537) % 3000 + 50, 200,
 			       CASE WHEN (n*2654435761) % 100 < 78 THEN '' ELSE 'served' END
 			FROM c`, off+1, off+n, base.Unix(), spanSecs); err != nil {
-			b.Fatalf("seed %d..%d: %v", off+1, off+n, err)
+			return fmt.Errorf("seed %d..%d: %w", off+1, off+n, err)
 		}
 	}
+	return nil
 }
 
 // seed207FromEnv sizes the fixtures: WT207_ROWS / WT207_SPAN_DAYS, defaulting
@@ -179,7 +191,15 @@ func seeded207Template(t *testing.T, dst string) {
 			os.RemoveAll(dir)
 			return
 		}
-		seed207(t, d, seeded207Rows, seeded207Span)
+		// Capture, never Fatal inside the Once: a Goexit here would mark the
+		// Once done with seeded207Err unset and turn every later pin's
+		// failure into a confusing "opening template" (#220 review round).
+		if err := seed207Into(d, seeded207Rows, seeded207Span); err != nil {
+			d.Close()
+			seeded207Err = err
+			os.RemoveAll(dir)
+			return
+		}
 		if _, err := d.Exec(`DROP INDEX IF EXISTS ` + idx207Name); err != nil {
 			d.Close()
 			seeded207Err = err
