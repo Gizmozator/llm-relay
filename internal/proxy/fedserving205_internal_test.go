@@ -24,19 +24,12 @@ import (
 	"strings"
 	"testing"
 
-	"llm-relay/internal/db"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 func TestFedShareVisibleLinkGateRunsOnTheCallersContext(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/sharegate205.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
+	d := testfixture.Migrated(t, "sharegate205.db")
 	if err := store.PutFederationSettings(d, store.FederationSettings{Role: store.FedRoleHub, FedName: "relay-a"}); err != nil {
 		t.Fatal(err)
 	}

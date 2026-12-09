@@ -42,7 +42,7 @@ import (
 	"testing"
 	"time"
 
-	"llm-relay/internal/db"
+	"llm-relay/internal/testfixture"
 )
 
 // fedStatsReads is the converted set: every read the fairness pages run,
@@ -179,15 +179,8 @@ var fedStatsReads = []struct {
 // read is already a stall.
 func pool1DB(t *testing.T) *sql.DB {
 	t.Helper()
-	d, err := db.Open(t.TempDir() + "/fedstats187.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "fedstats187.db")
 	d.SetMaxOpenConns(1)
-	t.Cleanup(func() { d.Close() })
 	return d
 }
 

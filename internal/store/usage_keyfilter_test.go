@@ -9,18 +9,12 @@ import (
 	"context"
 	"testing"
 
-	"llm-relay/internal/db"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 func TestUsageKeyIDFilter(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/keyfilter.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "keyfilter.db")
 	defer d.Close()
 
 	alice, err := store.CreateUser(d, "alice", "", "hash", "user")
@@ -144,13 +138,7 @@ func TestUsageKeyIDFilter(t *testing.T) {
 // key yes (revoked included — its rows stay filterable), foreign key no,
 // unknown id no.
 func TestKeyBelongsToUser(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/keyowner.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "keyowner.db")
 	defer d.Close()
 	alice, err := store.CreateUser(d, "alice", "", "hash", "user")
 	if err != nil {

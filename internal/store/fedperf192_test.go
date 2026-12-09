@@ -19,8 +19,8 @@ import (
 	"time"
 
 	"llm-relay/internal/auth"
-	"llm-relay/internal/db"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 const (
@@ -38,13 +38,7 @@ type fedPerf192Row struct {
 }
 
 func TestFedPerfLocalP95ExactDifferential(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/fedperf192-exact.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "fedperf192-exact.db")
 	defer d.Close()
 	hash, _ := auth.HashPassword("pass1234")
 	owner, err := store.CreateUser(d, "owner", "", hash, "user")

@@ -7,17 +7,11 @@ import (
 	"context"
 	"testing"
 
-	"llm-relay/internal/db"
+	"llm-relay/internal/testfixture"
 )
 
 func TestInsertUsageContextHonorsCancel(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/ctx.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "ctx.db")
 	defer d.Close()
 
 	// Sole conn held: the insert can only sit in conn acquisition, where a

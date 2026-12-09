@@ -9,18 +9,12 @@ import (
 	"errors"
 	"testing"
 
-	"llm-relay/internal/db"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 func TestPriceImageStoreGuard(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/priceimage.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "priceimage.db")
 	defer d.Close()
 
 	b, err := store.CreateBackend(d, "eng", "http://127.0.0.1:1", "")

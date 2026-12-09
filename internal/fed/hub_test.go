@@ -19,9 +19,9 @@ import (
 
 	"github.com/coder/websocket"
 	"llm-relay/internal/auth"
-	"llm-relay/internal/db"
 	"llm-relay/internal/fed"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 // closeReason extracts the WS close reason from a read error (the
@@ -41,14 +41,7 @@ func quietOpts() fed.Options {
 
 func migratedDB(t *testing.T) *sql.DB {
 	t.Helper()
-	d, err := db.Open(t.TempDir() + "/fed.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "fed.db")
 	return d
 }
 

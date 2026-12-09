@@ -17,19 +17,12 @@ import (
 	"testing"
 	"time"
 
-	"llm-relay/internal/db"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 func TestRedVerdictSingleflight(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/sf.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "sf.db")
 
 	u, err := store.CreateUser(d, "bob", "", "hash", "user")
 	if err != nil {
@@ -107,14 +100,7 @@ func TestRedVerdictSingleflight(t *testing.T) {
 // later requests re-run the check instead of parking on a dead runner
 // forever. A panic is a failed check: fail open, do not cache.
 func TestRedConfigPanicDoesNotWedge(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/panic-cfg.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "panic-cfg.db")
 
 	g := newRedGate(d)
 	redConfigProbe = func() { panic("boom: settings store on fire") }
@@ -145,14 +131,7 @@ func TestRedConfigPanicDoesNotWedge(t *testing.T) {
 }
 
 func TestRedVerdictPanicDoesNotWedge(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/panic-verdict.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "panic-verdict.db")
 	u, err := store.CreateUser(d, "bob", "", "hash", "user")
 	if err != nil {
 		t.Fatal(err)
@@ -204,14 +183,7 @@ func TestRedVerdictPanicDoesNotWedge(t *testing.T) {
 // and its waiters forever. The bounded call fails the check open at the
 // deadline and frees the singleflight slot.
 func TestRedStoreCallTimeoutFailsOpen(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/stall.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "stall.db")
 	u, err := store.CreateUser(d, "bob", "", "hash", "user")
 	if err != nil {
 		t.Fatal(err)
@@ -272,14 +244,7 @@ func TestRedStoreCallTimeoutFailsOpen(t *testing.T) {
 // ledger walk runs, caching the old-cfg verdict with at=now would enforce
 // the wrong limit/unit/window for a full RedTTL after the change.
 func TestRedVerdictNotPublishedAfterCfgMove(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/cfgmove.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "cfgmove.db")
 	u, err := store.CreateUser(d, "bob", "", "hash", "user")
 	if err != nil {
 		t.Fatal(err)
@@ -324,14 +289,7 @@ func TestRedVerdictNotPublishedAfterCfgMove(t *testing.T) {
 // a fresh doomed runner + abandoned goroutine — the wedge becomes a
 // goroutine/query generator.
 func TestRedTimeoutCooldownSuppressesRunners(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/cool.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "cool.db")
 	u, err := store.CreateUser(d, "bob", "", "hash", "user")
 	if err != nil {
 		t.Fatal(err)
@@ -399,14 +357,7 @@ func TestRedTimeoutCooldownSuppressesRunners(t *testing.T) {
 // helper completes and nothing accumulates. Twenty stall/release cycles
 // must land back at the baseline goroutine count.
 func TestRedTimeoutNoGoroutineLeak(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/leak.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "leak.db")
 	u, err := store.CreateUser(d, "bob", "", "hash", "user")
 	if err != nil {
 		t.Fatal(err)
@@ -460,14 +411,7 @@ func TestRedTimeoutNoGoroutineLeak(t *testing.T) {
 // gone by the time its verdict returns; eight that never left are the
 // pre-fix shape, and the census counts them.
 func TestRedTimedOutChecksReleaseTheirConnections(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/wedged204.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "wedged204.db")
 	u, err := store.CreateUser(d, "bob", "", "hash", "user")
 	if err != nil {
 		t.Fatal(err)
@@ -550,14 +494,7 @@ func TestRedTimedOutChecksReleaseTheirConnections(t *testing.T) {
 // the shared-context shape — it fails if the deadline ctx is hoisted out
 // of runCheck — not fail-first evidence for #204 itself.
 func TestRedCheckDeadlineBelongsToTheFlight(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/flight204.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "flight204.db")
 	u, err := store.CreateUser(d, "bob", "", "hash", "user")
 	if err != nil {
 		t.Fatal(err)
@@ -642,14 +579,7 @@ func TestRedCheckDeadlineBelongsToTheFlight(t *testing.T) {
 // transit frame indefinitely instead of failing open like the other red
 // reads. The bounded-call wrapper must release it at the deadline.
 func TestRedCheckUserPoolExhaustionFailsOpen(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/exh.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "exh.db")
 	u, err := store.CreateUser(d, "bob", "", "hash", "user")
 	if err != nil {
 		t.Fatal(err)

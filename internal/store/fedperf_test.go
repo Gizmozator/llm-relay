@@ -10,18 +10,12 @@ import (
 	"testing"
 
 	"llm-relay/internal/auth"
-	"llm-relay/internal/db"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 func TestFedPerfReconstruction(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/fedperf.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "fedperf.db")
 	defer d.Close()
 
 	hash, _ := auth.HashPassword("pass1234")
@@ -167,13 +161,7 @@ func TestFedPerfReconstruction(t *testing.T) {
 }
 
 func TestFedPerfP95KnownDistribution(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/fedperf2.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "fedperf2.db")
 	defer d.Close()
 
 	hash, _ := auth.HashPassword("pass1234")
@@ -214,13 +202,7 @@ func TestFedPerfP95KnownDistribution(t *testing.T) {
 // Day buckets (the >31d downsampling tier, ocr #45): the axis aligns to UTC
 // midnights and each request lands in the bucket of its completion day.
 func TestFedPerfDayBuckets(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/fedperf4.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "fedperf4.db")
 	defer d.Close()
 
 	hash, _ := auth.HashPassword("pass1234")
@@ -268,13 +250,7 @@ func TestFedPerfDayBuckets(t *testing.T) {
 }
 
 func TestFedPerfEmptyWindow(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/fedperf3.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "fedperf3.db")
 	defer d.Close()
 
 	data, err := store.FedPerf(context.Background(), d, "2026-11-28T14:00:00Z", "2026-11-28T15:00:00Z", 1)
@@ -293,13 +269,7 @@ func TestFedPerfEmptyWindow(t *testing.T) {
 // negative latencies clamped to 0 (same as the old Go clamp), and junk
 // timestamps dropped (unixepoch IS NOT NULL — the old Go parse-skip).
 func TestFedPerfLocalP95KnownDistribution(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/fedperf-local.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "fedperf-local.db")
 	defer d.Close()
 
 	// 100 plain (non-fed) rows in one bucket, latencies 1..100 scrambled,

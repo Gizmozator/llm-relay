@@ -8,18 +8,12 @@ import (
 	"errors"
 	"testing"
 
-	"llm-relay/internal/db"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 func TestAliasResolutionAndCollisions(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/alias.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "alias.db")
 	defer d.Close()
 
 	b, err := store.CreateBackend(d, "eng", "http://127.0.0.1:1", "")
@@ -101,13 +95,7 @@ func TestAliasResolutionAndCollisions(t *testing.T) {
 // same 409 family as model-name and alias collisions. An EMPTY group
 // deliberately reserves nothing (mirrors assertNoGroupName).
 func TestAliasGroupCollision(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/aliasgroup.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "aliasgroup.db")
 	defer d.Close()
 
 	b, err := store.CreateBackend(d, "eng", "http://127.0.0.1:1", "")

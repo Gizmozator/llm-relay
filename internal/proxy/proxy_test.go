@@ -15,9 +15,9 @@ import (
 	"time"
 
 	"llm-relay/internal/auth"
-	"llm-relay/internal/db"
 	"llm-relay/internal/proxy"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 	"llm-relay/internal/usage"
 )
 
@@ -41,14 +41,7 @@ func newHarness(t *testing.T, upstream http.Handler) *harness {
 // newHarnessWithURL is newHarness for callers that own the upstream server.
 func newHarnessWithURL(t *testing.T, up *httptest.Server) *harness {
 	t.Helper()
-	d, err := db.Open(t.TempDir() + "/test.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "test.db")
 
 	hash, _ := auth.HashPassword("x")
 	user, err := store.CreateUser(d, "bob", "", hash, "user")
@@ -383,9 +376,7 @@ func TestProxyStreamingCapturesUsage(t *testing.T) {
 	}))
 	defer up.Close()
 
-	d, _ := db.Open(t.TempDir() + "/t.db")
-	db.Migrate(d)
-	defer d.Close()
+	d := testfixture.Migrated(t, "t.db")
 	hash, _ := auth.HashPassword("x")
 	u, _ := store.CreateUser(d, "b", "", hash, "user")
 	plain, kh, pfx, _ := auth.GenerateAPIKey()

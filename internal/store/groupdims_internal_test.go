@@ -16,7 +16,7 @@ import (
 	"strings"
 	"testing"
 
-	"llm-relay/internal/db"
+	"llm-relay/internal/testfixture"
 )
 
 // joinLines maps a LEFT JOIN line to the alias it introduces. Written out line
@@ -101,13 +101,7 @@ func TestGroupDimJoinSetMatchesExpr(t *testing.T) {
 // (by-key names the hosting peer, by-model folds the alias). A dimension that
 // lost a join it needed would either error here or lose its decoration.
 func TestSummarizeUsageEveryDimension(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/dims.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "dims.db")
 	defer d.Close()
 	u, err := CreateUser(d, "sweep", "", "hash", "user")
 	if err != nil {

@@ -12,17 +12,11 @@ import (
 	"context"
 	"testing"
 
-	"llm-relay/internal/db"
+	"llm-relay/internal/testfixture"
 )
 
 func TestFedUserSpendBucketCap(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/fedspend-cap.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "fedspend-cap.db")
 	defer d.Close()
 
 	old := usageGroupCap

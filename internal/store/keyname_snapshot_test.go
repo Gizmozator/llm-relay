@@ -9,22 +9,14 @@ import (
 	"database/sql"
 	"testing"
 
-	"llm-relay/internal/db"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 // openSnapshotDB: a migrated database plus one user with one key.
 func openSnapshotDB(t *testing.T, name string) *sql.DB {
 	t.Helper()
-	d, err := db.Open(t.TempDir() + "/" + name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
-	return d
+	return testfixture.Migrated(t, name)
 }
 
 // keyBuckets returns the by-key buckets of one filter as label → requests.

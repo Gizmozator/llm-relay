@@ -8,19 +8,12 @@ import (
 	"errors"
 	"testing"
 
-	"llm-relay/internal/db"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 func TestUserBackendStoreGuards(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/ub.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "ub.db")
 	alice, err := store.CreateUser(d, "alice", "", "h", "user")
 	if err != nil {
 		t.Fatal(err)

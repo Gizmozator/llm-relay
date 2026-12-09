@@ -17,18 +17,12 @@ import (
 	"testing"
 
 	"llm-relay/internal/auth"
-	"llm-relay/internal/db"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 func TestProbeVerdictSurvivesRawEntryWriteFailure(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/rawfail.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "rawfail.db")
 	defer d.Close()
 
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

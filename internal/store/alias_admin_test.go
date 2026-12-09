@@ -14,8 +14,8 @@ import (
 	"testing"
 
 	"llm-relay/internal/auth"
-	"llm-relay/internal/db"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 // fedRow materializes one federated row the way a spoke frame would: a
@@ -23,13 +23,7 @@ import (
 // from the namespaced canonical name.
 
 func TestAdminAliasOnFederatedRow(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/aliasfed.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "aliasfed.db")
 	defer d.Close()
 
 	b, err := store.EnsureSyntheticBackend(d, "federation: hub 1", store.HubBackendURL(1))
@@ -119,13 +113,7 @@ func TestAdminAliasOnFederatedRow(t *testing.T) {
 // rename migrated rows in #24), and a materializer-owned alias is freely
 // overwritten — only an admin's value is sticky.
 func TestMaterializerAutoFillUnchanged(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/aliasauto.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "aliasauto.db")
 	defer d.Close()
 
 	b, err := store.EnsureSyntheticBackend(d, "federation: hub 1", store.HubBackendURL(1))
@@ -163,13 +151,7 @@ func TestMaterializerAutoFillUnchanged(t *testing.T) {
 // /v1/models advertises canonical names only: an alias — admin-set or not —
 // must never appear in the public catalog (the #24 policy, kept by #52).
 func TestAdminAliasNotAdvertised(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/aliascat.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "aliascat.db")
 	defer d.Close()
 
 	b, err := store.CreateBackend(d, "eng", "http://127.0.0.1:1", "")

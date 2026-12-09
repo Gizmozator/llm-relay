@@ -15,18 +15,11 @@ import (
 	"fmt"
 	"testing"
 
-	"llm-relay/internal/db"
+	"llm-relay/internal/testfixture"
 )
 
 func TestMemberEligibilitySQLGoDrift(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/eligibility-drift.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "eligibility-drift.db")
 
 	i := 0
 	for _, backendEnabled := range []bool{true, false} {

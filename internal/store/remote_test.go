@@ -10,18 +10,12 @@ import (
 	"testing"
 
 	"llm-relay/internal/auth"
-	"llm-relay/internal/db"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 func TestRemoteBackendLifecycle(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/remote.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "remote.db")
 	defer d.Close()
 
 	b, token, err := store.CreateRemoteBackend(d, "gpu-box")
@@ -111,13 +105,7 @@ func TestRemoteBackendLifecycle(t *testing.T) {
 	}
 	// A query failure surfaces as an ERROR (not a silent false): the
 	// registry keeps the channel and retries the next sweep.
-	blip, err := db.Open(t.TempDir() + "/blip.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(blip); err != nil {
-		t.Fatal(err)
-	}
+	blip := testfixture.Migrated(t, "blip.db")
 	if err := blip.Close(); err != nil {
 		t.Fatal(err)
 	}

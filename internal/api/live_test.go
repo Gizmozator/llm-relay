@@ -15,9 +15,9 @@ import (
 
 	"llm-relay/internal/api"
 	"llm-relay/internal/auth"
-	"llm-relay/internal/db"
 	"llm-relay/internal/proxy"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 // fakeFlight serves per-user in-flight counts like proxy.InFlight.Snapshot:
@@ -105,14 +105,7 @@ func newLiveEnv(t *testing.T, flight api.FlightSource) *liveEnv {
 	}))
 	t.Cleanup(up.Close)
 
-	d, err := db.Open(t.TempDir() + "/live.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "live.db")
 
 	ah, _ := auth.HashPassword("adminpass1")
 	if _, err := store.CreateUser(d, "admin", "", ah, "admin"); err != nil {

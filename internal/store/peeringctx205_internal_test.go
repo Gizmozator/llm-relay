@@ -28,7 +28,7 @@ import (
 	"testing"
 	"time"
 
-	"llm-relay/internal/db"
+	"llm-relay/internal/testfixture"
 )
 
 // sharedLinkFixture builds a link with one LOCAL model on its share list and
@@ -36,14 +36,7 @@ import (
 // is a wrong answer for any input that is not a genuine denial.
 func sharedLinkFixture(t *testing.T) (*sql.DB, int64, int64) {
 	t.Helper()
-	d, err := db.Open(t.TempDir() + "/peeringctx205.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
+	d := testfixture.Migrated(t, "peeringctx205.db")
 	if err := PutFederationSettings(d, FederationSettings{Role: FedRoleHub, FedName: "relay-a"}); err != nil {
 		t.Fatal(err)
 	}

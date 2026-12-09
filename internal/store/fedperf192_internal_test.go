@@ -12,20 +12,13 @@ import (
 	"time"
 
 	"llm-relay/internal/auth"
-	"llm-relay/internal/db"
+	"llm-relay/internal/testfixture"
 )
 
 // fedPerf192Open returns a migrated database and its first user's id.
 func fedPerf192Open(t *testing.T) (*sql.DB, int64) {
 	t.Helper()
-	d, err := db.Open(t.TempDir() + "/fedperf192.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "fedperf192.db")
 	hash, _ := auth.HashPassword("pass1234")
 	owner, err := CreateUser(d, "owner", "", hash, "user")
 	if err != nil {

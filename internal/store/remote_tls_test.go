@@ -3,19 +3,12 @@ package store_test
 import (
 	"testing"
 
-	"llm-relay/internal/db"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 func TestRemoteTLSSingleRowLifecycle(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/tls.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "tls.db")
 
 	if _, err := store.RemoteTLSGet(d); err != store.ErrNotFound {
 		t.Fatalf("empty table = %v, want ErrNotFound", err)

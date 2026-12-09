@@ -8,8 +8,8 @@ import (
 	"errors"
 	"testing"
 
-	"llm-relay/internal/db"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 // historyDB seeds two users and five rows spread across user/key/model/
@@ -17,14 +17,7 @@ import (
 // Returns the db and the two user ids (alice, bob).
 func historyDB(t *testing.T) (d *sql.DB, aliceID, bobID int64) {
 	t.Helper()
-	raw, err := db.Open(t.TempDir() + "/history.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(raw); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { raw.Close() })
+	raw := testfixture.Migrated(t, "history.db")
 
 	alice, err := store.CreateUser(raw, "alice", "", "hash-a", "user")
 	if err != nil {

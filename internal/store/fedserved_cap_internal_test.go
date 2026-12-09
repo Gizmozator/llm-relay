@@ -25,7 +25,7 @@ import (
 	"strings"
 	"testing"
 
-	"llm-relay/internal/db"
+	"llm-relay/internal/testfixture"
 )
 
 // servedAs writes one served row for one hub-stamped identity.
@@ -50,13 +50,7 @@ func shrinkCap(t *testing.T, n int) {
 // Under the cap the read is untouched: every bucket, exact per-bucket counts,
 // and truncated=false (the flag must not become "always true").
 func TestFedServedBySourceUnderCap(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/fedserved-under-cap.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "fedserved-under-cap.db")
 	defer d.Close()
 	shrinkCap(t, 3)
 
@@ -98,13 +92,7 @@ func TestFedServedBySourceUnderCap(t *testing.T) {
 // fires when nothing was dropped trains an operator to ignore the one that is
 // true.
 func TestFedServedBySourceExactlyAtCap(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/fedserved-exactly-at-cap.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "fedserved-exactly-at-cap.db")
 	defer d.Close()
 
 	names := []string{"hub-alice", "hub-bob", "hub-carl"}
@@ -136,13 +124,7 @@ func TestFedServedBySourceExactlyAtCap(t *testing.T) {
 // and the rows that ARE returned stay complete. The LIMIT cuts whole buckets,
 // never part of one, so a listed identity is never an under-count.
 func TestFedServedBySourceOverCap(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/fedserved-over-cap.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "fedserved-over-cap.db")
 	defer d.Close()
 	shrinkCap(t, 3)
 
@@ -184,13 +166,7 @@ func TestFedServedBySourceOverCap(t *testing.T) {
 // come back in the same order every time, and the set must be the alphabetical
 // prefix (an arbitrary LIMIT subset would look stable and not be).
 func TestFedServedBySourceCapOrderIsDeterministic(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/fedserved-cap-order.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "fedserved-cap-order.db")
 	defer d.Close()
 	shrinkCap(t, 3)
 
@@ -239,13 +215,7 @@ func TestFedServedBySourceCapOrderIsDeterministic(t *testing.T) {
 // A read scoped to one identity is one bucket: it cannot be truncated, and the
 // cap must not hide an identity that sits beyond the unscoped cut.
 func TestFedServedBySourceScopedReadNeverTruncates(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/fedserved-scoped-cap.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "fedserved-scoped-cap.db")
 	defer d.Close()
 	shrinkCap(t, 2)
 
@@ -386,13 +356,7 @@ func explainOpcodeCount(t *testing.T, d *sql.DB, op, query string, args ...any) 
 // us something other than the limit — so an engine whose opcodes differ fails
 // here loudly instead of passing for nothing.
 func TestFedServedBySourceExecutedStatementIsCapped(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/fedserved-statement-cap.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "fedserved-statement-cap.db")
 	defer d.Close()
 
 	// The read must run the statement the builder assembles: pinning the builder

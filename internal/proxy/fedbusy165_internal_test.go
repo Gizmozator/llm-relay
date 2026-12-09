@@ -16,26 +16,18 @@ package proxy
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 	"time"
 
-	"llm-relay/internal/db"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 // mirrorFixture is a hub with a spoke whose owner earns the served credit, plus
 // the primary (consumed) event the hub just recorded for one request.
 func mirrorFixture(t *testing.T) (*Handler, *store.UsageEvent, int64) {
 	t.Helper()
-	d, err := db.Open(filepath.Join(t.TempDir(), "fedbusy.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "fedbusy.db")
 
 	host, err := store.CreateUser(d, "host", "", "h-host", "user")
 	if err != nil {

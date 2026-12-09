@@ -8,18 +8,12 @@ import (
 	"testing"
 
 	"llm-relay/internal/auth"
-	"llm-relay/internal/db"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 func TestVersionWarnEnabledFailsTowardOn(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/warn.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "warn.db")
 	if !versionWarnEnabled(d) {
 		t.Fatal("absent setting = enabled")
 	}
@@ -47,13 +41,7 @@ func TestVersionWarnEnabledFailsTowardOn(t *testing.T) {
 }
 
 func TestActorNameFallbacks(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/actor.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "actor.db")
 	s := &Server{DB: d}
 	u, err := store.CreateUser(d, "bob", "", "hash", "user")
 	if err != nil {

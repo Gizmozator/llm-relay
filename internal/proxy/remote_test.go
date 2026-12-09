@@ -15,10 +15,10 @@ import (
 	"testing"
 
 	"llm-relay/internal/auth"
-	"llm-relay/internal/db"
 	"llm-relay/internal/proxy"
 	"llm-relay/internal/remote"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 	"llm-relay/internal/usage"
 )
 
@@ -60,14 +60,7 @@ func (s *remoteStub) seen() []string {
 
 func newRemoteHarness(t *testing.T) (*harness, *remoteStub, *store.Backend) {
 	t.Helper()
-	d, err := db.Open(t.TempDir() + "/test.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "test.db")
 
 	hash, _ := auth.HashPassword("x")
 	user, err := store.CreateUser(d, "bob", "", hash, "user")

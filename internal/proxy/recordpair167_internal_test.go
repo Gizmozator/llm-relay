@@ -8,25 +8,17 @@ package proxy
 
 import (
 	"net/http/httptest"
-	"path/filepath"
 	"testing"
 	"time"
 
-	"llm-relay/internal/db"
 	"llm-relay/internal/pricing"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 	"llm-relay/internal/usage"
 )
 
 func TestRecordSubmitsMirrorPairAtomically(t *testing.T) {
-	d, err := db.Open(filepath.Join(t.TempDir(), "recordpair.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "recordpair.db")
 
 	host, err := store.CreateUser(d, "host", "", "h-host", "user")
 	if err != nil {

@@ -21,9 +21,9 @@ import (
 
 	"llm-relay/internal/api"
 	"llm-relay/internal/auth"
-	"llm-relay/internal/db"
 	"llm-relay/internal/proxy"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 	"llm-relay/internal/usage"
 )
 
@@ -59,14 +59,7 @@ func mockEngine(name string) *httptest.Server {
 
 func newChatEnv(t *testing.T) *chatEnv {
 	t.Helper()
-	d, err := db.Open(t.TempDir() + "/chat.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "chat.db")
 
 	upA, upB, upC, upFed := mockEngine("engine-a"), mockEngine("engine-b"), mockEngine("engine-c"), mockEngine("engine-fed")
 	t.Cleanup(func() { upA.Close(); upB.Close(); upC.Close(); upFed.Close() })

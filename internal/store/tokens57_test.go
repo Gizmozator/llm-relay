@@ -5,19 +5,12 @@ package store_test
 import (
 	"testing"
 
-	"llm-relay/internal/db"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 func TestCreateUserStampsTokenEpoch(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/epoch.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "epoch.db")
 
 	u, err := store.CreateUser(d, "alice", "", "hash", "user")
 	if err != nil {
@@ -36,14 +29,7 @@ func TestCreateUserStampsTokenEpoch(t *testing.T) {
 }
 
 func TestBumpUserTokenEpoch(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/bump.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "bump.db")
 
 	u, err := store.CreateUser(d, "bob", "", "hash", "user")
 	if err != nil {
@@ -73,14 +59,7 @@ func TestBumpUserTokenEpoch(t *testing.T) {
 // both stamp tokens_valid_after (ticket #57). A display-name-only edit must
 // NOT — an unrelated PATCH may not log the user out.
 func TestUpdateUserEpochBumps(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/upd.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
+	d := testfixture.Migrated(t, "upd.db")
 	u, err := store.CreateUser(d, "carol", "", "hash", "user")
 	if err != nil {
 		t.Fatal(err)

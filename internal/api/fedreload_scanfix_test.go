@@ -15,20 +15,13 @@ import (
 
 	"llm-relay/internal/api"
 	"llm-relay/internal/auth"
-	"llm-relay/internal/db"
 	"llm-relay/internal/fed"
 	"llm-relay/internal/store"
+	"llm-relay/internal/testfixture"
 )
 
 func TestFederationPutAuditsOnReloadFailure(t *testing.T) {
-	d, err := db.Open(t.TempDir() + "/fedput.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(d); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := testfixture.Migrated(t, "fedput.db")
 	hash, _ := auth.HashPassword("adminpass1")
 	admin, err := store.CreateUser(d, "admin", "", hash, "admin")
 	if err != nil {
@@ -42,13 +35,7 @@ func TestFederationPutAuditsOnReloadFailure(t *testing.T) {
 	// A Manager wired on a CLOSED database: every Reload (live reconcile)
 	// fails while the settings write itself succeeds — the exact window
 	// where the committed change used to return 500 unaudited.
-	bad, err := db.Open(t.TempDir() + "/broken.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(bad); err != nil {
-		t.Fatal(err)
-	}
+	bad := testfixture.Migrated(t, "broken.db")
 	if err := bad.Close(); err != nil {
 		t.Fatal(err)
 	}
