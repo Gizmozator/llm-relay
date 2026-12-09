@@ -97,6 +97,15 @@ type Server struct {
 	// not wired (a struct-literal Server in tests): the field answers the
 	// empty set, never null.
 	Features []string
+	// InviteNow is the invite-expiry guard's clock seam (#266): the guard
+	// sampled time.Now() directly, so a test minting an expiry near a
+	// second boundary raced the wall clock — the verdict hinged on how
+	// far the two clock reads landed from each other, and any stall
+	// straddling that window reddened the pin for a timing reason.
+	// nil = time.Now(): production builds never set it and observably
+	// nothing changes. Set BEFORE the first request on this Server (the
+	// same per-test struct-literal discipline as Limits/UserBackendsMax).
+	InviteNow func() time.Time
 
 	limitsOnce        sync.Once
 	loginLimit        *ratelimit.Store
