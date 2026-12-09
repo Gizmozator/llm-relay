@@ -35,7 +35,8 @@ local.mk
 # can then never re-include the bundle (verified: the files stay ignored).
 # Only the bare directory negation below works: `!web/dist/` re-includes
 # the directory itself, so its contents stay committable instead of going
-# stale inside go:embed.
+# stale inside go:embed. Order matters: git applies the LAST matching rule,
+# so a future unanchored `dist/` placed below this line would defeat it too.
 !web/dist/
 # make css staging files: base.css.tmp is the UNSCRUBBED upstream copy (it may
 # name the private style host), so a failed/interrupted fetch must never leave
