@@ -84,7 +84,8 @@ const groupLabel = (g: GroupBy): string => GROUP_OPTIONS.find((o) => o.value ===
 type BreakdownView = 'loading' | 'error' | 'empty' | 'rows';
 
 interface BreakdownFeed {
-  /** groupSummary.error — the feed's own failure, null while healthy. */
+  /** The selected feed's failure — day arm: daySummary.error, otherwise
+   *  groupSummary.error — null while healthy. */
   error: string | null;
   /** A payload exists for the dimension the heading names. */
   hasData: boolean;
