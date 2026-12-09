@@ -13,6 +13,7 @@ import { Drawer } from '../components/Drawer';
 import { ErrorBoundary } from '../components/ErrorBoundary';
 import { MAX_LIMIT } from '../components/RedLimitPanel';
 import { lazyPage } from '../lazyPage';
+import { chainPatch } from './patchChain';
 
 /**
  * Invites drawer (#100): the section #88 merged under the users table now
@@ -524,7 +525,8 @@ function RedLimitCell({
   // not race (#140): picking "limit" sends {fed_red_limit: 0}, and a number
   // blurred while that request is still in flight would otherwise land as a
   // second, unordered PATCH — last-write-wins could silently discard the
-  // typed limit. The number commit chains on this promise instead.
+  // typed limit. Both writers enqueue through chainPatch (#245): every write
+  // to the column lands in the order the admin made them.
   const modeSettled = useRef<Promise<unknown>>(Promise.resolve());
   useEffect(() => {
     latest.current = mode;
@@ -548,14 +550,17 @@ function RedLimitCell({
               : next === 'limit'
                 ? { fed_red_limit: 0 }
                 : { fed_red_exempt: false };
-          const req = onPatch(p).then((ok) => {
-            if (mine !== seq.current) return; // a newer pick owns the select
-            inFlight.current = false;
-            if (!ok) setVal(latest.current);
-          });
-          // onPatch (the page's patch) catches and resolves false, so this
-          // chain never rejects; the number editor waits on it below.
-          modeSettled.current = req;
+          // Queued behind any pending number commit AND extending the chain
+          // (#245): both writers to this column ride ONE order. The page's
+          // patch resolves false instead of rejecting, and chainPatch's link
+          // swallows anyway — the queue cannot be poisoned from either end.
+          void chainPatch(modeSettled, () =>
+            onPatch(p).then((ok) => {
+              if (mine !== seq.current) return; // a newer pick owns the select
+              inFlight.current = false;
+              if (!ok) setVal(latest.current);
+            }),
+          );
         }}
       >
         <option value="inherit">inherit</option>
@@ -571,11 +576,12 @@ function RedLimitCell({
           // drift from fedRedLimitMax (#141).
           max={MAX_LIMIT}
           ariaLabel={`Red limit of ${user.username}`}
-          // Chained after the mode PATCH (#140, see modeSettled): the two
-          // writes share a column and must land in the order the admin
-          // made them. EditableNumber's contract accepts the promise:
-          // resolving false reverts the draft.
-          onCommit={(n) => modeSettled.current.then(() => onPatch({ fed_red_limit: n }))}
+          // Queued behind whatever the chain already holds and extending it
+          // (#140/#245): the two writes share a column and must land in the
+          // order the admin made them — consecutive commits included, which
+          // the pre-#245 bare chain did not guarantee. EditableNumber's
+          // contract accepts the promise: resolving false reverts the draft.
+          onCommit={(n) => chainPatch(modeSettled, () => onPatch({ fed_red_limit: n }))}
         />
       )}
     </span>
