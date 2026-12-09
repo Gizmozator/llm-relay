@@ -71,8 +71,9 @@ func TestDrainGate(t *testing.T) {
 
 	// usage_log fallback: a session with a recent row but no memory entry
 	// (relay restarted while draining) still passes. The planted row carries
-	// the NORMALIZED session id: since #226 every id is stored as its
-	// "h:"+SHA-256 digest, and that is what the gate's DB bind looks up.
+	// the NORMALIZED session id: since #226 a client-supplied id is stored
+	// as its "h:"+SHA-256 digest, and that is what the gate's DB bind looks
+	// up for a header session.
 	dbSum := sha256.Sum256([]byte("s-db"))
 	err := store.InsertUsage(h.db, &store.UsageEvent{
 		TS: time.Now().UTC().Format(time.RFC3339), UserID: 1,

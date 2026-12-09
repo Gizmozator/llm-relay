@@ -50,10 +50,10 @@ const sessionMax = 65536
 // over-length session whose digest that string names — crossing tracking,
 // drain and usage-row identity between two clients. With one representation
 // for every input, raw keys never enter the derived namespace and any
-// cross-form collision reduces to a SHA-256 collision. The form is also
-// PERSISTED (the proxy seam stores it as usage_log.session_id, retention
-// defaults to forever), so it must stay stable: never change the digest
-// recipe without a migration note.
+// cross-form collision reduces to a SHA-256 collision. Client-supplied
+// header ids are also PERSISTED in this form (the proxy seam stores them
+// as usage_log.session_id, retention defaults to forever), so the digest
+// recipe must stay stable: never change it without a migration note.
 //
 // Applied EXACTLY ONCE per request path: Mark/Recent normalize internally,
 // and the proxy seam normalizes once for the usage row — a caller must
