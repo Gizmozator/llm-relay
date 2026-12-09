@@ -46,8 +46,10 @@
 // last-wins, and when the folded value already equalled the stamp the raw bytes
 // went out with BOTH keys — a first-wins client reading the attacker's earlier
 // value. Since #224 the entry points re-check the escape probe on the refusal
-// path and force the collapse when it fires, so a repeated stamped key reaches
-// the client on neither path in any depth band.
+// path and force the collapse when it fires, so at any depth a JSON parser can
+// decode, a repeated stamped key reaches the client on neither path — past
+// encoding/json's own nesting ceiling the raw body still forwards, invalid to
+// any conformant parser and read by no one.
 package proxy
 
 import (
@@ -197,10 +199,14 @@ func rewriteRespModel(body []byte, name string) []byte {
 
 // rewriteRespModelMap is the map round-trip: parse the whole body into
 // map[string]json.RawMessage, stamp the name, re-encode. It is the only path
-// there was before #198 and it stays as the fallback the splice drops to for any
-// payload it cannot prove safe to splice, so it is kept byte-exact (the
-// differential in attribution_splice_test.go compares against it). The caller
-// has already run the modelKeyMarker prefilter.
+// there was before #198; since #224 the production entry points call
+// rewriteRespModelMapForce directly (the refusal branch's escape probe decides
+// the flag), so this wrapper is no longer the production fallback — it remains
+// the differential's and the tests' byte-exact reference to the plain
+// round-trip (attribution_splice_test.go compares the splice against it). Its
+// callers have always run the admission prefilter — admitsScan (#31's gate,
+// widened by #203 to the escape probe), not the bare modelKeyMarker check it
+// started as.
 func rewriteRespModelMap(body []byte, name string) []byte {
 	return rewriteRespModelMapForce(body, name, false)
 }
@@ -279,8 +285,10 @@ func ssePayload(line []byte) ([]byte, bool) {
 
 // rewriteSSEModelMap is the map round-trip for one SSE data line (see
 // rewriteRespModelMap): it re-encodes the payload and rebuilds the line with the
-// canonical "data: " spacing. Kept byte-exact as the splice's fallback and as the
-// differential's fixed target.
+// canonical "data: " spacing. Since #224 the production entry point calls
+// rewriteSSEModelMapForce directly, so this wrapper — like its buffered twin —
+// is kept byte-exact as the differential's fixed target, not as a production
+// fallback.
 func rewriteSSEModelMap(line []byte, name string) []byte {
 	return rewriteSSEModelMapForce(line, name, false)
 }
