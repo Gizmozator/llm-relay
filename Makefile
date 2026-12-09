@@ -144,6 +144,15 @@ FED_PKG := ./internal/fed
 # ghcr image publish on v* tags — the -race sweep schedule stays an operator
 # habit). RACE_PKGS references FED_PKG so the fed-alone rule
 # cannot drift from the race list.
+#
+# #220 re-measured the "should internal/db join the raced set?" question with
+# numbers instead of opinions: db under -race costs ~225 s per sweep (its two
+# #207 pins own ~190 s of that even after they started sharing one 400k-row
+# seed), against ~17 s unraced. Adding db to RACE_PKGS would tax EVERY commit
+# ~208 s to move a guarantee the nightly sweep already gives within a day —
+# and #221's two full-race-only reds in db are exactly the proof that the
+# sweep catches what the selective set defers. Decision: db STAYS OUT.
+# Revisit only with new numbers.
 RACE_PKGS := $(FED_PKG) ./internal/admission ./internal/proxy ./internal/remote ./internal/store ./internal/ratelimit
 
 # Shared package-set preamble for BOTH test targets — ONE normalization for
@@ -183,7 +192,25 @@ test: ## run unit tests (selective -race; test-full-race for the full sweep)
 	set -- $$race_pkgs; n_declared=$$#; \
 	[ $$((n_race + n_plain + 1)) -eq $$n_all ] || { echo "make test: fed+raced+plain do not partition the package list (all=$$n_all fed=1 raced=$$n_race plain=$$n_plain) — a package was lost or double-counted; refusing a partial run"; exit 1; }; \
 	[ $$n_race -eq $$((n_declared - 1)) ] || { echo "make test: raced set lost a declared package (declared=$$n_declared incl. fed, found=$$n_race besides fed)"; exit 1; }; \
-	go test -race $$race_rest && go test $$plain
+	race_log=$$(mktemp); plain_log=$$(mktemp); \
+	trap "rm -f $$race_log $$plain_log" EXIT; \
+	go test -race $$race_rest >"$$race_log" 2>&1 & race_pid=$$!; \
+	go test $$plain >"$$plain_log" 2>&1 & plain_pid=$$!; \
+	st_race=0; st_plain=0; \
+	wait "$$race_pid" || st_race=$$?; \
+	wait "$$plain_pid" || st_plain=$$?; \
+	echo "--- raced set ($$race_rest) ---"; cat "$$race_log"; \
+	echo "--- plain set ($$plain) ---"; cat "$$plain_log"; \
+	[ "$$st_race" -eq 0 ] || exit "$$st_race"; \
+	exit "$$st_plain"
+
+# #220: the raced and plain sets are DISJOINT package lists and both start
+# only AFTER the isolated fed run, so they run concurrently — the target still
+# fails if either fails, and each set's output is buffered to its own log and
+# printed in order (raced first) so a failure dump stays readable. This does
+# not reopen #32: fed's window stays alone-and-first (see the FED_PKG rule
+# above and .NOTPARALLEL below); the overlap is strictly between the two
+# post-fed phases, on a box with far more cores than either phase needs.
 
 # test-full-race is the pre-#43 contract — every package under -race, fed
 # alone first — on the SAME package-set machinery as `test`. Nightly gate.
