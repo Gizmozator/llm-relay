@@ -371,14 +371,38 @@ export function sessionTotals(msgs: SessionMsgLike[]): SessionTotals {
   let costKnown = true;
   let tokensKnown = true; // every reported count was readable (#251)
   for (const m of msgs) {
-    if (m.role !== 'assistant' || !m.meta) continue;
-    if (m.meta.usage) {
+    if (m.role !== 'assistant') continue;
+    if (!m.meta) {
+      // A SETTLED reply without meta is a rollback-retained partial:
+      // rollbackTurn marks exactly those `truncated`, and an IN-FLIGHT
+      // placeholder never carries the mark (it is born bare and only gains
+      // meta when its stream settles). Its counts were metered server-side
+      // but never reached this browser, so they are UNKNOWN on BOTH axes —
+      // skipping it folded a real reply into the sum as a silent 0. The
+      // truncated discriminator keeps the flags churn-free: a mid-stream
+      // send never transiently prints ≥ over its own placeholder.
+      if (m.truncated) {
+        tokensKnown = false;
+        costKnown = false;
+      }
+      continue;
+    }
+    const u = m.meta.usage;
+    if (u) {
       // An unknown count contributes 0 to the sum but marks the total a
       // LOWER BOUND (the footer prints ≥) — silently treating unreadable
       // as zero would recreate #251's defect at the aggregate level.
-      prompt += m.meta.usage.prompt ?? 0;
-      completion += m.meta.usage.completion ?? 0;
-      if (m.meta.usage.prompt === undefined || m.meta.usage.completion === undefined) tokensKnown = false;
+      prompt += u.prompt ?? 0;
+      completion += u.completion ?? 0;
+      if (u.prompt === undefined || u.completion === undefined) tokensKnown = false;
+    } else {
+      // The stream carried NO usage object at all (#251 round 2): a compat
+      // engine ignoring the relay's forced include_usage, or a stream cut
+      // right after content (the proxy answers 200 on clean EOF). That is
+      // UNKNOWN, not zero — the same law the money path below already obeys
+      // (replyCostMicro(null) withholds there); folding it into an exact
+      // sum as a silent 0 would recreate #251 at the session level.
+      tokensKnown = false;
     }
     if (m.meta.costMicro === null) costKnown = false;
     else cost += m.meta.costMicro;
