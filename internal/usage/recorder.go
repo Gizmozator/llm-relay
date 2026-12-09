@@ -596,19 +596,24 @@ func batchRows(batch []*usageItem) int {
 	return n
 }
 
-// abandon counts and logs what the abandoned drain left queued.
+// abandon counts and logs what the abandoned drain left queued. The count
+// is ROWS, not queue slots (#255): every sibling loss report — commit,
+// rollback, salvage — counts rows, the unit usageItem.rows documents as "what
+// the >99 % accuracy bar is about", and one queued pair slot is TWO ledger
+// rows. Reporting slots here made incident logs mix units the operator could
+// not compare.
 func (r *Recorder) abandon() {
-	n := 0
+	rows := 0
 	for {
 		select {
-		case _, ok := <-r.events:
+		case item, ok := <-r.events:
 			if !ok {
-				log.Printf("usage recorder: shutdown abandoned queue, %d events dropped", n)
+				log.Printf("usage recorder: shutdown abandoned queue, %d rows dropped", rows)
 				return
 			}
-			n++
+			rows += item.rows()
 		default:
-			log.Printf("usage recorder: shutdown abandoned queue, %d events dropped", n)
+			log.Printf("usage recorder: shutdown abandoned queue, %d rows dropped", rows)
 			return
 		}
 	}
