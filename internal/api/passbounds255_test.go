@@ -76,15 +76,27 @@ func TestPasswordBoundMessagesAreByteHonest(t *testing.T) {
 // api.go var block's own convention ("a future bump cannot silently leave
 // stale numbers"). Fails CLOSED pre-fix: the literals sit in all three
 // files today.
+//
+// Two needles, hardened after the #255 mutant sweep (M2 survived at first):
+// the value-equality identity arm cannot see a re-baked literal whose value
+// HAPPENS to equal the derived text (maxPassBytes == 72), so the scan must
+// cover the literal itself, not just the wire — both the call-site form
+// (writeErr door, the pre-fix shape) and the assignment form (a var
+// definition re-baked to a plain string, the M2 mutant shape).
 func TestNoBakedPasswordBoundLiterals(t *testing.T) {
-	baked := regexp.MustCompile(`writeErr\(w, http\.StatusBadRequest, "[^"]*(at least 8 characters|at most 72 bytes)`)
+	bound := `\b(at least|at most) [0-9]+ (bytes|characters)`
+	callsite := regexp.MustCompile(`writeErr\(w, http\.StatusBadRequest, "[^"]*` + bound)
+	assign := regexp.MustCompile(`=\s*"[^"]*` + bound)
 	for _, f := range []string{"api.go", "admin.go", "invites.go"} {
 		src, err := os.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if m := baked.FindString(string(src)); m != "" {
+		if m := callsite.FindString(string(src)); m != "" {
 			t.Errorf("%s bakes a password bound into response text (%s…) — derive from the constant (#255)", f, m)
+		}
+		if m := assign.FindString(string(src)); m != "" {
+			t.Errorf("%s re-bakes a password bound as a literal assignment (%s…) — derive from the constant (#255)", f, m)
 		}
 	}
 }
