@@ -554,7 +554,7 @@ function RedLimitCell({
           // (#245): both writers to this column ride ONE order. The page's
           // patch resolves false instead of rejecting, and chainPatch's link
           // swallows anyway — the queue cannot be poisoned from either end.
-          chainPatch(modeSettled, () =>
+          void chainPatch(modeSettled, () =>
             onPatch(p).then((ok) => {
               if (mine !== seq.current) return; // a newer pick owns the select
               inFlight.current = false;
