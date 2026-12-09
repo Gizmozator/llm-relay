@@ -234,7 +234,23 @@ func (h *Handler) mcpToolCall(w http.ResponseWriter, ctx context.Context, req js
 			"filter":         filter,
 		}
 	}
-	text, _ := json.MarshalIndent(payload, "", "  ")
+	text, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		// Checked, not discarded (#255): an unmarshalable payload (the
+		// NaN-class floats this tool must never emit) would otherwise
+		// ride structuredContent into writeJSON — whose Encode marshals
+		// BEFORE writing and swallows the error — leaving a 200 with an
+		// EMPTY body. The envelope below carries NO payload, so it always
+		// encodes, and the agent sees a real in-band tool failure like the
+		// Utilization arm above.
+		log.Printf("relay: mcp check_utilization result encode failed: %v", err)
+		writeJSON(w, http.StatusOK, mcpResult(req.ID, map[string]any{
+			"isError": true,
+			"content": []any{map[string]any{"type": "text",
+				"text": "utilization result could not be encoded (internal error)"}},
+		}))
+		return
+	}
 	writeJSON(w, http.StatusOK, mcpResult(req.ID, map[string]any{
 		"content":           []any{map[string]any{"type": "text", "text": string(text)}},
 		"structuredContent": payload,
