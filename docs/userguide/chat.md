@@ -56,7 +56,19 @@ explained rather than a frozen bubble.
 - **tokens and ≈ cost** — per reply, plus a running session total in the
   footer. The cost is the catalog-price estimate (the Models page prices);
   group models bill by the member that served, so their cost shows only
-  when the model is a plain row.
+  when the model is a plain row. A token count the engine sent in a shape
+  that is not a usable number reads `–`, never `0` — unknown and genuinely
+  free must not look alike in a diagnostic tool — and that reply's cost
+  estimate is withheld rather than fabricated from nothing. A session total
+  is marked `≥` (a lower bound, not the session's number) whenever any
+  reply it covers cannot be proven exact: an unreadable count, a stream
+  that carried no usage object at all (a compat engine ignoring
+  `include_usage`, or a connection cut right after the content), or a
+  partial reply kept from a failed turn. A stream that closes on a trailing
+  fragment which never parses as a chat event gets a banner saying that
+  data was dropped, instead of ending quietly. What stays unknowable: the
+  dash says the count could not be read — it cannot recover what the engine
+  actually counted.
 
 ## Privacy
 
