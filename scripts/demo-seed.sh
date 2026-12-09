@@ -60,8 +60,18 @@ MOCK_PIDS=()
 # SIGKILL so a mock that ignores TERM cannot keep 18765/18766 bound and
 # poison the next run; INT/TERM trap explicitly so the run ENDS on Ctrl-C
 # instead of resuming mid-flight after the EXIT trap.
+# Two more rules imported from e2e-federation.sh (#253): a CLEANED guard,
+# because cleanup's own `exit` re-triggered the EXIT trap and double-ran
+# the kill/wait loop — and NO exit inside cleanup at all: an exit there
+# fired before the traps' `exit 130`/`exit 143` (dead code) and made the
+# final status a stale `$?`, so an interrupted run could exit 0. The
+# trigger now stands on its own through the EXIT trap, and the INT/TERM
+# traps deterministically own 130/143.
+CLEANED=0
 cleanup() {
-  local rc=$? p
+  [ "$CLEANED" -eq 1 ] && return
+  CLEANED=1
+  local p
   for p in "${MOCK_PIDS[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null || true; done
   local deadline=$((SECONDS + 5))
   for p in "${MOCK_PIDS[@]:-}"; do
@@ -73,7 +83,6 @@ cleanup() {
     fi
     wait "$p" 2>/dev/null || true
   done
-  exit $rc
 }
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT
@@ -104,11 +113,25 @@ say "mock engines up on :${MOCK_PORT_A} and :${MOCK_PORT_B}"
 # -H) ride on the curl command line — visible to any local user via ps /
 # /proc/<pid>/cmdline — and the default RELAY_URL is plain HTTP. Point this
 # script at a loopback relay only.
-TOKEN=$(curl -fsS -X POST "${RELAY_URL}/api/auth/login" \
+# api()-shape login (#253, the class api()'s comment below documents): the
+# raw `curl -fsS | jq` assignment ABORTED the script at the assignment
+# under set -euo pipefail whenever the relay was unreachable (curl exit 7)
+# or answered non-2xx (-f's exit 22) — the friendly guard was unreachable
+# for exactly the case it exists for. Capture status + body like api()
+# does, name the failure, keep -m 25 as the hang bound.
+login_resp=$(curl -sS -m 25 -X POST "${RELAY_URL}/api/auth/login" \
   -H 'Content-Type: application/json' \
   -d "$(jq -nc --arg u "$ADMIN_USER" --arg p "$ADMIN_PASS" '{username:$u,password:$p}')" \
-  | jq -r .token)
-[ -n "$TOKEN" ] && [ "$TOKEN" != null ] || { say "login failed for ${ADMIN_USER}"; exit 1; }
+  -w '\n%{http_code}') ||
+  { say "login failed: cannot reach ${RELAY_URL} (is the relay up?)"; exit 1; }
+login_code=${login_resp##*$'\n'}
+login_body=${login_resp%$'\n'*}
+case "$login_code" in
+  2??) ;;
+  *) say "login failed for ${ADMIN_USER}: HTTP $login_code: $(printf '%s' "$login_body" | head -c 300)"; exit 1 ;;
+esac
+TOKEN=$(printf '%s' "$login_body" | jq -r .token 2>/dev/null || true)
+[ -n "$TOKEN" ] && [ "$TOKEN" != null ] || { say "login failed for ${ADMIN_USER} (no token in the 2xx body?)"; exit 1; }
 say "logged in to ${RELAY_URL}"
 
 # api METHOD PATH [JSON_BODY] — prints the response body on stdout; any
@@ -222,6 +245,11 @@ CAROL=$(ensure_user carol)
 GROUP_NAME=qwen3-coder-pool
 QWEN_A=$(model_id demo-box-a qwen3-coder-32b)
 QWEN_B=$(model_id demo-box-b qwen3-coder-32b)
+# The members PATCH below feeds these ids to jq --argjson: an unresolved row
+# (sync asserted them minutes ago — an out-of-band delete is the likely
+# cause) would hand jq an EMPTY string and die with a raw parse error plus
+# api()'s generic "empty body" complaint, naming neither model (#253).
+[ -n "$QWEN_A" ] && [ -n "$QWEN_B" ] || { say "group members: qwen3-coder-32b did not resolve on demo-box-a/demo-box-b — deleted mid-run?"; exit 1; }
 GID=$(api GET /api/admin/groups | jq -r --arg g "$GROUP_NAME" '.groups[] | select(.name==$g) | .id')
 if [ -z "$GID" ]; then
   GID=$(api POST /api/admin/groups "$(jq -nc --arg g "$GROUP_NAME" '{name:$g}')" | jq -r .id)
