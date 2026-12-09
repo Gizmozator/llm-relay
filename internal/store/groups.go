@@ -818,7 +818,25 @@ func UpdateGroup(db *sql.DB, id int64, name *string, enabled *bool, members []Gr
 	// record and must block like any other public claim. External public
 	// same-name rows — e.g. an AddModels import — still block.
 	except := map[int64]bool{}
+	// #280: currentNow is the FINAL membership when this call replaced it —
+	// the members block above already wrote it. A still-current member needs
+	// no visibility read here: the mrows loop below exempts every current
+	// member unconditionally, so whatever the was-loop wrote for them was
+	// overwritten bit-for-bit (and the members block's JOIN had already
+	// proved the row exists in this tx — the read's error path was dead for
+	// them). Only DEPARTED ids need the final-visibility read: #233's law
+	// exempts a departure only while the restore left it non-public, and
+	// that read must stay AFTER all restoration writes.
+	currentNow := map[int64]bool{}
+	if members != nil {
+		for _, mem := range members {
+			currentNow[mem.ModelID] = true
+		}
+	}
 	for mid := range was {
+		if currentNow[mid] {
+			continue
+		}
 		var vis string
 		if err := tx.QueryRow(`SELECT visibility FROM models WHERE id=?`, mid).Scan(&vis); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
