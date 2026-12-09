@@ -974,6 +974,16 @@ func UpsertFedModelGated(db *sql.DB, backendID int64, in FedModelInput) (PriceGa
 	// and every other ingest path clamps — parseEngineMetaNum, both PATCH
 	// handlers). Same helper style as sanitizeFedFastpass.
 	capV, defV := sanitizeFedOutLimits(in.MaxTokensCap, in.MaxTokensDefault)
+	// Catalog numerics (#244) quarantine at the same seam — and deliberately
+	// AFTER the fast-pass read above, which must keep seeing the RAW
+	// concurrency claim: sanitizeFedFastpass fails closed on a nonsensical
+	// gate (a negative conc drops the whole fast-pass, the #33 rule), so it
+	// tattles on what the peer actually said. From here down, every write
+	// site — the three UPDATE arms and both INSERT arms through
+	// insertMaterializedModel — reads only the quarantined pair, so no arm
+	// can forget it and a future fifth arm inherits the quarantine.
+	in.ConcurrencyLimit, in.BusyThresholdPct =
+		sanitizeFedCatalogNumerics(in.ConcurrencyLimit, in.BusyThresholdPct)
 	// #113 provider-health stamp: absent (nil) = the frame carries no claim
 	// (pre-#113 sender) = online, so old frames keep the row's optimistic
 	// default; an explicit false lands 0 and the badge folds it with the
@@ -1484,6 +1494,35 @@ func sanitizeFedOutLimits(cap, def int64) (int64, int64) {
 		def = 0
 	}
 	return cap, def
+}
+
+// sanitizeFedCatalogNumerics quarantines the two serving-capacity numerics a
+// peer frame writes onto the materialized row (#244): the same rule as the
+// output limits above — a frame is a peer's CLAIM, and a claim the local
+// doors would refuse never lands in a column. Both admin PATCH doors refuse
+// a negative concurrency_limit ("values cannot be negative") and bound
+// busy_threshold_pct to 0-10000 ("0 = default 80"), so the wire door enforces
+// the same bounds. A negative cap reads as UNSET (0): the schema default
+// (migration 0003), and the state every consumer already treats as "no
+// declared limit" — admission's gates are `> 0` and its Spec documents "0 =
+// no permanent gate", the utilization pool fold marks a 0 member unknown —
+// while a NEGATIVE corrupts both: the pool sum subtracts it without setting
+// the unknown flag, and no `> 0` check ever fires on it. The threshold
+// clamps into the admin's range, and 0 keeps its meaning at both ends: the
+// INSERT arms' orDefault(v, 80) fires on exactly v == 0, and every
+// deriveStatus reader coerces thr <= 0 to the same 80.0 proxy default. No
+// ceiling on the cap: neither door states one.
+func sanitizeFedCatalogNumerics(conc, busy int64) (int64, int64) {
+	if conc < 0 {
+		conc = 0
+	}
+	if busy < 0 {
+		busy = 0
+	}
+	if busy > 10000 {
+		busy = 10000
+	}
+	return conc, busy
 }
 
 // sanitizeFedModalities turns a frame's declared capability pair (#147) into
