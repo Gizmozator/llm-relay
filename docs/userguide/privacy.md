@@ -14,9 +14,10 @@ Also stored:
 - **Server logs** — a one-line summary of every non-200 request (user, key,
   model, IP, duration, token counts) and stream diagnostics (timings, byte
   counts — never payload).
-- **Session ids** — your `X-Session-Id` header, or a one-way hash derived from
-  the conversation when the client sends none; used for grouping and
-  group-routing affinity, not content recovery.
+- **Session ids** — your `X-Session-Id` header, stored only as a one-way
+  `h:<sha256>` digest (#226 — the raw string never lands in the database),
+  or a one-way hash derived from the conversation when the client sends
+  none; used for grouping and group-routing affinity, not content recovery.
 
 Secrets: `sk-` API keys and invite codes are stored only as SHA-256 hashes and
 shown once; passwords are bcrypt hashes. Upstream backend keys are stored in

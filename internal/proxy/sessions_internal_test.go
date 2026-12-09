@@ -41,8 +41,8 @@ func TestSessionTrackerKeySizeBounded(t *testing.T) {
 		stored = len(k)
 	}
 	s.mu.Unlock()
-	if stored > 128 {
-		t.Errorf("stored key length = %d, want the hashed form (bounded)", stored)
+	if stored != 2+64 {
+		t.Errorf("stored key length = %d, want the fixed-width h:+64-hex digest (#226)", stored)
 	}
 	// Mark and Recent must agree on the normalized key.
 	if !s.Recent(huge) {
@@ -52,7 +52,7 @@ func TestSessionTrackerKeySizeBounded(t *testing.T) {
 	if s.Recent(other) {
 		t.Error("a distinct huge session must not share the key")
 	}
-	// Short ids keep their raw form (and stay consistent both ways).
+	// Every id — short ones included (#226) — stays consistent both ways.
 	s.Mark("abc")
 	if !s.Recent("abc") {
 		t.Error("short session lost")
@@ -172,15 +172,20 @@ func TestSessionTrackerWindowBasics(t *testing.T) {
 }
 
 // scan2 #53 pinned: sessionKey is the single normalization every path
-// (Mark, Recent) must agree on — short ids verbatim, oversized ones hashed
-// so the map key stays bounded. The behavioral half: a long id marked must
-// be found by Recent (both sides normalize identically, now outside the
-// lock).
+// (Mark, Recent) must agree on. #226 made it total: EVERY id — whatever its
+// length or shape — collapses to its "h:"+64-hex SHA-256 digest, so raw keys
+// never enter the derived namespace and a digest-shaped raw id is not a
+// fixed point. The behavioral half: a long id marked must be found by
+// Recent (both sides normalize identically, now outside the lock).
 func TestSessionKeyNormalization(t *testing.T) {
-	if got := sessionKey("short-id"); got != "short-id" {
-		t.Errorf("short key = %q, want verbatim", got)
+	digest := func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		return "h:" + hex.EncodeToString(sum[:])
 	}
-	long := strings.Repeat("x", sessionKeyMax+1)
+	if got, want := sessionKey("short-id"), digest("short-id"); got != want {
+		t.Errorf("short key = %q, want the namespaced digest %q (#226)", got, want)
+	}
+	long := strings.Repeat("x", 300)
 	h := sessionKey(long)
 	if h == long || !strings.HasPrefix(h, "h:") || len(h) != 2+64 {
 		t.Errorf("oversized key = %q, want h:+64 hex", h)
@@ -190,6 +195,9 @@ func TestSessionKeyNormalization(t *testing.T) {
 	}
 	if sessionKey(long+"y") == h {
 		t.Error("distinct oversized ids must not collide")
+	}
+	if forged := digest(long); sessionKey(forged) == forged {
+		t.Errorf("raw h:+64hex id passed through verbatim — the hashed namespace is forgeable (#226)")
 	}
 	s := NewSessionTracker()
 	s.Mark(long)
