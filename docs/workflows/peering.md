@@ -66,7 +66,10 @@ proof against every enabled link's `own_hash` — no link id rides the wire, so 
 lie about which link it claims. Revocation is unilateral: disable/delete/rotate kicks the live
 channel immediately, and the Touch sweep (≤30 s) catches revocations that bypassed the API. The
 partner's side sees its own channel die and falls to `offline`; its dialer keeps retrying and
-stays refused (proof matches no enabled link).
+stays refused (proof matches no enabled link). A reconnect that publishes a SECOND channel for a
+link CLOSES the one it displaces (`superseded` close frame, #234): the displaced channel is
+unreachable by the registry's identity-checked clear, by kick, and by the close-and-wait paths,
+so leaving it open would leak a socket + its pumps per replacement.
 
 ## Setup (both admins, out-of-band token swap)
 
