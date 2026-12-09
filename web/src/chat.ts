@@ -7,8 +7,12 @@
 import { fmtMoney } from './format.ts';
 
 export interface ChatUsage {
-  prompt: number;
-  completion: number;
+  /** Prompt token count — UNDEFINED when the engine's usage chunk did not
+   *  carry a usable number (#251): unknown must never coerce to 0, which in
+   *  a diagnostic tool reads identically to a genuinely free reply. */
+  prompt?: number;
+  /** Completion token count; same unknown rule as `prompt` (#251). */
+  completion?: number;
 }
 
 export interface SseChunkResult {
@@ -24,9 +28,12 @@ export interface SseChunkResult {
   usage?: ChatUsage;
   /** The [DONE] sentinel arrived. */
   done: boolean;
-  /** The un-terminated buffer exceeded MAX_LINE_CHARS and was dropped: the
-   *  upstream is not line-terminating its stream (garbage body, runaway
-   *  line), so some streamed data was lost. Only set when it happened. */
+  /** Streamed data was dropped, so the reply cannot show all of it: either
+   *  the un-terminated buffer exceeded MAX_LINE_CHARS mid-stream (#140 — the
+   *  upstream is not line-terminating: garbage body, runaway line), or the
+   *  stream ENDED on a trailing line that never parsed and flush() dropped
+   *  the fragment (#251 — it used to vanish silently). Only set when it
+   *  happened. */
   dropped?: boolean;
 }
 
@@ -47,6 +54,18 @@ export interface ChatStreamParser {
  *  (buf.length), the unit the buffer actually grows in. */
 export const MAX_LINE_CHARS = 1_048_576;
 
+/** A wire token count is only a count when it is a usable non-negative
+ *  number (#251). Absent, null, "", booleans, NaN, ±Infinity and negatives
+ *  are UNKNOWN: the old `Number(x) || 0` mapped every one of them to a
+ *  readable 0 (and `true` to 1, `"1e400"` to Infinity). Stringified numbers
+ *  are accepted — compat upstreams send them. Finite non-negative floats
+ *  pass through; every downstream consumer divides only behind a >0 guard
+ *  (computeSpeeds) or clamps (estimateCostMicro). */
+function tokenCount(v: unknown): number | undefined {
+  const n = typeof v === 'string' && v.trim() !== '' ? Number(v) : v;
+  return typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : undefined;
+}
+
 /**
  * Incremental parser for the SSE stream the relay forwards. Feed it decoded
  * text chunks via push; it keeps the partial line across pushes and answers
@@ -57,7 +76,12 @@ export const MAX_LINE_CHARS = 1_048_576;
  */
 export function createChatStreamParser(): ChatStreamParser {
   let buf = '';
-  const drain = (): SseChunkResult => {
+  // `discarded`, when supplied, counts lines that LOOKED like data events but
+  // failed to parse. push() ignores it (one odd engine line mid-stream must
+  // not kill a debug tool — that contract predates #251); flush() reads it:
+  // there the tail is the LAST thing the stream will ever say, and a fragment
+  // dropped there is data loss the caller must be able to see.
+  const drain = (discarded?: { count: number }): SseChunkResult => {
     let content = '';
     let reasoning = false;
     let usage: ChatUsage | undefined;
@@ -100,13 +124,17 @@ export function createChatStreamParser(): ChatStreamParser {
         }
         const u = j?.usage;
         if (u && typeof u === 'object') {
+          // Absent/corrupt counts stay UNDEFINED (#251) — never a coerced 0
+          // that would read as a genuinely free reply.
           usage = {
-            prompt: Number(u.prompt_tokens) || 0,
-            completion: Number(u.completion_tokens) || 0,
+            prompt: tokenCount(u.prompt_tokens),
+            completion: tokenCount(u.completion_tokens),
           };
         }
       } catch {
-        /* not JSON (or truncated): skip the line, keep the stream alive */
+        // Not JSON (or truncated): skip the line, keep the stream alive.
+        // flush() counts these so a dropped tail is not silent (#251).
+        if (discarded) discarded.count++;
       }
     }
     return { content, reasoning, usage, done };
@@ -126,8 +154,20 @@ export function createChatStreamParser(): ChatStreamParser {
       return r;
     },
     flush: () => {
-      if (buf !== '') buf += '\n'; // terminate the trailing line, then drain
-      return drain();
+      if (buf === '') return drain(); // clean no-op
+      // The tail is exactly ONE unterminated line — drain ate every '\n'.
+      // Terminating it recovers content/usage/[DONE] when it parses; when it
+      // does not, the catch drops the fragment, and THAT loss must not be
+      // silent (#251): the counter raises the same dropped flag the overflow
+      // path raises. A tail WITHOUT a `data:` prefix is indistinguishable
+      // from an SSE comment/keepalive and stays ignored by design (the
+      // stream still ended without [DONE], so the page's truncated marker
+      // covers it — disclosed residual, #251).
+      const discarded = { count: 0 };
+      buf += '\n';
+      const r = drain(discarded);
+      if (discarded.count > 0) r.dropped = true;
+      return r;
     },
   };
 }
@@ -283,6 +323,30 @@ export function isFreeModel(priceIn: number, priceOut: number): boolean {
  */
 export function costLabel(costMicro: number, currency: string, free: boolean): string {
   return free ? 'free' : `≈ ${fmtMoney(costMicro, currency)}`;
+}
+
+/** Catalog-price estimate for one reply, or null when the usage chunk did
+ *  not carry BOTH counts (#251): estimating from an unknown input would
+ *  print a fabricated "≈ 0.0000 EUR" for a corrupt chunk — the coerced-zero
+ *  reading in money clothing. null rides the page's existing costKnown
+ *  pattern: the footer omits the money and marks the session not-fully-
+ *  metered, the same way a group model's cost already does. */
+export function replyCostMicro(
+  usage: ChatUsage | null | undefined,
+  priceIn: number,
+  priceOut: number,
+): number | null {
+  if (!usage || usage.prompt === undefined || usage.completion === undefined) return null;
+  return estimateCostMicro(priceIn, priceOut, usage.prompt, usage.completion);
+}
+
+/** The per-reply token readout (#251): an unreadable count prints the house
+ *  unknown dash — the same glyph fmtSpeed/fmtMs use for "no reading" —
+ *  never a coerced 0 and never the literal "undefined". A diagnostic tool
+ *  must be able to tell "the engine said 0" from "the engine said nothing
+ *  usable"; both used to render as 0. */
+export function usageLabel(usage: ChatUsage): string {
+  return `${usage.prompt ?? '–'}→${usage.completion ?? '–'} tok`;
 }
 
 /** Compact one-line speed label: 1612 → "1.6k", 43 → "43". */

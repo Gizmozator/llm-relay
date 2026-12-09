@@ -15,7 +15,6 @@ import { useLoad } from '../useLoad';
 import { useChatPage } from '../chatpage';
 import {
   createChatStreamParser,
-  estimateCostMicro,
   computeSpeeds,
   costLabel,
   firstTokenMs,
@@ -24,7 +23,9 @@ import {
   isFreeModel,
   markThinking,
   patchLastAssistant,
+  replyCostMicro,
   rollbackTurn,
+  usageLabel,
 } from '../chat';
 import type { ChatUsage } from '../chat';
 import { Banner, Empty } from '../components/ui';
@@ -261,13 +262,21 @@ export default function ChatPage() {
         if (tail.content) appendContent(tail.content);
         if (tail.usage) usage = tail.usage;
         done = tail.done;
+        if (tail.dropped) {
+          // The stream ended on a fragment that never parsed (#251): the
+          // tail is gone and the result says so. meta.truncated would be a
+          // vacuous channel here — flush only runs when !done, so the reply
+          // already reads truncated — hence the same error-banner channel
+          // the mid-stream overflow drop uses.
+          setError('The stream ended on a fragment that never parsed as a chat event — that trailing data was dropped.');
+        }
       }
       const totalMs = performance.now() - t0;
       const plain = selectedModel && selectedModel.kind === 'model';
-      const cost =
-        usage && plain
-          ? estimateCostMicro(selectedModel.price_in, selectedModel.price_out, usage.prompt, usage.completion)
-          : null;
+      // The estimate withholds on unknown counts (#251): a corrupt usage
+      // chunk must not print a fabricated "≈ 0.0000 EUR" — null flows into
+      // the footer's costKnown pattern (money omitted, session marked).
+      const cost = plain ? replyCostMicro(usage, selectedModel.price_in, selectedModel.price_out) : null;
       // "free" is a PRICE statement (#89 fix round): a paid model whose
       // short reply rounds to 0 micro is cheap, not free.
       const free = !!selectedModel && isFreeModel(selectedModel.price_in, selectedModel.price_out);
@@ -316,16 +325,21 @@ export default function ChatPage() {
     let completion = 0;
     let cost = 0;
     let costKnown = true;
+    let tokensKnown = true; // every reported count was readable (#251)
     for (const m of messages) {
       if (m.role !== 'assistant' || !m.meta) continue;
       if (m.meta.usage) {
-        prompt += m.meta.usage.prompt;
-        completion += m.meta.usage.completion;
+        // An unknown count contributes 0 to the sum but marks the total a
+        // LOWER BOUND (the footer prints ≥) — silently treating unreadable
+        // as zero would recreate #251's defect at the aggregate level.
+        prompt += m.meta.usage.prompt ?? 0;
+        completion += m.meta.usage.completion ?? 0;
+        if (m.meta.usage.prompt === undefined || m.meta.usage.completion === undefined) tokensKnown = false;
       }
       if (m.meta.costMicro === null) costKnown = false;
       else cost += m.meta.costMicro;
     }
-    return { prompt, completion, cost, costKnown };
+    return { prompt, completion, cost, costKnown, tokensKnown };
   }, [messages]);
 
   if (!chatOn) {
@@ -446,7 +460,11 @@ export default function ChatPage() {
         </div>
         <div className="chat-footer">
           <span className="dim">
-            session: {totals.prompt} in / {totals.completion} out
+            {/* ≥ when any reported token count was unreadable (#251): the sum
+                is a lower bound, not the session's number. */}
+            session: {totals.tokensKnown ? '' : '≥'}
+            {totals.prompt} in / {totals.tokensKnown ? '' : '≥'}
+            {totals.completion} out
             {totals.costKnown && totals.cost > 0 ? ` · ≈ ${fmtMoney(totals.cost, currency)} (catalog prices)` : ''}
           </span>
         </div>
@@ -505,7 +523,7 @@ function ReplyLine({ meta, currency }: { meta: ReplyMeta; currency: string }) {
   const parts = [meta.backend, `${fmtMs(meta.ttftMs)} to first token`];
   if (pp !== null) parts.push(`PP ${fmtSpeed(pp)} t/s`);
   if (tg !== null) parts.push(`TG ${fmtSpeed(tg)} t/s`);
-  if (meta.usage) parts.push(`${meta.usage.prompt}→${meta.usage.completion} tok`);
+  if (meta.usage) parts.push(usageLabel(meta.usage)); // unknown counts read "–", never 0 (#251)
   if (meta.costMicro !== null) parts.push(costLabel(meta.costMicro, currency, meta.free));
   return (
     <div className="chat-meta" title="Speeds are client-side approximations: TTFT includes queue and network.">

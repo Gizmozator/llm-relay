@@ -178,8 +178,10 @@ test('#251 wiring: the flush-tail drop is TIED to the user-visible banner', () =
   // !done, so truncated is already true whenever a flush can drop — so the
   // drop rides the existing error-banner channel the overflow drop uses.
   // The pin is tied to the call, not a bare identifier count (#246 lesson):
-  // reading tail.dropped into a variable nobody shows would fail it.
-  assert.match(page, /if \(tail\.dropped\) \{\s*setError\(/, 'the flush drop must reach setError');
+  // reading tail.dropped into a variable nobody shows would fail it. The
+  // `[^{}]*` allows comments between the brace and the call but never lets
+  // the block close in between.
+  assert.match(page, /if \(tail\.dropped\) \{[^{}]*setError\(/, 'the flush drop must reach setError');
 });
 
 test('#251 wiring: unknown counts render distinctly from zero on the page', () => {
