@@ -370,3 +370,260 @@ test('#247 OCR: every message the panel renders reads the fed error, and the sta
     'the stamp effect must carry the house eslint-disable for the omitted groupBy dep',
   );
 });
+
+// ── Ticket #278: the server-cap notice speaks only for a trusted payload ───
+// The #49 bucket-list cap banner sat OUTSIDE the #247 verdict ladder, right
+// under the "Breakdown by {x}" heading that flips INSTANTLY with Group by,
+// reading neither the verdict nor the stamp: it rendered from the RETAINED
+// payload's `truncated` flag whatever verdict the panel showed. A switch
+// away from a capped dimension kept the previous dimension's cap fact beside
+// the Loading spinner — a cap claim about buckets no one can see, under the
+// flipped heading — and through a FAILED refetch the stale notice persisted
+// beside the bare error banner for the whole outage. useLoad keeps `data`
+// across dep changes AND after failed refetches: exactly the window #247
+// pinned for ROWS. The rows got gated; the notice did not.
+// Fix shape (pinned here): the notice renders only in the verdict's blessed
+// arms ('rows' | 'empty'), where the retained payload IS the current
+// dimension's — and its payload selector is IDENTICAL to `tableGroups`', so
+// flag and rows can never disagree once the gate passes. Same idiom as the
+// top of this file: the shipped guard is cut out of the page and EVALUATED
+// against the verdict the shipped feed-selection statements compute; the
+// pre-fix selector is replayed verbatim as the control arm.
+
+/** Minimal bucket-payload shape the cap flag rides. */
+interface CapPayload {
+  groups: { key: string }[];
+  truncated?: boolean;
+}
+
+/** What the extracted guard predicate sees. */
+interface CapEnv {
+  breakdown: string;
+  groupBy: string;
+  daySummary: { data: unknown };
+  groupSummary: { data: unknown };
+}
+
+/**
+ * A Selection whose tableGroups mirror whichever feed's groups the page
+ * reads — the same derivation the page's `tableGroups` memo performs, so
+ * rowCount cannot drift from the payload under test.
+ */
+const withRows = (s: Selection): Selection => ({
+  ...s,
+  tableGroups:
+    ((s.dayArm ? s.daySummary.data : s.groupSummary.data) as CapPayload | null)?.groups ?? [],
+});
+
+/**
+ * The SHIPPED cap-notice guard, extracted from the page and evaluated. The
+ * slice runs from the `{` that opens the guard's JSX expression — skipping
+ * any JSX comment between it and the heading — to the `<Banner kind="info">`
+ * element, tracking quotes and comments and bracket depth. The operand chain
+ * is cut at its LAST top-level `&&`: everything past that operator is the
+ * banner slot (an open paren plus comments), which carries no decision, and
+ * the remainder re-closes as `… && true`. Pre-fix that leaves the bare
+ * payload selector — no verdict anywhere; post-fix the verdict gate is part
+ * of the conjunction the evaluator sees.
+ */
+const evalCapGuard = (): ((env: CapEnv) => boolean) => {
+  const head = '>Breakdown by {breakdownBy}</h3>';
+  let i = at(page, head, 'the breakdown heading') + head.length;
+  let open = -1;
+  for (;;) {
+    const c = page.indexOf('{', i);
+    assert.ok(c >= 0, 'the cap guard must sit under the breakdown heading');
+    if (page.startsWith('/*', c + 1)) {
+      const close = page.indexOf('*/}', c + 2);
+      assert.ok(close >= 0, 'a JSX comment before the guard must close');
+      i = close + 3;
+      continue;
+    }
+    open = c;
+    break;
+  }
+  const bannerAt = at(page, '<Banner kind="info">', 'the cap banner');
+  assert.ok(bannerAt > open, 'the cap banner must follow the guard');
+  const bounds: number[] = [];
+  let depth = 0;
+  let quote = '';
+  for (let j = open + 1; j < bannerAt; j++) {
+    const ch = page[j] as string;
+    if (quote) {
+      if (ch === '\\') j += 1;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') quote = ch;
+    else if (ch === '/' && page[j + 1] === '/') {
+      const nl = page.indexOf('\n', j);
+      assert.ok(nl >= 0 && nl < bannerAt, 'a line comment inside the guard closes before the banner');
+      j = nl;
+    } else if (ch === '/' && page[j + 1] === '*') {
+      const end = page.indexOf('*/', j);
+      assert.ok(end >= 0 && end + 1 < bannerAt, 'a block comment inside the guard closes before the banner');
+      j = end + 1;
+    } else if (ch === '(' || ch === '[' || ch === '{') depth += 1;
+    else if (ch === ')' || ch === ']' || ch === '}') depth -= 1;
+    else if (depth === 0 && ch === '&' && page[j + 1] === '&') {
+      bounds.push(j);
+      j += 1;
+    }
+  }
+  assert.ok(bounds.length >= 1, 'the cap guard must be a conjunction');
+  const last = bounds[bounds.length - 1] as number;
+  const js = `return Boolean(${page.slice(open + 1, last)} && true);`;
+  const pred = new Function('breakdown', 'groupBy', 'daySummary', 'groupSummary', js) as (
+    breakdown: string,
+    groupBy: string,
+    daySummary: { data: unknown },
+    groupSummary: { data: unknown },
+  ) => boolean;
+  return (env: CapEnv) => pred(env.breakdown, env.groupBy, env.daySummary, env.groupSummary);
+};
+
+/** The shipped guard over a selection and the verdict the panel computes. */
+const noticeFor = (guard: (env: CapEnv) => boolean, s: Selection, verdict: string): boolean =>
+  guard({ breakdown: verdict, groupBy: s.groupBy, daySummary: s.daySummary, groupSummary: s.groupSummary });
+
+/**
+ * The PRE-FIX cap-notice selector, replayed verbatim as the control arm: it
+ * reads the flag and NOTHING else — no verdict, no stamp. Not a strawman:
+ * this is what shipped, and the divergence assertions below hinge on it.
+ */
+const preFixNotice = (s: Selection): boolean =>
+  Boolean(
+    (s.groupBy === 'day'
+      ? (s.daySummary.data as CapPayload | null)?.truncated
+      : (s.groupSummary.data as CapPayload | null)?.truncated),
+  );
+
+test('#278 a stale dimension suppresses the cap notice — the pre-fix guard printed it under the flipped heading', () => {
+  const select = evalSelection();
+  const guard = evalCapGuard();
+  const usersCapped: CapPayload = { groups: [{ key: 'u1' }, { key: 'u2' }], truncated: true };
+
+  // Defect scenario (a): a capped USER payload is retained, the user picks
+  // Model — the heading has flipped, the refetch is in flight, the verdict
+  // is the load state and NO table is on screen.
+  const switched = withRows({
+    dayArm: false,
+    groupBy: 'model',
+    daySummary: { error: null, data: null },
+    groupSummary: { error: null, data: usersCapped },
+    loadedBy: 'user',
+    tableGroups: [],
+  });
+  assert.equal(select(switched).verdict, 'loading', 'premise: the panel is in the load state, no table');
+  assert.equal(preFixNotice(switched), true, 'control: the pre-fix guard printed the invisible buckets’ cap fact');
+  assert.equal(
+    noticeFor(guard, switched, select(switched).verdict),
+    false,
+    'the shipped guard must suppress the notice while the verdict is untrusted',
+  );
+
+  // Defect scenario (b): the same switch and the refetch FAILS — the bare
+  // error banner is the whole panel, and pre-fix the stale cap notice
+  // persisted beside it for the entire outage.
+  const failed = withRows({ ...switched, groupSummary: { error: 'upstream exploded', data: usersCapped } });
+  assert.equal(select(failed).verdict, 'error');
+  assert.equal(preFixNotice(failed), true, 'control: the stale notice survived the outage pre-fix');
+  assert.equal(
+    noticeFor(guard, failed, select(failed).verdict),
+    false,
+    'an error verdict vouches for nothing — the notice hides',
+  );
+
+  // Honesty leg: with no payload at all the flag is undefined and BOTH the
+  // pre-fix and shipped guards stay quiet — that window was never broken.
+  const noData = withRows({
+    dayArm: false,
+    groupBy: 'model',
+    daySummary: { error: null, data: null },
+    groupSummary: { error: null, data: null },
+    loadedBy: 'user',
+    tableGroups: [],
+  });
+  assert.equal(preFixNotice(noData), false);
+  assert.equal(noticeFor(guard, noData, select(noData).verdict), false);
+});
+
+test('#278 the blessed arms still render the notice — rows, retained-empty and the day arm (no over-suppression)', () => {
+  const select = evalSelection();
+  const guard = evalCapGuard();
+  const dayCapped: CapPayload = { groups: [{ key: 'd1' }], truncated: true };
+
+  // Current dimension, capped, rows on screen: the notice belongs here.
+  const rows = withRows({
+    dayArm: false,
+    groupBy: 'user',
+    daySummary: { error: null, data: null },
+    groupSummary: { error: null, data: { groups: [{ key: 'u1' }], truncated: true } },
+    loadedBy: 'user',
+    tableGroups: [],
+  });
+  assert.equal(select(rows).verdict, 'rows');
+  assert.equal(noticeFor(guard, rows, select(rows).verdict), true, 'the blessed rows arm renders the cap fact');
+
+  // Retained ZERO rows are still retained data (#50-ocr): the flag rides the
+  // same trusted payload and must still speak — a rows-only gate dies here.
+  const zero = withRows({
+    dayArm: false,
+    groupBy: 'user',
+    daySummary: { error: null, data: null },
+    groupSummary: { error: null, data: { groups: [], truncated: true } },
+    loadedBy: 'user',
+    tableGroups: [],
+  });
+  assert.equal(select(zero).verdict, 'empty');
+  assert.equal(noticeFor(guard, zero, select(zero).verdict), true, 'the retained-empty arm renders the cap fact too');
+
+  // Day arm — unchanged IN SUBSTANCE: its feed is never dimension-stale, so
+  // its flag always described the day buckets on screen. Healthy tab:
+  const dayOk = withRows({
+    dayArm: true,
+    groupBy: 'day',
+    daySummary: { error: null, data: dayCapped },
+    groupSummary: { error: null, data: null },
+    loadedBy: 'user',
+    tableGroups: [],
+  });
+  assert.equal(select(dayOk).verdict, 'rows');
+  assert.equal(noticeFor(guard, dayOk, select(dayOk).verdict), true, 'the day arm’s cap fact still renders');
+
+  // …and through a failed refresh the day buckets are KEPT (the trust gate
+  // exempts the arm), so the notice stays beside the kept-rows note exactly
+  // as it always did — the gate changes nothing the day arm used to say.
+  const dayFailed = withRows({
+    ...dayOk,
+    daySummary: { error: 'upstream exploded', data: dayCapped },
+  });
+  assert.equal(select(dayFailed).verdict, 'rows');
+  assert.equal(noticeFor(guard, dayFailed, select(dayFailed).verdict), true, 'day-arm substance unchanged across a failed refresh');
+});
+
+test('#278 the cap notice’s guard reads the ladder’s OWN verdict, ahead of the flag, on the table’s selector', () => {
+  // Shape half (the behaviour half is the evaluator above): the gate must be
+  // the verdict object the ladder consumes — same identifier, both blessed
+  // arms — and must PRECEDE the `.truncated` read, not trail it.
+  assert.match(
+    page,
+    /\{\s*\(breakdown === 'rows' \|\| breakdown === 'empty'\)\s*&&/,
+    'the cap notice must be gated on the verdict — the same object the ladder below renders',
+  );
+  const gateAt = at(page, "breakdown === 'rows'", 'the verdict gate');
+  const flagAt = at(page, '.truncated', 'the cap flag read');
+  assert.ok(gateAt < flagAt, 'the gate must precede the flag read — a trailing condition vouches for nothing');
+  // Selector identity: the flag reads the SAME arm-selected payload the
+  // table does — that is why a passed gate makes flag and rows agree.
+  assert.match(
+    page,
+    /\(groupBy === 'day' \? daySummary\.data\?\.truncated : groupSummary\.data\?\.truncated\)/,
+    'the cap flag must keep reading the arm-selected payload',
+  );
+  assert.match(
+    page,
+    /const src = groupBy === 'day' \? daySummary\.data\?\.groups : groupSummary\.data\?\.groups;/,
+    'the table’s own selector — the identity the fix’s claim rests on',
+  );
+});
