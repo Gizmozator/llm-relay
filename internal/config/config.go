@@ -331,6 +331,12 @@ func Load() (*Config, error) {
 		{"QUEUE_MAX_WAIT_SECONDS", int64(c.QueueMaxWaitSec)},
 		{"QUEUE_RETRY_AFTER_SECONDS", int64(c.QueueRetryAfterSec)},
 		{"PROXY_HEAD_TIMEOUT_SECONDS", int64(c.ProxyHeadTimeoutSec)},
+		// #257: the idle sibling was the one PROXY_*_SECONDS knob missing
+		// from this list. A negative never arms remote.NewEdge's idle timer
+		// (its guard is `> 0`), so it does not fire early — it silently
+		// DISABLES the bound, indistinguishable from 0 downstream: exactly
+		// the typo class this list refuses at boot.
+		{"PROXY_BODY_IDLE_TIMEOUT_SECONDS", int64(c.ProxyBodyIdleTimeoutSec)},
 		{"PROXY_MAX_RESPONSE_SECONDS", int64(c.ProxyMaxResponseSec)},
 	} {
 		if k.val < 0 {

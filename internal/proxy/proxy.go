@@ -1068,7 +1068,10 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 					tok = EstimateTokens(moderationsInputChars(body), 0, 0)
 					estimated = true
 				} else {
-					tok = EstimateTokens(int64(len(body)), acc.textChars, acc.textWords)
+					// #257: the prompt side counts the body's RUNES, the unit
+					// EstimateTokens' contract and every text helper here use —
+					// len(body) is bytes and inflated multibyte payloads.
+					tok = EstimateTokens(requestBodyChars(body), acc.textChars, acc.textWords)
 					estimated = true
 				}
 			} else if endpoint == EpMessages && !acc.anthInF && tok.Prompt == 0 {
@@ -1078,7 +1081,8 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 				// completion count beats no usage), but the relay knows
 				// the prompt size: estimate the input half instead of
 				// billing the entire input side at zero.
-				tok.Prompt = EstimateTokens(int64(len(body)), 0, 0).Prompt
+				// #257: rune-counted body, the estimate's unit contract.
+				tok.Prompt = EstimateTokens(requestBodyChars(body), 0, 0).Prompt
 				estimated = true
 			}
 		} else {
@@ -1156,7 +1160,10 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 						estimated = true
 					default:
 						chars, words := completionTextStats(endpoint, respBody)
-						tok = EstimateTokens(int64(len(body)), chars, words)
+						// #257: rune-counted body — the unit contract of
+						// EstimateTokens and of every text helper in this
+						// package (len(body) is bytes).
+						tok = EstimateTokens(requestBodyChars(body), chars, words)
 						estimated = true
 					}
 				}

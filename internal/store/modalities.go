@@ -109,12 +109,19 @@ func ModalitiesCSV(values []string) (string, error) {
 
 // modalityHeuristics is THE name-heuristics table (ticket #119 owner
 // addendum: "the table lives in ONE place and every entry is test-pinned").
-// Matching is a case-insensitive substring test on the model id: the
-// markers with a leading dash match the separator literally ("-vision"
-// hits "llava-vision", not "llavavision"), which keeps short markers from
-// firing inside unrelated words. These are SEEDS only — they apply to new
-// rows at discovery time, never to existing ones, and an admin edit
-// outranks them forever.
+// Matching is a case-insensitive SUBSTRING test on the lowercased id —
+// stated plainly since #257 adjudicated this comment against the code:
+// there is NO delimiter requirement. The two markers carrying a leading dash
+// ("-vision", "-audio") match that separator literally, so those alone
+// cannot fire mid-word; every other marker fires anywhere its letters
+// appear adjacently — "sd" inside an "sdpa"-shaped id, "vl" inside a
+// concatenated family name ("internvl"), "tts" inside "gtts-*". The
+// limitation is ACCEPTED, not overlooked: delimiter-aware matching would
+// miss the genuine seeds concatenation hides (there is no dashed "vl" in
+// "internvl2"), and the blast radius is bounded three ways — these are
+// SEEDS only (they apply to new rows at discovery time, never to existing
+// ones), an admin edit outranks them forever, and the drawer's re-detect
+// re-runs detection on demand.
 var modalityHeuristics = []struct {
 	marker    string
 	direction string // "in" or "out"
