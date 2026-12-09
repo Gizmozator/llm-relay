@@ -50,6 +50,21 @@ test('the three states patch through the documented wire shapes', () => {
   assert.match(cell, /val === 'limit' &&/, 'the limit editor shows only in limit mode');
 });
 
+test('every red-limit write extends the settle chain (#140/#245)', () => {
+  const cell = between(page, 'function RedLimitCell(', '\nfunction ResetPasswordModal(');
+  // Both writers to the shared column — the mode select AND the number editor
+  // — must enqueue through the chaining helper. Pre-#245 the editor chained
+  // onto modeSettled.current WITHOUT re-assigning it, so consecutive commits
+  // ran concurrently and could land out of order (a mislanded write misstates
+  // the borrowing cap). The bare chain-and-forget shape must be gone.
+  const hops = cell.match(/chainPatch\(modeSettled/g) ?? [];
+  assert.equal(hops.length, 2, 'the select AND the number editor must both route through chainPatch');
+  assert.ok(
+    !/modeSettled\.current\.then\(/.test(cell),
+    'the never-extended chain shape must not come back (#245)',
+  );
+});
+
 test('api.ts patch type carries the exempt flag', () => {
   assert.match(api, /fed_red_exempt\?: boolean/,
     'patchUser must accept fed_red_exempt (the #58 wire shape)');
