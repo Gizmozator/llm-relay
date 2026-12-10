@@ -284,6 +284,40 @@ func TestHealthRecoveryFlipsBackOnline(t *testing.T) {
 	}
 }
 
+// The mirror of recovery: a timeout must NEVER resurrect an OFFLINE verdict.
+// A backend stamped offline moments ago (refused dial, strike exhaustion)
+// that now merely times out is still offline — only a SUCCESSFUL probe
+// flips it back, and the catalog hook stays silent until that real flip.
+// Green on base AND fix by design; drops the prev.Online guard of the
+// retention arm dies here (the timeout would ride the streak into an online
+// verdict no good probe ever earned).
+func TestHealthTimeoutNeverResurrectsOffline(t *testing.T) {
+	shrinkProbeBudget(t)
+	f := newSlowHealthFixture(t)
+	f.delay.Store(oneSecondUs)
+	hc := NewHealthCache()
+	var flips []bool
+	hc.Changed = func(_ store.Backend, online bool) { flips = append(flips, online) }
+
+	// Stamped offline RECENTLY (inside the grace window, past the TTL so the
+	// next Status really probes): the refusal happened, the engine has not
+	// proven it is back.
+	hc.mu.Lock()
+	hc.entries[3] = HealthEntry{Online: false, Err: "dial tcp: connect: connection refused",
+		At: time.Now()}
+	hc.mu.Unlock()
+	ageEntry(t, hc, 3)
+
+	b3 := store.Backend{ID: 3, BaseURL: f.srv.URL, Enabled: true}
+	e := hc.Status(context.Background(), []store.Backend{b3})[3]
+	if e.Online {
+		t.Errorf("an OFFLINE verdict was resurrected by a timed-out probe (%+v) — recovery needs a SUCCESSFUL probe, a timeout is not one", e)
+	}
+	if len(flips) != 0 {
+		t.Errorf("Changed fired %v across a kept-offline verdict, want silence (offline stays offline until a good probe)", flips)
+	}
+}
+
 // The fail-closed boundary: tolerance protects a LAST-KNOWN-GOOD verdict,
 // it never invents one. (a) A never-probed backend that times out has no
 // verdict to keep — it stays offline. (b) An online stamp from outside the
@@ -309,7 +343,7 @@ func TestHealthTimeoutWithoutRecentGoodStaysClosed(t *testing.T) {
 	hc.entries[2] = HealthEntry{Online: true, At: time.Now().Add(-5 * HealthTTL)}
 	hc.mu.Unlock()
 	b2 := store.Backend{ID: 2, BaseURL: f.srv.URL, Enabled: true}
-	if e := hc.Status(ctx, []store.Backend{b2})[1]; e.Online {
+	if e := hc.Status(ctx, []store.Backend{b2})[2]; e.Online {
 		t.Errorf("a %v-old online verdict rode a timed-out probe (%+v) — the grace window ended", 5*HealthTTL, e)
 	}
 }
