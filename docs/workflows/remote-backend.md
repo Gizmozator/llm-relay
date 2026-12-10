@@ -24,7 +24,9 @@ Env reference: `docs/userguide/remote-backends.md` + `.env.example`.
    relay's public **relay-port** URL, **must be `https://`**), `RELAY_TOKEN`
    (the `rb-…` token) and `ENGINE_URL` (the local engine root). `ENGINE_TOKEN`
    only if the engine needs a key. No `JWT_SECRET`, no data volume, no
-   published ports — the connector dials out only. The compose file uses
+   published ports — the connector dials out only. Optionally set `IMAGE`
+   to version-lock the connector image (unset = the published multi-arch
+   default). The compose file uses
    `network_mode: host` so `ENGINE_URL=http://localhost:PORT` reaches the
    engine on the host; drop that line and put the engine on a shared docker
    network instead if you prefer.
