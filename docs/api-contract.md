@@ -73,18 +73,24 @@ Covers the models on backends the caller **owns** (guard:
 `models.backend_id → backends.owner_user_id = caller`): another user's model,
 an admin-owned model, and a materialized `peer://`/`hub://` row are invisible
 here — every verb answers the uniform `404`, and the guard runs **before** any
-field validation, so even an invalid body on a foreign row is `404` (no
-validation error can confirm that an id exists). A model an admin moves onto
-another backend simply leaves the caller's reach. Prices set here are what
-consumers pay and what the owner earns: they feed billing and the fairness
-ledger exactly like admin-set prices (the proxy re-reads the row per request —
-an edit bites the very next request). `visibility:"public"` lists the model in
-the public catalog with the same semantics as admin-set; sharing to federation
+FIELD-DEPENDENT validation, so no field-rule answer can confirm that an id
+exists. Two doors sit ahead of the guard and are ownership-independent by
+construction — a non-numeric id (`400 "bad id"`) and an undecodable body
+(`400 "invalid JSON"`): neither consults the row, firing identically for
+foreign and owned ids, so neither leaks existence; a decodable body on a
+foreign row still meets the guard first, before any field rule can speak
+(the #303 scoping, mirrored from the store-layer header). A model an admin
+moves onto another backend simply leaves the caller's reach. Prices set here
+are what consumers pay and what the owner earns: they feed billing and the
+fairness ledger exactly like admin-set prices (the proxy re-reads the row per
+request — an edit bites the very next request). `visibility:"public"` lists
+the model in the public catalog with the same semantics as admin-set; sharing
+to federation
 still needs `fed_visibility` + the allowlist (#21). All mutations are audited
 as `model.update` under the same actions the admin surface uses, with the
 acting user as the actor.
 - `GET /api/models/mine` → `{"models":[ …same row shape as GET /api/admin/models… ]}` — models on the caller's own backends only
-- `PATCH /api/models/{id}` — any of `{"enabled","visibility","price_in","price_out","price_cache_read","price_cache_write","price_image","context_length","concurrency_limit","busy_threshold_pct","max_tokens_cap","max_tokens_default","input_modalities","output_modalities","fed_visibility","fed_user_ids","fastpass_mode","fastpass_user_ids","fastpass_schedule","fastpass_limit","fastpass_slots"}` → model object. Same validation, pairing rules (`fed_user_ids` only with `fed_visibility:"allowlist"`, `fastpass_user_ids` only with `fastpass_mode:"allowlist"`, unknown user ids → `400`, both lists capped at 256 entries → `400` naming the cap (#73)) and fast-pass cross-field invariants as the admin model PATCH (see **Admin — models**). `price_image` (#118) is micro-units **per image** (not per 1M), negative → `400`. `input_modalities`/`output_modalities` (#119) are string arrays over `text|image|video|audio` (unknown value → `400`; setting either marks the pair manual). Platform fields — `name`, `alias`, `bench_tok_per_s`, `bench_pp_tok_per_s`, `backend_id`, `group` — stay admin-only (catalog/routing identity spans backends): **mentioning any is `400`**, not silently ignored. `404` not yours / materialized / unknown id · `400` validation
+- `PATCH /api/models/{id}` — any of `{"enabled","visibility","alias","price_in","price_out","price_cache_read","price_cache_write","price_image","context_length","concurrency_limit","busy_threshold_pct","max_tokens_cap","max_tokens_default","input_modalities","output_modalities","fed_visibility","fed_user_ids","fastpass_mode","fastpass_user_ids","fastpass_schedule","fastpass_limit","fastpass_slots"}` → model object. Same validation, pairing rules (`fed_user_ids` only with `fed_visibility:"allowlist"`, `fastpass_user_ids` only with `fastpass_mode:"allowlist"`, unknown user ids → `400`, both lists capped at 256 entries → `400` naming the cap (#73)) and fast-pass cross-field invariants as the admin model PATCH (see **Admin — models**). `price_image` (#118) is micro-units **per image** (not per 1M), negative → `400`. `input_modalities`/`output_modalities` (#119) are string arrays over `text|image|video|audio` (unknown value → `400`; setting either marks the pair manual). `alias` (#52) is the owner's local second name for a model on their own backend — omitted leaves it alone, `""` clears it; trimmed, refused with `400` when equal to the row's own name, collisions with other rows answering `409 "alias already in use"` (the occupancy disclosure below). Platform fields — `name`, `bench_tok_per_s`, `bench_pp_tok_per_s`, `backend_id`, `group` — stay admin-only (catalog/routing identity spans backends): **mentioning any is `400`**, not silently ignored. `404` not yours / materialized / unknown id · `400` validation
 - **Residual occupancy signal on this surface (#303 — accepted risk, disclosed, unchanged by design):** the anti-oracle guarantee above protects ROW identities only. Alias uniqueness is global but app-enforced (the DB index is per-backend, migration 0022), so the alias guard, in its alias arm, counts every other row's name/alias and every non-empty group's name with no owner/visibility filter: a colliding alias answers `409 "alias already in use"` — byte-identical whether the claimant is your own row, another tenant's internal/private model you cannot see, or an ownerless materialized federation row — and the same claimed strings surface through discovery-add's `skipped` list (`POST /api/backends/{id}/models`). Neither response names an owner, an id, or which category collided; subtracting your own visible namespace is what reveals a FOREIGN claim. No public catalog or relay listing exposes aliases or ownership (the relay's `owned_by` is the constant `"llm-relay"`), so there is no way to look up who holds a taken name. Inherent to a globally unique namespace, triaged LOW and accepted (#299); the row-id/ownership `404` discipline is untouched.
 - `GET /api/users` → `{"users":[{"id":1,"username":"a","display_name":"Ada"}]}` — the minimal identity list the share / fast-pass allowlist pickers need (no role, multiplier or disabled columns; those stay on `/api/admin/users`)
 
