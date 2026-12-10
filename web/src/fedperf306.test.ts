@@ -30,3 +30,29 @@ test('#306 the note rides as its own informational panel, not the warning', () =
 test('#306 the API type declares note as optional and failure-free', () => {
   assert.match(api, /note\?: string \| null/);
 });
+
+// --- fix-forward pair (#306 OCR finding F1 + reviewer finding 2) ---
+// Test 4 is the fail-first proof for the empty-axis note drop: the
+// early-return branch must carry the note append (RED at 282e7a52, where
+// the branch returns before any note renders). Scoped slice on purpose —
+// a page-wide regex would false-green on the !available append below.
+// Test 5 is the reviewer finding 2 guard (GREEN pre-fix by design, like
+// the invariant guard above): the !available caption's note append must
+// never be deletable in silence again.
+test('#306 the empty-axis caption keeps the metric note riding beside it', () => {
+  const start = page.indexOf('if (labels.length === 0 && !cgroupCause)');
+  const end = page.indexOf('if (!host || !host.available)', start);
+  assert.ok(start >= 0 && end > start, 'the axis early-return branch must exist');
+  const branch = page.slice(start, end);
+  assert.match(branch, /host\?\.note/, 'the empty-axis branch must render the note (#306 F1)');
+  assert.match(branch, /Metric note: \{host\.note\}/);
+});
+
+test('#306 the unavailable caption keeps its note append', () => {
+  const start = page.indexOf('if (!host || !host.available)');
+  const end = page.indexOf('</HostCaption>', start);
+  assert.ok(start >= 0 && end > start, 'the !available caption branch must exist');
+  const branch = page.slice(start, end);
+  assert.match(branch, /\{host\?\.note && \(/);
+  assert.match(branch, /Metric note: \{host\.note\}/);
+});
