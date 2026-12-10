@@ -219,3 +219,92 @@ func TestRttFallbackRecoveryKeepsOnlyCleanStamps(t *testing.T) {
 		t.Errorf("window stamp %v falls outside the recovery write [%v, %v] — not the recovery ping's wire time", head, before, after)
 	}
 }
+
+// TestRttPoisonSuppressesPendingPairing pins the suppression at the unit
+// level (#242 fix phase), both halves: a CLEAN production write adds no
+// stamp while the window is poisoned, and a poisoned window drops the next
+// pong even when a stamp sits in the queue — the drop must not depend on
+// the queue happening to be empty (the production writer keeps it empty
+// while poisoned; the seam proves the guarantee is unconditional).
+func TestRttPoisonSuppressesPendingPairing(t *testing.T) {
+	c, samples := laneFallbackFixture(t)
+	fillCtrl(t, c)
+
+	// Pre-state: one CLEAN ping crosses first and leaves its stamp queued,
+	// so the fallback's window-clear has something observable to void.
+	<-c.ctrl
+	if err := c.Send(&Ping{T: TPing}); err != nil {
+		t.Fatal(err)
+	}
+	rf0 := takeCtrlPing(t, c, cap(c.ctrl)-1)
+	if !rf0.pongDeadline {
+		t.Fatal("clean ping lost its pong-deadline marker")
+	}
+	if !c.writeFrame(rf0) {
+		t.Fatal("clean ping failed to write")
+	}
+	c.mu.Lock()
+	nq := len(c.pingQ)
+	c.mu.Unlock()
+	if nq != 1 {
+		t.Fatalf("pre-state: queue holds %d stamps, want exactly 1 (the clean ping's)", nq)
+	}
+
+	// Refill ctrl to capacity, then a fallback ping poisons the window.
+	for i := 0; i < cap(c.ctrl); i++ {
+		c.ctrl <- rawFrame{}
+	}
+	if err := c.Send(&Ping{T: TPing}); err != nil {
+		t.Fatal(err)
+	}
+	rf1 := <-c.out
+	if !rf1.pongDeadline {
+		t.Fatal("data-lane ping lost its pong-deadline marker")
+	}
+	if !c.writeFrame(rf1) {
+		t.Fatal("fallback ping failed to write")
+	}
+	c.mu.Lock()
+	poisoned, nq := c.rttPoisoned, len(c.pingQ)
+	c.mu.Unlock()
+	if !poisoned || nq != 0 {
+		t.Fatalf("after the fallback write: poisoned=%v stamps=%d, want true/0 — the window-clear must void the clean ping's stamp", poisoned, nq)
+	}
+
+	// Skip-stamp arm: a clean ping crossing while the window is poisoned
+	// adds no stamp — its pong could otherwise be eaten by a pong answering
+	// an older, already-voided ping.
+	<-c.ctrl // free a slot so the clean ping rides ctrl, not the full lane
+	if err := c.Send(&Ping{T: TPing}); err != nil {
+		t.Fatal(err)
+	}
+	rf2 := takeCtrlPing(t, c, cap(c.ctrl)-1)
+	if !rf2.pongDeadline {
+		t.Fatal("clean ping lost its pong-deadline marker")
+	}
+	if !c.writeFrame(rf2) {
+		t.Fatal("clean ping failed to write")
+	}
+	c.mu.Lock()
+	nq = len(c.pingQ)
+	c.mu.Unlock()
+	if nq != 0 {
+		t.Fatalf("clean write during the poisoned window added %d stamps, want 0", nq)
+	}
+
+	// Drop arm: force a stamp into the poisoned window through the seam
+	// (models "a written ping left a stamp" bypassing the skip) and deliver
+	// the pong — suppression must hold regardless of how the stamp got
+	// there. A ~2s-old stamp would land as a huge sample if paired.
+	c.armPongWatchAt(time.Now().Add(-2 * time.Second))
+	c.recordPongRTT()
+	if len(*samples) != 0 {
+		t.Fatalf("poisoned window paired a stamp despite the poison: %d samples (%v)", len(*samples), *samples)
+	}
+	c.mu.Lock()
+	poisoned, nq = c.rttPoisoned, len(c.pingQ)
+	c.mu.Unlock()
+	if poisoned || nq != 0 {
+		t.Fatalf("after the dropped pong: poisoned=%v stamps=%d, want false/0 (the drop lifts the mark and clears defensively)", poisoned, nq)
+	}
+}
