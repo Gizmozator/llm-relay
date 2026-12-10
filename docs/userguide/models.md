@@ -273,3 +273,23 @@ federation rows the peer's wire name lives in its own column
 may re-claim the plain name as a local nickname without touching serving —
 clearing the alias hands the name back to the materializer on the next push.
 See [federation.md](federation.md) for the naming rules.
+
+**One caveat about what an alias refusal reveals (#303).** Alias uniqueness is
+global, and the uniqueness check is deliberately unscoped: in its alias arm
+it counts every other model's name or alias and every non-empty group's name,
+with no owner or visibility filter — a model row carries no owner of its own (ownership rides
+the backend), and the database itself only requires an alias to be unique per
+backend, so the global namespace rule lives entirely in application code. An
+alias that collides is therefore refused with `409 "alias already in use"`
+whether the row holding the name is yours, another tenant's hidden
+(`internal`) model you cannot see, or a materialized federation row owned by
+nobody — and when syncing models from a backend, an upstream id that matches
+someone's alias lands in the response's `skipped` list instead of being
+created. What that tells you is exactly one bit — "this string is already
+claimed by SOMEONE" — never who: the refusal names no owner and no id, and no
+public listing or `/v1` endpoint exposes aliases or ownership, so there is
+nothing to browse that answers "who holds that name". The signal is inherent
+to a globally unique alias namespace (scoping it per owner would let two
+models answer to one name and split routing), triaged and accepted as
+residual risk in #299/#303; the uniform-`404` protection of row identities
+elsewhere on this surface is unaffected.
