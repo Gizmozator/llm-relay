@@ -195,6 +195,13 @@ PKGSETS_SH := mod="$$(go list -m)"; fed="$$mod/$(patsubst ./%,%,$(FED_PKG))"; al
 # module (a renamed/mistyped path fails LOUD instead of silently shrinking a
 # set), and fed+isolated+raced+plain must PARTITION the package list
 # (nothing lost, nothing double-counted) — matching the guard's own message.
+# #269 hardening — FAILURE paths only; the green run is byte-identical:
+# the two mktemp calls are checked (under set -eu a failed command
+# substitution used to kill the recipe SILENTLY, before the log trap even
+# existed — and the second failure orphaned the first log file), and an
+# overlap-phase failure now NAMES both sets' non-zero statuses before the
+# combined exit (precedence unchanged, race-first — the note is what stops
+# a plain-set regression from hiding behind the race-detector's status).
 test: ## run unit tests (selective -race; test-full-race for the full sweep)
 	set -eu; \
 	$(PKGSETS_SH); \
@@ -227,7 +234,8 @@ test: ## run unit tests (selective -race; test-full-race for the full sweep)
 	set -- $$race_pkgs; n_declared=$$#; \
 	[ $$((n_race + n_plain + n_iso + 1)) -eq $$n_all ] || { echo "make test: fed+isolated+raced+plain do not partition the package list (all=$$n_all fed=1 isolated=$$n_iso raced=$$n_race plain=$$n_plain) — a package was lost or double-counted; refusing a partial run"; exit 1; }; \
 	[ $$n_race -eq $$((n_declared - 1)) ] || { echo "make test: raced set lost a declared package (declared=$$n_declared incl. fed, found=$$n_race besides fed)"; exit 1; }; \
-	race_log=$$(mktemp); plain_log=$$(mktemp); \
+	race_log=$$(mktemp) || { echo "make test: mktemp failed for the raced-set log — cannot proceed"; exit 1; }; \
+	plain_log=$$(mktemp) || { rm -f "$$race_log"; echo "make test: mktemp failed for the plain-set log — cannot proceed"; exit 1; }; \
 	trap "rm -f $$race_log $$plain_log" EXIT; \
 	go test -race $$race_rest >"$$race_log" 2>&1 & race_pid=$$!; \
 	go test $$plain >"$$plain_log" 2>&1 & plain_pid=$$!; \
@@ -236,6 +244,10 @@ test: ## run unit tests (selective -race; test-full-race for the full sweep)
 	wait "$$plain_pid" || st_plain=$$?; \
 	echo "--- raced set ($$race_rest) ---"; cat "$$race_log"; \
 	echo "--- plain set ($$plain) ---"; cat "$$plain_log"; \
+	if [ "$$st_race" -ne 0 ] || [ "$$st_plain" -ne 0 ]; then \
+	  if [ "$$st_race" -ne 0 ]; then echo "make test: raced set exited non-zero (status $$st_race)"; fi; \
+	  if [ "$$st_plain" -ne 0 ]; then echo "make test: plain set exited non-zero (status $$st_plain)"; fi; \
+	fi; \
 	[ "$$st_race" -eq 0 ] || exit "$$st_race"; \
 	exit "$$st_plain"
 
@@ -263,6 +275,15 @@ test: ## run unit tests (selective -race; test-full-race for the full sweep)
 # twice. Nightly gate. Cost: db's raced window (~219 s) becomes serial
 # instead of hiding inside the pool — nightly 330 s -> 403 s (+73 s,
 # measured round 4); accepted.
+# #269 hardening — FAILURE paths only; the green run is byte-identical:
+# the two rest-exclusion substitutions tolerate grep's select-nothing exit
+# (that status used to propagate out of the assignment and kill the recipe
+# SILENTLY under set -eu, before the friendly guard could speak), and the
+# guard now names BOTH exclusions — blaming only fed was wrong whenever the
+# isolated set did the emptying. An ISOLATED_PKGS entry equal to FED_PKG is
+# refused outright: symmetry with the test target's ambiguity checks — the
+# fed phase already runs it alone, and the exclusions below would otherwise
+# HIDE the double-scheduling instead of reporting the misconfiguration.
 test-full-race: ## run ALL unit tests with -race (nightly / pre-release sweep)
 	set -eu; \
 	$(PKGSETS_SH); \
@@ -270,11 +291,12 @@ test-full-race: ## run ALL unit tests with -race (nightly / pre-release sweep)
 	iso_pkgs=""; for r in $(patsubst ./%,%,$(ISOLATED_PKGS)); do iso_pkgs="$$iso_pkgs $$mod/$$r"; done; \
 	for r in $$iso_pkgs; do \
 	  printf '%s\n' "$$all" | grep -qxF "$$r" || { echo "make test-full-race: ISOLATED_PKGS entry '$$r' is not a package of this module — fix the Makefile"; exit 1; }; \
+	  [ "$$r" != "$$fed" ] || { echo "make test-full-race: '$$r' is declared both ISOLATED_PKGS and FED_PKG — ambiguous scheduling (fed-alone vs isolated-alone, the same binary would run twice nightly); fix the Makefile"; exit 1; }; \
 	done; \
 	rest="$$all"; \
-	for r in $$iso_pkgs; do rest=$$(printf '%s\n' "$$rest" | grep -vFx "$$r"); done; \
-	rest="$$(printf '%s\n' "$$rest" | grep -vFx "$$fed")"; \
-	[ -n "$$rest" ] || { echo "make test-full-race: excluding $$fed left NO packages — refusing to pass CI with zero tests"; exit 1; }; \
+	for r in $$iso_pkgs; do rest=$$(printf '%s\n' "$$rest" | grep -vFx "$$r") || true; done; \
+	rest="$$(printf '%s\n' "$$rest" | grep -vFx "$$fed")" || true; \
+	[ -n "$$rest" ] || { echo "make test-full-race: excluding $$fed and the isolated set left NO packages — refusing to pass CI with zero tests"; exit 1; }; \
 	go test -race $$fed; \
 	if [ -n "$$iso_pkgs" ]; then for p in $$iso_pkgs; do go test -race "$$p"; done; fi; \
 	go test -race $$rest
