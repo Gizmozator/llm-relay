@@ -10,8 +10,10 @@ health is re-probed at most once a minute). Cost stays off this view — it is
 per-user and lives on the **Usage** pages. Admins additionally see **Active
 connections** — who is on which model right now (user, key, endpoint, session,
 IP, running time), **one row per running stream**: parallel streams of one
-session (e.g. an agent's subagents) each get their own row with its own timer,
-while finished requests stay listed for a minute, **folded one dimmed row per
+session (e.g. an agent's subagents) each get their own row with its own timer
+(the list is ordered by start time, same-start ties broken by stream id
+(#240), so rows never reshuffle between polls), while finished requests stay
+listed for a minute, **folded one dimmed row per
 session** as "done 4s ago ×N" — and a per-user **Last used** list, both as
 relative times
 ("1 min ago") refreshed with the same 5 s poll. The **Backends** page shows the
