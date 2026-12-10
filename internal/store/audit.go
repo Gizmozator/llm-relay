@@ -206,9 +206,11 @@ func auditArgsKey(args []any) string {
 	return b.String()
 }
 
-// AuditFilter narrows a query. Category matches the "<category>." prefix
-// of the action; Actor is an exact actor name; Q is a case-insensitive
-// substring of actor, action, target or detail. Zero values = no filter.
+// AuditFilter narrows a query. Category matches an action EXACTLY or as
+// its "<category>." family prefix (#262: exact-or-dot-boundary — the dot
+// keeps overlapping families honest, "peer" can never match "peering.*");
+// Actor is an exact actor name; Q is a case-insensitive substring of
+// actor, action, target or detail. Zero values = no filter.
 type AuditFilter struct {
 	Category string
 	Actor    string
@@ -243,8 +245,17 @@ func QueryAudit(ctx context.Context, db *sql.DB, f AuditFilter) ([]AuditEntry, i
 	where := []string{"1=1"}
 	args := []any{}
 	if f.Category != "" {
-		where = append(where, `action LIKE ? ESCAPE '\'`)
-		args = append(args, likeEscaper(f.Category)+".%")
+		// #262: exact-or-dot-boundary. A category matches an action that IS
+		// the category token, or one whose "<category>." family prefix the
+		// action starts with. The dot is load-bearing: it keeps overlapping
+		// families honest — "peer" matches peer.* but NEVER peering.* — so
+		// the dashboard catalog must offer the full token of every family
+		// (pinned in web/src/auditCatalog262.test.ts). The LIKE arm keeps
+		// the wildcard escaper: a category of "%" matches the literal prefix
+		// "%." (audit_test.go #40 pin), and the equality arm compares the
+		// raw token, where wildcards carry no meaning.
+		where = append(where, `(action = ? OR action LIKE ? ESCAPE '\')`)
+		args = append(args, f.Category, likeEscaper(f.Category)+".%")
 	}
 	if f.Actor != "" {
 		where = append(where, "actor = ?")
