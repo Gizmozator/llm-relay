@@ -469,7 +469,16 @@ func TestFedStatsReadsQueryWithContext(t *testing.T) {
 // and it is invisible to a grep for db.Query). tx is deliberately absent: a
 // transaction has already acquired its connection, so a ctx on a tx query
 // releases nothing this pin cares about.
-var pooledQueryPatterns = []string{"db.Query(", "db.QueryRow(", "q.Query(", "q.QueryRow("}
+//
+// #239 adds two delegated forms: a bare store helper that takes the *sql.DB
+// directly acquires the same pooled connection as a db.QueryRow does, but a
+// caller whose body holds no literal query line was invisible to the
+// line-pattern scan — FedPeerOwner ran its reads through PeerByID/UserByID
+// under the :37 contract without ever being named here or below. The helpers
+// have no ctx variants, so every `helper(db, ` call site is a pooled
+// acquisition and must belong to a function bareQueryExceptions names.
+var pooledQueryPatterns = []string{"db.Query(", "db.QueryRow(", "q.Query(", "q.QueryRow(",
+	"PeerByID(db,", "UserByID(db,"}
 
 // bareQueryExceptions is the sweep's whole claim written out: every pooled
 // query that may stay without a ctx in a file this ticket owns, named by the
