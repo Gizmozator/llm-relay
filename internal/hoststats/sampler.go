@@ -141,7 +141,11 @@ func (s *Sampler) Start(ctx context.Context) {
 // when the cgroup is unreadable or — on the separate Note channel — a
 // metric-definition note when memory.stat forced the raw-current fallback
 // (#261; the channels stay separate so a working-but-degraded sampler is
-// never classified as a failure, #306). Never panics, never errors.
+// never classified as a failure, #306). A read that SUCCEEDS resets BOTH
+// caption channels: the reason clear is the blip self-heal — a transient
+// cpu.stat/memory.current failure must never outlive the cgroup's recovery
+// (#306) — while the implausible-delta gap return observes nothing, so it
+// neither stamps nor clears either. Never panics, never errors.
 func (s *Sampler) SampleNow() {
 	usec, cpuErr := readUsec(filepath.Join(s.dir, "cpu.stat"))
 	mem, memDegraded, memErr := readWorkingSet(filepath.Join(s.dir, "memory.current"), filepath.Join(s.dir, "memory.stat"))
@@ -176,7 +180,8 @@ func (s *Sampler) SampleNow() {
 	if !s.havePrev {
 		s.prevUsec, s.prevWall, s.havePrev = usec, now, true
 		s.note = note
-		return // baseline only: no interval to divide yet
+		s.reason = "" // a successful read resets the failure channel too: a blip self-heals at the next good read (#306)
+		return        // baseline only: no interval to divide yet
 	}
 	wallUsec := int64(now.Sub(s.prevWall) / time.Microsecond)
 	usecDelta := usec - s.prevUsec
@@ -198,6 +203,7 @@ func (s *Sampler) SampleNow() {
 		return
 	}
 	s.note = note
+	s.reason = "" // a successful read resets the failure channel too: a blip self-heals at the next good read (#306)
 	s.add(Sample{At: now, CPUPct: pct, MemBytes: mem})
 }
 
@@ -258,7 +264,10 @@ func readWorkingSet(curPath, statPath string) (int64, string, error) {
 
 // readStatKey parses "<key> <n>" out of a cgroup key-value file (cpu.stat,
 // memory.stat). A missing key gets a descriptive error, not os.ErrInvalid:
-// the string lands verbatim in the operator-facing Reading.Reason caption,
+// the string lands verbatim in an operator-facing caption — Reading.Reason
+// on the cpu.stat hard-failure path, Reading.Note on the memory.stat
+// degradation path (a fatal memory.current failure returns before
+// memory.stat is ever read, so its string never rides the Reason channel) —
 // and "invalid argument" sent operators hunting for a bad syscall instead
 // of the cgroup-v1 layout that actually causes it (#137).
 func readStatKey(path, key string) (int64, error) {

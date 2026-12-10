@@ -283,7 +283,9 @@ landed yet the link-latency chart says "history begins after the last restart" i
 of showing an empty plot (#61). The CPU/RAM headroom stays on screen through a transient
 sampler blip: availability follows the samples actually present (and a usable time axis),
 so the sampler's reason shows as a warning beside the charts instead of hiding days of
-valid history (#69). The sampler's failure channel stays failure-only (#306): the
+valid history (#69) — and the warning lifts itself: the next healthy sample
+clears the failure channel, so a recovered cgroup is never left classified as
+broken (#306). The sampler's failure channel stays failure-only (#306): the
 metric-definition fallback is reported beside the charts as its own informational
 **metric note**, never as a failure — when `memory.stat` cannot be read, the RAM
 headroom degrades to raw `memory.current` (page cache included) and the note says so,
