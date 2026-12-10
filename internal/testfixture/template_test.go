@@ -2,6 +2,8 @@ package testfixture
 
 import (
 	"database/sql"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -126,4 +128,98 @@ func TestMigratedCopiesAreIsolatedPerCaller(t *testing.T) {
 	b := Migrated(t, "b.db")
 	assertCount(t, b, `SELECT COUNT(*) FROM users WHERE username='zz-isolation-probe'`, 0)
 	assertCount(t, b, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='zz_probe_marker'`, 0)
+}
+
+// Pin 3 — post-cleanup retirement beats the stale build error (#270 item 2).
+// After a FAILED build followed by Cleanup(), Migrated must report the
+// documented "template unavailable — Cleanup() has run" retirement, not the
+// original build failure.
+//
+// The state machine is driven directly rather than through a real failing
+// build: sync.Once cannot be reset inside a binary, and an injectable-open-
+// error seam would ship failure-injection machinery into every consumer
+// suite (73 files at the time of writing). The simulated state — tmplErr set,
+// tmplDir/tmplDB empty — is exactly what a failed build() leaves behind,
+// because build() assigns tmplDir/tmplDB only on its success path.
+//
+// Non-vacuity is proven by revert-kill: restoring Cleanup()'s old shape
+// (leaving tmplErr set) turns phase B red on the stale-error message, and
+// phase A stays green either way — the pair pins the ORDER, not just one
+// branch: a build error with no Cleanup must still surface as a build error.
+func TestMigratedAfterCleanupReportsRetirementNotStaleError(t *testing.T) {
+	once.Do(build) // settle the shared build regardless of -run selection
+
+	savedErr, savedDir, savedDB := tmplErr, tmplDir, tmplDB
+	t.Cleanup(func() { tmplErr, tmplDir, tmplDB = savedErr, savedDir, savedDB })
+
+	const sentinel = "simulated build failure"
+	setFailedBuildState := func() {
+		tmplErr = errors.New(sentinel)
+		tmplDir = ""
+		tmplDB = ""
+	}
+
+	// Phase A — failed build, Cleanup NOT yet run: the real build error must
+	// surface, not the retirement message.
+	setFailedBuildState()
+	tbA := &recordingTB{}
+	runMigratedCapturingFatal(t, tbA)
+	wantA := "testfixture: building the migrated template: " + sentinel
+	if len(tbA.fatals) != 1 || tbA.fatals[0] != wantA {
+		t.Fatalf("failed-build (no Cleanup) report = %q, want exactly %q", tbA.fatals, wantA)
+	}
+
+	// Phase B — the same failed-build aftermath, then Cleanup(): the
+	// retirement message must win over the stale error.
+	setFailedBuildState()
+	Cleanup()
+	tbB := &recordingTB{}
+	runMigratedCapturingFatal(t, tbB)
+	if len(tbB.fatals) != 1 {
+		t.Fatalf("post-Cleanup report = %q, want exactly one fatal", tbB.fatals)
+	}
+	if !strings.Contains(tbB.fatals[0], "template unavailable") || !strings.Contains(tbB.fatals[0], "Cleanup() has run") {
+		t.Errorf("post-Cleanup report = %q, want the retirement message", tbB.fatals[0])
+	}
+	if strings.Contains(tbB.fatals[0], "building the migrated template") {
+		t.Errorf("post-Cleanup report carries the stale build error: %q", tbB.fatals[0])
+	}
+}
+
+// fatalStop unwinds Migrated the way runtime.Goexit does for the real
+// testing.TB: its Fatal/Fatalf never return, so execution must not fall
+// through to the copy/open path below the checked branches.
+type fatalStop struct{}
+
+// recordingTB captures Migrated's fatal reports without aborting the test.
+// testing.TB is embedded nil: any method beyond Helper/Fatal/Fatalf would
+// nil-panic, which cannot happen on the branches under test — both terminate
+// at the fatal call before touching TempDir/Cleanup.
+type recordingTB struct {
+	testing.TB
+	fatals []string
+}
+
+func (r *recordingTB) Helper() {}
+
+func (r *recordingTB) Fatal(args ...any) {
+	r.fatals = append(r.fatals, fmt.Sprint(args...))
+	panic(fatalStop{})
+}
+
+func (r *recordingTB) Fatalf(format string, args ...any) {
+	r.fatals = append(r.fatals, fmt.Sprintf(format, args...))
+	panic(fatalStop{})
+}
+
+func runMigratedCapturingFatal(t *testing.T, tb *recordingTB) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(fatalStop); !ok {
+				panic(r)
+			}
+		}
+	}()
+	Migrated(tb, "retired.db")
 }

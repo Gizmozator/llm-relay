@@ -57,14 +57,13 @@ func build() {
 		return
 	}
 	path := filepath.Join(dir, "template.db")
-	d, err := db.Open(path)
+	// OpenAndMigrate owns the documented open ritual (#270): Migrate's first
+	// write creates the WAL sidecars AFTER Open's chmod loop, inheriting the
+	// process umask, so the follow-up ChmodSidecars must not be skipped by
+	// hand-assembling the sequence. OpenAndMigrate closes the handle itself
+	// on every failure path, so the cleanup below is the temp dir only.
+	d, err := db.OpenAndMigrate(path)
 	if err != nil {
-		os.RemoveAll(dir)
-		tmplErr = err
-		return
-	}
-	if err := db.Migrate(d); err != nil {
-		d.Close()
 		os.RemoveAll(dir)
 		tmplErr = err
 		return
@@ -176,4 +175,12 @@ func Cleanup() {
 	}
 	tmplDir = ""
 	tmplDB = ""
+	// Retire a stale build error too (#270): Migrated checks tmplErr BEFORE
+	// tmplDir == "", so leaving it set makes post-Cleanup calls report the
+	// original build failure instead of the retirement message documented
+	// above. Clearing here — rather than reordering Migrated's checks —
+	// keeps the failed-build-without-Cleanup case honest: there the build
+	// error IS the right thing to report, and a check reorder would mask it
+	// behind "Cleanup() has run" when Cleanup never ran.
+	tmplErr = nil
 }
