@@ -530,7 +530,20 @@ var groupDims = map[string]groupDim{
 	"model":    {expr: modelFoldExpr, joins: joinModels},
 	"ip":       {expr: `COALESCE(u.client_ip, '(unknown)')`},
 	"endpoint": {expr: `u.endpoint`},
-	"session":  {expr: `COALESCE(substr(u.session_id, 1, 12), '(none)')`},
+	// #273: bucket on the FULL stored session id — exact identity, which is
+	// what "group by session" should mean. The 12-char window predated #226,
+	// when short ids were stored verbatim and a shared prefix accidentally
+	// folded readable ids of one conversation family; since #226 client ids
+	// persist as "h:"+SHA-256 digests, so the window retained only 10 hex
+	// chars = 40 bits, and two distinct sessions sharing those bits merged
+	// into one bucket. No index consequence (EQP-verified): the WHERE's
+	// ts/user predicates pick idx_usage_ts / idx_usage_user_ts and GROUP BY
+	// falls to a temp B-tree under either expression — idx_usage_session
+	// never served this query. Bucket keys are materialized per query and
+	// never persisted, so widening needs no migration: pre-#226 verbatim rows
+	// simply get finer (more correct) buckets. NULL still reads '(none)' —
+	// InsertUsage stores "" as NULL. Pinned by TestSessionBucketFullIdentity.
+	"session": {expr: `COALESCE(u.session_id, '(none)')`},
 }
 
 // groupDimFor picks the bucket dimension for a scope. The by-key label names
