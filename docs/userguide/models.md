@@ -275,9 +275,9 @@ clearing the alias hands the name back to the materializer on the next push.
 See [federation.md](federation.md) for the naming rules.
 
 **One caveat about what an alias refusal reveals (#303).** Alias uniqueness is
-global, and the uniqueness check is deliberately unscoped: it counts every
-other model's name or alias and every non-empty group's name, with no owner or
-visibility filter — a model row carries no owner of its own (ownership rides
+global, and the uniqueness check is deliberately unscoped: in its alias arm
+it counts every other model's name or alias and every non-empty group's name,
+with no owner or visibility filter — a model row carries no owner of its own (ownership rides
 the backend), and the database itself only requires an alias to be unique per
 backend, so the global namespace rule lives entirely in application code. An
 alias that collides is therefore refused with `409 "alias already in use"`
