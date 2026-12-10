@@ -272,6 +272,18 @@ ensure_user() { # username out_var -> id into $out_var via printf -v (#287)
   local name=$1 out=$2 id body
   api GET /api/admin/users body
   id=$(printf '%s' "$body" | jq -r --arg u "$name" '.users[] | select(.username==$u) | .id')
+  # Strict null-refusal guard (#305, the != null half of the :134/:204
+  # lineage; add_backend's existing-row branch is the structural twin):
+  # the -n leg OMITTED ON PURPOSE — empty legitimately means "row absent,
+  # create below". A present-but-null .id rides through jq -r as the
+  # LITERAL "null", passes the bare [ -z ] test below, and says "exists
+  # (#null)" — the audit-trail lie #296/#297 closed elsewhere. Chosen
+  # OVER the // empty source-fold: folding collapses "absent" (legal →
+  # create) into "present-but-broken" and delegates the refusal to a
+  # server-side conflict, masking the cause. User ids feed NO URL here
+  # (#305 proved the boundedness) — they ride printf -v into the
+  # --argjson allowlists, whose strict gates stay belt-and-braces.
+  [ "$id" != null ] || { say "user ${name}: existing row carries no id — refusing to pass a null-shaped id downstream"; exit 1; }
   if [ -z "$id" ]; then
     api POST /api/admin/users _api_drop \
       "$(jq -nc --arg u "$name" '{username:$u,display_name:$u,password:"demo-user-pass-1",role:"user"}')"
