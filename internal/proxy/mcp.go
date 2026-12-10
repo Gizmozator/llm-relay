@@ -8,7 +8,6 @@ package proxy
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"log"
 	"net/http"
 )
@@ -50,9 +49,9 @@ func (h *Handler) MCP(w http.ResponseWriter, r *http.Request) {
 		authError(w, err)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20+1))
+	body, err := h.readBodyBounded(w, r, 1<<20)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "could not read request body")
+		h.answerBodyReadFailure(w, r, err)
 		return
 	}
 	if len(body) > 1<<20 {

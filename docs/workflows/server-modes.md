@@ -24,7 +24,7 @@ Headless fail-fast at `config.Load`: missing/empty required vars, non-`https` `R
 
 Machine channels (`/federation/v1/*`, `/remote/v1/connect`) are TLS-gated (`RequireTLS`) on every listener: pass = `r.TLS!=nil` or (`TRUST_PROXY_HEADERS` && `TLS_PORT=0` && `X-Forwarded-Proto: https`). `TLS_PORT=0` = reverse-proxy-terminates-TLS deployment. Relay ≠ admin address enforced; TLS addr must not clash either.
 
-Wrapping (all roles): tier 3a per-IP limiter on `/v1/` only; tier 6 global shed (`RATELIMIT_GLOBAL_MAX_INFLIGHT` 1024) on both muxes; no blanket read/write timeouts (SSE survives) — per-handler deadlines.
+Wrapping (all roles): tier 3a per-IP limiter on `/v1/` only; tier 6 global shed (`RATELIMIT_GLOBAL_MAX_INFLIGHT` 1024) on both muxes; no blanket read/write timeouts (SSE survives) — per-handler deadlines. One of those deadlines is now real on the request side too (#275): the pre-routing request-body read is bounded by an idle bound (`PROXY_BODY_IDLE_TIMEOUT_SECONDS`, default 300 s, 0 = off) that resets per received chunk — a stalled upload aborts with the 400 body-read envelope and frees its slot, an honest slow-but-steady upload is never cut.
 
 ## Role axis (full server, runtime)
 
@@ -36,4 +36,4 @@ config.Load → db.Open+Migrate → `bootstrapAdmin` (first admin from `ADMIN_US
 
 ## Env quick-ref
 
-Required (server): `JWT_SECRET`. Optional: `PORT/LISTEN_ADDR`, `ADMIN_PORT/ADMIN_ADDR`, `TLS_PORT/TLS_ADDR`, `DB_PATH`, `ADMIN_USERNAME/PASSWORD` (first boot only), `TRUST_PROXY_HEADERS` (behind proxy: true — see fairness.md XFF rule), `PUBLIC_RELAY_URL`/`PUBLIC_DASHBOARD_URL` (advertised URLs, verbatim — a set value must start with `http://` or `https://` or boot fails (#227); dashboard copy-buttons + agent guide), `RATELIMIT_*` (fairness.md), headless block above. Settings (DB, not env): role, fed_name, red limit, retention, currency, version_warn → respective docs.
+Required (server): `JWT_SECRET`. Optional: `PORT/LISTEN_ADDR`, `ADMIN_PORT/ADMIN_ADDR`, `TLS_PORT/TLS_ADDR`, `DB_PATH`, `ADMIN_USERNAME/PASSWORD` (first boot only), `TRUST_PROXY_HEADERS` (behind proxy: true — see fairness.md XFF rule), `PUBLIC_RELAY_URL`/`PUBLIC_DASHBOARD_URL` (advertised URLs, verbatim — a set value must start with `http://` or `https://` or boot fails (#227); dashboard copy-buttons + agent guide), `PROXY_BODY_IDLE_TIMEOUT_SECONDS` (request-side body idle bound on every listener, default 300 s, 0 = off — #275; the same name also carries the headless connector's pump bound, see configuration.md), `RATELIMIT_*` (fairness.md), headless block above. Settings (DB, not env): role, fed_name, red limit, retention, currency, version_warn → respective docs.
