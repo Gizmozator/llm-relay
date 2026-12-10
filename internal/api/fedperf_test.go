@@ -220,6 +220,9 @@ func TestFedPerfLinkLatencyAndHost(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "memory.current"), []byte("20971520\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, "memory.stat"), []byte("inactive_file 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(dir, "memory.max"), []byte("max\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -338,6 +341,9 @@ func TestFedPerfHostBlipKeepsHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "memory.current"), []byte("20971520\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "memory.stat"), []byte("inactive_file 0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "memory.max"), []byte("max\n"), 0o644); err != nil {

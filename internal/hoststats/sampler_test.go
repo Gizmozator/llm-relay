@@ -13,7 +13,9 @@ import (
 )
 
 // writeCgroup seeds a minimal cgroup v2 dir: cpu.stat (usage_usec),
-// memory.current, and memory.max verbatim.
+// memory.current, memory.stat (inactive_file 0 — a healthy fixture must
+// not ride the #261 raw-current fallback, which now captions the reading),
+// and memory.max verbatim.
 func writeCgroup(t *testing.T, dir, usec, mem, memMax string) {
 	t.Helper()
 	cpu := "usage_usec " + usec + "\nuser " + usec + "\nsystem 0\n"
@@ -21,6 +23,9 @@ func writeCgroup(t *testing.T, dir, usec, mem, memMax string) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "memory.current"), []byte(mem+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "memory.stat"), []byte("inactive_file 0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "memory.max"), []byte(memMax+"\n"), 0o644); err != nil {

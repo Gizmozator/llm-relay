@@ -65,6 +65,7 @@ func TestFedPerfHostAvailability(t *testing.T) {
 	}
 	write("cpu.stat", "usage_usec 1000000\n")
 	write("memory.current", "20971520\n")
+	write("memory.stat", "inactive_file 0\n")
 	write("memory.max", "max\n")
 	clk := time.Date(2026, 11, 28, 14, 0, 0, 0, time.UTC)
 	smp := hoststats.New(dir, time.Minute, func() time.Time { return clk })
