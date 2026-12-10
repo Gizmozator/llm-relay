@@ -64,3 +64,20 @@ func TestMemberWeightInBoundsRejectsSubnormals(t *testing.T) {
 		}
 	}
 }
+
+// The exported floor must BE the smallest normal float64, exactly — the
+// spelling in fedmaterialize.go is a decimal literal, and a drift here would
+// silently move the whole band's lower edge. Rides with the fix (#255's
+// forced-inversion pattern, disclosed): store.MinMemberWeight does not
+// exist before it, so this leg cannot fail first.
+func TestMinMemberWeightConstant(t *testing.T) {
+	if store.MinMemberWeight != math.Float64frombits(1<<52) {
+		t.Errorf("MinMemberWeight = %v (%#016x), want the smallest normal float64 2^-1022 (%#016x)",
+			store.MinMemberWeight, math.Float64bits(store.MinMemberWeight),
+			math.Float64bits(math.Float64frombits(1<<52)))
+	}
+	if !(store.MinMemberWeight > 0 && store.MinMemberWeight < store.MaxMemberWeight) {
+		t.Errorf("band inverted: MinMemberWeight %v, MaxMemberWeight %v",
+			store.MinMemberWeight, store.MaxMemberWeight)
+	}
+}

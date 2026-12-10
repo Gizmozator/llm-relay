@@ -9,15 +9,21 @@ blank member weight seeds from that machine's last benchmark speed (a whole
 tokens/second since **#161**), so faster machines take proportionally more
 sessions. A weight is only a *relative* share, so the relay refuses one above
 **1e12** (#163): nothing a real machine produces comes near it, and a number that
-large is a misplaced decimal or a script gone wrong. The ceiling is deliberately
+large is a misplaced decimal or a script gone wrong. The mirror image is refused
+too (#238): a positive weight *smaller* than any normal number (below roughly
+2.2e-308 — a floating-point *subnormal*) would win effectively no sessions at
+all, an enabled member no request ever reaches, so it is refused as the same
+kind of typo; a deliberately tiny-but-real weight still stores, and 0 or a
+negative weight still means "seed from the benchmark". The ceiling is deliberately
 far below the point where a value becomes *unsavable* — at or above 1e21 the
 member editor cannot round-trip it at all, and because saving a group replaces
 its whole member list, one such row would make every edit fail. If a row ever
 reports its weight **out of range**, clear that field: it re-seeds from the
 benchmark. On a **borrowed** (federated) row the benchmark belongs to the
 provider, so clearing re-fails — type an explicit weight instead (#166). The
-same ceiling guards the federation wire: a peer-supplied weight above 1e12 is
-dropped at materialization rather than stored (#166).
+same bounds guard the federation wire: a peer-supplied weight outside them —
+above 1e12 or subnormal — is dropped at materialization rather than stored
+(#166, #238).
 
 **Routing** is a weighted rendezvous hash of the session id: one conversation
 is pinned to one member so each engine's prompt cache stays warm. Send a
