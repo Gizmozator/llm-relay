@@ -687,3 +687,235 @@ func TestRedLimitCommentDoesNotOverstateCancel(t *testing.T) {
 		t.Error("the non-cancellable caveat is gone — it must sit next to the deadline comment (#218)")
 	}
 }
+
+// #292: the settings-block read must bound itself the way #204 bounded the
+// ledger walk. Pre-fix the only bound was callBounded's wall-clock race:
+// the runner failed open on schedule, but the helper goroutine it
+// abandoned sat in a bare db.Query queued for a connection — the wall
+// clock freed the WAITER, not the QUERY, and the queue replayed against
+// the pool exactly when it recovered. The flight's own deadline ctx stops
+// the queued read at the deadline (database/sql honors ctx during conn
+// acquisition — stdlib, driver-independent), so the helper is gone when
+// the call returns.
+//
+// The pin is the census itself: a one-connection pool held by an open tx
+// for the whole loop, six config() calls that each outlive their deadline
+// (fail-open every time — the outcome must not move), and a goroutine
+// count afterwards. Plus a recovery leg: with the wedge removed the next
+// flight must get a FRESH deadline and answer honestly — a ctx hoisted to
+// the gate would already be expired there (the #204 poisoned-verdict
+// shape), which is the second direction this pin refuses.
+//
+// Honest about what it is: against the pre-fix code the census leg is the
+// fail-first evidence (six helpers park and the count reddens); the
+// recovery leg also passes pre-fix (no ctx to poison) — it guards the
+// fix from regressing into the shared-context shape, the same honest
+// disclosure TestRedCheckDeadlineBelongsToTheFlight carries.
+func TestRedConfigTimeoutReleasesItsHelper(t *testing.T) {
+	d := testfixture.Migrated(t, "cfgwedge292.db")
+
+	// Seed a known block so the recovery leg can prove an honest answer.
+	if err := store.PutFedRedLimitConfig(d, store.FedRedLimitConfig{
+		Limit: 42, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wedge the pool: one connection, held by a tx that stays open for the
+	// whole loop — every settings read can do is queue for it.
+	d.SetMaxOpenConns(1)
+	tx, err := d.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`SELECT 1`); err != nil {
+		t.Fatal(err)
+	}
+
+	oldTO, oldTTL := redStoreTimeout, RedTTL
+	redStoreTimeout = 80 * time.Millisecond
+	// A negative TTL makes the cache never valid: EVERY cycle must fly its
+	// own read (a positive TTL would let the later cycles hit the previous
+	// cycle's cached ok=false entry within milliseconds of the publish —
+	// the first version of this pin did exactly that and censused one
+	// helper instead of six).
+	RedTTL = -time.Millisecond
+	defer func() {
+		redStoreTimeout, RedTTL = oldTO, oldTTL
+		tx.Rollback()
+		d.SetMaxOpenConns(4)
+	}()
+
+	g := newRedGate(d)
+	runtime.GC()
+	base := runtime.NumGoroutine()
+	const cycles = 6
+	for i := 0; i < cycles; i++ {
+		if _, ok := g.config(); ok {
+			t.Fatalf("cycle %d: wedged settings read answered ok=true — the fail-open contract moved", i)
+		}
+	}
+	time.Sleep(200 * time.Millisecond) // helpers released at the deadline must be gone by now
+	runtime.GC()
+	if n := runtime.NumGoroutine(); n > base+2 {
+		t.Errorf("goroutines after %d timed-out settings reads on a wedged pool = %d, baseline %d — "+
+			"%d helpers are still parked in the bare read: the wall clock bounds the waiter, not the query (#292)",
+			cycles, n, base, n-base)
+	}
+
+	// Recovery leg: the wedge is removed, the next flight runs under a fresh
+	// deadline and must answer honestly with the seeded block.
+	tx.Rollback()
+	done := make(chan bool, 1)
+	go func() {
+		cfg, ok := g.config()
+		_ = cfg
+		done <- ok
+	}()
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Error("recovered settings read failed — the flight after a timeout never got its honest answer (#292)")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the pool never recovered after the wedge was removed — a timed-out settings read is still queuing for its connection (#292)")
+	}
+}
+
+// #292, the healthy direction of the singleflight interaction: N concurrent
+// misses on the settings block collapse into ONE real read, and every
+// waiter receives the SAME published entry — the flight (and its ctx) is
+// shared by construction, never per-waiter, which is the property the
+// adjudication rests on when it says a waiter cannot fail the read for
+// the others. Green at birth against the pre-fix code too (the collapse
+// predates the ctx — the honest disclosure TestRedCheckDeadlineBelongsToTheFlight
+// carries); its teeth are protecting the conversion from regressing into a
+// stampede and pinning the published-entry integrity. Shape mirrors
+// TestRedVerdictSingleflight.
+func TestRedConfigSingleflightSharesOneRead(t *testing.T) {
+	d := testfixture.Migrated(t, "cfgsf292.db")
+	if err := store.PutFedRedLimitConfig(d, store.FedRedLimitConfig{
+		Limit: 42, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow7D}); err != nil {
+		t.Fatal(err)
+	}
+
+	g := newRedGate(d)
+	const n = 8
+	var calls atomic.Int32
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	// The first REAL read announces itself and holds the slot inside the
+	// bounded call; every other caller has already arrived at config() by
+	// then, so with dedupe intact they all park on the runner's channel
+	// and exactly ONE read ever runs. With the collapse broken, calls == n.
+	redConfigProbe = func() {
+		if calls.Add(1) == 1 {
+			started <- struct{}{}
+			<-release
+		}
+	}
+	defer func() { redConfigProbe = nil }()
+
+	var wg sync.WaitGroup
+	arrived := make(chan struct{}, n)
+	results := make(chan store.FedRedLimitConfig, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			arrived <- struct{}{}
+			cfg, ok := g.config()
+			if !ok {
+				t.Errorf("settings waiter got ok=false on a healthy store")
+			}
+			results <- cfg
+		}()
+	}
+	for i := 0; i < n; i++ {
+		<-arrived
+	}
+	<-started // the one runner is inside the read, holding the slot
+	close(release)
+	wg.Wait()
+	close(results)
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("settings reads = %d, want 1 (stampede: the settings singleflight broke)", got)
+	}
+	for cfg := range results {
+		if cfg.Limit != 42 || cfg.Unit != store.FedRedUnitEUR || cfg.Window != store.FedRedWindow7D {
+			t.Errorf("waiter received %+v, want the seeded block — the published entry diverged per waiter", cfg)
+		}
+	}
+	g.mu.Lock()
+	slot := g.cfgCall
+	g.mu.Unlock()
+	if slot != nil {
+		t.Error("cfgCall slot left registered after the flight — later callers would park forever")
+	}
+}
+
+// #292 fix-forward (review item): the verdict cooldown arms off the ERROR
+// CLASS, and the class is decided INSIDE the bounded call — the #204/#218
+// re-tag turns a store-side context.DeadlineExceeded into errBoundedTimeout
+// so the publish defer's errors.Is sees the stall class and arms g.cool[id].
+// This pin drives runCheck DIRECTLY with a check whose injected
+// context.DeadlineExceeded lands IMMEDIATELY and asserts the arm.
+//
+// Why the injected error makes the select ordering STRUCTURAL: callBounded
+// races fn's result against a redStoreTimeout wall (default 10 s). The
+// injected error returns microseconds after the helper spawns, so the done
+// channel lands long before the wall can — the race is decided, not
+// scheduled. The pin is doubly safe: on the shipped code BOTH orderings
+// arm the cooldown (done-win → the re-tagged class; the absurd ≥10 s
+// freeze in which the wall wins → errBoundedTimeout straight from
+// callBounded), so its verdict never rests on elapsed time. On the M6
+// mutant (the runCheck re-tag dropped) the done-win path hands the defer a
+// RAW context.DeadlineExceeded, errors.Is(err, errBoundedTimeout) fails,
+// cool[id] stays unarmed — and every subsequent request during a sustained
+// stall spawns a fresh doomed runner, the #40 feedback loop
+// TestRedTimeoutCooldownSuppressesRunners documents. The real-stall census
+// runs showed the wall winning 6/6: the deadline-first inversion this pin
+// exercises is rare, structurally possible, and unreachable by any
+// wedge-based test (those always let the wall win).
+//
+// Zero sleeps, zero timers, zero randomness in the verdict: the existence
+// of g.cool[id] on a freshly built gate can only have been set by THIS
+// call. The companion assertions (fail-open answer, closed channel, cleared
+// slot) are the sibling pins' wedge hygiene, timing-free.
+func TestRedDeadlineErrorArmsTheCooldown(t *testing.T) {
+	d := testfixture.Migrated(t, "cooldownarm292.db")
+	g := newRedGate(d)
+
+	const id = int64(777)
+	ch := make(chan struct{})
+	g.mu.Lock()
+	g.inflight[id] = ch // registered the way verdictKeyed does before the flight
+	g.mu.Unlock()
+
+	retry, blocked := g.runCheck(id,
+		store.FedRedLimitConfig{Limit: 0, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D},
+		ch,
+		func(ctx context.Context) (bool, time.Duration, error) {
+			return false, 0, context.DeadlineExceeded // the flight's deadline aborted the query
+		})
+	if retry != 0 || blocked {
+		t.Errorf("deadline-aborted check = (%v,%v), want fail-open (0,false)", retry, blocked)
+	}
+	select {
+	case <-ch:
+	default:
+		t.Error("waiters' channel not closed — the flight wedged instead of publishing its failure")
+	}
+	g.mu.Lock()
+	_, armed := g.cool[id]
+	inflight := len(g.inflight)
+	g.mu.Unlock()
+	if !armed {
+		t.Fatal("a context.DeadlineExceeded out of the store call did NOT arm the cooldown: " +
+			"errors.Is(err, errBoundedTimeout) failed on the raw class — a sustained stall would " +
+			"spawn a fresh doomed runner per request (#40 class; guarded by the #204/#218 re-tag)")
+	}
+	if inflight != 0 {
+		t.Errorf("inflight slot left registered after the failed flight (%d)", inflight)
+	}
+}

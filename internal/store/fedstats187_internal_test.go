@@ -172,6 +172,18 @@ var fedStatsReads = []struct {
 		}
 		return 0, err
 	}},
+	// #292: the red-limit SETTINGS block behind the proxy's config flight.
+	// The block has no rows to fold, so this entry's teeth are the
+	// error-class leg alone: a cancelled ctx must come back
+	// context.Canceled, never the (defaults, nil) that reads as "the
+	// admin configured off/EUR/30d". The seeded-block variant lives in
+	// fedredlimit_test.go's own pin, where the store call can be seeded
+	// BEFORE the pool is wedged (this table's runs happen with the sole
+	// connection already held, so a seed here would queue forever).
+	{"GetFedRedLimitConfig", func(ctx context.Context, d *sql.DB) (int, error) {
+		_, err := GetFedRedLimitConfig(ctx, d)
+		return 0, err
+	}},
 }
 
 // pool1DB opens a migrated database whose pool is ONE connection — the
@@ -425,6 +437,11 @@ var fedStatsQueryShape = []struct {
 	// re-introduced into the totals fold would compile, look converted and
 	// hold a pooled connection past its deadline exactly like #204's original.
 	{"fedredlimit.go", "FedRedCheck", 1, "FedUserTotals(ctx, "},
+	// #292: the settings block behind the same gate — the config flight's
+	// own deadline-bound ctx must reach its one query, and the file's bare
+	// read is converted, not excepted: a read two HTTP handlers AND the
+	// proxy gate wait on can never earn a bareQueryExceptions line.
+	{"fedredlimit.go", "GetFedRedLimitConfig", 1, ""},
 	{"peering.go", "FedPeerRedCheck", 2, ""},
 	{"hubconns.go", "ListHubConnections", 1, ""},
 	{"hubconns.go", "HubConnectionByID", 1, ""},
@@ -492,6 +509,14 @@ var pooledQueryPatterns = []string{"db.Query(", "db.QueryRow(", "q.Query(", "q.Q
 // converted, so delete the line).
 var bareQueryExceptions = map[string]map[string]string{
 	"fedperf.go": {}, "fedown.go": {}, "fedserverowned.go": {}, "userlabel.go": {},
+	// #292: fedredlimit.go joins the sweep. Its one bare pooled read —
+	// GetFedRedLimitConfig, awaited by two admin handlers AND the proxy's
+	// settings flight — is the ticket's conversion target; the empty
+	// exception set is the claim the fix must make true (a read an HTTP
+	// handler waits on can never earn an exception line: that is this
+	// registry's own criterion). PutFedRedLimitConfig's tx forms are
+	// outside the scanned patterns by design (a tx owns its connection).
+	"fedredlimit.go": {},
 	"fedstats.go": {
 		"FedPeerModel": "its only production caller is the federation transit path (internal/fed/serve.go), which has no request ctx to hand it",
 		// #239: the same class, reached by delegation instead of a literal
@@ -547,7 +572,7 @@ func funcNameAt(src string, line int) string {
 // a read a handler waits on.
 func TestFedStatsFilesHaveNoBareQueries(t *testing.T) {
 	for _, file := range []string{"fedperf.go", "fedown.go", "fedserverowned.go",
-		"fedstats.go", "userlabel.go", "peering.go", "hubconns.go"} {
+		"fedredlimit.go", "fedstats.go", "userlabel.go", "peering.go", "hubconns.go"} {
 		file := file
 		except := bareQueryExceptions[file]
 		t.Run(file, func(t *testing.T) {

@@ -114,9 +114,20 @@ func validFedRedLimit(l float64) bool {
 // read may not be three implicit transactions either: a PUT committing
 // between separate GetSetting calls could serve exactly the torn block the
 // write side refuses to create.
-func GetFedRedLimitConfig(db *sql.DB) (FedRedLimitConfig, error) {
+//
+// #292: ctx-first like every federation read since #187, and the callers
+// split by who waits. The admin handlers pass the request ctx: a config
+// SELECT loses nothing to cancellation (no ledger row, no credit leg —
+// #239's harm judgment does not transfer), so a hung-up admin fails fast
+// instead of parking a pooled connection. The proxy's settings flight
+// passes its RUNNER'S deadline-bound context, never a waiter's: every
+// concurrent caller shares the one published entry, so a disconnected
+// reader must not be able to fail the read for the others — #187's reason
+// for keeping the verdict off the request path, and FedRedCheck's contract
+// for the ledger walk, both stand here unchanged.
+func GetFedRedLimitConfig(ctx context.Context, db *sql.DB) (FedRedLimitConfig, error) {
 	out := FedRedLimitConfig{Limit: FedRedOff, Unit: FedRedUnitEUR, Window: FedRedWindow30D}
-	rows, err := db.Query(`SELECT key, value FROM settings WHERE key IN (?, ?, ?)`,
+	rows, err := db.QueryContext(ctx, `SELECT key, value FROM settings WHERE key IN (?, ?, ?)`,
 		SettingFedRedLimit, SettingFedRedUnit, SettingFedRedWindow)
 	if err != nil {
 		return out, err

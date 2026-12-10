@@ -20,7 +20,7 @@ import (
 // {"limit":-1,"unit":"eur","window":"30d"} — the documented defaults when
 // nothing was stored yet (off, display currency, rolling 30 days).
 func (s *Server) AdminGetFedRedLimit(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
-	cfg, err := store.GetFedRedLimitConfig(s.DB)
+	cfg, err := store.GetFedRedLimitConfig(r.Context(), s.DB)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
@@ -74,7 +74,7 @@ func (s *Server) AdminPutFedRedLimit(w http.ResponseWriter, r *http.Request, c *
 	s.audit(c, "federation.redlimit", "instance",
 		fmt.Sprintf("limit=%s unit=%s window=%s",
 			strconv.FormatFloat(block.Limit, 'g', -1, 64), block.Unit, block.Window))
-	cfg, err := store.GetFedRedLimitConfig(s.DB)
+	cfg, err := store.GetFedRedLimitConfig(r.Context(), s.DB)
 	if err != nil {
 		// Committed-but-unreadable: degraded, not failed. The validated
 		// block is exactly what persisted, so it is the honest response;

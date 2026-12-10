@@ -3,11 +3,17 @@
 package api_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"llm-relay/internal/auth"
 )
 
 type redLimitView struct {
@@ -248,5 +254,70 @@ func TestUserFedRedExemptAPI(t *testing.T) {
 			t.Errorf("PATCH %s → %d, want 400", bad, resp.StatusCode)
 		}
 		resp.Body.Close()
+	}
+}
+
+// #292: the admin red-limit handlers await the settings read on the
+// request's OWN context — a departed admin must not cost a pooled
+// connection. Pre-fix the read took a bare *sql.DB and could not be
+// cancelled: with the pool wedged, the handler parked forever (the
+// hung-handler wait class this ticket's adjudication covers). Post-fix
+// the cancelled request ctx stops the read at once (database/sql honors
+// ctx during conn acquisition) and the handler answers its error path.
+//
+// The second arm is a source needle over BOTH call sites, disclosed as
+// shape-by-necessity: the PUT's own write (deliberately untouched — it is
+// a tx form outside the sweep's patterns and outside this ticket's
+// sanctioned outcomes) would wedge on the same pool before the echo read
+// is ever reached, so the echo site cannot be driven behaviourally
+// through a wedged pool. The needle fails closed on either site drifting
+// back to a bare or Background read.
+func TestAdminRedLimitHandlersHonourCancelledRequest(t *testing.T) {
+	e := newTestEnv(t, http.NotFoundHandler())
+
+	// Wedge the pool: one connection, held open by a tx — any read that
+	// cannot be cancelled parks on it forever.
+	e.db.SetMaxOpenConns(1)
+	tx, err := e.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`SELECT 1`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		tx.Rollback()
+		e.db.SetMaxOpenConns(4)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // departed before the handler began
+
+	// Needle first so BOTH arms fail visibly on a pre-fix tree: the
+	// behavioural arm below ends the test when it hangs.
+	b, err := os.ReadFile("fedredlimit.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(b), "store.GetFedRedLimitConfig(r.Context(), s.DB)"); n != 2 {
+		t.Errorf("red-limit call sites passing the request ctx = %d, want 2 — a site left on a bare or Background read parks a departed admin's connection (#292)", n)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/admin/federation/redlimit", nil)
+	req = req.WithContext(ctx)
+	w := httptest.NewRecorder()
+
+	done := make(chan struct{}, 1)
+	go func() {
+		e.api.AdminGetFedRedLimit(w, req, &auth.Claims{})
+		done <- struct{}{}
+	}()
+	select {
+	case <-done:
+		if resp := w.Result(); resp.StatusCode != http.StatusInternalServerError {
+			t.Errorf("cancelled GET = %d, want 500 — the read failed on the cancelled ctx and the handler said so", resp.StatusCode)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("AdminGetFedRedLimit hung on a cancelled request with the pool wedged — the settings read ignores the request ctx (#292)")
 	}
 }
