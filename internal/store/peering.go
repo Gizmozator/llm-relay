@@ -851,9 +851,12 @@ type ShareCandidate struct {
 // local-only rule SetPeerLinkShare enforces at the write door, so the
 // editor can never offer a row the save would refuse.
 func PeerLinkShareCandidates(ctx context.Context, db *sql.DB) (models, groups []ShareCandidate, err error) {
+	// #298: m.id secondary — cross-backend name twins must not reshuffle
+	// the editor's inventory between loads. (The groups leg orders by
+	// model_groups.name, globally UNIQUE since 0010 — cannot tie.)
 	mrows, err := db.QueryContext(ctx, `SELECT m.id, m.name, m.enabled FROM models m
 		JOIN backends b ON b.id=m.backend_id
-		WHERE NOT (`+syntheticWhereB+`) ORDER BY m.name`)
+		WHERE NOT (`+syntheticWhereB+`) ORDER BY m.name, m.id`)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -895,8 +898,10 @@ func PeerLinkShareCandidates(ctx context.Context, db *sql.DB) (models, groups []
 // cascade makes that impossible through this API, but a hand-edited DB must
 // not 500 the editor.
 func PeerLinkSharedRows(ctx context.Context, db *sql.DB, linkID int64) (models, groups []ShareCandidate, err error) {
+	// #298: m.id secondary — the share PK scan delivers the tie in id
+	// order today, but the listing must not depend on that plan.
 	mrows, err := db.QueryContext(ctx, `SELECT m.id, m.name, m.enabled FROM models m
-		JOIN peering_share_models s ON s.model_id=m.id WHERE s.link_id=? ORDER BY m.name`, linkID)
+		JOIN peering_share_models s ON s.model_id=m.id WHERE s.link_id=? ORDER BY m.name, m.id`, linkID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -971,12 +976,15 @@ func PeerLinkSharesModel(ctx context.Context, db *sql.DB, linkID, modelID int64)
 // <partner-slug>/<model>. Do NOT delete the blanking as dead code — the
 // LEFT JOIN users o is what feeds c.Owner.
 func PeerLinkShareModels(db *sql.DB, linkID int64) ([]CatalogShareableModel, error) {
+	// #298: m.id secondary — the push set must not reorder same-name
+	// rows between builds (the share-PK scan delivers id order today;
+	// the contract now lives in the query text, not the plan).
 	rows, err := db.Query(`SELECT `+catalogModelCols+` FROM models m
 		JOIN backends b ON b.id=m.backend_id
 		LEFT JOIN users o ON o.id=b.owner_user_id
 		JOIN peering_share_models s ON s.model_id=m.id
 		WHERE s.link_id=? AND m.enabled=1 AND b.enabled=1 AND NOT (`+syntheticWhereB+`)
-		ORDER BY m.name`, linkID)
+		ORDER BY m.name, m.id`, linkID)
 	if err != nil {
 		return nil, err
 	}
