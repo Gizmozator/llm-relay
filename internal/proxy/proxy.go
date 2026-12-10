@@ -81,6 +81,19 @@ type Handler struct {
 	// requests at once, the rest wait in a per-row FIFO queue with an owner
 	// fast-pass. nil = gate off entirely (pass-through, unchanged).
 	Admission *admission.Manager
+	// BodyIdle bounds silence during the PRE-ROUTING request-body read
+	// (ticket #275): every generation route buffers the caller's body
+	// before routing, and with no server-level ReadTimeout (SSE doctrine,
+	// cmd/llm-relay/main.go) a client that sends headers and then stalls
+	// mid-body would pin its handler goroutine and connection
+	// indefinitely — maxBody caps size, not time. When > 0 the read
+	// re-arms an idle deadline per received chunk (the SAME knob as the
+	// edge response pump's inter-byte silence,
+	// PROXY_BODY_IDLE_TIMEOUT_SECONDS): an honest slow-but-steady upload
+	// survives any total duration, silence past the bound aborts the
+	// request and frees the slot. <= 0 disables the bound (pre-#275
+	// behaviour). Wired from config in main; tests set it directly.
+	BodyIdle time.Duration
 }
 
 func New(db *sql.DB, rec *usage.Recorder, trustProxyHeaders bool) *Handler {
