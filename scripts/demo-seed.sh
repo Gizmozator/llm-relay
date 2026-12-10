@@ -223,23 +223,29 @@ add_backend() { # name url out_var -> id into $out_var via printf -v (#287)
 sync_models() { # backend_id backend_name model_id... (server skips existing names)
   local id=$1 bname=$2
   shift 2
-  local list resp created m mid
+  local list resp created m
   list=$(printf '%s\n' "$@" | jq -Rn '[inputs]')
   api POST "/api/admin/backends/${id}/models" resp "$(jq -nc --argjson m "$list" '{model_ids:$m}')"
   # The sync answers 201 {"created":[...]} and silently SKIPS ids already
   # present — throwing the body away made "created 7" and "created nothing
   # because the engine advertises different names" indistinguishable
-  # (#137). Report the count, then resolve every requested name: model_id's
-  # OWN strict gate (#296) IS the assert — it names the backend/model and
-  # exits before printf -v, so $mid is always valid when control returns and
-  # a consumer-side [-z] re-check could never fire; that duplicate carried a
-  # competing second message for one failure and is gone (#300). The call
-  # stays in DIRECT context (#287): a $( ) capture would swallow an api()
-  # failure and misreport it as a missing model.
+  # (#137). Report the count, then resolve every requested name through
+  # model_id, whose OWN strict gate (#296) IS the assert at THIS site: it
+  # names the backend/model and exits before printf -v, so the resolved id
+  # (dropped into _api_drop, this script's throwaway out-var idiom) is
+  # always valid when control returns. The consumer-side [-z] re-check
+  # that used to stand here had no reachable state left to catch and would
+  # have spoken a SECOND message for model_id's one failure — dropped for
+  # drift resistance (#300). Scope of the drop: THIS site only. The sibling
+  # gates below stay per the #296/#297 belt-and-braces stance — they
+  # re-assert at the point of consumption, resist drift in the resolver
+  # chain, and keep an honest named message if one ever fires. The model_id
+  # call stays in DIRECT context (#287): a $( ) capture would swallow an
+  # api() failure and misreport it as a missing model.
   created=$(printf '%s' "$resp" | jq -r '.created | length' 2>/dev/null || echo '?')
   say "backend ${bname}: sync created ${created} new row(s)"
   for m in "$@"; do
-    model_id "$bname" "$m" mid
+    model_id "$bname" "$m" _api_drop
   done
 }
 
