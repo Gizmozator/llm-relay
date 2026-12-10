@@ -134,151 +134,186 @@ TOKEN=$(printf '%s' "$login_body" | jq -r .token 2>/dev/null || true)
 [ -n "$TOKEN" ] && [ "$TOKEN" != null ] || { say "login failed for ${ADMIN_USER} (no token in the 2xx body?)"; exit 1; }
 say "logged in to ${RELAY_URL}"
 
-# api METHOD PATH [JSON_BODY] — prints the response body on stdout; any
-# non-2xx (or transport failure) prints status + body to stderr and aborts.
-# The old `curl -fsS` shape threw every validation message away and died
-# with exit 22 under set -e, so a rejected PATCH gave no clue which call or
-# why; and an empty $3 — exactly what a failed $(jq ...) substitution
-# produces — silently downgraded to a bodyless request (#137, reusing
+# api METHOD PATH OUT_VAR [JSON_BODY] — stores the 2xx response body in
+# $OUT_VAR via printf -v; any non-2xx (or transport failure) prints status +
+# body to stderr and aborts. The OUT_VAR shape follows e2e-federation.sh's
+# api() (#287): a response must NEVER cross a $( ) boundary — a substitution
+# subshell ignores errexit, so an api() that exits there returns a swallowed
+# status and the run continues with an empty id (the #253 reviewer's live
+# cascade: misleading "created (#)" lines, a malformed /backends//models
+# URL). Pass DROP when the body is unread. History: the old `curl -fsS` shape
+# threw every validation message away and died with exit 22 under set -e, so
+# a rejected PATCH gave no clue which call or why; and an empty body —
+# exactly what a failed $(jq ...) substitution produces — silently
+# downgraded to a bodyless request, a guard kept below (#137, reusing
 # e2e-federation.sh's req shape).
 api() {
-  local method=$1 path=$2 body=${3-} r code
+  # Internals avoid caller-visible out-var names (payload, not body): a
+  # printf -v into a name that collides with a local here would write the
+  # LOCAL and leave the caller's variable unbound under set -u (#287 dry run).
+  local method=$1 path=$2 out=$3 payload=${4-} r code
   case "$method" in
     POST|PATCH|PUT)
-      [ -n "$body" ] || { say "api: $method $path called with an empty body (failed jq substitution?)"; exit 1; }
+      [ -n "$payload" ] || { say "api: $method $path called with an empty body (failed jq substitution?)"; exit 1; }
       ;;
   esac
   local args=(-sS -m 25 -X "$method" -H "Authorization: Bearer ${TOKEN}" \
     -H 'Content-Type: application/json' -w '\n%{http_code}')
   # if-form, not `[ -n ] && ...`: a false test as the last command of the
   # function body would trip set -e on every bodyless GET.
-  if [ -n "$body" ]; then args+=(--data "$body"); fi
+  if [ -n "$payload" ]; then args+=(--data "$payload"); fi
   r=$(curl "${args[@]}" "${RELAY_URL}${path}") || { say "api: transport failure: $method $path"; exit 1; }
   code=${r##*$'\n'}
   case "$code" in
-    2??) printf '%s' "${r%$'\n'*}" ;;
+    2??) printf -v "$out" '%s' "${r%$'\n'*}" ;;
     *)
       say "api: $method $path → HTTP $code: $(printf '%s' "${r%$'\n'*}" | head -c 300)"
       exit 1
       ;;
   esac
 }
+DROP='' # scratch out-var target for api() responses nobody reads
 
-backend_id() { # name -> id ("" when absent)
-  api GET /api/admin/backends | jq -r --arg n "$1" '.backends[] | select(.name==$n) | .id'
-}
-
-add_backend() { # name url -> id
-  local name=$1 url=$2 id
-  id=$(backend_id "$name")
+add_backend() { # name url out_var -> id into $out_var via printf -v (#287)
+  local name=$1 url=$2 out=$3 body id
+  api GET /api/admin/backends body
+  id=$(printf '%s' "$body" | jq -r --arg n "$name" '.backends[] | select(.name==$n) | .id')
   if [ -n "$id" ]; then
     # Re-point the existing row at THIS run's engine (#137): a re-run with
     # different MOCK_PORT_* (or a backend left behind by an earlier run)
     # must not keep syncing from a dead or hijacked old port.
-    api PATCH "/api/admin/backends/${id}" "$(jq -nc --arg u "$url" '{base_url:$u}')" >/dev/null
+    api PATCH "/api/admin/backends/${id}" DROP "$(jq -nc --arg u "$url" '{base_url:$u}')"
     say "backend ${name} exists (#${id}), base_url re-pointed to ${url}"
   else
-    id=$(api POST /api/admin/backends \
-      "$(jq -nc --arg n "$name" --arg u "$url" '{name:$n,base_url:$u}')" | jq -r .id)
+    api POST /api/admin/backends body \
+      "$(jq -nc --arg n "$name" --arg u "$url" '{name:$n,base_url:$u}')"
+    id=$(printf '%s' "$body" | jq -r '.id')
+    # Validate in the main shell right after the call: a 2xx without an id
+    # must not ride on as a "created (#null)" line (#287; the :134 TOKEN idiom).
+    [ -n "$id" ] && [ "$id" != null ] || { say "backend ${name}: create answer carried no id"; exit 1; }
     say "backend ${name} created (#${id})"
   fi
-  printf '%s' "$id"
+  printf -v "$out" '%s' "$id"
 }
 
 sync_models() { # backend_id backend_name model_id... (server skips existing names)
   local id=$1 bname=$2
   shift 2
-  local list resp created m
+  local list resp created m mid
   list=$(printf '%s\n' "$@" | jq -Rn '[inputs]')
-  resp=$(api POST "/api/admin/backends/${id}/models" "$(jq -nc --argjson m "$list" '{model_ids:$m}')")
+  api POST "/api/admin/backends/${id}/models" resp "$(jq -nc --argjson m "$list" '{model_ids:$m}')"
   # The sync answers 201 {"created":[...]} and silently SKIPS ids already
   # present — throwing the body away made "created 7" and "created nothing
   # because the engine advertises different names" indistinguishable
   # (#137). Report the count, then assert every requested name resolves so
-  # the error names the backend/model that is missing.
+  # the error names the backend/model that is missing. The assert calls
+  # model_id in DIRECT context (#287): in a $( ) inside the [ ] test, an api()
+  # failure would be swallowed and misreported as a missing model.
   created=$(printf '%s' "$resp" | jq -r '.created | length' 2>/dev/null || echo '?')
   say "backend ${bname}: sync created ${created} new row(s)"
   for m in "$@"; do
-    if [ -z "$(model_id "$bname" "$m")" ]; then
+    model_id "$bname" "$m" mid
+    if [ -z "$mid" ]; then
       say "model ${m} did not resolve on ${bname} after sync — the engine does not advertise it?"
       exit 1
     fi
   done
 }
 
-model_id() { # backend_name model_name -> id
-  api GET /api/admin/models \
-    | jq -r --arg b "$1" --arg n "$2" '.models[] | select(.backend_name==$b and .name==$n) | .id'
+model_id() { # backend_name model_name out_var -> row id via printf -v ("" when absent)
+  local body id
+  api GET /api/admin/models body
+  id=$(printf '%s' "$body" | jq -r --arg b "$1" --arg n "$2" '.models[] | select(.backend_name==$b and .name==$n) | .id')
+  printf -v "$3" '%s' "$id"
 }
 
 patch_model() { # id json
-  api PATCH "/api/admin/models/$1" "$2" >/dev/null
+  api PATCH "/api/admin/models/$1" DROP "$2"
 }
 
-ensure_user() { # username -> id
-  local name=$1 id
-  id=$(api GET /api/admin/users | jq -r --arg u "$name" '.users[] | select(.username==$u) | .id')
+ensure_user() { # username out_var -> id into $out_var via printf -v (#287)
+  local name=$1 out=$2 id body
+  api GET /api/admin/users body
+  id=$(printf '%s' "$body" | jq -r --arg u "$name" '.users[] | select(.username==$u) | .id')
   if [ -z "$id" ]; then
-    api POST /api/admin/users \
-      "$(jq -nc --arg u "$name" '{username:$u,display_name:$u,password:"demo-user-pass-1",role:"user"}')" >/dev/null
-    id=$(api GET /api/admin/users | jq -r --arg u "$name" '.users[] | select(.username==$u) | .id')
+    api POST /api/admin/users DROP \
+      "$(jq -nc --arg u "$name" '{username:$u,display_name:$u,password:"demo-user-pass-1",role:"user"}')"
+    api GET /api/admin/users body
+    id=$(printf '%s' "$body" | jq -r --arg u "$name" '.users[] | select(.username==$u) | .id')
+    # Validate in the main shell right after the re-read: an empty id here
+    # used to flow into later jq --argjson bodies (#287, B.101 residual class).
+    [ -n "$id" ] && [ "$id" != null ] || { say "user ${name}: create+re-read answer carried no id"; exit 1; }
     say "user ${name} created (#${id})"
   else
     say "user ${name} exists (#${id})"
   fi
-  printf '%s' "$id"
+  printf -v "$out" '%s' "$id"
 }
 
 # ---- backends + sync --------------------------------------------------------
-BOX_A=$(add_backend demo-box-a "http://127.0.0.1:${MOCK_PORT_A}")
-BOX_B=$(add_backend demo-box-b "http://127.0.0.1:${MOCK_PORT_B}")
+# Direct-context calls (#287): ids arrive via printf -v, never a $( ) capture.
+add_backend demo-box-a "http://127.0.0.1:${MOCK_PORT_A}" BOX_A
+add_backend demo-box-b "http://127.0.0.1:${MOCK_PORT_B}" BOX_B
 sync_models "$BOX_A" demo-box-a "${MODELS_A[@]}"
 sync_models "$BOX_B" demo-box-b "${MODELS_B[@]}"
 say "models synced"
 
 # ---- users ------------------------------------------------------------------
-ALICE=$(ensure_user alice)
-BOB=$(ensure_user bob)
-CAROL=$(ensure_user carol)
+ensure_user alice ALICE
+ensure_user bob BOB
+ensure_user carol CAROL
 
 # ---- the group: pool the duplicate-name pair --------------------------------
 GROUP_NAME=qwen3-coder-pool
-QWEN_A=$(model_id demo-box-a qwen3-coder-32b)
-QWEN_B=$(model_id demo-box-b qwen3-coder-32b)
+model_id demo-box-a qwen3-coder-32b QWEN_A
+model_id demo-box-b qwen3-coder-32b QWEN_B
 # The members PATCH below feeds these ids to jq --argjson: an unresolved row
 # (sync asserted them minutes ago — an out-of-band delete is the likely
 # cause) would hand jq an EMPTY string and die with a raw parse error plus
 # api()'s generic "empty body" complaint, naming neither model (#253).
 [ -n "$QWEN_A" ] && [ -n "$QWEN_B" ] || { say "group members: qwen3-coder-32b did not resolve on demo-box-a/demo-box-b — deleted mid-run?"; exit 1; }
-GID=$(api GET /api/admin/groups | jq -r --arg g "$GROUP_NAME" '.groups[] | select(.name==$g) | .id')
+# GROUP_LIST, NOT GROUPS: bash predefines GROUPS as its group-id ARRAY, and
+# printf -v into an array name fails rc=1 — a silent set -e death (#287 dry run).
+api GET /api/admin/groups GROUP_LIST
+GID=$(printf '%s' "$GROUP_LIST" | jq -r --arg g "$GROUP_NAME" '.groups[] | select(.name==$g) | .id')
 if [ -z "$GID" ]; then
-  GID=$(api POST /api/admin/groups "$(jq -nc --arg g "$GROUP_NAME" '{name:$g}')" | jq -r .id)
+  api POST /api/admin/groups GROUP_LIST "$(jq -nc --arg g "$GROUP_NAME" '{name:$g}')"
+  GID=$(printf '%s' "$GROUP_LIST" | jq -r '.id')
+  [ -n "$GID" ] && [ "$GID" != null ] || { say "group ${GROUP_NAME}: create answer carried no id"; exit 1; }
   say "group ${GROUP_NAME} created (#${GID})"
 else
   say "group ${GROUP_NAME} exists (#${GID})"
 fi
 # Members first (weights explicit so the demo does not depend on bench
 # data), then enable — an empty group cannot be enabled, so order matters.
-api PATCH "/api/admin/groups/${GID}" \
+api PATCH "/api/admin/groups/${GID}" DROP \
   "$(jq -nc --argjson a "$QWEN_A" --argjson b "$QWEN_B" \
-    '{members:[{model_id:$a,weight:40,position:0},{model_id:$b,weight:25,position:1}]}')" >/dev/null
-api PATCH "/api/admin/groups/${GID}" '{"enabled":true}' >/dev/null
+    '{members:[{model_id:$a,weight:40,position:0},{model_id:$b,weight:25,position:1}]}')"
+api PATCH "/api/admin/groups/${GID}" DROP '{"enabled":true}'
 say "group ${GROUP_NAME} pools #${QWEN_A} + #${QWEN_B} and is enabled"
 
 # ---- prices / context / speeds on a few rows --------------------------------
 # Prices are micro-currency per 1M: 200000 = 0.2 per 1M.
 patch_model "$QWEN_A" '{"price_in":500000,"price_out":2000000,"context_length":32768,"bench_tok_per_s":18.2,"bench_pp_tok_per_s":620,"concurrency_limit":2}'
 patch_model "$QWEN_B" '{"price_in":450000,"price_out":1800000,"context_length":32768,"bench_tok_per_s":21.0,"bench_pp_tok_per_s":700,"concurrency_limit":3}'
-LLAMA=$(model_id demo-box-a llama-3.1-8b-instruct)
+model_id demo-box-a llama-3.1-8b-instruct LLAMA
 patch_model "$LLAMA" '{"price_in":200000,"price_out":600000,"context_length":131072,"bench_tok_per_s":42.5,"bench_pp_tok_per_s":900}'
-GEMMA=$(model_id demo-box-a gemma-3-27b-it-instruct-vision-multilingual-finetune-merged-export-v3)
+model_id demo-box-a gemma-3-27b-it-instruct-vision-multilingual-finetune-merged-export-v3 GEMMA
 patch_model "$GEMMA" '{"price_in":100000,"price_out":300000,"context_length":131072,"busy_threshold_pct":90}'
-SOLAR=$(model_id demo-box-a solar-pro-preview)
+model_id demo-box-a solar-pro-preview SOLAR
 patch_model "$SOLAR" '{"enabled":false}'
 say "prices, contexts and speeds set; solar-pro-preview disabled"
 
 # ---- a user allowlist on one model ------------------------------------------
-CMDR=$(model_id demo-box-a command-r-plus)
+model_id demo-box-a command-r-plus CMDR
+# The named-guard funnel for the --argjson ids below — the B.101 sibling
+# residual this ticket closes (#287): an unresolved user id would hand jq an
+# EMPTY string and die with a raw parse error plus api()'s generic "empty
+# body" complaint, naming neither user. Reachability is lower than the qwen
+# path (ensure_user created these moments ago; an out-of-band delete is the
+# likely cause), which is exactly why the message has to be honest when it
+# fires — same funnel as the group-members guard above (#253).
+[ -n "$ALICE" ] && [ -n "$BOB" ] || { say "allowlist: alice/bob user ids did not resolve — deleted mid-run?"; exit 1; }
 patch_model "$CMDR" "$(jq -nc --argjson a "$ALICE" --argjson b "$BOB" \
   '{fed_visibility:"allowlist",fed_user_ids:[$a,$b],price_in:300000,price_out:1200000,context_length:204800}')"
 say "command-r-plus shared with alice+bob only"
@@ -287,6 +322,8 @@ say "command-r-plus shared with alice+bob only"
 # concurrency_limit is the queue the fast-pass jumps, so arm it first;
 # fastpass_limit stays unset (0 = dynamic off) — it may not exceed the gate.
 patch_model "$LLAMA" '{"concurrency_limit":4}'
+# B.101 sibling residual (#287), same funnel as the allowlist guard above.
+[ -n "$CAROL" ] || { say "fastpass: carol user id did not resolve — deleted mid-run?"; exit 1; }
 patch_model "$LLAMA" "$(jq -nc --argjson c "$CAROL" \
   '{fastpass_mode:"allowlist",fastpass_user_ids:[$c]}')"
 say "llama-3.1-8b-instruct fast-passes carol"
