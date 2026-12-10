@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import Chart from 'chart.js/auto';
 import { pointRadii } from '../pointdensity';
 import { chartSummary } from '../chartsummary';
+import { chartAnimation, prefersReducedMotion } from '../reducedMotion';
 
 interface LineChartProps {
   labels: string[];
@@ -116,6 +117,13 @@ export default function LineChart({ labels, values, label, format, series, legen
           : [singleDataset(label ?? '')],
       },
       options: {
+        // Reduced motion (#260): Chart.js animates the FIRST draw (the ~1 s
+        // line-grow) unless told otherwise — the update path below already
+        // passes 'none', the create path was the gap. Under the OS
+        // reduce-motion query the whole animation is off; the a11y summary
+        // and trailing list carry the data either way. Read per mount — the
+        // disclosed staleness bound in reducedMotion.ts.
+        ...chartAnimation(prefersReducedMotion()),
         responsive: true,
         maintainAspectRatio: false,
         interaction: { mode: 'index', intersect: false },
