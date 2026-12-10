@@ -40,13 +40,13 @@ import (
 // is unset (struct-literal Server builds and a zero config both land here).
 const defaultUserBackendsMax = 5
 
-// settingBool reads a "0"/"1" settings row. Absent or unreadable = false:
-// both user_backends flags are opt-in, and a DB hiccup must not silently
-// expose the surface (the opposite polarity of version_warn, whose default
-// is on — there failing open keeps a warning visible; here it would open a
-// feature).
-func settingBool(db *sql.DB, key string) bool {
-	v, err := store.GetSetting(db, key)
+// settingBool reads a "0"/"1" settings row under a caller ctx (#274).
+// Absent or unreadable = false: both user_backends flags are opt-in, and a
+// DB hiccup must not silently expose the surface (the opposite polarity of
+// version_warn, whose default is on — there failing open keeps a warning
+// visible; here it would open a feature).
+func settingBool(ctx context.Context, db *sql.DB, key string) bool {
+	v, err := store.GetSettingContext(ctx, db, key)
 	switch {
 	case err == nil:
 		return v == "1"
@@ -58,12 +58,23 @@ func settingBool(db *sql.DB, key string) bool {
 	}
 }
 
-func (s *Server) userBackendsEnabled() bool { return settingBool(s.DB, "user_backends") }
+// The two flag readers mint the request-bound ctx here, at the innermost
+// owner of the store read (#274): every caller is a request handler, and
+// under a pool wedge the gate must answer at hotReadTimeout — through
+// settingBool's documented fail-closed polarity — instead of parking on
+// conn acquisition. See hotReadTimeout's comment for the bound's rationale.
+func (s *Server) userBackendsEnabled(r *http.Request) bool {
+	ctx, cancel := context.WithTimeout(r.Context(), hotReadTimeout)
+	defer cancel()
+	return settingBool(ctx, s.DB, "user_backends")
+}
 
 // userBackendsAllowPrivate reports whether the link-local/metadata block on
 // user-supplied base_urls is relaxed (see checkUserBackendURL).
-func (s *Server) userBackendsAllowPrivate() bool {
-	return settingBool(s.DB, "user_backends_allow_private")
+func (s *Server) userBackendsAllowPrivate(r *http.Request) bool {
+	ctx, cancel := context.WithTimeout(r.Context(), hotReadTimeout)
+	defer cancel()
+	return settingBool(ctx, s.DB, "user_backends_allow_private")
 }
 
 // userBackendsCap resolves the per-user backend cap: 0 (unset) takes the
@@ -84,7 +95,7 @@ func (s *Server) userBackendsCap() int {
 func (s *Server) UserBackends(next func(w http.ResponseWriter, r *http.Request, c *auth.Claims)) http.HandlerFunc {
 	authed := s.Auth(next)
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.userBackendsEnabled() {
+		if !s.userBackendsEnabled(r) {
 			http.NotFound(w, r)
 			return
 		}
@@ -244,7 +255,7 @@ func (s *Server) UserCreateBackend(w http.ResponseWriter, r *http.Request, c *au
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if !s.userBackendsAllowPrivate() {
+	if !s.userBackendsAllowPrivate(r) {
 		if err := checkUserBackendURL(r.Context(), in.BaseURL); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -344,7 +355,7 @@ func (s *Server) UserUpdateBackend(w http.ResponseWriter, r *http.Request, c *au
 				writeErr(w, http.StatusBadRequest, err.Error())
 				return
 			}
-			if trimmed != cur.BaseURL && !s.userBackendsAllowPrivate() {
+			if trimmed != cur.BaseURL && !s.userBackendsAllowPrivate(r) {
 				if err := checkUserBackendURL(r.Context(), trimmed); err != nil {
 					writeErr(w, http.StatusBadRequest, err.Error())
 					return

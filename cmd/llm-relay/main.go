@@ -623,8 +623,9 @@ func run() error {
 }
 
 // certCache serves the TLS listener's certificate (#40). The old closure
-// ran RemoteTLSGet — a DB read on the 4-conn SQLite pool — on EVERY TLS
-// handshake: a connection storm (each new client TCP connection handshakes)
+// ran the context-free cert read (RemoteTLSGet, since removed — #274) — a
+// DB read on the 4-conn SQLite pool — on EVERY TLS handshake: a connection
+// storm (each new client TCP connection handshakes)
 // turned into a DB stampede, and a stalled pool stalled every handshake on
 // it. One row is read per certCacheTTL and shared; failures are cached too
 // (a missing or broken row must not re-hit the DB per handshake either).

@@ -183,7 +183,7 @@ func (s *Server) AdminAcceptModelPrice(w http.ResponseWriter, r *http.Request, c
 		out["model"] = m
 	}
 	if in.Notify != nil && *in.Notify {
-		currency, _ := s.currencySetting()
+		currency, _ := s.currencySetting(r)
 		defTitle, defBody := priceNoticeDefault(pc.Name, currency, pc.Old, pc.New)
 		// The generated text interpolates a provider-supplied name with no
 		// length bound anywhere in the materialize path — clamp it to the

@@ -1146,7 +1146,7 @@ func (s *Server) FedStats(w http.ResponseWriter, r *http.Request, c *auth.Claims
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		cur, ok := s.currencySetting()
+		cur, ok := s.currencySetting(r)
 		if !ok {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
@@ -1190,7 +1190,7 @@ func (s *Server) FedStats(w http.ResponseWriter, r *http.Request, c *auth.Claims
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		cur, ok := s.currencySetting()
+		cur, ok := s.currencySetting(r)
 		if !ok {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return

@@ -2662,7 +2662,7 @@ func (s *Server) AdminGetSettings(w http.ResponseWriter, r *http.Request, c *aut
 	}
 	writeJSON(w, http.StatusOK, settingsView{
 		Currency: cur, RetentionDays: days, VersionWarn: versionWarnEnabled(s.DB),
-		UserBackends: s.userBackendsEnabled(), UserBackendsAllowPrivate: s.userBackendsAllowPrivate(),
+		UserBackends: s.userBackendsEnabled(r), UserBackendsAllowPrivate: s.userBackendsAllowPrivate(r),
 	})
 }
 
@@ -2752,7 +2752,7 @@ func (s *Server) AdminPutSettings(w http.ResponseWriter, r *http.Request, c *aut
 	}
 	// The self-service pair (ticket #35): same tri-state, same storage
 	// shape ("1"/"0"), audited on the same settings.update line.
-	ub := s.userBackendsEnabled()
+	ub := s.userBackendsEnabled(r)
 	if in.UserBackends != nil {
 		if err := setSettingBool(s.DB, "user_backends", *in.UserBackends); err != nil {
 			auditPartial()
@@ -2762,7 +2762,7 @@ func (s *Server) AdminPutSettings(w http.ResponseWriter, r *http.Request, c *aut
 		ub = *in.UserBackends
 		landed = append(landed, fmt.Sprintf("user_backends=%v", ub))
 	}
-	storedPriv := s.userBackendsAllowPrivate()
+	storedPriv := s.userBackendsAllowPrivate(r)
 	ubPriv := storedPriv
 	if in.UserBackendsAllowPrivate != nil {
 		ubPriv = *in.UserBackendsAllowPrivate

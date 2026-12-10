@@ -152,8 +152,22 @@ func UserByName(db *sql.DB, username string) (*User, string, error) {
 	return u, hash, nil
 }
 
+// UserByID returns the user row, or ErrNotFound. Context-free shim: it
+// delegates to UserByIDContext with context.Background(), so a caller that
+// has a ctx to give should call that one instead (#274).
 func UserByID(db *sql.DB, id int64) (*User, error) {
-	u, err := scanUser(db.QueryRow(`SELECT `+userCols+` FROM users WHERE id=?`, id))
+	return UserByIDContext(context.Background(), db, id)
+}
+
+// UserByIDContext is UserByID with a caller context (#274): database/sql
+// honors the ctx while acquiring a pooled connection, so a reader whose ctx
+// is cancelled (a client that hung up mid-request) or hits its deadline
+// stops waiting instead of parking under a pool wedge until the pool frees.
+// Defense in depth — no reachable production saturation is claimed (the
+// nested-reader source was refuted, #230); the wedge class itself is real
+// (#49), and however it arises the hot-path reads must not ride it out.
+func UserByIDContext(ctx context.Context, db *sql.DB, id int64) (*User, error) {
+	u, err := scanUser(db.QueryRowContext(ctx, `SELECT `+userCols+` FROM users WHERE id=?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -2372,9 +2386,23 @@ func DeleteModel(db *sql.DB, id int64) error {
 
 // ---------------------------------------------------------------- settings
 
+// GetSetting returns the stored value for key, or ErrNotFound.
+// Context-free shim: it delegates to GetSettingContext with
+// context.Background(), so a caller that has a ctx to give should call
+// that one instead (#274).
 func GetSetting(db *sql.DB, key string) (string, error) {
+	return GetSettingContext(context.Background(), db, key)
+}
+
+// GetSettingContext is GetSetting with a caller context (#274) — the same
+// acquisition-queue argument UserByIDContext carries: a cancelled or
+// deadline-bound ctx stops the wait instead of parking under a pool wedge.
+// The error classes stay distinguishable (ErrNotFound is "unset", anything
+// else is a store failure) so fail-closed callers never fold a wedge into
+// a default.
+func GetSettingContext(ctx context.Context, db *sql.DB, key string) (string, error) {
 	var v string
-	err := db.QueryRow(`SELECT value FROM settings WHERE key=?`, key).Scan(&v)
+	err := db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=?`, key).Scan(&v)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrNotFound
 	}
