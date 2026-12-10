@@ -85,8 +85,8 @@ type ModelStatus struct {
 // accepting new sessions) beats busy-by-slots, busy-by-mean-busy, else
 // free. Pool rows do NOT come through here: a pool's busy case folds
 // group-wide semantics inline (every slot across the pool in use, or
-// EVERY member over its own threshold), which is not a single row's
-// pct/thr verdict.
+// EVERY member at or above its own threshold), which is not a single
+// row's pct/thr verdict.
 func deriveStatus(online, draining bool, active int, limit int64, pct, thr float64) string {
 	switch {
 	case !online:
