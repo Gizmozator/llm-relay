@@ -1342,6 +1342,19 @@ func FedConsumedSlice(ctx context.Context, db *sql.DB, since, until string, user
 
 // FedPeerOwner resolves a peer's owner user (the identity the hub's
 // mirrored served rows credit with serving).
+//
+// Deliberately reader-independent — an adjudicated deviation from the
+// contract above, named in bareQueryExceptions (#239): its only production
+// caller is the proxy's metering enrichment (fedMirrorRow), which builds
+// the mirrored served row after the response is already written, when the
+// request ctx is either cancelled (the client hung up mid-stream) or has
+// nothing to do with the ledger. Propagating that cancellation would drop
+// the mirror's credit leg exactly when a client leaves — losing ledger
+// content instead of releasing a departed waiter, the opposite of what
+// #187 protects. Its reads go through PeerByID/UserByID, which have no ctx
+// variants; making them cancellable is a cross-package change (a
+// store-layer ctx variant plus internal/proxy threading it) for its own
+// ticket, not a maintainability pass.
 func FedPeerOwner(db *sql.DB, peerID int64) (*User, error) {
 	p, err := PeerByID(db, peerID)
 	if err != nil {
@@ -1354,6 +1367,12 @@ func FedPeerOwner(db *sql.DB, peerID int64) (*User, error) {
 // peer (the peer://<id> backend): the hub uses it to attribute transit
 // traffic to the row its own catalog carries. nil (no error) when no such
 // row exists — the peer may have un-shared the model mid-flight.
+//
+// Reader-independent like FedPeerOwner, re-verified under #239 and named
+// in bareQueryExceptions: its only production caller is the transit
+// metering path (internal/fed serve.go), which runs on a goroutine
+// detached from any request — the frame it meters carries no reader ctx to
+// propagate, and the tunnel outlives any single request.
 func FedPeerModel(db *sql.DB, peerID int64, name string) (*Model, error) {
 	row := db.QueryRow(`SELECT `+modelCols+` FROM models m JOIN backends b ON b.id=m.backend_id
 		WHERE m.name=? AND b.base_url=?`, name, PeerBackendURL(peerID))

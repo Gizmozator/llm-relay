@@ -494,6 +494,9 @@ var bareQueryExceptions = map[string]map[string]string{
 	"fedperf.go": {}, "fedown.go": {}, "fedserverowned.go": {}, "userlabel.go": {},
 	"fedstats.go": {
 		"FedPeerModel": "its only production caller is the federation transit path (internal/fed/serve.go), which has no request ctx to hand it",
+		// #239: the same class, reached by delegation instead of a literal
+		// query line — see the pooledQueryPatterns comment.
+		"FedPeerOwner": "metering enrichment for the proxy's mirrored served row (internal/proxy/proxy.go fedMirrorRow): runs after the response is written, when the request ctx is dead or beside the point — cancelling it would drop the ledger's credit leg, losing data instead of releasing a departed waiter",
 	},
 	"peering.go": {
 		"PeerLinkOwnHash":       "peering handshake proof-of-possession (internal/fed) — runs before any reader exists",
