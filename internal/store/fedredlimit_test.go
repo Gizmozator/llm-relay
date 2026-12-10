@@ -76,7 +76,7 @@ func TestISOWeekStart(t *testing.T) {
 
 func TestFedRedLimitConfigDefaultsAndRoundtrip(t *testing.T) {
 	d := migratedDB(t)
-	cfg, err := store.GetFedRedLimitConfig(d)
+	cfg, err := store.GetFedRedLimitConfig(context.Background(), d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +87,7 @@ func TestFedRedLimitConfigDefaultsAndRoundtrip(t *testing.T) {
 	if err := store.PutFedRedLimitConfig(d, in); err != nil {
 		t.Fatal(err)
 	}
-	got, err := store.GetFedRedLimitConfig(d)
+	got, err := store.GetFedRedLimitConfig(context.Background(), d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestFedRedLimitConfigDefaultsAndRoundtrip(t *testing.T) {
 			t.Errorf("Put(%+v) = %v, want ErrFedConfig", b, err)
 		}
 	}
-	if got2, _ := store.GetFedRedLimitConfig(d); got2 != in {
+	if got2, _ := store.GetFedRedLimitConfig(context.Background(), d); got2 != in {
 		t.Errorf("stored block changed after rejected PUTs: %+v", got2)
 	}
 }
@@ -140,12 +140,107 @@ func TestPutFedRedLimitConfigAtomic(t *testing.T) {
 	if err := store.PutFedRedLimitConfig(d, fresh); err == nil {
 		t.Fatal("put survived the abort trigger")
 	}
-	got, err := store.GetFedRedLimitConfig(d)
+	got, err := store.GetFedRedLimitConfig(context.Background(), d)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got != old {
 		t.Fatalf("torn block after failed put: got %+v, want old %+v intact", got, old)
+	}
+}
+
+// #292: the converted settings read honors its ctx end to end — the
+// conversion's own runtime teeth, seeded so no arm can pass vacuously.
+// Green at birth against the fix (the pre-fix signature cannot even
+// compile a ctx argument — the fail-first evidence for the gap lives in
+// the sweep's fedredlimit.go arm and the api/proxy pins); its job here is
+// the mutation direction: revert the body to a bare db.Query and every
+// wedge arm below parks instead of answering.
+//
+// The three phases mirror the #187 harness's pair, plus the control the
+// harness cannot seed (its table runs on an empty DB): the block is stored
+// FIRST, so "answered with data" is observable, and the healthy recovery
+// proves the earlier cancellations were the pool's doing, not a broken
+// read.
+func TestGetFedRedLimitConfigHonoursCancellation(t *testing.T) {
+	d := migratedDB(t)
+	seeded := store.FedRedLimitConfig{Limit: 42, Unit: store.FedRedUnitTokens, Window: store.FedRedWindowWeek}
+	if err := store.PutFedRedLimitConfig(d, seeded); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wedge the pool: one connection, held by an open tx — any read that
+	// cannot be cancelled queues for it forever.
+	d.SetMaxOpenConns(1)
+	tx, err := d.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`SELECT 1`); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		tx.Rollback()
+		d.SetMaxOpenConns(4)
+	}()
+
+	// Phase 1 — cancelled before the read begins: context.Canceled at once,
+	// and never the seeded block (a data answer alongside a cancellation
+	// would be the read that ran anyway).
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	type result struct {
+		cfg store.FedRedLimitConfig
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		cfg, err := store.GetFedRedLimitConfig(ctx, d)
+		done <- result{cfg, err}
+	}()
+	select {
+	case res := <-done:
+		if !errors.Is(res.err, context.Canceled) {
+			t.Fatalf("cancelled read: err = %v, want context.Canceled", res.err)
+		}
+		if res.cfg == seeded {
+			t.Error("cancelled read answered with the SEEDED block — it ran despite the cancellation")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("GetFedRedLimitConfig outlived its cancelled ctx: still queued for a pooled connection")
+	}
+
+	// Phase 2 — cancelled while queued (the production shape: a client that
+	// hung up mid-flight, not one gone before the handler began): the wait
+	// for a free connection must be cancellable, not merely pre-checked.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	done2 := make(chan error, 1)
+	go func() {
+		_, err := store.GetFedRedLimitConfig(ctx2, d)
+		done2 <- err
+	}()
+	time.Sleep(50 * time.Millisecond) // the read is now queued
+	cancel2()
+	select {
+	case err := <-done2:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("queued read after cancel: err = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("GetFedRedLimitConfig kept waiting for a connection after its ctx was cancelled")
+	}
+
+	// Phase 3 — the control: wedge removed, live ctx, the honest answer is
+	// the seeded block. A read broken in any of the phases above cannot
+	// produce this.
+	tx.Rollback()
+	got, err := store.GetFedRedLimitConfig(context.Background(), d)
+	if err != nil {
+		t.Fatalf("healthy read after recovery: %v", err)
+	}
+	if got != seeded {
+		t.Fatalf("healthy read = %+v, want the seeded %+v", got, seeded)
 	}
 }
 

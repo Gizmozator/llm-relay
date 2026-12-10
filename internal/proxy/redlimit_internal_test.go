@@ -780,3 +780,76 @@ func TestRedConfigTimeoutReleasesItsHelper(t *testing.T) {
 		t.Fatal("the pool never recovered after the wedge was removed — a timed-out settings read is still queuing for its connection (#292)")
 	}
 }
+
+// #292, the healthy direction of the singleflight interaction: N concurrent
+// misses on the settings block collapse into ONE real read, and every
+// waiter receives the SAME published entry — the flight (and its ctx) is
+// shared by construction, never per-waiter, which is the property the
+// adjudication rests on when it says a waiter cannot fail the read for
+// the others. Green at birth against the pre-fix code too (the collapse
+// predates the ctx — the honest disclosure TestRedCheckDeadlineBelongsToTheFlight
+// carries); its teeth are protecting the conversion from regressing into a
+// stampede and pinning the published-entry integrity. Shape mirrors
+// TestRedVerdictSingleflight.
+func TestRedConfigSingleflightSharesOneRead(t *testing.T) {
+	d := testfixture.Migrated(t, "cfgsf292.db")
+	if err := store.PutFedRedLimitConfig(d, store.FedRedLimitConfig{
+		Limit: 42, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow7D}); err != nil {
+		t.Fatal(err)
+	}
+
+	g := newRedGate(d)
+	const n = 8
+	var calls atomic.Int32
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	// The first REAL read announces itself and holds the slot inside the
+	// bounded call; every other caller has already arrived at config() by
+	// then, so with dedupe intact they all park on the runner's channel
+	// and exactly ONE read ever runs. With the collapse broken, calls == n.
+	redConfigProbe = func() {
+		if calls.Add(1) == 1 {
+			started <- struct{}{}
+			<-release
+		}
+	}
+	defer func() { redConfigProbe = nil }()
+
+	var wg sync.WaitGroup
+	arrived := make(chan struct{}, n)
+	results := make(chan store.FedRedLimitConfig, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			arrived <- struct{}{}
+			cfg, ok := g.config()
+			if !ok {
+				t.Errorf("settings waiter got ok=false on a healthy store")
+			}
+			results <- cfg
+		}()
+	}
+	for i := 0; i < n; i++ {
+		<-arrived
+	}
+	<-started // the one runner is inside the read, holding the slot
+	close(release)
+	wg.Wait()
+	close(results)
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("settings reads = %d, want 1 (stampede: the settings singleflight broke)", got)
+	}
+	for cfg := range results {
+		if cfg.Limit != 42 || cfg.Unit != store.FedRedUnitEUR || cfg.Window != store.FedRedWindow7D {
+			t.Errorf("waiter received %+v, want the seeded block — the published entry diverged per waiter", cfg)
+		}
+	}
+	g.mu.Lock()
+	slot := g.cfgCall
+	g.mu.Unlock()
+	if slot != nil {
+		t.Error("cfgCall slot left registered after the flight — later callers would park forever")
+	}
+}

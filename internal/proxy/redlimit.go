@@ -31,18 +31,19 @@ import (
 // sees after saving a change.
 var RedTTL = 30 * time.Second
 
-// redStoreTimeout bounds one red-path store call (#40, re-bounded #204).
-// It is the deadline of the runner's OWN context (see runCheck): when it
-// expires, the ledger walk's queries stop where they stand and their pooled
-// connections go back to the pool, instead of an abandoned goroutine
-// holding one of the four until the store happens to finish — the
-// accumulation that turned a slow store into a starving one. callBounded's
-// wall-clock race remains as a belt for the two reads whose store calls
-// still take a bare *sql.DB and cannot be cancelled (the settings block
-// and the transit user read): on expiry the runner fails open on schedule
-// and the waiters go free, and the abandoned call completes once the pool
-// frees. 10 s sits above the 5 s SQLite busy timeout so a merely-contended
-// (not stalled) read still answers normally. A var so tests can shrink the
+// redStoreTimeout bounds one red-path store call (#40, re-bounded #204,
+// extended to the settings read by #292). It is the deadline of the
+// runner's OWN context (see runCheck and refreshConfig): when it expires,
+// the flight's queries stop where they stand and their pooled connections
+// go back to the pool, instead of an abandoned goroutine holding one of
+// the four until the store happens to finish — the accumulation that
+// turned a slow store into a starving one. callBounded's wall-clock race
+// remains as a belt for the ONE red-path read whose store call still
+// takes a bare *sql.DB and cannot be cancelled (the transit user read,
+// store.UserByID): on expiry the runner fails open on schedule and the
+// waiters go free, and the abandoned call completes once the pool frees.
+// 10 s sits above the 5 s SQLite busy timeout so a merely-contended (not
+// stalled) read still answers normally. A var so tests can shrink the
 // deadline.
 var redStoreTimeout = 10 * time.Second
 
@@ -321,13 +322,34 @@ func (g *redGate) refreshConfig(ch chan struct{}) (cfg store.FedRedLimitConfig, 
 			log.Print(failLog)
 		}
 	}()
+	// #292: the settings read runs under the FLIGHT'S OWN deadline-bound
+	// context — the shape runCheck already carries for the ledger walk
+	// (#204): created per runner invocation, which is exactly one per
+	// singleflight, cancelled at this frame's exit, and never any
+	// waiter's ctx. Every waiter of this flight shares the one published
+	// entry, so a disconnected reader must not be able to fail the read
+	// for the others; and when the deadline expires the queued-or-running
+	// query STOPS (database/sql honors ctx during conn acquisition) and
+	// its pooled connection goes back to the pool, instead of an abandoned
+	// helper holding its place until the store happens to finish — the
+	// wall clock frees the waiter, it never freed the query.
+	ctx, cancel := context.WithTimeout(context.Background(), redStoreTimeout)
+	defer cancel()
 	// The probe runs INSIDE the bounded call so a test stall lands where a
 	// real stalled query lands (off the runner's frame, under the deadline).
 	cfg, err = callBounded("red limit settings read", func() (store.FedRedLimitConfig, error) {
 		if redConfigProbe != nil {
 			redConfigProbe()
 		}
-		return store.GetFedRedLimitConfig(g.db)
+		c, e := store.GetFedRedLimitConfig(ctx, g.db)
+		if e != nil && errors.Is(e, context.DeadlineExceeded) {
+			// The flight's own deadline expired inside the store call:
+			// the same re-tag ruling runCheck carries (#204/#218) —
+			// which of the two bounds fired first must not change the
+			// verdict, the log class or the cooldown.
+			e = retagDeadline(e)
+		}
+		return c, e
 	})
 	ok = err == nil
 	return cfg, ok
