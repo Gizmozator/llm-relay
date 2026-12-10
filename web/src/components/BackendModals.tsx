@@ -377,8 +377,9 @@ export function BackendSyncModal({
   // would make every catalog model look vanished. The prop arrives as a
   // straight pass-through of the wire array (the admin page hands over
   // api.models().then((r) => r.models) verbatim — no sanitiser between the
-  // wire and this filter), so it takes the same fold as the probe (#289
-  // bounded-audit verdict, recorded in report-289.md).
+  // wire and this filter), so it takes the same fold as the probe. Verified
+  // link-by-link in the #289 bounded audit (issue #289; pinned in
+  // web/src/backendSyncDrift289.test.ts).
   const catalogRows = toModelRows<CatalogModel>(catalog);
   const vanished = useMemo(
     () =>
