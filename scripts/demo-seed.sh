@@ -159,13 +159,21 @@ api() {
   # Every positional defaults (${1-}..${4-}, #300): a call with fewer than two
   # arguments used to die on the RAW $1/$2 expansion before any guard ran —
   # the same complaint class this funnel exists to eliminate.
+  # Caller naming reaches ALL THREE refusals (#311): the out-var guard below
+  # used to omit it, leaving the two-argument short-call class — the exact
+  # fault the arity guard diagnoses — on the funnel's least informative rung.
+  # Preposition law (adjudicated once, #311): noun-shaped messages ("call
+  # with fewer than two arguments") take "from" — where a faulty call arrived
+  # FROM; verb-shaped ones ("called ...") take "by" — WHO made the call (the
+  # empty-body sibling agrees). The clause is APPENDED, so prefix-keyed
+  # consumers of the old text keep matching.
   local method=${1-} path=${2-} out=${3-} payload=${4-} r code
   local caller=${FUNCNAME[1]:-?}
   # Arity FIRST (#300): with $1/$2 defaulted, a short call would otherwise
   # sail past into the out-var guard below and blame the WRONG fault ("called
   # without an output variable" when nothing was ever going to get that far).
   [ $# -ge 2 ] || { say "api: call with fewer than two arguments from ${caller}"; exit 1; }
-  [ -n "$out" ] || { say "api: $method $path called without an output variable"; exit 1; }
+  [ -n "$out" ] || { say "api: $method $path called without an output variable by ${caller}"; exit 1; }
   case "$method" in
     POST|PATCH|PUT)
       [ -n "$payload" ] || { say "api: $method $path called with an empty body by ${caller} (failed jq substitution?)"; exit 1; }
