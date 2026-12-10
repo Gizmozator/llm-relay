@@ -361,7 +361,10 @@ func Load() (*Config, error) {
 	// QUEUE_MAX_WAITING since #137, RATELIMIT_LOGIN_LOCK_AFTER (a failure
 	// count, still `int`-typed: its only hazard is the silent-off sign
 	// class, and a huge-but-representable Threshold is harmless) since
-	// this consolidation. Precedence note: within one broken config the
+	// this consolidation, and RATELIMIT_GLOBAL_MAX_INFLIGHT (#302 — the
+	// table's last missing numeric rate-limit knob; a negative booted with
+	// the server-wide shed pass-through, tier 6 silently off). Precedence
+	// note: within one broken config the
 	// named knob follows this table's order (the old split lists named
 	// sign violations before horizon ones regardless of position).
 	const maxSafeDurationSec = int64(math.MaxInt64) / int64(time.Second) // 9223372036 s ≈ 292 y
@@ -372,6 +375,14 @@ func Load() (*Config, error) {
 	}{
 		{"RATELIMIT_LOGIN_LOCK_SECONDS", c.RateLockSeconds, true},
 		{"RATELIMIT_LOGIN_LOCK_AFTER", int64(c.RateLockAfter), false},
+		// Count-only (#302): RateGlobalMax caps ratelimit.NewShed's in-flight
+		// counter — never a time.Duration product — so NO horizon bound is owed
+		// (a huge-but-representable cap is harmless; both legs pinned in
+		// signshed302_test.go). The negative was the silent-off typo class:
+		// NewShed(max<=0) passes every request through, and main wraps BOTH
+		// muxes with that one shed (tier 6). Zero stays legal — the documented
+		// off value (configuration.md, fairness.md).
+		{"RATELIMIT_GLOBAL_MAX_INFLIGHT", c.RateGlobalMax, false},
 		{"FASTPASS_IDLE_WINDOW", c.FastpassIdleWindowSec, true},
 		{"FASTPASS_HOLD_SECONDS", c.FastpassHoldSec, true},
 		{"QUEUE_MAX_WAITING", c.QueueMaxWaiting, false},
