@@ -11,7 +11,8 @@
 // alone counts page cache and reclaimable slab, which would make a box that
 // just read large files look nearly out of memory while almost all of it is
 // reclaimable — #137; when memory.stat is unreadable the raw current is
-// used, cache included).
+// used, cache included, and the reading carries a Reason caption naming
+// the fallback so the mixed definition is never silent — #261).
 //
 // Degradation is the whole design: a bare-metal or cgroup-v1 run has no
 // readable files, and that must surface as a caption on the charts, never
@@ -66,7 +67,7 @@ type Sample struct {
 type Reading struct {
 	Samples  []Sample // oldest→newest
 	MemLimit int64    // memory.max in bytes; 0 = unlimited or unreadable
-	Reason   string   // "" = sampling healthy; else why the ring is dark
+	Reason   string   // "" = sampling healthy; else the operator caption: why the ring is dark, or which memory definition the RAM series fell back to (#261)
 }
 
 // Sampler reads the cgroup files on an interval into a bounded ring.
@@ -130,10 +131,12 @@ func (s *Sampler) Start(ctx context.Context) {
 // SampleNow takes one sample synchronously. The first call only primes the
 // usage_usec baseline (a CPU percent needs two readings); every later call
 // appends a sample when the counters moved sanely, and records a reason
-// when the cgroup is unreadable. Never panics, never errors.
+// when the cgroup is unreadable or a metric-definition note when
+// memory.stat forced the raw-current fallback (#261). Never panics, never
+// errors.
 func (s *Sampler) SampleNow() {
 	usec, cpuErr := readUsec(filepath.Join(s.dir, "cpu.stat"))
-	mem, memErr := readWorkingSet(filepath.Join(s.dir, "memory.current"), filepath.Join(s.dir, "memory.stat"))
+	mem, memDegraded, memErr := readWorkingSet(filepath.Join(s.dir, "memory.current"), filepath.Join(s.dir, "memory.stat"))
 	now := s.now()
 
 	s.mu.Lock()
@@ -146,10 +149,19 @@ func (s *Sampler) SampleNow() {
 		s.reason = "memory.current unreadable at " + s.dir + " (" + memErr.Error() + ")"
 		return
 	}
+	// #261: the fallback changes the RAM series' metric definition
+	// mid-stream, so it must never be silent. The degraded read still
+	// lands (a caption must not cost the chart its points), but every
+	// reading taken under it carries the note saying which definition
+	// produced the bytes; a healthy read clears it again.
+	note := ""
+	if memDegraded != "" {
+		note = "memory.stat unreadable at " + s.dir + " (" + memDegraded + "); RAM shows raw memory.current including page cache"
+	}
 	s.memLimit = readMemLimit(filepath.Join(s.dir, "memory.max"))
 	if !s.havePrev {
 		s.prevUsec, s.prevWall, s.havePrev = usec, now, true
-		s.reason = ""
+		s.reason = note
 		return // baseline only: no interval to divide yet
 	}
 	wallUsec := int64(now.Sub(s.prevWall) / time.Microsecond)
@@ -171,7 +183,7 @@ func (s *Sampler) SampleNow() {
 	if pct != pct { // NaN guard (belt: float math must stay finite)
 		return
 	}
-	s.reason = ""
+	s.reason = note
 	s.add(Sample{At: now, CPUPct: pct, MemBytes: mem})
 }
 
@@ -209,16 +221,23 @@ func readUsec(path string) (int64, error) {
 // minus memory.stat's inactive_file (the OOM-killer-side approximation —
 // page cache and reclaimable slab must not count toward "physical
 // headroom", #137). A missing or unparseable memory.stat degrades to the
-// raw current; only the memory.current failure is reported.
-func readWorkingSet(curPath, statPath string) (int64, error) {
+// raw current and returns the cause as a non-empty degraded note (#261):
+// one series mixing two metric definitions must never be silent, so the
+// caller stamps the note into Reading.Reason. Only the memory.current
+// failure is fatal.
+func readWorkingSet(curPath, statPath string) (int64, string, error) {
 	mem, err := readInt(curPath)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
-	if inactive, err := readStatKey(statPath, "inactive_file"); err == nil && inactive > 0 && inactive < mem {
+	inactive, statErr := readStatKey(statPath, "inactive_file")
+	if statErr != nil {
+		return mem, statErr.Error(), nil
+	}
+	if inactive > 0 && inactive < mem {
 		mem -= inactive
 	}
-	return mem, nil
+	return mem, "", nil
 }
 
 // readStatKey parses "<key> <n>" out of a cgroup key-value file (cpu.stat,
