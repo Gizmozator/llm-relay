@@ -18,37 +18,37 @@
 // RED methodology (disclosed, per-site honest about what pre-fixes could
 // and could not show):
 //
-//   Each test runs TWO arms over the SAME seeded fixture (two backends,
-//   one duplicate-name pair whose smaller id sits on the backend the
-//   alternate scan reaches SECOND, plus aaa/zzz name controls around the
-//   tie):
+//	Each test runs TWO arms over the SAME seeded fixture (two backends,
+//	one duplicate-name pair whose smaller id sits on the backend the
+//	alternate scan reaches SECOND, plus aaa/zzz name controls around the
+//	tie):
 //
-//   - "standard" — the as-migrated plan state. Here idx_models_name
-//     (name + implicit rowid suffix) usually drives the ordering, so the
-//     tie group INCIDENTALLY arrives in (name, id) order and the bare
-//     query already matches the contract. This arm passes pre-fix by
-//     construction; it pins the normal-operation contract.
+//	- "standard" — the as-migrated plan state. Here idx_models_name
+//	  (name + implicit rowid suffix) usually drives the ordering, so the
+//	  tie group INCIDENTALLY arrives in (name, id) order and the bare
+//	  query already matches the contract. This arm passes pre-fix by
+//	  construction; it pins the normal-operation contract.
 //
-//   - "adverse" — idx_models_name dropped on the test's PRIVATE template
-//     copy (testfixture.Migrated hands each caller its own byte-copy, so
-//     nothing shared is touched). A legal, reachable schema state (the
-//     index is a 0010 artifact; a future rebuild or an operator drop
-//     need not reproduce it) that forces the sorter to run. On the three
-//     models-scan sites (ListModels, ListModelsByOwner,
-//     PeerLinkShareCandidates) the SAME data then lists the tie group in
-//     REVERSE id order (bigger id first) — the pre-fix order demonstrably
-//     follows the scan, not any contract. That is the fail-first RED.
-//     Post-fix, all seven sites hold (name, id) order in BOTH arms: the
-//     contract lives in the query text, not the plan.
+//	- "adverse" — idx_models_name dropped on the test's PRIVATE template
+//	  copy (testfixture.Migrated hands each caller its own byte-copy, so
+//	  nothing shared is touched). A legal, reachable schema state (the
+//	  index is a 0010 artifact; a future rebuild or an operator drop
+//	  need not reproduce it) that forces the sorter to run. On the three
+//	  models-scan sites (ListModels, ListModelsByOwner,
+//	  PeerLinkShareCandidates) the SAME data then lists the tie group in
+//	  REVERSE id order (bigger id first) — the pre-fix order demonstrably
+//	  follows the scan, not any contract. That is the fail-first RED.
+//	  Post-fix, all seven sites hold (name, id) order in BOTH arms: the
+//	  contract lives in the query text, not the plan.
 //
-//   Sites D/E (share-list reads) and F/G (fed shareables) could NOT be
-//     made to flip under any state tried: their plans are driven by the
-//     peering_share_models PK covering scan (link_id → model_id ascending)
-//     or fall back to a rowid table scan, and BOTH arrival orders happen
-//     to coincide with (name, id) inside a tie group. Their adverse arms
-//     are therefore GREEN pre-fix — disclosed, not papered over — and
-//     exist to lock plan-independence post-fix. EQP evidence for every
-//     claim above is recorded in the ticket report.
+//	Sites D/E (share-list reads) and F/G (fed shareables) could NOT be
+//	  made to flip under any state tried: their plans are driven by the
+//	  peering_share_models PK covering scan (link_id → model_id ascending)
+//	  or fall back to a rowid table scan, and BOTH arrival orders happen
+//	  to coincide with (name, id) inside a tie group. Their adverse arms
+//	  are therefore GREEN pre-fix — disclosed, not papered over — and
+//	  exist to lock plan-independence post-fix. EQP evidence for every
+//	  claim above is recorded in the ticket report.
 package store_test
 
 import (

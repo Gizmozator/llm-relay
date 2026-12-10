@@ -1440,8 +1440,11 @@ func ModelByName(db *sql.DB, name string) (*Model, *Backend, error) {
 }
 
 func ListModels(db *sql.DB) ([]Model, error) {
+	// #298: the m.id secondary keeps same-name rows (0010 relaxed
+	// models.name to UNIQUE(backend_id, name)) in a total order — the
+	// idiom ListPublicModels documents further down.
 	rows, err := db.Query(`SELECT ` + modelCols + `
-		FROM models m JOIN backends b ON b.id=m.backend_id ORDER BY m.name`)
+		FROM models m JOIN backends b ON b.id=m.backend_id ORDER BY m.name, m.id`)
 	if err != nil {
 		return nil, err
 	}

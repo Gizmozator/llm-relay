@@ -2301,6 +2301,8 @@ func scanCatalogModel(row interface{ Scan(...any) error }) (CatalogShareableMode
 // individually (isolation point 1 is about borrowed synthetic rows, which
 // the NOT(synthetic) arm already drops).
 func ListSpokeShareable(q dbExec) ([]CatalogShareableModel, error) {
+	// #298: m.id secondary — same-name rows across backends keep a total
+	// push order instead of whatever the plan's scan delivers.
 	rows, err := q.Query(`SELECT ` + catalogModelCols + ` FROM models m
 		JOIN backends b ON b.id=m.backend_id
 		LEFT JOIN users o ON o.id=b.owner_user_id
@@ -2309,7 +2311,7 @@ func ListSpokeShareable(q dbExec) ([]CatalogShareableModel, error) {
 			AND NOT EXISTS (SELECT 1 FROM model_group_members gm
 				JOIN model_groups g ON g.id=gm.group_id
 				WHERE gm.model_id=m.id AND g.enabled=1 AND g.federated=0)
-		ORDER BY m.name`)
+		ORDER BY m.name, m.id`)
 	if err != nil {
 		return nil, err
 	}
@@ -2333,6 +2335,8 @@ func ListSpokeShareable(q dbExec) ([]CatalogShareableModel, error) {
 // Synthetic backends are excluded — the hub relays spoke catalogs from
 // memory, never re-materializes them into its own push.
 func ListHubShareable(db *sql.DB, peerID int64) ([]CatalogShareableModel, error) {
+	// #298: m.id secondary — the hub push must not reshuffle same-name
+	// rows between builds; the contract lives in the query text.
 	rows, err := db.Query(`SELECT `+catalogModelCols+` FROM models m
 		JOIN backends b ON b.id=m.backend_id
 		LEFT JOIN users o ON o.id=b.owner_user_id
@@ -2344,7 +2348,7 @@ func ListHubShareable(db *sql.DB, peerID int64) ([]CatalogShareableModel, error)
 			OR (m.fed_visibility='owner' AND EXISTS (
 				SELECT 1 FROM peers p WHERE p.id=? AND p.owner_user_id IS NOT NULL
 					AND p.owner_user_id=b.owner_user_id)))
-		ORDER BY m.name`, peerID, peerID)
+		ORDER BY m.name, m.id`, peerID, peerID)
 	if err != nil {
 		return nil, err
 	}

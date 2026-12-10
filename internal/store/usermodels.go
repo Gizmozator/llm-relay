@@ -33,7 +33,9 @@ const ownModelsJoin = `FROM models m JOIN backends b ON b.id=m.backend_id WHERE 
 // owns — the user model surface's list. Admin-owned and other users' rows,
 // and materialized rows, never appear.
 func ListModelsByOwner(db *sql.DB, owner int64) ([]Model, error) {
-	rows, err := db.Query(`SELECT `+modelCols+` `+ownModelsJoin+` ORDER BY m.name`, owner)
+	// #298: m.id secondary — two of the caller's own backends may each
+	// carry a same-name row; the tie must not fall to scan order.
+	rows, err := db.Query(`SELECT `+modelCols+` `+ownModelsJoin+` ORDER BY m.name, m.id`, owner)
 	if err != nil {
 		return nil, err
 	}
