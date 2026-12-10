@@ -132,6 +132,14 @@ func TestClamp254MiddlewareRetryAfterHeader(t *testing.T) {
 	if n > maxHeader {
 		t.Errorf("Retry-After = %d, want <= %d (house horizon in whole seconds)", n, maxHeader)
 	}
+	// Exact value: at an extreme rate the wait saturates to the ceiling, so
+	// the door must render the horizon itself. This is the leg that kills
+	// an Allow-clamp removal end-to-end — a dropped clamp wraps the wait
+	// negative and the retryAfter floor would quietly render "0" (the
+	// range checks above cannot see that), so equality is the teeth.
+	if want := strconv.Itoa(maxHeader); got != want {
+		t.Errorf("Retry-After = %q, want %q (the saturated horizon rendering)", got, want)
+	}
 }
 
 // C.77 escalation arithmetic: a programmatic Lockout whose Max sits above
