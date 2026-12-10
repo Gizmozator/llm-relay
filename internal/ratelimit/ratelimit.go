@@ -29,6 +29,14 @@ import (
 // any legitimate deployment's distinct-client count.
 const StoreMax = 65536
 
+// maxTTL is the house ceiling for every duration this package derives from
+// operator-supplied numbers: 1<<62 ns ≈ 146 years — "effectively never
+// expires" (#137). It sits below MaxInt64 because float64 cannot represent
+// MaxInt64 exactly, which keeps every float→Duration conversion here exact.
+// NewStore clamps its refill window and Store.Allow clamps its derived
+// Retry-After wait to it; retryAfter refuses to render beyond it (#254).
+const maxTTL = time.Duration(1) << 62
+
 // Rate is one tier's token-bucket shape: a sustained rate (tokens/second)
 // and a burst capacity. A non-positive field disables the tier (the "0 =
 // that tier off" config escape hatch for dev/LAN deployments).
@@ -88,10 +96,8 @@ func NewStore(r Rate, max int) *Store {
 		// TTL sweep match every bucket and wipe the whole store on each
 		// at-cap call, silently stopping the limiting instead of bounding
 		// memory. Clamp the window so an absurd operator value degrades to
-		// "never expires" (#137). 1<<62 ns (~146 y): float64 cannot
-		// represent MaxInt64 exactly, so the ceiling itself must stay
-		// below it for the conversion back to be exact.
-		const maxTTL = time.Duration(1) << 62
+		// "never expires" (#137). The ceiling is the package-wide maxTTL
+		// (see its comment for why 1<<62 and not MaxInt64).
 		full := r.Burst / r.Rate * float64(time.Second)
 		if !(full > 0) || full > float64(maxTTL) {
 			full = float64(maxTTL)
@@ -126,7 +132,27 @@ func (s *Store) Allow(key string, now time.Time) (bool, time.Duration) {
 	}
 	b.last = now
 	if b.tokens < 1 {
-		wait := time.Duration((1 - b.tokens) / s.rate * float64(time.Second))
+		// Bound the derivation BEFORE the int64 conversion (#254): the
+		// quotient scales by an operator-set rate, and a tiny positive
+		// RATELIMIT_*_RATE drives it past what Duration can hold — the
+		// out-of-range float→int64 step is implementation-defined and
+		// wrapped NEGATIVE on amd64, shipping a negative Retry-After and
+		// a nonsense wait budget to every caller. Saturate in the float
+		// domain at the house ceiling instead: an absurd rate degrades to
+		// "essentially never", the same bound NewStore puts on its own
+		// refill window. NaN/negative outcomes are unreachable for a
+		// positive rate but fold into the ceiling fail-closed; a genuine
+		// zero (an instant credit at an infinite rate) stays zero —
+		// clamping zeros up would be a self-inflicted denial.
+		maxWaitSec := float64(maxTTL) / float64(time.Second)
+		secs := (1 - b.tokens) / s.rate
+		if math.IsNaN(secs) || secs < 0 || secs > maxWaitSec {
+			secs = maxWaitSec
+		}
+		wait := time.Duration(secs * float64(time.Second))
+		if wait > maxTTL { // the float product can round one ulp above
+			wait = maxTTL
+		}
 		return false, wait
 	}
 	b.tokens--
@@ -334,6 +360,20 @@ func (f *FailureTracker) Record(key string, now time.Time) time.Duration {
 	}
 	dur := f.cfg.Base
 	for i := e.fails - f.cfg.Threshold; i > 0 && dur < f.cfg.Max; i-- {
+		// Saturating double (#254): Base arrives from an operator-tunable
+		// env knob and Lockout is an exported struct, so a programmatic
+		// shape with Max above MaxInt64/2 could double straight past
+		// int64 — the wrap yields a NEGATIVE lockout that silently kills
+		// the tier (the #60/#61 hazard class, one layer down in the
+		// arithmetic; the terminal clamp cannot catch a wrapped negative).
+		// Folding anything that cannot double within half the cap straight
+		// to Max is terminal-equivalent: the old chain's overshoot was
+		// clamped to Max anyway, and doubling only ever happens at
+		// dur <= Max/2, so every safe path stays bit-identical.
+		if dur > f.cfg.Max/2 {
+			dur = f.cfg.Max
+			break
+		}
 		dur *= 2
 	}
 	if dur > f.cfg.Max {
@@ -465,8 +505,19 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 
 // retryAfter renders a wait as the Retry-After header (whole seconds,
 // rounded up — a client that retries early just burns another bucket
-// credit).
+// credit). Total over every input (#254): the wait is clamped to
+// [0, maxTTL], so a negative (clock adjustment, programmatic misuse) can
+// never emit an RFC-invalid negative header and nothing beyond the house
+// horizon can ship. Whole seconds of any Duration fit an int (MaxInt64 ns
+// ≈ 9.2e9 s), so the ceil/Itoa pair cannot overflow once the horizon is
+// bounded.
 func retryAfter(wait time.Duration) string {
+	if wait < 0 {
+		wait = 0
+	}
+	if wait > maxTTL {
+		wait = maxTTL
+	}
 	return strconv.Itoa(int(math.Ceil(wait.Seconds())))
 }
 

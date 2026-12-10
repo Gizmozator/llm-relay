@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -93,8 +94,11 @@ type Config struct {
 	// The default (15 min) sits above the longest legitimate generation;
 	// 0 disables the bound (wait forever, the pre-#62 behavior). The
 	// envDefault must match remote.DefaultEdgeHeadTimeout (a test guards
-	// the pairing, same idiom as the rate-limit tiers).
-	ProxyHeadTimeoutSec int `env:"PROXY_HEAD_TIMEOUT_SECONDS" envDefault:"900"`
+	// the pairing, same idiom as the rate-limit tiers). int64 + the
+	// boot-time horizon bound in Load (#254): the value feeds a
+	// time.Duration(x)*time.Second conversion, and the env library's
+	// accidental 32-bit int cap must not carry that safety.
+	ProxyHeadTimeoutSec int64 `env:"PROXY_HEAD_TIMEOUT_SECONDS" envDefault:"900"`
 	// ProxyBodyIdleTimeoutSec (ticket #79) bounds silence BETWEEN body
 	// bytes of an edge-forwarded response, and arms only after the first
 	// byte has been forwarded: pre-first-byte silence is a legitimate
@@ -104,8 +108,8 @@ type Config struct {
 	// 20 s at worst, non-streaming bodies arrive in one burst, so the
 	// default 5 min only a true stall reaches). 0 disables the bound.
 	// The envDefault must match remote.DefaultEdgeBodyIdleTimeout (a test
-	// guards the pairing).
-	ProxyBodyIdleTimeoutSec int `env:"PROXY_BODY_IDLE_TIMEOUT_SECONDS" envDefault:"300"`
+	// guards the pairing). int64 + Load horizon bound as above (#254).
+	ProxyBodyIdleTimeoutSec int64 `env:"PROXY_BODY_IDLE_TIMEOUT_SECONDS" envDefault:"300"`
 	// ProxyMaxResponseSec (ticket #79) is the hard TOTAL cap on one
 	// edge-forwarded response — head wait plus body pump together. It
 	// bounds what the other two cannot: an engine that sends headers
@@ -113,8 +117,8 @@ type Config struct {
 	// stream that keeps resetting the idle timer. The default 1 h sits
 	// above any honest generation; 0 disables the cap. The envDefault
 	// must match remote.DefaultEdgeMaxResponse (a test guards the
-	// pairing).
-	ProxyMaxResponseSec int `env:"PROXY_MAX_RESPONSE_SECONDS" envDefault:"3600"`
+	// pairing). int64 + Load horizon bound as above (#254).
+	ProxyMaxResponseSec int64 `env:"PROXY_MAX_RESPONSE_SECONDS" envDefault:"3600"`
 
 	// Abuse/DDoS protection tiers (ticket #18): one rate/burst pair per
 	// tier plus the login lockout and the global in-flight cap. Every
@@ -136,8 +140,11 @@ type Config struct {
 	RateAdminRate       float64 `env:"RATELIMIT_ADMIN_RATE" envDefault:"100"`
 	RateAdminBurst      float64 `env:"RATELIMIT_ADMIN_BURST" envDefault:"200"`
 	RateLockAfter       int     `env:"RATELIMIT_LOGIN_LOCK_AFTER" envDefault:"5"`
-	RateLockSeconds     int     `env:"RATELIMIT_LOGIN_LOCK_SECONDS" envDefault:"30"`
-	RateGlobalMax       int64   `env:"RATELIMIT_GLOBAL_MAX_INFLIGHT" envDefault:"1024"`
+	// RateLockSeconds feeds Lockout.Base through a time.Duration(x)*time.Second
+	// conversion, so it is int64 + horizon-bounded in Load (#254) rather than
+	// riding the env library's accidental 32-bit int cap.
+	RateLockSeconds int64 `env:"RATELIMIT_LOGIN_LOCK_SECONDS" envDefault:"30"`
+	RateGlobalMax   int64 `env:"RATELIMIT_GLOBAL_MAX_INFLIGHT" envDefault:"1024"`
 
 	// Peering (ticket #46): the per-link cap on concurrent tunneled
 	// requests over one hub↔hub peering channel, enforced in BOTH
@@ -161,12 +168,15 @@ type Config struct {
 	// that set concurrency_limit / fastpass_limit; these knobs size the
 	// waiting behavior and the fast-pass windows for every gated row. The
 	// envDefault strings must match admission.DefaultKnobs (a test guards
-	// the pairing, same idiom as the rate-limit tiers).
-	FastpassIdleWindowSec int   `env:"FASTPASS_IDLE_WINDOW" envDefault:"300"`
-	FastpassHoldSec       int   `env:"FASTPASS_HOLD_SECONDS" envDefault:"5"`
+	// the pairing, same idiom as the rate-limit tiers). The four
+	// seconds-valued knobs are int64 + horizon-bounded in Load (#254):
+	// each feeds a time.Duration(x)*time.Second conversion, and the env
+	// library's accidental 32-bit int cap must not carry that safety.
+	FastpassIdleWindowSec int64 `env:"FASTPASS_IDLE_WINDOW" envDefault:"300"`
+	FastpassHoldSec       int64 `env:"FASTPASS_HOLD_SECONDS" envDefault:"5"`
 	QueueMaxWaiting       int64 `env:"QUEUE_MAX_WAITING" envDefault:"0"`
-	QueueMaxWaitSec       int   `env:"QUEUE_MAX_WAIT_SECONDS" envDefault:"300"`
-	QueueRetryAfterSec    int   `env:"QUEUE_RETRY_AFTER_SECONDS" envDefault:"10"`
+	QueueMaxWaitSec       int64 `env:"QUEUE_MAX_WAIT_SECONDS" envDefault:"300"`
+	QueueRetryAfterSec    int64 `env:"QUEUE_RETRY_AFTER_SECONDS" envDefault:"10"`
 
 	// Update check (ticket #86): the dashboard banner that a newer release is
 	// on GitHub. UPDATE_CHECK=0 turns the outbound check off entirely (the
@@ -341,6 +351,38 @@ func Load() (*Config, error) {
 	} {
 		if k.val < 0 {
 			return nil, fmt.Errorf("config: %s must be >= 0 (got %d)", k.key, k.val)
+		}
+	}
+	// Upper bounds (#254): every knob in this list feeds a
+	// time.Duration(x)*time.Second conversion downstream — this package's
+	// AdmissionKnobs/RateLimits and cmd/llm-relay's edge-proxy timeouts.
+	// Above maxSafeDurationSec the product overflows int64 and wraps
+	// NEGATIVE: a negative queue wait expires every waiter on arrival, a
+	// negative proxy timeout reads as "no bound", a negative lockout Base
+	// silently disables the login-lockout tier. Nothing here capped them
+	// before; the only thing keeping the wrap out of reach was
+	// caarlos0/env parsing Go `int` fields at bit size 32 — an accident
+	// of the dependency (past 2^31-1 values died unnamed in the parser,
+	// and safely-representable values in between were refused too). The
+	// knobs are int64-typed and the horizon is checked here, named per
+	// knob, fail-fast like the >= 0 checks above: the bound is now the
+	// conversion's own, not the library's.
+	const maxSafeDurationSec = int64(math.MaxInt64) / int64(time.Second) // 9223372036 s ≈ 292 y
+	for _, k := range []struct {
+		key string
+		val int64
+	}{
+		{"RATELIMIT_LOGIN_LOCK_SECONDS", c.RateLockSeconds},
+		{"FASTPASS_IDLE_WINDOW", c.FastpassIdleWindowSec},
+		{"FASTPASS_HOLD_SECONDS", c.FastpassHoldSec},
+		{"QUEUE_MAX_WAIT_SECONDS", c.QueueMaxWaitSec},
+		{"QUEUE_RETRY_AFTER_SECONDS", c.QueueRetryAfterSec},
+		{"PROXY_HEAD_TIMEOUT_SECONDS", c.ProxyHeadTimeoutSec},
+		{"PROXY_BODY_IDLE_TIMEOUT_SECONDS", c.ProxyBodyIdleTimeoutSec},
+		{"PROXY_MAX_RESPONSE_SECONDS", c.ProxyMaxResponseSec},
+	} {
+		if k.val > maxSafeDurationSec {
+			return nil, fmt.Errorf("config: %s must be <= %d seconds (got %d; larger values overflow a time.Duration)", k.key, maxSafeDurationSec, k.val)
 		}
 	}
 	// A headless box has no dashboard to fix a typo in: every var the
