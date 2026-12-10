@@ -543,6 +543,50 @@ func busyRefused207(err error) bool {
 	return strings.Contains(msg, "database is locked") || strings.Contains(msg, "SQLITE_BUSY")
 }
 
+// verdictSink207 is the minimal report surface armA207 speaks: *testing.T
+// satisfies it directly, and TestMigrate207ArmALogHonesty feeds the same
+// function a recording surrogate instead, so the lines a verdict emits can
+// themselves be asserted (#271).
+type verdictSink207 interface {
+	Errorf(format string, args ...any)
+	Logf(format string, args ...any)
+}
+
+// armA207 renders Arm A's verdict on a cleanly-landed probe: the ordering
+// and vacuity guards fire as Errorf, and the success line reports what the
+// wait proved. Lifted verbatim out of the inline arm (#271 groundwork) so the
+// log-honesty pin can drive it with a recording sink — identical predicates,
+// identical message bytes, identical evaluation order; the live arm's
+// behaviour is unchanged by the move.
+func armA207(tb verdictSink207, dur time.Duration, commitAt, landed, writeStarted time.Time) {
+	if landed.Before(commitAt) {
+		tb.Errorf("a write landed %v BEFORE the index build committed — the migration does not hold the write lock",
+			commitAt.Sub(landed).Round(time.Millisecond))
+	}
+	if waited := landed.Sub(writeStarted); waited < 10*time.Millisecond {
+		tb.Errorf("the concurrent write returned after %v — it never waited for the lock, so this proves nothing",
+			waited.Round(time.Millisecond))
+	}
+	tb.Logf("build+commit %v; the concurrent write waited %v for the lock and landed after the commit",
+		dur.Round(time.Millisecond), landed.Sub(writeStarted).Round(time.Millisecond))
+}
+
+// capture207 is a verdictSink207 that records every line instead of
+// reporting it, so a pin can assert WHICH lines a verdict emits (#271).
+// Used single-goroutine by TestMigrate207ArmALogHonesty; holds no state
+// beyond the recorded slices.
+type capture207 struct {
+	errs, logs []string
+}
+
+func (c *capture207) Errorf(format string, args ...any) {
+	c.errs = append(c.errs, fmt.Sprintf(format, args...))
+}
+
+func (c *capture207) Logf(format string, args ...any) {
+	c.logs = append(c.logs, fmt.Sprintf(format, args...))
+}
+
 // TestMigrate207IndexBuildSerializesWriters measures what a live box can do
 // while the build runs. db.Migrate runs before any listener accepts traffic, so
 // the relay itself serves nothing during the build — but the file is open to
@@ -647,16 +691,7 @@ func TestMigrate207IndexBuildSerializesWriters(t *testing.T) {
 		// not held, or it never met the lock at all. bd.commit is the stamp
 		// taken at commit-START (#222): a landing after commit-complete
 		// necessarily follows it, so the earlier stamp loses no true positive.
-		if p.at.Before(bd.commit) {
-			t.Errorf("a write landed %v BEFORE the index build committed — the migration does not hold the write lock",
-				bd.commit.Sub(p.at).Round(time.Millisecond))
-		}
-		if waited := p.at.Sub(tWrite); waited < 10*time.Millisecond {
-			t.Errorf("the concurrent write returned after %v — it never waited for the lock, so this proves nothing",
-				waited.Round(time.Millisecond))
-		}
-		t.Logf("build+commit %v; the concurrent write waited %v for the lock and landed after the commit",
-			bd.dur.Round(time.Millisecond), p.at.Sub(tWrite).Round(time.Millisecond))
+		armA207(t, bd.dur, bd.commit, p.at, tWrite)
 	default:
 		// Refused: lawful only as a LOCK refusal, and only while the build
 		// still holds the lock. Any other error means the probe failed for an
@@ -676,6 +711,93 @@ func TestMigrate207IndexBuildSerializesWriters(t *testing.T) {
 			t.Logf("build+commit %v outlasted the probe's busy_timeout; the probe was refused BUSY after %v, and the database accepted writes again after the commit",
 				bd.dur.Round(time.Millisecond), p.at.Sub(tWrite).Round(time.Millisecond))
 		}
+	}
+}
+
+// TestMigrate207ArmALogHonesty pins #271: Arm A's success line must never
+// co-fire with its own ordering/vacuity Errorf — on a red run a success line
+// beside a guard failure reads as a contradiction and buries the real cause
+// (#222 retired exactly this shape for Arm B in 67960182; Arm A kept it).
+//
+// Disclosed indirection: the defect lives inside the integration arm's log
+// output, which a pin cannot observe without re-running a 400k-row build, so
+// this drives the SAME renderer the live arm calls — armA207 — through a
+// recording capture207 sink, and asserts which lines each verdict emits.
+// Determinism: fixed timestamps, no wall clock, no sleeps; the pin is the
+// closest behavioural surrogate to the co-firing shape itself.
+func TestMigrate207ArmALogHonesty(t *testing.T) {
+	base := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	const buildDur = 195 * time.Millisecond
+	tests := []struct {
+		name         string
+		commitAt     time.Time // the build goroutine's commit-start stamp
+		landed       time.Time // when the probe's INSERT completed
+		writeStarted time.Time // when the probe goroutine started
+		wantErrs     []string  // each recorded Errorf line must carry one of these
+		wantLogs     []string  // each recorded Logf line must carry one of these
+	}{
+		{
+			name:         "clean: landed after the commit stamp and after waiting",
+			commitAt:     base.Add(150 * time.Millisecond),
+			landed:       base.Add(281 * time.Millisecond),
+			writeStarted: base,
+			wantLogs:     []string{"landed after the commit"},
+		},
+		{
+			name:         "ordering violation: landed before the commit stamp",
+			commitAt:     base.Add(150 * time.Millisecond),
+			landed:       base.Add(146 * time.Millisecond),
+			writeStarted: base,
+			wantErrs:     []string{"BEFORE the index build committed"},
+		},
+		{
+			name:         "vacuity violation: never waited long enough to prove anything",
+			commitAt:     base.Add(4 * time.Millisecond),
+			landed:       base.Add(9 * time.Millisecond),
+			writeStarted: base,
+			wantErrs:     []string{"never waited for the lock"},
+		},
+		{
+			name:         "both violations at once",
+			commitAt:     base.Add(150 * time.Millisecond),
+			landed:       base.Add(9 * time.Millisecond),
+			writeStarted: base,
+			wantErrs:     []string{"BEFORE the index build committed", "never waited for the lock"},
+		},
+	}
+	// match reports whether got and wants have equal length and can be paired
+	// one-to-one so that every got line carries the phrase of its want.
+	match := func(got, wants []string) bool {
+		if len(got) != len(wants) {
+			return false
+		}
+		used := make([]bool, len(wants))
+		for _, g := range got {
+			hit := false
+			for i, w := range wants {
+				if !used[i] && strings.Contains(g, w) {
+					used[i], hit = true, true
+					break
+				}
+			}
+			if !hit {
+				return false
+			}
+		}
+		return true
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &capture207{}
+			armA207(rec, buildDur, tc.commitAt, tc.landed, tc.writeStarted)
+			if !match(rec.errs, tc.wantErrs) {
+				t.Errorf("Errorf lines %q, want one each matching %q", rec.errs, tc.wantErrs)
+			}
+			if !match(rec.logs, tc.wantLogs) {
+				t.Errorf("Logf lines %q, want one each matching %q — a success line beside a guard error is the #271 contradiction",
+					rec.logs, tc.wantLogs)
+			}
+		})
 	}
 }
 
