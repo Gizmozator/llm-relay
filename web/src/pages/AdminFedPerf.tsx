@@ -419,7 +419,11 @@ function HostCaption({ children }: { children: ReactNode }) {
  *    · axis unparseable / first sample pending / ring holds nothing inside
  *      THIS window: the backend reason says which, no cgroup lecture;
  *    · data with a sampler warning: the charts render and the warning
- *      rides along in its own panel directly above them.
+ *      rides along in its own panel directly above them;
+ *    · a metric note (#261/#306): the RAM series fell back to raw
+ *      memory.current — informational copy beside the charts, NEVER a
+ *      cgroup cause (a definition fallback is not a failure; the
+ *      failure kinds above are the only ones that earn the lecture).
  *  Never an error state. */
 function HostHeadroom({
   host,
@@ -449,6 +453,11 @@ function HostHeadroom({
             <code>RELAY_CGROUP_PATH</code> at the cgroup directory.
           </>
         )}
+        {host?.note && (
+          <>
+            {' '}Metric note: {host.note}
+          </>
+        )}
       </HostCaption>
     );
   }
@@ -459,6 +468,11 @@ function HostHeadroom({
           <p className="dim">
             Sampling warning: {host.reason} — the charts show the samples that did land.
           </p>
+        </section>
+      )}
+      {host.note && (
+        <section className="panel">
+          <p className="dim">Metric note: {host.note}</p>
         </section>
       )}
       <PerfChartPanel

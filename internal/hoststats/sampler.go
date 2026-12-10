@@ -11,8 +11,9 @@
 // alone counts page cache and reclaimable slab, which would make a box that
 // just read large files look nearly out of memory while almost all of it is
 // reclaimable — #137; when memory.stat is unreadable the raw current is
-// used, cache included, and the reading carries a Reason caption naming
-// the fallback so the mixed definition is never silent — #261).
+// used, cache included, and the reading carries a Note caption naming
+// the fallback so the mixed definition is never silent — #261; that note
+// rides its own field and never the failure Reason channel — #306).
 //
 // Degradation is the whole design: a bare-metal or cgroup-v1 run has no
 // readable files, and that must surface as a caption on the charts, never
@@ -63,11 +64,16 @@ type Sample struct {
 	MemBytes int64
 }
 
-// Reading is a snapshot of the sampler's state for the API layer.
+// Reading is a snapshot of the sampler's state for the API layer. The two
+// caption channels are deliberately separate (#306): Reason says WHY THE
+// RING IS DARK — hard failures only, the machine-side causes that earn
+// remediation — while Note says WHICH METRIC DEFINITION the RAM series
+// used (#261's degraded fallback) without anything being broken.
 type Reading struct {
 	Samples  []Sample // oldest→newest
 	MemLimit int64    // memory.max in bytes; 0 = unlimited or unreadable
-	Reason   string   // "" = sampling healthy; else the operator caption: why the ring is dark, or which memory definition the RAM series fell back to (#261)
+	Reason   string   // "" = sampling healthy; else why the ring is dark: the hard-failure caption (#81 precedence applies)
+	Note     string   // "" = RAM uses the working set; else the #261 metric-definition caption for the raw-current fallback — informational, never a failure
 }
 
 // Sampler reads the cgroup files on an interval into a bounded ring.
@@ -85,6 +91,7 @@ type Sampler struct {
 	prevWall time.Time
 	memLimit int64
 	reason   string
+	note     string
 }
 
 // New builds a sampler for the given cgroup directory and interval; zero
@@ -131,9 +138,10 @@ func (s *Sampler) Start(ctx context.Context) {
 // SampleNow takes one sample synchronously. The first call only primes the
 // usage_usec baseline (a CPU percent needs two readings); every later call
 // appends a sample when the counters moved sanely, and records a reason
-// when the cgroup is unreadable or a metric-definition note when
-// memory.stat forced the raw-current fallback (#261). Never panics, never
-// errors.
+// when the cgroup is unreadable or — on the separate Note channel — a
+// metric-definition note when memory.stat forced the raw-current fallback
+// (#261; the channels stay separate so a working-but-degraded sampler is
+// never classified as a failure, #306). Never panics, never errors.
 func (s *Sampler) SampleNow() {
 	usec, cpuErr := readUsec(filepath.Join(s.dir, "cpu.stat"))
 	mem, memDegraded, memErr := readWorkingSet(filepath.Join(s.dir, "memory.current"), filepath.Join(s.dir, "memory.stat"))
@@ -153,7 +161,13 @@ func (s *Sampler) SampleNow() {
 	// mid-stream, so it must never be silent. The degraded read still
 	// lands (a caption must not cost the chart its points), but every
 	// reading taken under it carries the note saying which definition
-	// produced the bytes; a healthy read clears it again.
+	// produced the bytes; a healthy read clears it again. The note rides
+	// the Note channel, NEVER Reason — a definition fallback is not a
+	// failure, and the failure channel feeds the page's remediation
+	// classification (#306). A hard failure above leaves the last note
+	// standing on purpose: it describes the definition of the samples
+	// already in the ring, which stays true until the next successful
+	// sample recomputes it.
 	note := ""
 	if memDegraded != "" {
 		note = "memory.stat unreadable at " + s.dir + " (" + memDegraded + "); RAM shows raw memory.current including page cache"
@@ -161,7 +175,7 @@ func (s *Sampler) SampleNow() {
 	s.memLimit = readMemLimit(filepath.Join(s.dir, "memory.max"))
 	if !s.havePrev {
 		s.prevUsec, s.prevWall, s.havePrev = usec, now, true
-		s.reason = note
+		s.note = note
 		return // baseline only: no interval to divide yet
 	}
 	wallUsec := int64(now.Sub(s.prevWall) / time.Microsecond)
@@ -183,7 +197,7 @@ func (s *Sampler) SampleNow() {
 	if pct != pct { // NaN guard (belt: float math must stay finite)
 		return
 	}
-	s.reason = note
+	s.note = note
 	s.add(Sample{At: now, CPUPct: pct, MemBytes: mem})
 }
 
@@ -198,7 +212,8 @@ func (s *Sampler) add(sm Sample) {
 }
 
 // Reading snapshots the sampler: samples oldest→newest (a copy), the memory
-// limit, and the degradation reason ("" = healthy).
+// limit, the hard-failure reason, and the #261 metric-definition note (each
+// caption field "" = nothing to say).
 func (s *Sampler) Reading() Reading {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -209,7 +224,7 @@ func (s *Sampler) Reading() Reading {
 		out = append(out, s.ring[s.head:]...)
 		out = append(out, s.ring[:s.head]...)
 	}
-	return Reading{Samples: out, MemLimit: s.memLimit, Reason: s.reason}
+	return Reading{Samples: out, MemLimit: s.memLimit, Reason: s.reason, Note: s.note}
 }
 
 // readUsec parses "usage_usec <n>" out of a cgroup v2 cpu.stat.
@@ -223,8 +238,9 @@ func readUsec(path string) (int64, error) {
 // headroom", #137). A missing or unparseable memory.stat degrades to the
 // raw current and returns the cause as a non-empty degraded note (#261):
 // one series mixing two metric definitions must never be silent, so the
-// caller stamps the note into Reading.Reason. Only the memory.current
-// failure is fatal.
+// caller stamps the note into Reading.Note — a definition change is not a
+// failure and must never land on the Reason channel (#306). Only the
+// memory.current failure is fatal.
 func readWorkingSet(curPath, statPath string) (int64, string, error) {
 	mem, err := readInt(curPath)
 	if err != nil {

@@ -44,7 +44,7 @@ const fedPerfReqPerMinCeiling = 3000
 //	           "latency":[{"min":…,"avg":…,"p95":…,"max":…,"n":…}|null,…],
 //	           "link_latency":[{…}|null,…],"link_live":bool}],
 //	 "local_latency":[{…}|null,…],
-//	 "host":{"available":bool,"reason":…|null,"reason_kind":…|null,
+//	 "host":{"available":bool,"reason":…|null,"reason_kind":…|null,"note":…|null,
 //	         "mem_limit_bytes":…|null,"cpu_pct":[…|null,…],"mem_bytes":[…|null,…]}}
 //	{"role":"spoke"|"standalone"}
 //
@@ -200,11 +200,18 @@ func fedPerfAxis(buckets []string) (time.Time, error) {
 // data in the window rides along as a warning BESIDE the series — a
 // one-minute cgroup read blip never hides valid history (the sampler's own
 // contract is "the ring keeps its honest gaps", hoststats/sampler.go).
+// The #261 degraded-memory fallback never enters this classification
+// (#306): a definition change is not a missing-data cause, so it is
+// neither a reason nor a kind — the sampler carries it on Reading.Note and
+// it ships as the host object's separate "note" key, an informational
+// caption beside whatever the axes say. The split also restores #81's
+// premise: "reason != \"\" means a wired sampler is failing" is true again,
+// because a degraded-but-chartable reading can no longer occupy Reason.
 func (s *Server) fedPerfHost(axisMin time.Time, axisOK bool, bucketDur time.Duration, n int) map[string]any {
 	out := map[string]any{
 		"available": false, "reason": "host sampling is not enabled on this relay",
-		"reason_kind": "unwired",
-		"cpu_pct":     []any{}, "mem_bytes": []any{}, "mem_limit_bytes": nil,
+		"reason_kind": "unwired", "note": nil,
+		"cpu_pct": []any{}, "mem_bytes": []any{}, "mem_limit_bytes": nil,
 	}
 	if s.HostStats == nil {
 		return out
@@ -268,6 +275,12 @@ func (s *Server) fedPerfHost(axisMin time.Time, axisOK bool, bucketDur time.Dura
 	out["available"] = drawn
 	out["reason"] = reasonOrNull(reason)
 	out["reason_kind"] = reasonOrNull(kind)
+	// #306: the #261 metric-definition caption rides its own key —
+	// informational, never classified, never a remediation trigger. It is
+	// set from Reading.Note regardless of the failure classification
+	// above: a hard failure outranks the note channel, it does not
+	// silence it (the landed samples' definition stays visible).
+	out["note"] = reasonOrNull(r.Note)
 	out["cpu_pct"] = cpu
 	out["mem_bytes"] = mem
 	if r.MemLimit > 0 {
