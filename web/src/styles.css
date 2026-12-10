@@ -1376,7 +1376,16 @@ tr.row-click {
 
 /* The infinite spinner runs continuously next to reading content and the
    drawer slide is a repeated motion; neither was guarded (#141). The spinner
-   keeps a slow turn so "working" still reads as working. */
+   keeps a slow turn so "working" still reads as working.
+   #260 completed the sweep: a user whose OS asks for reduced motion used to
+   get every other motion anyway. This block is now the ONE canonical reduce
+   answer for the whole app — including the vendored design system's surfaces
+   (base.css is frozen bytes, so the answers live HERE, the last-imported
+   sheet: same specificity + later source order wins the cascade, no
+   !important needed). The chart half (Chart.js create-time animation) is
+   wired in reducedMotion.ts / LineChart.tsx. The drift-sweep pin
+   (reducedMotionCss260.test.ts) refuses any FUTURE motion declaration
+   without an answer here. */
 @media (prefers-reduced-motion: reduce) {
   .spinner {
     animation-duration: 2.4s;
@@ -1384,6 +1393,34 @@ tr.row-click {
 
   .drawer {
     animation: none;
+  }
+
+  /* Smooth scrolling is motion too (WCAG 2.3.3 class): anchor jumps land
+     instantly instead of gliding. */
+  html {
+    scroll-behavior: auto;
+  }
+
+  /* The vendored status pulse scales 0.5->1.8 forever — an infinite pulse is
+     the canonical vestibular offender; killed outright, not slowed. */
+  .pulse-dot::after {
+    animation: none;
+  }
+
+  /* The vendored interaction transitions (link colour, buttons, glass cards'
+     hover lift, chips) and the switch control's own track/knob transitions:
+     state changes land instantly. */
+  a,
+  .btn,
+  .glass-card,
+  .chip,
+  .cv-tag {
+    transition: none;
+  }
+
+  .switch span,
+  .switch span::before {
+    transition: none;
   }
 }
 
