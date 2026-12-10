@@ -115,6 +115,77 @@ func TestClamp254SecondsKnobUpperBounds(t *testing.T) {
 	}
 }
 
+// Sign-completeness (#254 fix-forward): the >=0 sign list and the horizon
+// list were maintained as TWO enumerations and had ALREADY drifted —
+// RATELIMIT_LOGIN_LOCK_SECONDS sat in the horizon list while missing from
+// the sign list, so RATELIMIT_LOGIN_LOCK_SECONDS=-30 booted with the
+// login-lockout tier SILENTLY OFF (Lockout.enabled() requires Base > 0,
+// and Locked/Record/Clear all short-circuit on it) — the exact sign-typo
+// class the sibling knobs are refused for, and a hazard the horizon list's
+// own comment cites ("a negative lockout Base silently disables the
+// login-lockout tier"). RATELIMIT_LOGIN_LOCK_AFTER feeds Lockout.Threshold
+// through the same wiring and was in NEITHER list; a negative Threshold is
+// the same silent-off. Zero must STAY legal for both: configuration.md
+// documents "0 disables the lockout". The #257 precedent
+// (signidle257_test.go) is the identical omission one list over.
+func TestClamp254SignCompletenessLockoutKnobs(t *testing.T) {
+	load := func(t *testing.T) {
+		t.Helper()
+		t.Setenv("JWT_SECRET", "0123456789abcdef0123456789abcdef")
+	}
+	for _, tc := range []struct{ env, val string }{
+		{"RATELIMIT_LOGIN_LOCK_SECONDS", "-30"},
+		{"RATELIMIT_LOGIN_LOCK_AFTER", "-3"},
+	} {
+		t.Run(tc.env+"/negative-refused-named", func(t *testing.T) {
+			load(t)
+			t.Setenv(tc.env, tc.val)
+			_, err := Load()
+			if err == nil {
+				t.Fatalf("%s=%s must be refused at boot — a negative silently disables the login-lockout tier (the two-list layout let it drift past the sign check)", tc.env, tc.val)
+			}
+			if !strings.Contains(err.Error(), tc.env) || !strings.Contains(err.Error(), ">= 0") {
+				t.Errorf("refusal must mirror the sibling sign-check shape (key named + >= 0 rule), got %v", err)
+			}
+		})
+	}
+	// Contrast leg, GREEN pre-fix BY DESIGN: a knob the old sign list did
+	// cover refuses identically before and after — proves the mechanism
+	// existed and only the lockout entries were missing from it.
+	t.Run("QUEUE_MAX_WAIT_SECONDS/negative-refused-contrast", func(t *testing.T) {
+		load(t)
+		t.Setenv("QUEUE_MAX_WAIT_SECONDS", "-1")
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "QUEUE_MAX_WAIT_SECONDS") {
+			t.Errorf("sibling contrast: QUEUE_MAX_WAIT_SECONDS=-1 must stay refused and named, got %v", err)
+		}
+	})
+	// Zero legs, GREEN pre-fix AND post-fix BY DESIGN: the documented
+	// "0 disables the lockout" escape (configuration.md) must survive the
+	// sign check untouched.
+	t.Run("RATELIMIT_LOGIN_LOCK_SECONDS/zero-accepted-documented-off", func(t *testing.T) {
+		load(t)
+		t.Setenv("RATELIMIT_LOGIN_LOCK_SECONDS", "0")
+		c, err := Load()
+		if err != nil {
+			t.Fatalf("RATELIMIT_LOGIN_LOCK_SECONDS=0 must stay legal (the documented off value): %v", err)
+		}
+		if got := c.RateLimits().Lockout.Base; got != 0 {
+			t.Errorf("Lockout.Base = %v, want 0", got)
+		}
+	})
+	t.Run("RATELIMIT_LOGIN_LOCK_AFTER/zero-accepted-documented-off", func(t *testing.T) {
+		load(t)
+		t.Setenv("RATELIMIT_LOGIN_LOCK_AFTER", "0")
+		c, err := Load()
+		if err != nil {
+			t.Fatalf("RATELIMIT_LOGIN_LOCK_AFTER=0 must stay legal (the documented off value): %v", err)
+		}
+		if got := c.RateLimits().Lockout.Threshold; got != 0 {
+			t.Errorf("Lockout.Threshold = %d, want 0", got)
+		}
+	})
+}
+
 // fieldOf reads a seconds-valued config field for the boundary-equality
 // checks above (the int64() conversion keeps this compiling before AND
 // after #254 retypes the knobs — the parser's accidental 32-bit int cap

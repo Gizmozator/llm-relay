@@ -12,6 +12,9 @@ package ratelimit
 // the pristine tree before the production code shares the constant.
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -224,4 +227,92 @@ func TestClamp254RetryAfterTotal(t *testing.T) {
 			}
 		}
 	}
+}
+
+// C.78 render WIDTH (#254 fix-forward): maxTTL is 1<<62 ns ≈ 4.61e9 whole
+// seconds — PAST MaxInt32 (2.147e9). strconv.Itoa(int(math.Ceil(...))) is
+// therefore correct only on 64-bit targets: on a 32-bit GOARCH the
+// float64→int step is out-of-range (implementation-defined truncation),
+// reopening the negative/garbage-header class the clamp exists to kill.
+// No shipped target is 32-bit (release.yml builds linux/amd64 + linux/arm64
+// only), so the width law is UNOBSERVABLE at runtime on this box and every
+// 64-bit leg above stays byte-identical across both forms — the pin is
+// source-shape by necessity: parse ratelimit.go and assert retryAfter's
+// return is strconv.FormatInt(int64(math.Ceil(...)), 10). The #294 tie-leg
+// idiom (structural needle where behaviour cannot discriminate), applied
+// to a width law. Kills the Itoa/int revert and any narrower conversion or
+// wrong-base variant.
+func TestClamp254RetryAfterRendersAtInt64Width(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "ratelimit.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse ratelimit.go: %v", err)
+	}
+	var ret ast.Expr
+	ast.Inspect(file, func(n ast.Node) bool {
+		fn, ok := n.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "retryAfter" || fn.Body == nil {
+			return true
+		}
+		ast.Inspect(fn.Body, func(n2 ast.Node) bool {
+			if rs, ok := n2.(*ast.ReturnStmt); ok && len(rs.Results) == 1 {
+				ret = rs.Results[0]
+				return false
+			}
+			return true
+		})
+		return false
+	})
+	if ret == nil {
+		t.Fatal("retryAfter has no single-result return statement")
+	}
+	call, ok := ret.(*ast.CallExpr)
+	if !ok || len(call.Args) == 0 {
+		t.Fatalf("retryAfter must return one call expression, got %T", ret)
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		t.Fatalf("retryAfter must render via a package-qualified function, got %T", call.Fun)
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	if !ok || pkg.Name != "strconv" || sel.Sel.Name != "FormatInt" {
+		t.Fatalf("retryAfter must render via strconv.FormatInt (int64 width — maxTTL ≈ 4.61e9 s is past MaxInt32, so an int-width render is arch-dependent), got %s.%s", pkgName(sel.X), sel.Sel.Name)
+	}
+	if len(call.Args) != 2 {
+		t.Fatalf("strconv.FormatInt takes (value, base), got %d args", len(call.Args))
+	}
+	conv, ok := call.Args[0].(*ast.CallExpr)
+	if !ok || len(conv.Args) != 1 {
+		t.Fatalf("FormatInt's value must be a single-call conversion, got %T", call.Args[0])
+	}
+	if id, ok := conv.Fun.(*ast.Ident); !ok || id.Name != "int64" {
+		t.Fatalf("FormatInt's value must convert through int64 (width law), got %v", conv.Fun)
+	}
+	inner, ok := conv.Args[0].(*ast.CallExpr)
+	if !ok {
+		t.Fatalf("int64() must wrap math.Ceil of whole seconds, got %T", conv.Args[0])
+	}
+	isel, ok := inner.Fun.(*ast.SelectorExpr)
+	if !ok {
+		t.Fatalf("math.Ceil expected, got %T", inner.Fun)
+	}
+	ipkg, ok := isel.X.(*ast.Ident)
+	if !ok || ipkg.Name != "math" || isel.Sel.Name != "Ceil" {
+		t.Fatalf("the seconds must come from math.Ceil (round-up law), got %s.%s", pkgName(isel.X), isel.Sel.Name)
+	}
+	if len(inner.Args) != 1 {
+		t.Fatalf("math.Ceil takes one argument, got %d", len(inner.Args))
+	}
+	lit, ok := call.Args[1].(*ast.BasicLit)
+	if !ok || lit.Kind != token.INT || lit.Value != "10" {
+		t.Fatalf("FormatInt's base must be the literal 10, got %v", call.Args[1])
+	}
+}
+
+// pkgName renders the receiver of a selector for the failure messages above.
+func pkgName(e ast.Expr) string {
+	if id, ok := e.(*ast.Ident); ok {
+		return id.Name
+	}
+	return "?"
 }
