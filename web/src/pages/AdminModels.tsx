@@ -144,7 +144,7 @@ function BackendCell({
       <div>{synthetic ? `peer: ${m.backend_name}` : m.backend_name}</div>
       {b && (
         <div className="dim" title={ownerCellTitle(b, fed)}>
-          {ownerCellLabel(b, fed, b.owner_user_id != null ? userNames.get(b.owner_user_id) : undefined)}
+          {ownerCellLabel(b, fed, b.owner_user_id !== null ? userNames.get(b.owner_user_id) : undefined)}
         </div>
       )}
     </td>

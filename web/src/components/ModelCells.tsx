@@ -329,12 +329,12 @@ export function PoolStatusCell() {
  *  the hub's capacity is this box's to give away. Shared with the Backends
  *  page and the admin catalog's Backend cell (#144): one label, one meaning. */
 export function ownerCellLabel(b: Backend, fed: boolean, ownerName: string | undefined): string {
-  if (b.owner_user_id != null) return ownerName ?? `user #${b.owner_user_id}`;
+  if (b.owner_user_id !== null) return ownerName ?? `user #${b.owner_user_id}`;
   return fed ? '—' : 'Server';
 }
 
 export function ownerCellTitle(b: Backend, fed: boolean): string {
-  if (b.owner_user_id != null)
+  if (b.owner_user_id !== null)
     return 'Federation fairness credit: usage this backend’s own hardware serves is credited to this user';
   if (fed)
     return 'Federated backend: ownership lives with the provider — its models are free here only where the provider declared them server-owned';
