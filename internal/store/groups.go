@@ -52,6 +52,23 @@ var ErrPriceSourceNotMember = fmt.Errorf("%w: price source is not a group member
 // ErrNoEligibleMember; handlers map it to 409.
 var ErrUnsetMemberConcurrency = fmt.Errorf("%w: group members must declare a concurrency limit", ErrConflict)
 
+// ErrFederatedGroupEdit marks an admin write attempted on a materialized
+// (federated=1) group (ticket #237): the frames that carry the row govern
+// every field the group door accepts — name, enabled, expose_members,
+// membership and price source — so a local edit is provider-owned damage
+// the next push overwrites (or, while the sharing relay keeps sending the
+// old composition, contradicts). The groups arm of the #9/#52
+// federated-model freeze (docs/workflows/federation.md, "Admin controls
+// on borrowed rows"); unlike a borrowed MODEL row there is no locally
+// owned knob on a group (no alias), so the refusal has no allow-set.
+// Stands alone (no wrapped base): it is a 400-class refusal, while every
+// sibling sentinel above wraps ErrConflict for the 409 class. A call that
+// mentions NO field writes nothing and is not this error; the frame path
+// (UpsertFederatedGroup) is a different function and never comes through
+// here. The API door refuses the whole PATCH earlier with the same
+// phrase; this sentinel is the structural invariant for every caller.
+var ErrFederatedGroupEdit = errors.New("cannot edit a federated group - managed by the peer")
+
 // nonLocalHolding is one member of a LOCAL (federated=0) group riding a
 // NON-LOCAL backend — a synthetic peer://…/hub://… row host, i.e. a
 // borrowed model (#217). GroupEnabled mirrors g.enabled so each caller
