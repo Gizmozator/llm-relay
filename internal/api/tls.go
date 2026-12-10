@@ -8,6 +8,7 @@ package api
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -72,7 +73,19 @@ func (s *Server) AdminGenerateTLS(w http.ResponseWriter, r *http.Request, c *aut
 	}
 	cert, err := tlscert.Generate(in.Hosts)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		if errors.Is(err, tlscert.ErrBadInput) {
+			// Caller-input shaped: the detail IS the caller's own bad host
+			// list echoed back — the honest 400 it always was (#255 keeps
+			// the rendered text byte-identical).
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		// Internal fault (unreachable on Linux today, #236's crypto/rand
+		// law): logged with the cause, answered sanitized — no internal
+		// error text rides the wire and the status stops blurring the
+		// client-error / internal-fault classes (#255).
+		log.Printf("api: tls generate failed: %v", err)
+		writeErr(w, http.StatusInternalServerError, "certificate generation failed")
 		return
 	}
 	row := &store.RemoteTLS{

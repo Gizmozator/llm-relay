@@ -14,6 +14,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -80,12 +81,15 @@ func validateNoticeText(title, body, severity *string) error {
 			return errors.New("title is required")
 		}
 		if utf8.RuneCountInString(t) > store.NoticeTitleMaxRunes {
-			return errors.New("title too long (max 200 characters)")
+			// Derived from the bound it enforces (#255): a bump of the
+			// constant must not strand a stale number in the text. The unit
+			// is honest — the check counts RUNES, so "characters" it is.
+			return fmt.Errorf("title too long (max %d characters)", store.NoticeTitleMaxRunes)
 		}
 		*title = t
 	}
 	if body != nil && utf8.RuneCountInString(*body) > store.NoticeBodyMaxRunes {
-		return errors.New("body too long (max 4000 characters)")
+		return fmt.Errorf("body too long (max %d characters)", store.NoticeBodyMaxRunes)
 	}
 	if severity != nil && !store.ValidNoticeSeverity(*severity) {
 		return errors.New(`severity must be "info", "warn" or "error"`)

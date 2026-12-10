@@ -88,14 +88,25 @@ func priceAuditDetail(pc *store.PriceChange) string {
 		pc.Old[0], pc.New[0], pc.Old[1], pc.New[1], pc.Old[2], pc.New[2], pc.Old[3], pc.New[3])
 }
 
-// writeGateError maps the accept store errors to responses.
-func writeGateError(w http.ResponseWriter, err error) {
+// writeGateError maps the accept store errors to responses. The default arm
+// LOGS before answering (#255): an unmapped failure — a wedged or corrupt
+// database — otherwise surfaced as a bare 500 with zero trace, while every
+// other failure path of this handler leaves a line an operator can grep. The
+// model id rides the line so the trace names the door's subject.
+func writeGateError(w http.ResponseWriter, id int64, err error) {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "model not found")
 	case errors.Is(err, store.ErrInvalid):
+		// The 409's fixed text is honest for EVERY ErrInvalid that can reach
+		// this door: the accept path's sole ErrInvalid source is the
+		// no-proposal arm of AcceptFedModelPrice (readPriceProposal returns
+		// only ErrNotFound or raw driver errors), and a half-NULL proposal
+		// is documented legacy state = "nothing to apply" (#255 audit — the
+		// ticket's "proposal-validation conflation" has no code path).
 		writeErr(w, http.StatusConflict, "no pending price change on this model")
 	default:
+		log.Printf("price-gate accept: model %d accept failed with an unmapped error: %v", id, err)
 		writeErr(w, http.StatusInternalServerError, "internal error")
 	}
 }
@@ -153,7 +164,7 @@ func (s *Server) AdminAcceptModelPrice(w http.ResponseWriter, r *http.Request, c
 	}
 	pc, err := store.AcceptFedModelPrice(s.DB, id)
 	if err != nil {
-		writeGateError(w, err)
+		writeGateError(w, id, err)
 		return
 	}
 	s.audit(c, "model.price_accept", pc.Name, priceAuditDetail(pc))

@@ -352,12 +352,19 @@ function Body({
           series={perf.peers.map((p) => ({ label: p.peer, values: latencySeries(p.link_latency, linkStat) }))}
         />
       )}
-      <p className="dim footnote">
-        Link latency is the WS keepalive <b>pong round-trip</b> on each peer's live tunnel
-        channel — the wire cost alone, no request work in it (the request-time view above
-        includes generation and queue wait). Samples come from the hub's live ring: a gap
-        means no pong landed in that bucket (link down, or history older than the ring).
-      </p>
+      {/* The footnote describes the pong chart, so it renders only when that
+        chart IS the panel (#255): in the #61 restart state linkCaption
+        REPLACED the chart with a caption, and prose about a chart that is
+        not on screen describes nothing that is shown. One state gates both,
+        so they cannot disagree. */}
+      {!linkCaption && (
+        <p className="dim footnote">
+          Link latency is the WS keepalive <b>pong round-trip</b> on each peer's live tunnel
+          channel — the wire cost alone, no request work in it (the request-time view above
+          includes generation and queue wait). Samples come from the hub's live ring: a gap
+          means no pong landed in that bucket (link down, or history older than the ring).
+        </p>
+      )}
 
       <PerfChartPanel
         title={`Estimated tunnel bandwidth (${winLabel})`}
