@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"os"
 	"strings"
@@ -102,7 +103,7 @@ func TestCertCacheServesWithinTTL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RemoteTLSPut(d, &store.RemoteTLS{
+	if err := store.RemoteTLSPutContext(context.Background(), d, &store.RemoteTLS{
 		CertPEM: gen.CertPEM, KeyPEM: gen.KeyPEM, Fingerprint: gen.Fingerprint,
 		SANs: strings.Join(gen.SANs, ","), NotAfter: gen.NotAfter,
 		CreatedAt: time.Now().UTC().Format(time.RFC3339),
@@ -120,7 +121,7 @@ func TestCertCacheServesWithinTTL(t *testing.T) {
 	}
 	// The row is deleted while the cert is cached: handshakes keep serving
 	// the cached cert until the TTL expires (rotate/delete apply within it).
-	if err := store.RemoteTLSDelete(d); err != nil {
+	if err := store.RemoteTLSDeleteContext(context.Background(), d); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.get(nil); err != nil {
@@ -148,7 +149,7 @@ func TestCertCacheSingleFlight(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RemoteTLSPut(d, &store.RemoteTLS{
+	if err := store.RemoteTLSPutContext(context.Background(), d, &store.RemoteTLS{
 		CertPEM: gen.CertPEM, KeyPEM: gen.KeyPEM, Fingerprint: gen.Fingerprint,
 		SANs: strings.Join(gen.SANs, ","), NotAfter: gen.NotAfter,
 		CreatedAt: time.Now().UTC().Format(time.RFC3339),
@@ -203,7 +204,7 @@ func TestCertCachePanicDoesNotWedge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RemoteTLSPut(d, &store.RemoteTLS{
+	if err := store.RemoteTLSPutContext(context.Background(), d, &store.RemoteTLS{
 		CertPEM: gen.CertPEM, KeyPEM: gen.KeyPEM, Fingerprint: gen.Fingerprint,
 		SANs: strings.Join(gen.SANs, ","), NotAfter: gen.NotAfter,
 		CreatedAt: time.Now().UTC().Format(time.RFC3339),
@@ -331,7 +332,7 @@ func TestCertCacheWaiterDeadline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RemoteTLSPut(d, &store.RemoteTLS{
+	if err := store.RemoteTLSPutContext(context.Background(), d, &store.RemoteTLS{
 		CertPEM: gen.CertPEM, KeyPEM: gen.KeyPEM, Fingerprint: gen.Fingerprint,
 		SANs: strings.Join(gen.SANs, ","), NotAfter: gen.NotAfter,
 		CreatedAt: time.Now().UTC().Format(time.RFC3339),
@@ -365,7 +366,9 @@ func TestCertCacheWaiterDeadline(t *testing.T) {
 }
 
 // ocr round on #3: the deadline must bound the LEADER, not just the
-// waiters. RemoteTLSGet now takes a ctx; with the pool exhausted (sole
+// waiters. The leader's read runs through RemoteTLSGetContext under that
+// ctx (the context-free RemoteTLSGet wrapper was removed in #274 — every
+// production caller takes a ctx); with the pool exhausted (sole
 // conn held by a transaction) the leader's read must fail at certLoadWait
 // and clear the single-flight slot — an unbounded leader parks forever,
 // c.loading is never cleared, and every later handshake burns the full

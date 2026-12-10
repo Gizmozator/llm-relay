@@ -325,8 +325,14 @@ func (s *Server) Auth(next func(w http.ResponseWriter, r *http.Request, c *auth.
 		}
 		// Re-check the live row: disabled accounts lose access immediately,
 		// and the epoch + role checks below revoke stale tokens instead of
-		// letting them ride on claims the account no longer holds.
-		user, err := store.UserByID(s.DB, c.UserID)
+		// letting them ride on claims the account no longer holds. The read
+		// rides the request ctx under its own bound (#274): this gates EVERY
+		// authed endpoint, so under a pool wedge it is the first read of the
+		// whole dashboard surface — a departed client must free its place in
+		// the conn-acquisition queue at once, and a stuck one at the bound.
+		ctx, cancel := context.WithTimeout(r.Context(), hotReadTimeout)
+		defer cancel()
+		user, err := store.UserByIDContext(ctx, s.DB, c.UserID)
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusUnauthorized, "account unavailable")
 			return
@@ -547,7 +553,9 @@ func userView(u *store.User) map[string]any {
 }
 
 func (s *Server) Me(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
-	user, err := store.UserByID(s.DB, c.UserID)
+	ctx, cancel := context.WithTimeout(r.Context(), hotReadTimeout)
+	defer cancel()
+	user, err := store.UserByIDContext(ctx, s.DB, c.UserID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
@@ -557,8 +565,14 @@ func (s *Server) Me(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 
 // currencySetting returns the configured currency, or the documented EUR
 // default when unset. ok=false means the store failed (caller: 500).
-func (s *Server) currencySetting() (string, bool) {
-	cur, err := store.GetSetting(s.DB, "currency")
+// The read rides a request-bound ctx under its own bound (#274): both
+// callers (Info, UsageSummary) are dashboard handlers, and under a pool
+// wedge the handler must answer its 500 at hotReadTimeout instead of
+// parking on conn acquisition.
+func (s *Server) currencySetting(r *http.Request) (string, bool) {
+	ctx, cancel := context.WithTimeout(r.Context(), hotReadTimeout)
+	defer cancel()
+	cur, err := store.GetSettingContext(ctx, s.DB, "currency")
 	switch {
 	case errors.Is(err, store.ErrNotFound), err == nil && cur == "":
 		return "EUR", true
@@ -575,16 +589,42 @@ func (s *Server) currencySetting() (string, bool) {
 // pool's conn-acquisition queue, for as long as a wedge lasts. 5 s sits
 // orders of magnitude above any healthy single-row read and well inside the
 // dashboard's 30 s client abort (web/src/api.ts DEFAULT_REQUEST_TIMEOUT_MS,
-// #41), so a wedged pool degrades to the documented tls_fingerprint_error
-// flag and self-heals on the next call instead of spinning forever. The
+// #41), so a wedged pool degrades to an honest answer instead of spinning
+// forever — this leg's documented tls_fingerprint_error flag when only the
+// TLS read fails, or, since #274 bounded this endpoint's earlier currency /
+// user-backend reads the same way, the handler's 500 when the WHOLE pool is
+// wedged. It self-heals on the next call. The
 // r.Context() parent keeps the client-disconnect wake: hanging up frees the
 // queued read immediately instead of waiting out the bound.
 var infoTLSTimeout = 5 * time.Second
 
+// hotReadTimeout bounds ONE request-scoped hot-path store read (#274): the
+// Auth middleware's user re-check, the Me/UpdateMe user reads, the admin
+// keys existence check, and the currency/user-backend settings reads.
+// Same reasoning class as infoTLSTimeout (#243): r.Context() alone carries
+// no deadline (the server deliberately sets no blanket WriteTimeout — SSE
+// must survive, main.go), so a client that never hangs up would park the
+// handler, and its place in the pool's conn-acquisition queue, for as long
+// as a wedge lasts. Defense in depth: the nested-reader source behind
+// #243's probes was refuted (#230) and no reachable production saturation
+// is claimed — the wedge class is real (#49), and whatever causes it,
+// these reads must not ride it out. 5 s matches infoTLSTimeout: orders of
+// magnitude above a healthy single-row read (WAL readers never block on
+// writers, so the bound only ever fires under a genuine wedge) and well
+// inside the dashboard's 30 s client abort — a wedged pool degrades to the
+// handlers' documented error paths instead of spinning forever.
+// PER-REQUEST by construction: unlike the red-limit gate (#292), where the
+// deadline belongs to the singleflight flight and never to a waiter, none
+// of these reads is shared between waiters — every request runs its own,
+// so each mint gets its own clock and its own r.Context() parent (a client
+// disconnect frees the queued read immediately). A var, matching
+// infoTLSTimeout/redStoreTimeout, so tests may shrink it.
+var hotReadTimeout = 5 * time.Second
+
 // Info exposes the public endpoint URLs (for copy buttons in the UI) and the
 // install currency.
 func (s *Server) Info(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
-	currency, ok := s.currencySetting()
+	currency, ok := s.currencySetting(r)
 	if !ok {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
@@ -609,7 +649,7 @@ func (s *Server) Info(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	// "My backends" nav entry on (the settings pair itself is admin-only).
 	// Added only when ON, so an off deployment's /api/info stays byte-for-
 	// byte the pre-feature payload.
-	if s.userBackendsEnabled() {
+	if s.userBackendsEnabled(r) {
 		out["user_backends"] = true
 	}
 	// Dashboard chat page (#87): the flag the Chat nav entry gates on.
@@ -825,7 +865,9 @@ func (s *Server) UpdateMe(w http.ResponseWriter, r *http.Request, c *auth.Claims
 		writeErr(w, http.StatusBadRequest, "display_name or username required")
 		return
 	}
-	user, err := store.UserByID(s.DB, c.UserID)
+	ctx, cancel := context.WithTimeout(r.Context(), hotReadTimeout)
+	defer cancel()
+	user, err := store.UserByIDContext(ctx, s.DB, c.UserID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "update failed")
 		return
@@ -952,7 +994,9 @@ func (s *Server) AdminListUserKeys(w http.ResponseWriter, r *http.Request, c *au
 		writeErr(w, http.StatusBadRequest, "bad user_id")
 		return
 	}
-	if _, err := store.UserByID(s.DB, id); err != nil {
+	ctx, cancel := context.WithTimeout(r.Context(), hotReadTimeout)
+	defer cancel()
+	if _, err := store.UserByIDContext(ctx, s.DB, id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "user not found")
 			return
@@ -1246,7 +1290,7 @@ func (s *Server) UsageSummary(w http.ResponseWriter, r *http.Request, c *auth.Cl
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	currency, ok := s.currencySetting()
+	currency, ok := s.currencySetting(r)
 	if !ok {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return

@@ -1,10 +1,11 @@
 // /api/info pool-wedge pin (#243): the fingerprint lookup must answer within
 // a bound instead of parking when its store read cannot complete. The ticket's
 // harness sketch exhausts the REAL pool; that shape cannot attribute the hang
-// to the call site under test — Info's earlier reads are context-free too
-// (Auth's UserByID re-check on the mux path, currencySetting,
-// userBackendsEnabled), so a whole-pool wedge starves them FIRST, before and
-// after the fix. Instead the stall is injected AT THE DRIVER, keyed on the
+// to the call site under test — Info's earlier reads were context-free when
+// this pin was written (Auth's UserByID re-check on the mux path,
+// currencySetting, userBackendsEnabled); #274 has since bounded all three,
+// but a whole-pool wedge would still starve whatever bare read remains
+// FIRST, muddying attribution. Instead the stall is injected AT THE DRIVER, keyed on the
 // remote_tls query, and it wakes exactly the way database/sql's conn-
 // acquisition queue does — on ctx.Done() and nothing else. That isolates the
 // converted leg deterministically: the pre-fix context.Background() read
