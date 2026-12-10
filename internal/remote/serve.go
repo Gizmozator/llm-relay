@@ -211,7 +211,7 @@ func (r *Registry) serveEdgeReq(ctx context.Context, cancel context.CancelFunc, 
 	w := &edgeWriter{id: req.ID, send: c.Send, status: http.StatusOK}
 	defer func() {
 		if rec := recover(); rec != nil {
-			log.Printf("remote: edge request %s panicked: %v", req.ID, rec)
+			log.Printf("remote: edge request %q panicked: %v", req.ID, rec)
 			// The panic value can embed local paths, URLs or struct dumps,
 			// and this frame crosses the tunnel to the connector box — the
 			// box gets a generic string; the full value stays in the log
