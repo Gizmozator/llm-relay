@@ -5,7 +5,10 @@
 # Docs: docs/workflows/remote-backend.md
 services:
   llm-relay:
-    image: ghcr.io/gizmozator/llm-relay:latest
+    # IMAGE from .env (or the shell) pins the connector version, matching
+    # the root and Dockge stacks; unset resolves to the published multi-arch
+    # image exactly as before (version-lock = set IMAGE, don't edit here).
+    image: ${IMAGE:-ghcr.io/gizmozator/llm-relay:latest}
     restart: unless-stopped
     env_file: .env
     # The connector dials out only — it binds no ports (unless PROXY_LISTEN

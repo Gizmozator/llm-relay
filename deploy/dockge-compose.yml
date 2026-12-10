@@ -25,6 +25,15 @@ services:
     # feeds the ${...} substitution below and would silently drop the knobs
     # documented in .env.example, e.g. INSTANCE_NAME (#131).
     env_file: .env
+    # WARNING — both mappings publish on ALL host interfaces (compose short
+    # syntax binds 0.0.0.0) over PLAIN HTTP. That is the intended LAN-
+    # convenience shape (friends' apps point at the relay port directly),
+    # and the JWT auth + TRUST_PROXY_HEADERS note below show the exposure
+    # was weighed — but beyond a trusted/firewalled network, front the
+    # dashboard with a TLS reverse proxy or bind it to loopback
+    # ("127.0.0.1:${DASHBOARD_PORT:-8081}:8081"), or this exposes the admin
+    # login and every token unencrypted (same warning as
+    # deploy/full-server/docker-compose.yml).
     ports:
       - "${RELAY_PORT:-8080}:8080"      # relay API (/v1/*) — friends' apps point here
       - "${DASHBOARD_PORT:-8081}:8081"  # dashboard + admin API

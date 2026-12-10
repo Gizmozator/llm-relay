@@ -207,8 +207,12 @@ func auditArgsKey(args []any) string {
 }
 
 // AuditFilter narrows a query. Category matches the "<category>." prefix
-// of the action; Actor is an exact actor name; Q is a case-insensitive
-// substring of actor, action, target or detail. Zero values = no filter.
+// of the action; Actor is an exact actor name; Q is a substring of actor,
+// action, target or detail, matched case-insensitively for ASCII letters
+// only — SQLite's LIKE folds A–Z/a-z under the case_sensitive_like
+// default and its LOWER() goes no further, so non-ASCII actors/targets
+// compare case-sensitively (docs/workflows/audit-log.md records the same
+// default). Zero values = no filter.
 type AuditFilter struct {
 	Category string
 	Actor    string
