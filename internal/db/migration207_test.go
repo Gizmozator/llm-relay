@@ -556,19 +556,30 @@ type verdictSink207 interface {
 // and vacuity guards fire as Errorf, and the success line reports what the
 // wait proved. Lifted verbatim out of the inline arm (#271 groundwork) so the
 // log-honesty pin can drive it with a recording sink — identical predicates,
-// identical message bytes, identical evaluation order; the live arm's
-// behaviour is unchanged by the move.
+// identical message bytes, identical guard evaluation order; the live arm's
+// behaviour is unchanged by the move. #271 then gates the success line on
+// the verdict, which is the fix proper.
 func armA207(tb verdictSink207, dur time.Duration, commitAt, landed, writeStarted time.Time) {
+	clean := true
 	if landed.Before(commitAt) {
 		tb.Errorf("a write landed %v BEFORE the index build committed — the migration does not hold the write lock",
 			commitAt.Sub(landed).Round(time.Millisecond))
+		clean = false
 	}
 	if waited := landed.Sub(writeStarted); waited < 10*time.Millisecond {
 		tb.Errorf("the concurrent write returned after %v — it never waited for the lock, so this proves nothing",
 			waited.Round(time.Millisecond))
+		clean = false
 	}
-	tb.Logf("build+commit %v; the concurrent write waited %v for the lock and landed after the commit",
-		dur.Round(time.Millisecond), landed.Sub(writeStarted).Round(time.Millisecond))
+	// #271 (#222's N3 lineage): claim success only when neither guard fired.
+	// The unconditional form co-fired with its own Errorf on a red run —
+	// observed live in #222's O′ mutant log, an ordering Errorf beside the
+	// success line, the same contradiction #222 retired for Arm B. Guards
+	// themselves untouched: same predicates, same message bytes, same order.
+	if clean {
+		tb.Logf("build+commit %v; the concurrent write waited %v for the lock and landed after the commit",
+			dur.Round(time.Millisecond), landed.Sub(writeStarted).Round(time.Millisecond))
+	}
 }
 
 // capture207 is a verdictSink207 that records every line instead of
