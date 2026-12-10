@@ -43,18 +43,49 @@ import (
 // and both doors consult MemberWeightInBounds rather than re-deriving it.
 const MaxMemberWeight = 1e12
 
+// MinMemberWeight is the LOWER edge of the storable band: the smallest NORMAL
+// float64, 2^-1022 (~2.2250738585072014e-308). Positive values below it are
+// SUBNORMAL (#238): they carry reduced precision, they arise from a
+// decimal-point or exponent typo rather than intent — no operator means a
+// routing share of 1e-320 — and HRW scoring gives them effectively zero
+// share, so the member is enabled-but-never-chosen: a zombie row no one
+// sees. Refusing them loudly is the #160 lesson applied: snapping one to a
+// plausible value would store a wrong share that LOOKS legitimate, and the
+// web parser already refuses the same band client-side (web/src/numinput.ts,
+// MIN_NORMAL), so this is the server-side half of one rule — a hand-built
+// JSON client, a Go caller or a peer frame never meets the parser.
+// The literal is exactly math.Float64frombits(1 << 52); the store pin
+// asserts that identity so the spelling cannot drift.
+const MinMemberWeight = 2.2250738585072014e-308
+
 // MemberWeightInBounds reports whether w is a storable group member weight —
-// or the bench_tok_per_s a blank weight seeds from: finite AND at or below
-// MaxMemberWeight. Non-finite is refused first and on purpose: encoding/json
-// cannot carry NaN or +Inf, but a Go caller can, and NaN fails every
-// comparison — so it would slip past both a ≤0 seed branch and the ceiling.
-// Zero and negative are NOT refusals here: on the admin path they keep their
-// meaning of "seed this member from the model's benchmark speed", and on the
-// wire path the store normalises ≤0 to 1. This ONE predicate is what both the
-// admin guard and the federation wire path call, so the ceiling cannot drift
-// between them (#166).
+// or the bench_tok_per_s a blank weight seeds from: finite, at or below
+// MaxMemberWeight, and NOT a positive subnormal (#238). Non-finite is
+// refused first and on purpose: encoding/json cannot carry NaN or +Inf, but
+// a Go caller can, and NaN fails every comparison — so it would slip past
+// both a ≤0 seed branch and the ceiling. Zero and negative are NOT refusals
+// here: on the admin path they keep their meaning of "seed this member from
+// the model's benchmark speed", and on the wire path the store normalises
+// ≤0 to 1. That sentinel meaning extends to the whole ≤0 band — including
+// negative subnormals — because the defect class (#238) is the share a
+// POSITIVE subnormal would claim, not the sign. A tiny-but-NORMAL weight
+// (1e-300 and up to the floor 2^-1022) is an honest, full-precision number
+// and stays storable: refusing it would be over-broad. This ONE predicate is
+// what both the admin guard and the federation wire path call, so neither
+// edge of the band can drift between them (#166).
 func MemberWeightInBounds(w float64) bool {
-	return !math.IsNaN(w) && !math.IsInf(w, 0) && w <= MaxMemberWeight
+	if math.IsNaN(w) || math.IsInf(w, 0) {
+		return false
+	}
+	if w > MaxMemberWeight {
+		return false
+	}
+	// #238: a positive subnormal is refused; w > 0 keeps ±0 and the negative
+	// seed sentinels out of the arm (and NaN is already gone above).
+	if w > 0 && w < MinMemberWeight {
+		return false
+	}
+	return true
 }
 
 // Synthetic backend schemes. A peer's advertised models are ordinary model
