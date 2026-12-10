@@ -49,6 +49,14 @@ can be audited. On a hub the members may be local models, borrowed federated
 models, or both — a pool over two spokes is the point; a spoke may only pool
 its own machines.
 
+A group that **arrived from another relay** — a hub's copy of one of your
+spokes' groups, or a partner's shared pool — is read-only where it landed:
+its name, members, exposure and hub price belong to the relay that shares
+it, so saving an edit is refused (`cannot edit a federated group - managed
+by the peer`) rather than silently overwritten by the next sync. Change it
+at its source, or manage the sharing peer and its backends on the
+Federation page.
+
 On a **spoke**, an enabled group is also shared to the hub as one entry under
 the group name (the hub never learns a group stands behind it). Its published
 prices are uniform across the shared members by default; to publish a pool

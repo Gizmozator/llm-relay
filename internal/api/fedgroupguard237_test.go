@@ -80,31 +80,38 @@ func TestFederatedGroupPATCHRefusedWhole(t *testing.T) {
 	tok := login(t, e)
 	fedID, members := seedFedGroupDoor237(t, e, 237, "fedpool-door")
 
-	bodies := []string{
-		`{"name":"renamed"}`,
-		`{"enabled":false}`,
-		`{"enabled":true}`,
-		`{"expose_members":true}`,
-		`{"members":[{"model_id":` + itoa64(members[0]) + `,"weight":1,"position":0}]}`,
-		`{"members":[]}`, // an empty replacement list is a wholesale clear — a write
-		`{"price_model_id":` + itoa64(members[0]) + `}`,
-		`{"price_model_id":null}`,
-		`{}`, // even an empty body: nothing writable, nothing to say
-		// The freeze outranks combos and bad values: the client hears "no"
-		// for the peer-owned class, not a per-field verdict.
-		`{"enabled":false,"name":"x"}`,
-		`{"name":""}`,
-		`{"members":[{"model_id":999999}]}`,
+	bodies := []struct {
+		body    string
+		wantMsg string // the fixed freeze phrase, except where noted
+	}{
+		{`{"name":"renamed"}`, constFedGroupPhrase237},
+		{`{"enabled":false}`, constFedGroupPhrase237},
+		{`{"enabled":true}`, constFedGroupPhrase237},
+		{`{"expose_members":true}`, constFedGroupPhrase237},
+		{`{"members":[{"model_id":` + itoa64(members[0]) + `,"weight":1,"position":0}]}`, constFedGroupPhrase237},
+		{`{"members":[]}`, constFedGroupPhrase237}, // an empty replacement list is a wholesale clear — a write
+		{`{"price_model_id":` + itoa64(members[0]) + `}`, constFedGroupPhrase237},
+		{`{"price_model_id":null}`, constFedGroupPhrase237},
+		{`{}`, constFedGroupPhrase237}, // even an empty body: nothing writable, nothing to say
+		// The freeze outranks combos and member validation: the client
+		// hears "no" for the peer-owned class, not a per-field verdict.
+		{`{"enabled":false,"name":"x"}`, constFedGroupPhrase237},
+		{`{"members":[{"model_id":999999}]}`, constFedGroupPhrase237},
+		// The decode-time blank-name check rides AHEAD of the freeze,
+		// exactly as on the model door (AdminUpdateModel trims before its
+		// sweep): the client hears "no" either way, and an empty name was
+		// never a write proposal. Pinned as-is so the precedence is honest.
+		{`{"name":""}`, "name cannot be empty"},
 	}
-	for _, body := range bodies {
-		resp := e.do(t, "PATCH", pathf("/api/admin/groups/%d", fedID), body, tok)
+	for _, c := range bodies {
+		resp := e.do(t, "PATCH", pathf("/api/admin/groups/%d", fedID), c.body, tok)
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Errorf("PATCH %s on a federated group = %d, want 400 (%s)",
-				body, resp.StatusCode, errMessage(t, resp))
+				c.body, resp.StatusCode, errMessage(t, resp))
 			continue
 		}
-		if msg := errMessage(t, resp); msg != constFedGroupPhrase237 {
-			t.Errorf("PATCH %s: message = %q, want the fixed freeze phrase %q", body, msg, constFedGroupPhrase237)
+		if msg := errMessage(t, resp); msg != c.wantMsg {
+			t.Errorf("PATCH %s: message = %q, want %q", c.body, msg, c.wantMsg)
 		}
 	}
 

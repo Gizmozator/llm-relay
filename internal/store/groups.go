@@ -551,7 +551,10 @@ func GetGroup(db *sql.DB, id int64) (*Group, []GroupMember, error) {
 // Renames re-run the collision rules; unknown group or member model ids
 // report ErrNotFound, a name clash or a model already in a group ErrExists/
 // ErrConflict. Options (GroupOption) carry the expose_members flag; see
-// WithExposeMembers.
+// WithExposeMembers. On a federated=1 (materialized) row every one of
+// those writes is provider-owned and refused whole with
+// ErrFederatedGroupEdit (#237) — a call mentioning no field writes nothing
+// and stays legal.
 func UpdateGroup(db *sql.DB, id int64, name *string, enabled *bool, members []GroupMemberInput, opts ...GroupOption) (*Group, error) {
 	var o groupOpts
 	for _, opt := range opts {
@@ -579,9 +582,25 @@ func UpdateGroup(db *sql.DB, id int64, name *string, enabled *bool, members []Gr
 	prevEnabled := 0
 	prevName := ""
 	prevExpose := 0
-	if err := tx.QueryRow(`SELECT enabled, name, expose_members FROM model_groups WHERE id=?`,
-		id).Scan(&prevEnabled, &prevName, &prevExpose); err != nil {
+	prevFederated := 0
+	if err := tx.QueryRow(`SELECT enabled, name, expose_members, federated FROM model_groups WHERE id=?`,
+		id).Scan(&prevEnabled, &prevName, &prevExpose, &prevFederated); err != nil {
 		return nil, err
+	}
+	// Ticket #237: a federated (materialized) group is governed by the
+	// frames that carry it, so every field this door writes is
+	// provider-owned — the groups arm of the #9/#52 model freeze. A local
+	// edit "succeeds" and the next push either overwrites it or (while the
+	// sharing relay keeps sending the old composition) leaves the row
+	// contradicting hub intent. Refuse the whole edit before a single
+	// column is written; the API door refuses earlier with the same 400,
+	// this is the structural invariant for every caller. A call that
+	// mentions NO field writes nothing and stays legal (no policy window
+	// opens); the frame path (UpsertFederatedGroup) is a different
+	// function and never comes through here.
+	if prevFederated == 1 && (name != nil || enabled != nil || members != nil ||
+		o.expose != nil || o.priceSet) {
+		return nil, ErrFederatedGroupEdit
 	}
 	prevEligible := 0
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM model_groups g WHERE g.id=? AND `+

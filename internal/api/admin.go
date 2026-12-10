@@ -2288,6 +2288,8 @@ func writeGroupErr(w http.ResponseWriter, err error, fallback string) {
 	switch {
 	case errors.Is(err, store.ErrInvalid):
 		writeErr(w, http.StatusBadRequest, "invalid group name")
+	case errors.Is(err, store.ErrFederatedGroupEdit):
+		writeErr(w, http.StatusBadRequest, "cannot edit a federated group - managed by the peer")
 	case errors.Is(err, store.ErrExists):
 		writeErr(w, http.StatusConflict, "group name taken")
 	case errors.Is(err, store.ErrNoEligibleMember):
@@ -2468,6 +2470,27 @@ func (s *Server) AdminUpdateGroup(w http.ResponseWriter, r *http.Request, c *aut
 	cur, err := store.GroupByID(s.DB, id)
 	if err != nil {
 		writeGroupErr(w, err, "internal error")
+		return
+	}
+	// Ticket #237: a federated (materialized) group is governed by the
+	// frames that carry it, and — unlike a federated MODEL (#52 carves
+	// the alias out) — a group has NO locally owned field, so the freeze
+	// has an empty allow-set and the WHOLE PATCH is refused before a
+	// single column is written: empty body included, with nothing writable
+	// there is nothing a PATCH could legally say. Refused ahead of the
+	// member round-trips and the validation that follows them, so the
+	// refusal outranks those (an unknown member id on a frozen row is
+	// still the freeze, not a 404); only the decode-time blank-name trim
+	// rides ahead, exactly as on the model door (AdminUpdateModel trims
+	// before its sweep). No reflection sweep is needed: with zero allowed
+	// fields this unconditional refusal already covers every field present
+	// AND every field added later. The store carries the same invariant
+	// structurally (store.UpdateGroup → ErrFederatedGroupEdit → the same
+	// 400 via writeGroupErr); this door answers earlier with the fixed
+	// phrase. The durable answer to "I do not want this group" is at the
+	// sharing peer/backend, exactly as on a frozen model row.
+	if cur.Federated {
+		writeErr(w, http.StatusBadRequest, "cannot edit a federated group - managed by the peer")
 		return
 	}
 	var members []store.GroupMemberInput
