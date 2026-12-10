@@ -156,8 +156,15 @@ api() {
   # variable" complaint, naming neither endpoint nor caller; FUNCNAME[1]
   # ("?" at top level) now names WHO made an empty-body call, so the
   # diagnostic never leans on the jq substitution error above it.
-  local method=$1 path=$2 out=${3-} payload=${4-} r code
+  # Every positional defaults (${1-}..${4-}, #300): a call with fewer than two
+  # arguments used to die on the RAW $1/$2 expansion before any guard ran —
+  # the same complaint class this funnel exists to eliminate.
+  local method=${1-} path=${2-} out=${3-} payload=${4-} r code
   local caller=${FUNCNAME[1]:-?}
+  # Arity FIRST (#300): with $1/$2 defaulted, a short call would otherwise
+  # sail past into the out-var guard below and blame the WRONG fault ("called
+  # without an output variable" when nothing was ever going to get that far).
+  [ $# -ge 2 ] || { say "api: call with fewer than two arguments from ${caller}"; exit 1; }
   [ -n "$out" ] || { say "api: $method $path called without an output variable"; exit 1; }
   case "$method" in
     POST|PATCH|PUT)
@@ -216,24 +223,29 @@ add_backend() { # name url out_var -> id into $out_var via printf -v (#287)
 sync_models() { # backend_id backend_name model_id... (server skips existing names)
   local id=$1 bname=$2
   shift 2
-  local list resp created m mid
+  local list resp created m
   list=$(printf '%s\n' "$@" | jq -Rn '[inputs]')
   api POST "/api/admin/backends/${id}/models" resp "$(jq -nc --argjson m "$list" '{model_ids:$m}')"
   # The sync answers 201 {"created":[...]} and silently SKIPS ids already
   # present — throwing the body away made "created 7" and "created nothing
   # because the engine advertises different names" indistinguishable
-  # (#137). Report the count, then assert every requested name resolves so
-  # the error names the backend/model that is missing. The assert calls
-  # model_id in DIRECT context (#287): in a $( ) inside the [ ] test, an api()
-  # failure would be swallowed and misreported as a missing model.
+  # (#137). Report the count, then resolve every requested name through
+  # model_id, whose OWN strict gate (#296) IS the assert at THIS site: it
+  # names the backend/model and exits before printf -v, so the resolved id
+  # (dropped into _api_drop, this script's throwaway out-var idiom) is
+  # always valid when control returns. The consumer-side [-z] re-check
+  # that used to stand here had no reachable state left to catch and would
+  # have spoken a SECOND message for model_id's one failure — dropped for
+  # drift resistance (#300). Scope of the drop: THIS site only. The sibling
+  # gates below stay per the #296/#297 belt-and-braces stance — they
+  # re-assert at the point of consumption, resist drift in the resolver
+  # chain, and keep an honest named message if one ever fires. The model_id
+  # call stays in DIRECT context (#287): a $( ) capture would swallow an
+  # api() failure and misreport it as a missing model.
   created=$(printf '%s' "$resp" | jq -r '.created | length' 2>/dev/null || echo '?')
   say "backend ${bname}: sync created ${created} new row(s)"
   for m in "$@"; do
-    model_id "$bname" "$m" mid
-    if [ -z "$mid" ]; then
-      say "model ${m} did not resolve on ${bname} after sync — the engine does not advertise it?"
-      exit 1
-    fi
+    model_id "$bname" "$m" _api_drop
   done
 }
 
