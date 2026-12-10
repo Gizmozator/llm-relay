@@ -205,6 +205,16 @@ type Conn struct {
 	lastInbound atomic.Int64 // unix nanos of the last inbound frame
 	lastTouch   atomic.Int64
 
+	// slotMisses counts paired slot releases that found their semaphore
+	// EMPTY (#272): unreachable in a lawfully paired run — every claim
+	// contributes one send, and exactly one receive (the acquire's own
+	// refund or release) belongs to it, so the channel always still holds
+	// a token when that receive runs. A miss therefore means accounting is
+	// ALREADY corrupted upstream (a stray drainer, an unpaired release);
+	// the release helpers surface it loudly (log + counter) instead of
+	// parking forever or silently skipping. Diagnostic seam only.
+	slotMisses atomic.Int64
+
 	// pongWatch is the deadline timer for the ping that most recently went
 	// OUT (armed by the writer, see armPongWatch). Exactly one is live at
 	// a time; each new ping replaces (and stops) the previous one.
@@ -705,10 +715,14 @@ func (c *Conn) OpenRequest(id string) (<-chan Frame, func(), error) {
 		// receive). With the re-check the verdict is deterministic for a
 		// Conn that is dead by the time the slot is claimed; a close that
 		// lands after it is a live race the OpenRequest contract already
-		// covers (consumers select on Done).
+		// covers (consumers select on Done). The hand-back is NON-BLOCKING
+		// (#272, the #225 refundInboundSlot pattern): a plain receive
+		// would park this caller — a tunnel consumer or the transit
+		// forwarder — forever if a concurrent release had already eaten
+		// the element; skipping loses at most one slot on a dead Conn.
 		select {
 		case <-c.closed:
-			<-c.sem
+			c.refundOutboundSlot()
 			return nil, nil, ErrClosed
 		default:
 		}
@@ -724,7 +738,10 @@ func (c *Conn) OpenRequest(id string) (<-chan Frame, func(), error) {
 	c.mu.Lock()
 	if _, dup := c.inflight[id]; dup {
 		c.mu.Unlock()
-		<-c.sem
+		// Hand-back, not a release (#272): the same non-blocking refund as
+		// the re-check above — on a LIVE conn too, where a concurrent
+		// done() may have eaten the element this refund meant to return.
+		c.refundOutboundSlot()
 		return nil, nil, errors.New("fed duplicate request id")
 	}
 	c.inflight[id] = route
@@ -739,7 +756,7 @@ func (c *Conn) OpenRequest(id string) (<-chan Frame, func(), error) {
 			// consumer anymore: a frame parked on the full channel must
 			// unwind as "consumer gone", never as "peer stalled".
 			close(route.gone)
-			<-c.sem
+			c.releaseOutboundSlot()
 		})
 	}
 	return ch, done, nil
@@ -779,7 +796,7 @@ func (c *Conn) TryAcquireInbound() (func(), bool) {
 		return nil, false
 	}
 	var once sync.Once
-	return func() { once.Do(func() { <-c.inSem }) }, true
+	return func() { once.Do(func() { c.releaseInboundSlot() }) }, true
 }
 
 // refundInboundSlot gives a just-taken inbound slot back WITHOUT waiting:
@@ -795,6 +812,59 @@ func (c *Conn) refundInboundSlot() {
 	case <-c.inSem:
 	default:
 	}
+}
+
+// refundOutboundSlot is the #225 hand-back pattern applied to sem (#272):
+// OpenRequest's re-check and duplicate-id refund return the just-claimed
+// slot WITHOUT waiting. Same reasoning as refundInboundSlot, same theft
+// scenario (tokens fungible, a concurrent done()/refund may already have
+// eaten the element), different blast radius: the caller here is a tunnel
+// consumer or the transit forwarder, so a park wedges that request's
+// completion instead of the read pump. A skipped drain loses at most one
+// slot on an already-broken conn — harmless; hanging is not. Non-blocking
+// by construction; pinned by TestRefundOutboundSlotCannotBlock.
+func (c *Conn) refundOutboundSlot() {
+	select {
+	case <-c.sem:
+	default:
+	}
+}
+
+// releaseOutboundSlot / releaseInboundSlot return a paired completion's
+// slot. The caller's sync.Once owns "exactly once per acquire" (#272's
+// pairing law); these own "never park". In a lawfully paired run the
+// channel ALWAYS still holds a token when the release runs: every claim
+// contributes one send, every receive (refund or release) belongs to
+// exactly one claim and follows that claim's own send, and nothing else
+// drains the channels — so at any acquire's release the occupancy is at
+// least one (its own). An EMPTY semaphore at release time therefore means
+// accounting is ALREADY corrupted upstream, and the old bare receive
+// answered that state by parking the completing goroutine forever — an
+// undebuggable stall (serve goroutines would pile up until the serving
+// capacity wedges). The sanctioned response is a loud, countable event
+// instead: log + slotMisses. This never silently breaks pairing — the
+// select ALWAYS takes the token when one is there; the miss branch only
+// fires when there is nothing left to take. Pinned by
+// TestOutboundReleaseNeverParksOnStolenSlot and
+// TestInboundReleaseNeverParksOnStolenSlot (loud legs + hang bounds).
+func (c *Conn) releaseOutboundSlot() {
+	select {
+	case <-c.sem:
+		return
+	default:
+	}
+	c.slotMisses.Add(1)
+	c.opts.Log.Printf("fed: outbound slot release found sem empty: slot accounting corrupted (stolen token or unpaired release); surfacing loudly instead of hanging")
+}
+
+func (c *Conn) releaseInboundSlot() {
+	select {
+	case <-c.inSem:
+		return
+	default:
+	}
+	c.slotMisses.Add(1)
+	c.opts.Log.Printf("fed: inbound slot release found inSem empty: slot accounting corrupted (stolen token or unpaired release); surfacing loudly instead of hanging")
 }
 
 // routeInflight decodes and delivers a frame to the registry entry for id.

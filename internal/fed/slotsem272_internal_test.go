@@ -17,13 +17,18 @@
 // are FAIL-FIRST on the pristine base: each drives a real completion whose
 // slot was stolen beyond accounting (the #225 theft scenario — the
 // pathological world a stray drainer can create) and demands a prompt
-// return inside a HANG bound. On the base the bare receive parks and the
-// bound fires; that is the red. The pairing churn pin is green on base AND
-// fix by design: it documents the invariant the fix must never break
-// (exactly-once drains, capacity returned, once-guards intact).
+// return inside a HANG bound, plus the loud evidence the fix owes (a
+// counted miss + a log marker). On the base the bare receive parks and
+// the bound fires; that is the red. TestRefundOutboundSlotCannotBlock is
+// the hand-back law's helper-level mirror of #225's pin. The pairing
+// churn pin is green on base AND fix by design: it documents the
+// invariant the fix must never break (exactly-once drains, capacity
+// returned, once-guards intact, zero misses in a lawful run).
 package fed
 
 import (
+	"log"
+	"strings"
 	"testing"
 	"time"
 
@@ -44,8 +49,9 @@ const slotDrainHangBound = 10 * time.Second
 // token accounting.
 func TestOutboundReleaseNeverParksOnStolenSlot(t *testing.T) {
 	ws, _ := wsPair(t)
-	opts := hardenOpts()
-	opts.InflightCap = 1
+	buf := &syncBuf{}
+	opts := Options{Log: log.New(buf, "", 0),
+		PingInterval: time.Hour, PongTimeout: time.Hour, InflightCap: 1}
 	c := NewConn(ws, opts)
 	defer c.Close(websocket.StatusNormalClosure, "test")
 
@@ -73,6 +79,12 @@ func TestOutboundReleaseNeverParksOnStolenSlot(t *testing.T) {
 			"forever — an empty semaphore is accounting corruption and must surface " +
 			"loudly, not wedge the completing goroutine")
 	}
+	if n := c.slotMisses.Load(); n != 1 {
+		t.Errorf("slotMisses=%d after a stolen-slot release, want exactly 1 counted miss", n)
+	}
+	if s := buf.String(); !strings.Contains(s, "outbound slot release found sem empty") {
+		t.Errorf("the stolen-slot release was silent — no loud-miss marker in the log:\n%s", s)
+	}
 }
 
 // TestInboundReleaseNeverParksOnStolenSlot is the same law for inSem
@@ -82,8 +94,9 @@ func TestOutboundReleaseNeverParksOnStolenSlot(t *testing.T) {
 // "<-c.inSem" inside the once-guarded closure wedges on the empty channel).
 func TestInboundReleaseNeverParksOnStolenSlot(t *testing.T) {
 	ws, _ := wsPair(t)
-	opts := hardenOpts()
-	opts.InflightCap = 1
+	buf := &syncBuf{}
+	opts := Options{Log: log.New(buf, "", 0),
+		PingInterval: time.Hour, PongTimeout: time.Hour, InflightCap: 1}
 	c := NewConn(ws, opts)
 	defer c.Close(websocket.StatusNormalClosure, "test")
 
@@ -105,6 +118,12 @@ func TestInboundReleaseNeverParksOnStolenSlot(t *testing.T) {
 		t.Fatalf("the inbound release closure blocked on a drained inSem: a paired " +
 			"release must never park forever — serve goroutines would pile up until " +
 			"the whole serving capacity wedges")
+	}
+	if n := c.slotMisses.Load(); n != 1 {
+		t.Errorf("slotMisses=%d after a stolen-slot release, want exactly 1 counted miss", n)
+	}
+	if s := buf.String(); !strings.Contains(s, "inbound slot release found inSem empty") {
+		t.Errorf("the stolen-slot release was silent — no loud-miss marker in the log:\n%s", s)
 	}
 }
 
@@ -168,5 +187,81 @@ func TestSlotReleasePairingSurvivesChurn(t *testing.T) {
 	}
 	if _, ok := c.TryAcquireInbound(); !ok {
 		t.Fatalf("post-churn TryAcquireInbound refused: inbound capacity leaked")
+	}
+
+	// Zero misses: in a lawfully paired run every release finds its own
+	// token — the counting argument the release helpers' doc states. A miss
+	// here would mean the churn itself broke pairing somewhere.
+	if n := c.slotMisses.Load(); n != 0 {
+		t.Errorf("slotMisses=%d in a lawfully paired churn run: every release must find its own token", n)
+	}
+}
+
+// TestRefundOutboundSlotCannotBlock is the hand-back law's helper-level
+// pin (#272), the mirror of #225's TestRefundInboundSlotCannotBlock:
+// OpenRequest's re-check and duplicate-id refund give a just-claimed slot
+// back WITHOUT waiting. Like #225's, the re-check window (Conn closes
+// between the pre-check and the claim) is sub-microsecond and not
+// deterministically drivable from outside, so the pin pins the two
+// testable properties of the extracted operation itself:
+//  1. it returns promptly on a DRAINED sem — where the old bare receive
+//     parked (mutant-proven: reverting the helper body to `<-c.sem` dies
+//     on the bound below); and
+//  2. it CONSUMES the element when one is there — a hand-back that skips
+//     a token that IS present leaks capacity, the opposite failure.
+//
+// The wiring between them — both hand-back sites calling this helper
+// instead of a plain receive — is visible lines in the diff; everything
+// reachable from outside is pinned.
+func TestRefundOutboundSlotCannotBlock(t *testing.T) {
+	ws, _ := wsPair(t)
+	opts := hardenOpts()
+	opts.InflightCap = 1
+	c := NewConn(ws, opts)
+	// NB: no deferred c.Close — the pin closes c.closed itself below
+	// (mirroring #225's helper pin); a second close would panic.
+
+	// Place a real token through the real acquire path …
+	if _, _, err := c.OpenRequest("handback"); err != nil {
+		t.Fatalf("OpenRequest on a fresh conn: %v, want a live slot", err)
+	}
+	if n := len(c.sem); n != 1 {
+		t.Fatalf("sem holds %d tokens after the claim, want 1", n)
+	}
+	// NB: the returned done func is deliberately NEVER called — the refund
+	// below plays the part of handing this very slot back.
+
+	// The hand-back must complete promptly WITH the token in place, and
+	// must take it (neither park nor skip).
+	hb := make(chan struct{})
+	go func() { defer close(hb); c.refundOutboundSlot() }()
+	select {
+	case <-hb:
+	case <-time.After(slotDrainHangBound):
+		t.Fatalf("refundOutboundSlot blocked on a sem holding its own token")
+	}
+	if n := len(c.sem); n != 0 {
+		t.Fatalf("sem holds %d tokens after the hand-back, want 0 — the refund skipped a token that was present (capacity leak)", n)
+	}
+
+	// The drained world: the element the refund meant to return was stolen
+	// by a concurrent receiver — still prompt, never a park.
+	close(c.closed)
+	drained := make(chan struct{})
+	go func() { defer close(drained); c.refundOutboundSlot() }()
+	select {
+	case <-drained:
+	case <-time.After(slotDrainHangBound):
+		t.Fatalf("refundOutboundSlot blocked on a drained sem: a stolen slot must never wedge the caller (with its request)")
+	}
+
+	// Regression fence: the whole function stays prompt on a conn that is
+	// both closed and drained, whatever branch the claim select picks.
+	acq := make(chan struct{})
+	go func() { defer close(acq); _, _, _ = c.OpenRequest("fence") }()
+	select {
+	case <-acq:
+	case <-time.After(slotDrainHangBound):
+		t.Fatalf("OpenRequest blocked on a closed+drained conn")
 	}
 }
