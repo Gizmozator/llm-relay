@@ -110,7 +110,7 @@ export default function LoginPage() {
           />
         </Field>
         {mode === 'signup' && password !== '' && passwordTooShort(password) && (
-          <p className="dim">Password must be at least {MIN_PASSWORD_LEN} characters.</p>
+          <p className="dim">Password must be at least {MIN_PASSWORD_LEN} bytes.</p>
         )}
         {mode === 'signup' && (
           <Field label="Invite code">

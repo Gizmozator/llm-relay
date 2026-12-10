@@ -916,11 +916,14 @@ func bootstrapAdmin(d *sql.DB, cfg *config.Config) error {
 	}
 	// Min length on first boot (scan2 #26 residual): every dashboard path
 	// (create user, PATCH, change password, invite signup) refuses a password
-	// under 8 chars; the env bootstrap was the one door that would happily
+	// under 8 bytes; the env bootstrap was the one door that would happily
 	// hash a one-character admin password. Same floor, same reason — and a
-	// headless box has no dashboard to fix it later.
+	// headless box has no dashboard to fix it later. The unit is BYTES (Go
+	// len() on the raw string, the dashboard's minPassBytes rule settled in
+	// #255) — the message says bytes so operators tune against the counted
+	// unit (#290).
 	if len(cfg.AdminPassword) < 8 {
-		return fmt.Errorf("startup: ADMIN_PASSWORD must be at least 8 characters (the dashboard enforces the same floor)")
+		return fmt.Errorf("startup: ADMIN_PASSWORD must be at least 8 bytes (the dashboard enforces the same floor)")
 	}
 	hash, err := auth.HashPassword(cfg.AdminPassword)
 	if err != nil {
