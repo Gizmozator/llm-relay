@@ -40,7 +40,12 @@ Behaviour notes:
 - **Streaming is never broken**: there is deliberately no blanket
   `WriteTimeout`/`ReadTimeout` on the HTTP servers — long SSE streams stay
   bounded by per-handler deadlines and idle timeouts, not by a wall clock on
-  the socket.
+  the socket. The request side carries its share of that doctrine (#275):
+  the pre-routing request-body read is bounded by an idle deadline
+  (`PROXY_BODY_IDLE_TIMEOUT_SECONDS`, default 300 s, 0 = off) that resets
+  per received chunk — a client that stalls mid-upload aborts with the 400
+  body-read envelope and frees its handler slot instead of pinning it,
+  while an honest slow-but-steady upload survives any total duration.
 - **Tunnel channels (reserved seam)**: per-backend/per-peer channel admission
   (tier 5 of the plan) is the future home of the federation channel's
   bespoke `fed.MaxInflight` cap; it moves over when the channel rework

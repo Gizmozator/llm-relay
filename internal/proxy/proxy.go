@@ -17,6 +17,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -135,6 +136,102 @@ func New(db *sql.DB, rec *usage.Recorder, trustProxyHeaders bool) *Handler {
 		},
 	}
 	return h
+}
+
+// readBodyBounded reads at most limit+1 bytes from the request body — the
+// pre-routing buffer every generation route needs (#275). With
+// h.BodyIdle > 0 it also bounds INTER-BYTE SILENCE: an idle deadline is
+// armed before every Read and RE-ARMED after every successful chunk, so an
+// honest slow-but-steady upload survives any TOTAL duration while silence
+// past the bound surfaces as a deadline error and frees the handler
+// goroutine. Same knob as the edge response pump's inter-byte idle bound
+// (#79, PROXY_BODY_IDLE_TIMEOUT_SECONDS) — one dial, both sides of the
+// body. The arming differs deliberately: the pump waits for the first
+// forwarded byte (pre-first-byte silence is a legitimate long generation),
+// the request side arms immediately — no client legitimately announces a
+// body and then stalls for minutes before its first byte.
+//
+// The deadline rides the connection via http.ResponseController (#229
+// precedent): io.ReadAll cannot re-arm mid-read, so the loop reads
+// explicitly. Disclosures:
+//   - If the connection cannot carry a deadline (an HTTP/2 conn rejects
+//     SetReadDeadline), the read FAILS OPEN to the plain unbounded
+//     behavior rather than break routes it cannot bound — every relay
+//     listener here is HTTP/1 (SSE doctrine), so this arm is belt.
+//   - On SUCCESS the deferred clear removes the bound, scoping it to
+//     exactly the read it was armed for. Honest reachability note
+//     (mutant M4, SURVIVOR, disclosed): under the shipped stdlib and
+//     server config a leaked deadline has NO reachable read to fire
+//     against — net/http overwrites the conn's read deadline at every
+//     request boundary (readRequest's SetReadDeadline, zero timeouts →
+//     cleared), and a fully-consumed body makes the post-handler drain
+//     bookkeeping-only (EOF from internal state, never a conn read).
+//     The clear stays anyway: the helper should not lean on
+//     undocumented stdlib deadline management, and TestRelayConnRe-
+//     UsableAfterIdleBoundExpiry guards the invariant regardless.
+//   - On ERROR the deadline is deliberately LEFT STANDING (expired, or
+//     soon to be): any stray later read on this conn then fails fast
+//     instead of waiting on a body that will never complete. net/http's
+//     post-header drain (chunkWriter.writeHeader's issue-15527 guard)
+//     would otherwise block on the abandoned remainder — pinning the
+//     very goroutine the deadline just freed. The abort answer also
+//     asks for Connection: close (answerBodyReadFailure), which makes
+//     the server skip that drain outright; this is the belt behind
+//     those suspenders.
+//
+// The limit+1 shape keeps the caller's oversize check intact: reading one
+// byte past the cap is how "too large" stays distinguishable from "fits".
+func (h *Handler) readBodyBounded(w http.ResponseWriter, r *http.Request, limit int64) (body []byte, err error) {
+	if h.BodyIdle <= 0 {
+		return io.ReadAll(io.LimitReader(r.Body, limit+1))
+	}
+	rc := http.NewResponseController(w)
+	if armErr := rc.SetReadDeadline(time.Now().Add(h.BodyIdle)); armErr != nil {
+		// Unsupported transport: fail open, pre-#275 behavior.
+		return io.ReadAll(io.LimitReader(r.Body, limit+1))
+	}
+	defer func() {
+		if err == nil {
+			_ = rc.SetReadDeadline(time.Time{})
+		}
+	}()
+	buf := make([]byte, 32<<10)
+	body = make([]byte, 0, 16<<10)
+	for len(body) <= int(limit) {
+		n, rerr := r.Body.Read(buf)
+		if n > 0 {
+			body = append(body, buf[:n]...)
+			// Re-arm: the idle bound RESETS per received chunk. A mid-stream
+			// control failure leaves the previous deadline standing — the
+			// read stays bounded, just no longer refreshed.
+			_ = rc.SetReadDeadline(time.Now().Add(h.BodyIdle))
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				rerr = nil
+			}
+			return body, rerr
+		}
+	}
+	return body, nil
+}
+
+// answerBodyReadFailure answers a pre-routing body-read error with the
+// existing 400 envelope — the shape every body-read failure on these
+// routes already used — and logs the NEW timeout class only (#275):
+// ordinary truncations were and stay silent, so the healthy-client wire
+// behavior does not move. The response asks for Connection: close: a
+// request whose body was not fully consumed can never be kept alive, and
+// the explicit close also steers net/http away from its post-header body
+// drain (which would block on the abandoned remainder — the #275 wedge
+// one layer deeper).
+func (h *Handler) answerBodyReadFailure(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		log.Printf("proxy: %s %s: request body stalled past the %s idle bound, aborting",
+			r.Method, r.URL.Path, h.BodyIdle)
+	}
+	w.Header().Set("Connection", "close")
+	writeError(w, http.StatusBadRequest, "could not read request body")
 }
 
 // Mux returns a handler with all relay routes registered — used by main and
@@ -503,9 +600,9 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 	// the fed layer on a hub ever reads this; a spoke never stamps).
 	r = r.WithContext(WithRequestUser(r.Context(), user.Username))
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
+	body, err := h.readBodyBounded(w, r, maxBody)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "could not read request body")
+		h.answerBodyReadFailure(w, r, err)
 		return
 	}
 	if int64(len(body)) > maxBody {

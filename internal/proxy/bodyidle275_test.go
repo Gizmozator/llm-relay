@@ -174,9 +174,11 @@ func bi275StallArm(t *testing.T, h *harness, path string) {
 	c := bi275Dial(t, h.server)
 	bi275WriteHead(t, c, path, h.key, 8192,
 		`{"model":"pub-model","messages":[{"role":"user","content":"`)
+	start := time.Now()
 	out := bi275AwaitTerminal(c, bi275ReleaseBound)
-	t.Logf("stall terminal on %s: status=%d pinned=%v err=%v raw=%q body=%.160q",
-		path, out.status, out.pinned, out.err, out.raw, out.body)
+	release := time.Since(start)
+	t.Logf("stall terminal on %s after %v: status=%d pinned=%v err=%v raw=%q body=%.160q",
+		path, release, out.status, out.pinned, out.err, out.raw, out.body)
 	if out.pinned {
 		t.Fatalf("handler still pinned %v after the %v idle bound: the server sent NOTHING on the stalled conn — the pre-routing body read is unbounded (#275)",
 			bi275ReleaseBound, bi275StallIdle)
@@ -316,14 +318,18 @@ func bi275ReadResponse(t *testing.T, br *bufio.Reader, what string) (int, string
 	return status, body
 }
 
-// TestRelayConnReusableAfterIdleBoundExpiry pins the deadline's HALF-LIFE:
-// after a bounded read completes, the bound must be CLEARED — a leaked
-// deadline would expire while the conn idles and kill the keep-alive, so
-// the NEXT request on the same conn would die. Mechanism disclosure: the
-// single sleep here (5x the injected bound) IS the test — a stale deadline
-// must be given time to expire; it is not a performance bet. Passes
-// PRE-FIX BY DESIGN (no deadline machinery exists to leak); its teeth are
-// against an implementation that arms but never clears.
+// TestRelayConnReusableAfterIdleBoundExpiry guards the success-path
+// invariant: a completed bounded read leaves the conn reusable, even after
+// the injected bound would have expired. Mechanism disclosure: the single
+// sleep here (5x the injected bound) IS the test — any stale deadline must
+// be given time to expire; it is not a performance bet. Honest ledger
+// note (mutant M4, disclosed SURVIVOR): removing the deferred clear does
+// NOT kill this pin under the shipped stdlib + server config — net/http
+// overwrites the conn's read deadline at every request boundary, and a
+// fully-consumed body makes the post-handler drain bookkeeping-only, so
+// a leaked deadline has no reachable read to fire against. The pin
+// therefore arms the invariant (keep-alive health after expiry) rather
+// than a specific stdlib behavior, and passes PRE-FIX BY DESIGN.
 func TestRelayConnReusableAfterIdleBoundExpiry(t *testing.T) {
 	h := newHarness(t, bi275EchoUpstream())
 	h.ph.BodyIdle = bi275KeepIdle

@@ -25,7 +25,7 @@ on its own.
 | `ENGINE_TOKEN` | — | bearer token for the engine (optional) |
 | `PROXY_LISTEN` | — (off) | **edge proxy mode**: bind a local `/v1` listener on this box that forwards its clients' traffic over the channel to the relay (see below). Empty = the connector binds nothing |
 | `PROXY_HEAD_TIMEOUT_SECONDS` | `900` | edge proxy mode: how long a forwarded request waits for the relay's response **head** before the edge answers `504` and frees its tunnel slot. Generous by design — non-streaming generations legitimately run 10+ min, so only a wedged-but-connected upstream ever reaches the bound; `0` disables it (wait forever) |
-| `PROXY_BODY_IDLE_TIMEOUT_SECONDS` | `300` | edge proxy mode: max **silence between body bytes** once the first byte has been forwarded, before the edge ends the stream and frees its tunnel slot. Arms only after the first byte — pre-first-byte silence is a legitimate long generation and stays unbounded; after it, silence is never legitimate (SSE keepalives flow every 20 s at worst, non-streaming bodies arrive in one burst). `0` disables it |
+| `PROXY_BODY_IDLE_TIMEOUT_SECONDS` | `300` | edge proxy mode: max **silence between body bytes** once the first byte has been forwarded, before the edge ends the stream and frees its tunnel slot. Arms only after the first byte — pre-first-byte silence is a legitimate long generation and stays unbounded; after it, silence is never legitimate (SSE keepalives flow every 20 s at worst, non-streaming bodies arrive in one burst). `0` disables it. The SAME knob on the RELAY bounds its pre-routing request-body reads (#275) — there the bound arms immediately and resets per received chunk; see [configuration.md](configuration.md) |
 | `PROXY_MAX_RESPONSE_SECONDS` | `3600` | edge proxy mode: hard **total cap** on one forwarded response (head wait + body together). Bounds what the other two cannot: an engine that sends headers then freezes before the first body byte forever, and a slow-drip stream that keeps resetting the idle timer. `0` disables it |
 
 One connector = one engine; run one connector per engine. The connector
@@ -66,7 +66,10 @@ each with `0` to disable it:
   first byte silence is a normal long generation and stays unbounded; after
   it, silence is never legitimate (SSE keepalives flow every 20 s at worst,
   non-streaming bodies arrive in one burst), so a stream that starts then
-  freezes is ended and its slot freed.
+  freezes is ended and its slot freed. The same knob also bounds the relay's
+  own pre-routing request-body reads (#275) — on that side the bound arms
+  immediately and resets per received chunk, so an honest slow upload is
+  never cut.
 - **`PROXY_MAX_RESPONSE_SECONDS`** (default 1 h) — a hard **total cap** on the
   whole response (head + body). It bounds the two cases the idle timer cannot:
   an engine that headers then freezes before the first body byte forever, and

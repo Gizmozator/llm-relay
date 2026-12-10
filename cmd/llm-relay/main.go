@@ -205,6 +205,11 @@ func run() error {
 	// queue the excess instead of piling onto the engine; the queue state is
 	// in-memory (a restart clears it, like InFlight).
 	ph.Admission = admission.New(cfg.AdmissionKnobs())
+	// Pre-routing request-body idle bound (#275): the SAME knob that bounds
+	// the edge pump's inter-byte silence (#79) now also bounds the relay's
+	// own request-body reads — one dial, both sides; the docs say so.
+	// 0 disables it (pre-#275 behavior).
+	ph.BodyIdle = time.Duration(cfg.ProxyBodyIdleTimeoutSec) * time.Second
 	// Hub transit frames bypass the proxy pipeline but are consumption for
 	// the origin peer's hub-side owner (ticket #26): the manager consults
 	// the proxy's cached red verdict before forwarding them.
