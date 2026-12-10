@@ -949,12 +949,19 @@ export interface FedPerfPeer {
  *  (cgroup read failing), 'axis' (no parseable bucket axis), 'window'
  *  (ring holds samples but none inside this window), 'startup' (first
  *  sample pending) — null/absent when healthy; the page shows the cgroup
- *  remediation only for the machine-side kinds. Optional for API drift:
+ *  remediation only for the machine-side kinds. The degraded RAM
+ *  definition (#261) is NOT a kind: it rides `note`, an informational
+ *  field no remediation keys on (#306). Optional for API drift:
  *  an older server simply omits it. */
 export interface FedPerfHost {
   available: boolean;
   reason?: string | null;
   reason_kind?: string | null;
+  /** #306: the #261 metric-definition caption — present when the RAM
+   *  series fell back to raw memory.current (page cache included).
+   *  Informational ONLY: not a failure, never a reason/kind, never the
+   *  cgroup cause. Optional for API drift: an older server omits it. */
+  note?: string | null;
   mem_limit_bytes?: number | null;
   cpu_pct: (number | null)[];
   mem_bytes: (number | null)[];
