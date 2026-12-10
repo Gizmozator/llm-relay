@@ -15,7 +15,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
 import { errMsg } from '../api';
-import type { AdminUser, Backend, CatalogModel, ModelPatch, ProbeResult } from '../api';
+import type { AdminUser, Backend, CatalogModel, ModelPatch, ProbeModel, ProbeResult } from '../api';
+import { toModelRows } from '../modelRows';
 import { Banner, Empty, Field, Loading, Modal } from './ui';
 
 /** The owner help paragraph (#47), SHARED by both modals so the two copies
@@ -344,7 +345,10 @@ export function BackendSyncModal({
         if (cancelled) return;
         setProbe(p);
         // Pre-check every newly discovered model (not yet in the catalog).
-        setChecked(new Set((p.models ?? []).filter((m) => !m.in_catalog).map((m) => m.id)));
+        // A drifted non-array models folds to nothing HERE instead of throwing
+        // inside the chain — the .catch below would otherwise degrade the whole
+        // probe to an error banner (#289 arm A).
+        setChecked(new Set(toModelRows<ProbeModel>(p.models).filter((m) => !m.in_catalog).map((m) => m.id)));
       })
       .catch((e: unknown) => {
         if (!cancelled) setError(errMsg(e));
@@ -358,15 +362,24 @@ export function BackendSyncModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [backend.id]);
 
-  // The backend sends null when the probe failed or found nothing.
-  const discovered = useMemo(() => probe_?.models ?? [], [probe_]);
+  // The backend sends null when the probe failed or found nothing; a truthy
+  // non-array (wire drift) folds to [] through the SAME normaliser the effect
+  // above uses — one helper owns both reads of this field, so the render-phase
+  // consumers (discoveredIds, the seed loop, the meta map, newCount) can never
+  // meet a non-array (#289 arm B: pre-fix this fold fed a render-phase
+  // TypeError to the ErrorBoundary fallback).
+  const discovered = useMemo(() => toModelRows<ProbeModel>(probe_?.models), [probe_]);
 
   const discoveredIds = useMemo(() => new Set(discovered.map((m) => m.id)), [discovered]);
 
   // In the catalog for this backend but no longer offered upstream. Only a
   // successful probe tells us what upstream actually offers; a failed probe
-  // would make every catalog model look vanished.
-  const catalogRows = catalog ?? [];
+  // would make every catalog model look vanished. The prop arrives as a
+  // straight pass-through of the wire array (the admin page hands over
+  // api.models().then((r) => r.models) verbatim — no sanitiser between the
+  // wire and this filter), so it takes the same fold as the probe (#289
+  // bounded-audit verdict, recorded in report-289.md).
+  const catalogRows = toModelRows<CatalogModel>(catalog);
   const vanished = useMemo(
     () =>
       probe_?.ok
