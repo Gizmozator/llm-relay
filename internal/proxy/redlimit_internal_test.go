@@ -853,3 +853,69 @@ func TestRedConfigSingleflightSharesOneRead(t *testing.T) {
 		t.Error("cfgCall slot left registered after the flight — later callers would park forever")
 	}
 }
+
+// #292 fix-forward (review item): the verdict cooldown arms off the ERROR
+// CLASS, and the class is decided INSIDE the bounded call — the #204/#218
+// re-tag turns a store-side context.DeadlineExceeded into errBoundedTimeout
+// so the publish defer's errors.Is sees the stall class and arms g.cool[id].
+// This pin drives runCheck DIRECTLY with a check whose injected
+// context.DeadlineExceeded lands IMMEDIATELY and asserts the arm.
+//
+// Why the injected error makes the select ordering STRUCTURAL: callBounded
+// races fn's result against a redStoreTimeout wall (default 10 s). The
+// injected error returns microseconds after the helper spawns, so the done
+// channel lands long before the wall can — the race is decided, not
+// scheduled. The pin is doubly safe: on the shipped code BOTH orderings
+// arm the cooldown (done-win → the re-tagged class; the absurd ≥10 s
+// freeze in which the wall wins → errBoundedTimeout straight from
+// callBounded), so its verdict never rests on elapsed time. On the M6
+// mutant (the runCheck re-tag dropped) the done-win path hands the defer a
+// RAW context.DeadlineExceeded, errors.Is(err, errBoundedTimeout) fails,
+// cool[id] stays unarmed — and every subsequent request during a sustained
+// stall spawns a fresh doomed runner, the #40 feedback loop
+// TestRedTimeoutCooldownSuppressesRunners documents. The real-stall census
+// runs showed the wall winning 6/6: the deadline-first inversion this pin
+// exercises is rare, structurally possible, and unreachable by any
+// wedge-based test (those always let the wall win).
+//
+// Zero sleeps, zero timers, zero randomness in the verdict: the existence
+// of g.cool[id] on a freshly built gate can only have been set by THIS
+// call. The companion assertions (fail-open answer, closed channel, cleared
+// slot) are the sibling pins' wedge hygiene, timing-free.
+func TestRedDeadlineErrorArmsTheCooldown(t *testing.T) {
+	d := testfixture.Migrated(t, "cooldownarm292.db")
+	g := newRedGate(d)
+
+	const id = int64(777)
+	ch := make(chan struct{})
+	g.mu.Lock()
+	g.inflight[id] = ch // registered the way verdictKeyed does before the flight
+	g.mu.Unlock()
+
+	retry, blocked := g.runCheck(id,
+		store.FedRedLimitConfig{Limit: 0, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D},
+		ch,
+		func(ctx context.Context) (bool, time.Duration, error) {
+			return false, 0, context.DeadlineExceeded // the flight's deadline aborted the query
+		})
+	if retry != 0 || blocked {
+		t.Errorf("deadline-aborted check = (%v,%v), want fail-open (0,false)", retry, blocked)
+	}
+	select {
+	case <-ch:
+	default:
+		t.Error("waiters' channel not closed — the flight wedged instead of publishing its failure")
+	}
+	g.mu.Lock()
+	_, armed := g.cool[id]
+	inflight := len(g.inflight)
+	g.mu.Unlock()
+	if !armed {
+		t.Fatal("a context.DeadlineExceeded out of the store call did NOT arm the cooldown: " +
+			"errors.Is(err, errBoundedTimeout) failed on the raw class — a sustained stall would " +
+			"spawn a fresh doomed runner per request (#40 class; guarded by the #204/#218 re-tag)")
+	}
+	if inflight != 0 {
+		t.Errorf("inflight slot left registered after the failed flight (%d)", inflight)
+	}
+}
