@@ -3,6 +3,7 @@ import Chart from 'chart.js/auto';
 import { pointRadii } from '../pointdensity';
 import { chartSummary } from '../chartsummary';
 import { chartAnimation, prefersReducedMotion } from '../reducedMotion';
+import { hexToRgba } from '../hexrgba';
 
 interface LineChartProps {
   labels: string[];
@@ -31,11 +32,16 @@ const PALETTE = [
   '#fb7185', '#a78bfa', '#22d3ee', '#f472b6',
 ];
 
-// The single-series line is the palette accent, not a second hand-copied
-// literal (#41 ocr round): changing PALETTE[0] moves both. The fill is the
-// same colour at 12% — keep the two in step when the palette changes.
+// The single-series line is the palette accent, and its area fill is that
+// accent DERIVED rather than hand-copied (#294): SINGLE_COLOR reads
+// PALETTE[0] directly, and SINGLE_FILL runs the SAME entry through
+// hexToRgba at 12% alpha — so changing PALETTE[0] moves line and fill
+// together BY CONSTRUCTION. The pre-#294 shape was a literal rgba() copy of
+// the then-accent beside a comment claiming the palette moved both, which
+// was false for the fill and desynced line from area fill on any palette
+// edit. Helper + parity are pinned in lineChartFill294.test.ts.
 const SINGLE_COLOR = PALETTE[0];
-const SINGLE_FILL = 'rgba(56, 189, 248, 0.12)';
+const SINGLE_FILL = hexToRgba(PALETTE[0], 0.12);
 
 // API drift (#61/#141): the props are typed number[], but series values reach
 // this component from parsed wire payloads nothing validated. ONE normaliser,
