@@ -492,6 +492,14 @@ var pooledQueryPatterns = []string{"db.Query(", "db.QueryRow(", "q.Query(", "q.Q
 // converted, so delete the line).
 var bareQueryExceptions = map[string]map[string]string{
 	"fedperf.go": {}, "fedown.go": {}, "fedserverowned.go": {}, "userlabel.go": {},
+	// #292: fedredlimit.go joins the sweep. Its one bare pooled read —
+	// GetFedRedLimitConfig, awaited by two admin handlers AND the proxy's
+	// settings flight — is the ticket's conversion target; the empty
+	// exception set is the claim the fix must make true (a read an HTTP
+	// handler waits on can never earn an exception line: that is this
+	// registry's own criterion). PutFedRedLimitConfig's tx forms are
+	// outside the scanned patterns by design (a tx owns its connection).
+	"fedredlimit.go": {},
 	"fedstats.go": {
 		"FedPeerModel": "its only production caller is the federation transit path (internal/fed/serve.go), which has no request ctx to hand it",
 		// #239: the same class, reached by delegation instead of a literal
@@ -547,7 +555,7 @@ func funcNameAt(src string, line int) string {
 // a read a handler waits on.
 func TestFedStatsFilesHaveNoBareQueries(t *testing.T) {
 	for _, file := range []string{"fedperf.go", "fedown.go", "fedserverowned.go",
-		"fedstats.go", "userlabel.go", "peering.go", "hubconns.go"} {
+		"fedredlimit.go", "fedstats.go", "userlabel.go", "peering.go", "hubconns.go"} {
 		file := file
 		except := bareQueryExceptions[file]
 		t.Run(file, func(t *testing.T) {

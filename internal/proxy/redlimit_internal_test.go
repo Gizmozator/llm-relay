@@ -687,3 +687,96 @@ func TestRedLimitCommentDoesNotOverstateCancel(t *testing.T) {
 		t.Error("the non-cancellable caveat is gone — it must sit next to the deadline comment (#218)")
 	}
 }
+
+// #292: the settings-block read must bound itself the way #204 bounded the
+// ledger walk. Pre-fix the only bound was callBounded's wall-clock race:
+// the runner failed open on schedule, but the helper goroutine it
+// abandoned sat in a bare db.Query queued for a connection — the wall
+// clock freed the WAITER, not the QUERY, and the queue replayed against
+// the pool exactly when it recovered. The flight's own deadline ctx stops
+// the queued read at the deadline (database/sql honors ctx during conn
+// acquisition — stdlib, driver-independent), so the helper is gone when
+// the call returns.
+//
+// The pin is the census itself: a one-connection pool held by an open tx
+// for the whole loop, six config() calls that each outlive their deadline
+// (fail-open every time — the outcome must not move), and a goroutine
+// count afterwards. Plus a recovery leg: with the wedge removed the next
+// flight must get a FRESH deadline and answer honestly — a ctx hoisted to
+// the gate would already be expired there (the #204 poisoned-verdict
+// shape), which is the second direction this pin refuses.
+//
+// Honest about what it is: against the pre-fix code the census leg is the
+// fail-first evidence (six helpers park and the count reddens); the
+// recovery leg also passes pre-fix (no ctx to poison) — it guards the
+// fix from regressing into the shared-context shape, the same honest
+// disclosure TestRedCheckDeadlineBelongsToTheFlight carries.
+func TestRedConfigTimeoutReleasesItsHelper(t *testing.T) {
+	d := testfixture.Migrated(t, "cfgwedge292.db")
+
+	// Seed a known block so the recovery leg can prove an honest answer.
+	if err := store.PutFedRedLimitConfig(d, store.FedRedLimitConfig{
+		Limit: 42, Unit: store.FedRedUnitEUR, Window: store.FedRedWindow30D}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wedge the pool: one connection, held by a tx that stays open for the
+	// whole loop — every settings read can do is queue for it.
+	d.SetMaxOpenConns(1)
+	tx, err := d.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`SELECT 1`); err != nil {
+		t.Fatal(err)
+	}
+
+	oldTO, oldTTL := redStoreTimeout, RedTTL
+	redStoreTimeout = 80 * time.Millisecond
+	// A negative TTL makes the cache never valid: EVERY cycle must fly its
+	// own read (a positive TTL would let the later cycles hit the previous
+	// cycle's cached ok=false entry within milliseconds of the publish —
+	// the first version of this pin did exactly that and censused one
+	// helper instead of six).
+	RedTTL = -time.Millisecond
+	defer func() {
+		redStoreTimeout, RedTTL = oldTO, oldTTL
+		tx.Rollback()
+		d.SetMaxOpenConns(4)
+	}()
+
+	g := newRedGate(d)
+	runtime.GC()
+	base := runtime.NumGoroutine()
+	const cycles = 6
+	for i := 0; i < cycles; i++ {
+		if _, ok := g.config(); ok {
+			t.Fatalf("cycle %d: wedged settings read answered ok=true — the fail-open contract moved", i)
+		}
+	}
+	time.Sleep(200 * time.Millisecond) // helpers released at the deadline must be gone by now
+	runtime.GC()
+	if n := runtime.NumGoroutine(); n > base+2 {
+		t.Errorf("goroutines after %d timed-out settings reads on a wedged pool = %d, baseline %d — "+
+			"%d helpers are still parked in the bare read: the wall clock bounds the waiter, not the query (#292)",
+			cycles, n, base, n-base)
+	}
+
+	// Recovery leg: the wedge is removed, the next flight runs under a fresh
+	// deadline and must answer honestly with the seeded block.
+	tx.Rollback()
+	done := make(chan bool, 1)
+	go func() {
+		cfg, ok := g.config()
+		_ = cfg
+		done <- ok
+	}()
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Error("recovered settings read failed — the flight after a timeout never got its honest answer (#292)")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the pool never recovered after the wedge was removed — a timed-out settings read is still queuing for its connection (#292)")
+	}
+}
