@@ -229,6 +229,10 @@ func fedIdentityActive(fs *FedServe) bool {
 //     p:<peerID>. Per-peer rather than per-owner-user by decision: peer
 //     identity is what the connection guarantees, and an owner running
 //     several peers gets one allowance each.
+//   - Peering link (#46): a consumed frame stamped with a peering link id
+//     keys l:<linkID> instead — checked BEFORE p:<peerID>, because on a
+//     link the partner org is the principal and one loud partner must not
+//     drain another link's allowance.
 //   - Spoke serving a hub (FedServed): one bucket per hub connection,
 //     c:<connID>. The hub-stamped FedUser is a name, not a local identity,
 //     and per-connection isolation is what keeps two hubs from draining

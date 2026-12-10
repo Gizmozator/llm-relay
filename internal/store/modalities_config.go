@@ -456,10 +456,13 @@ func keywordModalityHits(entry map[string]any) (in, out []string) {
 	// all scan the same handful of fields — without this, one entry costs
 	// rules × fields lookup walks and each map-valued field is re-collected
 	// and re-sorted once per rule), values already lowercased. The Match
-	// tokens are lowered once per entry too — the table is live data (rules
-	// can be appended at runtime, see TestModalityDetectionRuleIsDataNotCode),
-	// so it cannot be pre-derived at init, but per-entry kills the re-lowering
-	// in the inner (value, token) loop either way.
+	// tokens are lowered once per entry too — the table is not frozen at
+	// init: test harnesses swap rules into the global mid-run (fixture
+	// injection, pinned by TestModalityDetectionRuleIsDataNotCode — a new
+	// engine shape is config alone; no production code ever writes it), so
+	// nothing derived from the table may assume a compile-time shape, but
+	// per-entry resolution kills the re-lowering in the inner (value,
+	// token) loop either way.
 	fields := make(map[string][]string, 4)
 	fieldVals := func(spec string) []string {
 		if v, ok := fields[spec]; ok {

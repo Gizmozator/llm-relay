@@ -366,8 +366,6 @@ func ListPeerLinks(ctx context.Context, db *sql.DB) ([]PeerLink, error) {
 	return out, rows.Err()
 }
 
-// ListDialablePeerLinks returns the enabled links this side must keep a
-// dialer running for (direction=dialer).
 // ListDialablePeerLinks lists the links this side must run a dialer for:
 // enabled, direction=dialer, AND holding a partner token (a link created
 // before the token swap cannot present a proof — it starts dialing when

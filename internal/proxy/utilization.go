@@ -79,9 +79,14 @@ type ModelStatus struct {
 	Group string `json:"group,omitempty"`
 }
 
-// deriveStatus is the verdict switch shared by physical and pool rows:
-// offline (backend unreachable) beats draining (nothing accepting new
-// sessions) beats busy-by-slots, busy-by-mean-busy, else free.
+// deriveStatus is the verdict switch for PHYSICAL rows — the admin's
+// per-backend listing and the public standalone rows — judging ONE row's
+// own readings: offline (backend unreachable) beats draining (nothing
+// accepting new sessions) beats busy-by-slots, busy-by-mean-busy, else
+// free. Pool rows do NOT come through here: a pool's busy case folds
+// group-wide semantics inline (every slot across the pool in use, or
+// EVERY member over its own threshold), which is not a single row's
+// pct/thr verdict.
 func deriveStatus(online, draining bool, active int, limit int64, pct, thr float64) string {
 	switch {
 	case !online:
