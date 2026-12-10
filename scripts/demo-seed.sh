@@ -141,7 +141,7 @@ say "logged in to ${RELAY_URL}"
 # subshell ignores errexit, so an api() that exits there returns a swallowed
 # status and the run continues with an empty id (the #253 reviewer's live
 # cascade: misleading "created (#)" lines, a malformed /backends//models
-# URL). Pass DROP when the body is unread. History: the old `curl -fsS` shape
+# URL). Pass _api_drop when the body is unread. History: the old `curl -fsS` shape
 # threw every validation message away and died with exit 22 under set -e, so
 # a rejected PATCH gave no clue which call or why; and an empty body —
 # exactly what a failed $(jq ...) substitution produces — silently
@@ -151,10 +151,17 @@ api() {
   # Internals avoid caller-visible out-var names (payload, not body): a
   # printf -v into a name that collides with a local here would write the
   # LOCAL and leave the caller's variable unbound under set -u (#287 dry run).
-  local method=$1 path=$2 out=$3 payload=${4-} r code
+  # Guards NAME the failing call (#296): $3 lacked the ${4-}-style default $4
+  # has, so a two-argument call aborted under set -u with bash's raw "unbound
+  # variable" complaint, naming neither endpoint nor caller; FUNCNAME[1]
+  # ("?" at top level) now names WHO made an empty-body call, so the
+  # diagnostic never leans on the jq substitution error above it.
+  local method=$1 path=$2 out=${3-} payload=${4-} r code
+  local caller=${FUNCNAME[1]:-?}
+  [ -n "$out" ] || { say "api: $method $path called without an output variable"; exit 1; }
   case "$method" in
     POST|PATCH|PUT)
-      [ -n "$payload" ] || { say "api: $method $path called with an empty body (failed jq substitution?)"; exit 1; }
+      [ -n "$payload" ] || { say "api: $method $path called with an empty body by ${caller} (failed jq substitution?)"; exit 1; }
       ;;
   esac
   local args=(-sS -m 25 -X "$method" -H "Authorization: Bearer ${TOKEN}" \
@@ -172,7 +179,11 @@ api() {
       ;;
   esac
 }
-DROP='' # scratch out-var target for api() responses nobody reads
+# Underscore prefix marks INTERNAL use (#296, renamed from the plain DROP):
+# throwaway out-var target for api() responses nobody reads — an ordinary
+# global name could silently clobber a caller's same-named variable, the
+# #287 collision class one level up.
+_api_drop=''
 
 add_backend() { # name url out_var -> id into $out_var via printf -v (#287)
   local name=$1 url=$2 out=$3 body id
@@ -182,7 +193,7 @@ add_backend() { # name url out_var -> id into $out_var via printf -v (#287)
     # Re-point the existing row at THIS run's engine (#137): a re-run with
     # different MOCK_PORT_* (or a backend left behind by an earlier run)
     # must not keep syncing from a dead or hijacked old port.
-    api PATCH "/api/admin/backends/${id}" DROP "$(jq -nc --arg u "$url" '{base_url:$u}')"
+    api PATCH "/api/admin/backends/${id}" _api_drop "$(jq -nc --arg u "$url" '{base_url:$u}')"
     say "backend ${name} exists (#${id}), base_url re-pointed to ${url}"
   else
     api POST /api/admin/backends body \
@@ -220,15 +231,23 @@ sync_models() { # backend_id backend_name model_id... (server skips existing nam
   done
 }
 
-model_id() { # backend_name model_name out_var -> row id via printf -v ("" when absent)
+model_id() { # backend_name model_name out_var -> row id via printf -v; named-error exit when unresolved (#296)
   local body id
   api GET /api/admin/models body
-  id=$(printf '%s' "$body" | jq -r --arg b "$1" --arg n "$2" '.models[] | select(.backend_name==$b and .name==$n) | .id')
+  # `// empty` folds a present-but-null .id to EMPTY at the source: jq -r
+  # prints the LITERAL string null for a null .id, which satisfies [ -n ] and
+  # then rode into URL paths and jq --argjson (the malformed-URL cascade class
+  # #287 closed elsewhere — an unresolved row yielded PATCH /api/admin/models/).
+  id=$(printf '%s' "$body" | jq -r --arg b "$1" --arg n "$2" '.models[] | select(.backend_name==$b and .name==$n) | .id // empty')
+  # The strict gate every call site inherits: an unresolved row stops HERE with
+  # a named error instead of flowing on as "" or "null". Sibling guards below
+  # were normalised to this same strict -n + != null form (#296).
+  [ -n "$id" ] && [ "$id" != null ] || { say "model ${2} did not resolve on ${1} — deleted mid-run, or the engine does not advertise it?"; exit 1; }
   printf -v "$3" '%s' "$id"
 }
 
 patch_model() { # id json
-  api PATCH "/api/admin/models/$1" DROP "$2"
+  api PATCH "/api/admin/models/$1" _api_drop "$2"
 }
 
 ensure_user() { # username out_var -> id into $out_var via printf -v (#287)
@@ -236,7 +255,7 @@ ensure_user() { # username out_var -> id into $out_var via printf -v (#287)
   api GET /api/admin/users body
   id=$(printf '%s' "$body" | jq -r --arg u "$name" '.users[] | select(.username==$u) | .id')
   if [ -z "$id" ]; then
-    api POST /api/admin/users DROP \
+    api POST /api/admin/users _api_drop \
       "$(jq -nc --arg u "$name" '{username:$u,display_name:$u,password:"demo-user-pass-1",role:"user"}')"
     api GET /api/admin/users body
     id=$(printf '%s' "$body" | jq -r --arg u "$name" '.users[] | select(.username==$u) | .id')
@@ -271,7 +290,9 @@ model_id demo-box-b qwen3-coder-32b QWEN_B
 # (sync asserted them minutes ago — an out-of-band delete is the likely
 # cause) would hand jq an EMPTY string and die with a raw parse error plus
 # api()'s generic "empty body" complaint, naming neither model (#253).
-[ -n "$QWEN_A" ] && [ -n "$QWEN_B" ] || { say "group members: qwen3-coder-32b did not resolve on demo-box-a/demo-box-b — deleted mid-run?"; exit 1; }
+# Strict form (#296): -n alone admits the literal string null — model_id now
+# refuses null at the source, and the consumer-side gates stay strict anyway.
+[ -n "$QWEN_A" ] && [ "$QWEN_A" != null ] && [ -n "$QWEN_B" ] && [ "$QWEN_B" != null ] || { say "group members: qwen3-coder-32b did not resolve on demo-box-a/demo-box-b — deleted mid-run?"; exit 1; }
 # GROUP_LIST, NOT GROUPS: bash predefines GROUPS as its group-id ARRAY, and
 # printf -v into an array name fails rc=1 — a silent set -e death (#287 dry run).
 api GET /api/admin/groups GROUP_LIST
@@ -286,10 +307,10 @@ else
 fi
 # Members first (weights explicit so the demo does not depend on bench
 # data), then enable — an empty group cannot be enabled, so order matters.
-api PATCH "/api/admin/groups/${GID}" DROP \
+api PATCH "/api/admin/groups/${GID}" _api_drop \
   "$(jq -nc --argjson a "$QWEN_A" --argjson b "$QWEN_B" \
     '{members:[{model_id:$a,weight:40,position:0},{model_id:$b,weight:25,position:1}]}')"
-api PATCH "/api/admin/groups/${GID}" DROP '{"enabled":true}'
+api PATCH "/api/admin/groups/${GID}" _api_drop '{"enabled":true}'
 say "group ${GROUP_NAME} pools #${QWEN_A} + #${QWEN_B} and is enabled"
 
 # ---- prices / context / speeds on a few rows --------------------------------
@@ -297,15 +318,22 @@ say "group ${GROUP_NAME} pools #${QWEN_A} + #${QWEN_B} and is enabled"
 patch_model "$QWEN_A" '{"price_in":500000,"price_out":2000000,"context_length":32768,"bench_tok_per_s":18.2,"bench_pp_tok_per_s":620,"concurrency_limit":2}'
 patch_model "$QWEN_B" '{"price_in":450000,"price_out":1800000,"context_length":32768,"bench_tok_per_s":21.0,"bench_pp_tok_per_s":700,"concurrency_limit":3}'
 model_id demo-box-a llama-3.1-8b-instruct LLAMA
+# Row-id gates, strict form (#296): model_id refuses empty/null itself now and
+# each consumer keeps its own named gate — belt AND braces, ONE idiom, so no
+# resolved id (LLAMA patches twice below) ever reaches a URL unguarded.
+[ -n "$LLAMA" ] && [ "$LLAMA" != null ] || { say "llama-3.1-8b-instruct: row id did not resolve — deleted mid-run?"; exit 1; }
 patch_model "$LLAMA" '{"price_in":200000,"price_out":600000,"context_length":131072,"bench_tok_per_s":42.5,"bench_pp_tok_per_s":900}'
 model_id demo-box-a gemma-3-27b-it-instruct-vision-multilingual-finetune-merged-export-v3 GEMMA
+[ -n "$GEMMA" ] && [ "$GEMMA" != null ] || { say "gemma-3-27b: row id did not resolve — deleted mid-run?"; exit 1; }
 patch_model "$GEMMA" '{"price_in":100000,"price_out":300000,"context_length":131072,"busy_threshold_pct":90}'
 model_id demo-box-a solar-pro-preview SOLAR
+[ -n "$SOLAR" ] && [ "$SOLAR" != null ] || { say "solar-pro-preview: row id did not resolve — deleted mid-run?"; exit 1; }
 patch_model "$SOLAR" '{"enabled":false}'
 say "prices, contexts and speeds set; solar-pro-preview disabled"
 
 # ---- a user allowlist on one model ------------------------------------------
 model_id demo-box-a command-r-plus CMDR
+[ -n "$CMDR" ] && [ "$CMDR" != null ] || { say "command-r-plus: row id did not resolve — deleted mid-run?"; exit 1; }
 # The named-guard funnel for the --argjson ids below — the B.101 sibling
 # residual this ticket closes (#287): an unresolved user id would hand jq an
 # EMPTY string and die with a raw parse error plus api()'s generic "empty
@@ -313,7 +341,7 @@ model_id demo-box-a command-r-plus CMDR
 # path (ensure_user created these moments ago; an out-of-band delete is the
 # likely cause), which is exactly why the message has to be honest when it
 # fires — same funnel as the group-members guard above (#253).
-[ -n "$ALICE" ] && [ -n "$BOB" ] || { say "allowlist: alice/bob user ids did not resolve — deleted mid-run?"; exit 1; }
+[ -n "$ALICE" ] && [ "$ALICE" != null ] && [ -n "$BOB" ] && [ "$BOB" != null ] || { say "allowlist: alice/bob user ids did not resolve — deleted mid-run?"; exit 1; }
 patch_model "$CMDR" "$(jq -nc --argjson a "$ALICE" --argjson b "$BOB" \
   '{fed_visibility:"allowlist",fed_user_ids:[$a,$b],price_in:300000,price_out:1200000,context_length:204800}')"
 say "command-r-plus shared with alice+bob only"
@@ -321,9 +349,11 @@ say "command-r-plus shared with alice+bob only"
 # ---- fast-pass users on one model -------------------------------------------
 # concurrency_limit is the queue the fast-pass jumps, so arm it first;
 # fastpass_limit stays unset (0 = dynamic off) — it may not exceed the gate.
+# LLAMA here is the SAME value strict-gated at its resolution above (#296) —
+# one gate per resolved id, not per use.
 patch_model "$LLAMA" '{"concurrency_limit":4}'
 # B.101 sibling residual (#287), same funnel as the allowlist guard above.
-[ -n "$CAROL" ] || { say "fastpass: carol user id did not resolve — deleted mid-run?"; exit 1; }
+[ -n "$CAROL" ] && [ "$CAROL" != null ] || { say "fastpass: carol user id did not resolve — deleted mid-run?"; exit 1; }
 patch_model "$LLAMA" "$(jq -nc --argjson c "$CAROL" \
   '{fastpass_mode:"allowlist",fastpass_user_ids:[$c]}')"
 say "llama-3.1-8b-instruct fast-passes carol"
