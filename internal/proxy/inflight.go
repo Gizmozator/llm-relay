@@ -247,7 +247,10 @@ func (f *InFlight) BusySinceByRow(userID int64) map[int64][]time.Time {
 }
 
 // List returns copies of the active streams, oldest first. userID 0 means
-// "all users".
+// "all users". Streams sharing a Start (the wall clock collides easily at
+// second precision for parallel subagents) order by ID — the entry counter
+// — so the dashboard's row order is stable across polls instead of swapping
+// with the randomized map iteration the sort input comes from (#240).
 func (f *InFlight) List(userID int64) []Stream {
 	if f == nil {
 		return []Stream{}
@@ -261,12 +264,20 @@ func (f *InFlight) List(userID int64) []Stream {
 		out = append(out, *s)
 	}
 	f.mu.Unlock()
-	sort.Slice(out, func(i, j int) bool { return out[i].Start.Before(out[j].Start) })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Start.Equal(out[j].Start) {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].Start.Before(out[j].Start)
+	})
 	return out
 }
 
 // Recent returns copies of streams that finished within recentMemory,
-// oldest start first (same order as List). Admin connections panel only.
+// oldest start first (same order as List, ties included: ID ascending,
+// #240 — the recent slice is append-ordered by End, so without the
+// tie-break same-start rows would list in finish order). Admin
+// connections panel only.
 func (f *InFlight) Recent(userID int64) []Stream {
 	if f == nil {
 		return []Stream{}
@@ -282,7 +293,12 @@ func (f *InFlight) Recent(userID int64) []Stream {
 		out = append(out, s)
 	}
 	f.mu.Unlock()
-	sort.Slice(out, func(i, j int) bool { return out[i].Start.Before(out[j].Start) })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Start.Equal(out[j].Start) {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].Start.Before(out[j].Start)
+	})
 	return out
 }
 
