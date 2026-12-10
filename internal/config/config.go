@@ -323,65 +323,68 @@ func Load() (*Config, error) {
 	if c.JWTTTLRemember <= 0 {
 		return nil, fmt.Errorf("config: JWT_TTL_REMEMBER must be a positive duration (got %s)", c.JWTTTLRemember)
 	}
-	// Non-negative sign checks (#137): these int knobs feed durations and
-	// queue bounds directly, and a negative value is always a typo that
-	// would reach real behavior instead of failing at boot — a negative
-	// QUEUE_MAX_WAIT_SECONDS expires every waiter on arrival, negative
-	// FASTPASS_* make the priority window/held slot read as already elapsed
-	// (silently disabling fast-pass protection), and negative
-	// PROXY_*_SECONDS are indistinguishable from 0 downstream, dropping the
-	// tunnel-slot bounds. Fail fast, same pattern as JWT_TTL_REMEMBER.
+	// Numeric-knob validation (#137 sign checks + #254 horizon bounds,
+	// consolidated into ONE table in #254's fix-forward). Two hazard
+	// classes, checked per knob in a single pass:
+	//
+	//   - SIGN: a negative value is always a typo that would reach real
+	//     behavior instead of failing at boot — negative QUEUE_MAX_WAIT
+	//     expires every waiter on arrival, negative FASTPASS_* make the
+	//     priority window/held slot read as already elapsed (silently
+	//     disabling fast-pass protection), negative PROXY_*_SECONDS are
+	//     indistinguishable from 0 downstream (dropping the tunnel-slot
+	//     bounds), and a negative lockout Base or Threshold silently
+	//     disables the login-lockout tier (Lockout.enabled() requires
+	//     both > 0). Zero stays legal wherever it is the documented
+	//     "off" value.
+	//   - HORIZON (bounded entries): each bounded knob feeds a
+	//     time.Duration(x)*time.Second conversion downstream — this
+	//     package's AdmissionKnobs/RateLimits and cmd/llm-relay's
+	//     edge-proxy timeouts. Above maxSafeDurationSec the product
+	//     overflows int64 and wraps NEGATIVE. Nothing capped them before;
+	//     the only thing keeping the wrap out of reach was caarlos0/env
+	//     parsing Go `int` fields at bit size 32 — an accident of the
+	//     dependency (past 2^31-1 values died unnamed in the parser, and
+	//     safely-representable values in between were refused too). The
+	//     knobs are int64-typed and the horizon is checked here, named
+	//     per knob, fail-fast: the bound is now the conversion's own, not
+	//     the library's.
+	//
+	// Why ONE table: the two classes used to live in separate lists and
+	// the lists DRIFTED — #257 had to add PROXY_BODY_IDLE_TIMEOUT_SECONDS
+	// to the sign list after the fact, and #254's own review found
+	// RATELIMIT_LOGIN_LOCK_SECONDS riding the horizon list while missing
+	// from the sign list (a negative booted with the lockout tier
+	// silently off). In a single enumeration a knob lands once and cannot
+	// miss the second check. Count-only knobs — no Duration product
+	// downstream — set bounded=false and keep the sign check alone:
+	// QUEUE_MAX_WAITING since #137, RATELIMIT_LOGIN_LOCK_AFTER (a failure
+	// count, still `int`-typed: its only hazard is the silent-off sign
+	// class, and a huge-but-representable Threshold is harmless) since
+	// this consolidation. Precedence note: within one broken config the
+	// named knob follows this table's order (the old split lists named
+	// sign violations before horizon ones regardless of position).
+	const maxSafeDurationSec = int64(math.MaxInt64) / int64(time.Second) // 9223372036 s ≈ 292 y
 	for _, k := range []struct {
-		key string
-		val int64
+		key     string
+		val     int64
+		bounded bool // the value multiplies into a time.Duration downstream
 	}{
-		{"FASTPASS_IDLE_WINDOW", int64(c.FastpassIdleWindowSec)},
-		{"FASTPASS_HOLD_SECONDS", int64(c.FastpassHoldSec)},
-		{"QUEUE_MAX_WAITING", c.QueueMaxWaiting},
-		{"QUEUE_MAX_WAIT_SECONDS", int64(c.QueueMaxWaitSec)},
-		{"QUEUE_RETRY_AFTER_SECONDS", int64(c.QueueRetryAfterSec)},
-		{"PROXY_HEAD_TIMEOUT_SECONDS", int64(c.ProxyHeadTimeoutSec)},
-		// #257: the idle sibling was the one PROXY_*_SECONDS knob missing
-		// from this list. A negative never arms remote.NewEdge's idle timer
-		// (its guard is `> 0`), so it does not fire early — it silently
-		// DISABLES the bound, indistinguishable from 0 downstream: exactly
-		// the typo class this list refuses at boot.
-		{"PROXY_BODY_IDLE_TIMEOUT_SECONDS", int64(c.ProxyBodyIdleTimeoutSec)},
-		{"PROXY_MAX_RESPONSE_SECONDS", int64(c.ProxyMaxResponseSec)},
+		{"RATELIMIT_LOGIN_LOCK_SECONDS", c.RateLockSeconds, true},
+		{"RATELIMIT_LOGIN_LOCK_AFTER", int64(c.RateLockAfter), false},
+		{"FASTPASS_IDLE_WINDOW", c.FastpassIdleWindowSec, true},
+		{"FASTPASS_HOLD_SECONDS", c.FastpassHoldSec, true},
+		{"QUEUE_MAX_WAITING", c.QueueMaxWaiting, false},
+		{"QUEUE_MAX_WAIT_SECONDS", c.QueueMaxWaitSec, true},
+		{"QUEUE_RETRY_AFTER_SECONDS", c.QueueRetryAfterSec, true},
+		{"PROXY_HEAD_TIMEOUT_SECONDS", c.ProxyHeadTimeoutSec, true},
+		{"PROXY_BODY_IDLE_TIMEOUT_SECONDS", c.ProxyBodyIdleTimeoutSec, true},
+		{"PROXY_MAX_RESPONSE_SECONDS", c.ProxyMaxResponseSec, true},
 	} {
 		if k.val < 0 {
 			return nil, fmt.Errorf("config: %s must be >= 0 (got %d)", k.key, k.val)
 		}
-	}
-	// Upper bounds (#254): every knob in this list feeds a
-	// time.Duration(x)*time.Second conversion downstream — this package's
-	// AdmissionKnobs/RateLimits and cmd/llm-relay's edge-proxy timeouts.
-	// Above maxSafeDurationSec the product overflows int64 and wraps
-	// NEGATIVE: a negative queue wait expires every waiter on arrival, a
-	// negative proxy timeout reads as "no bound", a negative lockout Base
-	// silently disables the login-lockout tier. Nothing here capped them
-	// before; the only thing keeping the wrap out of reach was
-	// caarlos0/env parsing Go `int` fields at bit size 32 — an accident
-	// of the dependency (past 2^31-1 values died unnamed in the parser,
-	// and safely-representable values in between were refused too). The
-	// knobs are int64-typed and the horizon is checked here, named per
-	// knob, fail-fast like the >= 0 checks above: the bound is now the
-	// conversion's own, not the library's.
-	const maxSafeDurationSec = int64(math.MaxInt64) / int64(time.Second) // 9223372036 s ≈ 292 y
-	for _, k := range []struct {
-		key string
-		val int64
-	}{
-		{"RATELIMIT_LOGIN_LOCK_SECONDS", c.RateLockSeconds},
-		{"FASTPASS_IDLE_WINDOW", c.FastpassIdleWindowSec},
-		{"FASTPASS_HOLD_SECONDS", c.FastpassHoldSec},
-		{"QUEUE_MAX_WAIT_SECONDS", c.QueueMaxWaitSec},
-		{"QUEUE_RETRY_AFTER_SECONDS", c.QueueRetryAfterSec},
-		{"PROXY_HEAD_TIMEOUT_SECONDS", c.ProxyHeadTimeoutSec},
-		{"PROXY_BODY_IDLE_TIMEOUT_SECONDS", c.ProxyBodyIdleTimeoutSec},
-		{"PROXY_MAX_RESPONSE_SECONDS", c.ProxyMaxResponseSec},
-	} {
-		if k.val > maxSafeDurationSec {
+		if k.bounded && k.val > maxSafeDurationSec {
 			return nil, fmt.Errorf("config: %s must be <= %d seconds (got %d; larger values overflow a time.Duration)", k.key, maxSafeDurationSec, k.val)
 		}
 	}

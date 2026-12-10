@@ -508,9 +508,13 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 // credit). Total over every input (#254): the wait is clamped to
 // [0, maxTTL], so a negative (clock adjustment, programmatic misuse) can
 // never emit an RFC-invalid negative header and nothing beyond the house
-// horizon can ship. Whole seconds of any Duration fit an int (MaxInt64 ns
-// ≈ 9.2e9 s), so the ceil/Itoa pair cannot overflow once the horizon is
-// bounded.
+// horizon can ship. The render is int64-WIDE (FormatInt, not Itoa-on-int):
+// maxTTL is ≈ 4.61e9 whole seconds, past MaxInt32, so an int-width
+// conversion is arch-dependent — implementation-defined truncation on a
+// 32-bit GOARCH would reopen the very garbage this clamp kills. The house
+// ships amd64/arm64 only, where both forms are byte-identical; the width
+// law is pinned structurally in clamp254_test.go because no 64-bit run can
+// observe it.
 func retryAfter(wait time.Duration) string {
 	if wait < 0 {
 		wait = 0
@@ -518,7 +522,7 @@ func retryAfter(wait time.Duration) string {
 	if wait > maxTTL {
 		wait = maxTTL
 	}
-	return strconv.Itoa(int(math.Ceil(wait.Seconds())))
+	return strconv.FormatInt(int64(math.Ceil(wait.Seconds())), 10)
 }
 
 // Middleware wraps handlers with a Store: the key function extracts the
