@@ -3,9 +3,18 @@
 // models on it must be theirs to price, tune and share — otherwise every
 // change needs an admin round-trip. The surface rides the SAME user_backends
 // toggle (off = byte-identical to the routes not existing), the SAME
-// anti-oracle discipline (the owner guard answers 404 BEFORE any field
-// validation, so a foreign row never answers a validation question), and the
-// SAME audit idiom (the acting user is the actor).
+// anti-oracle discipline (the owner guard answers 404 BEFORE any
+// FIELD-DEPENDENT validation, so a foreign row never answers a validation
+// question), and the SAME audit idiom (the acting user is the actor). Scoped
+// as in the #303 store header: the two doors ahead of the guard — a
+// non-numeric id (400 "bad id") and an undecodable body (400 "invalid JSON")
+// — are ownership-independent, firing without consulting any row, identically
+// for foreign and owned ids, so neither leaks existence. That promise covers
+// ROW-IDENTITY probes only — the alias arm's uniform 409 additionally
+// discloses namespace OCCUPANCY, a string claimed by SOMEONE invisible to the
+// caller: a documented residual risk accepted (#299), scoped in full in the
+// #303 store-layer header and docs/api-contract.md (Self-service models),
+// pointed at here rather than restated.
 //
 // Field set = the admin model PATCH minus the platform fields. Owners edit:
 // prices, context_length, concurrency_limit, busy_threshold_pct, the output-
@@ -80,10 +89,15 @@ func (s *Server) UserListUsers(w http.ResponseWriter, r *http.Request, c *auth.C
 }
 
 // UserUpdateMyModel serves PATCH /api/models/{id} (own-backend models only).
-// The order is load-bearing: decode → owner guard → platform-field refusal →
-// field validation → guarded write. A row the caller does not own answers 404
-// to every body, so nothing here can be used to probe which model ids exist
-// or what their values would reject.
+// The order is load-bearing: id parse → decode → owner guard →
+// platform-field refusal → field validation → guarded write, the first two
+// steps being the ownership-independent doors (non-numeric id → 400 "bad id",
+// undecodable body → 400 "invalid JSON") that read no row. A row the caller
+// does not own answers 404 to every DECODABLE body past those doors, so
+// ROW-IDENTITY probing stays blocked: nothing here confirms that an id exists
+// or what its values would reject. The namespace OCCUPANCY axis is NOT part
+// of that promise — the alias arm's uniform 409 discloses an accepted (#299)
+// residual, scoped in the package header and the #303 store-layer twin.
 func (s *Server) UserUpdateMyModel(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	id, err := pathID(r)
 	if err != nil {
@@ -142,10 +156,15 @@ func (s *Server) UserUpdateMyModel(w http.ResponseWriter, r *http.Request, c *au
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	// Guard FIRST (anti-oracle, #35 discipline): another user's model, an
-	// admin-owned one, a materialized row, or a missing id all answer the same
-	// 404 before any validation noise. The row doubles as the current state
-	// for the effective-value fast-pass checks below.
+	// Guard FIRST among the row-touching gates (anti-oracle, #35 discipline):
+	// another user's model, an admin-owned one, a materialized row, or a
+	// missing id all answer the same 404 before any FIELD-DEPENDENT
+	// validation noise. The two doors ahead of this point — a non-numeric id
+	// (400 "bad id") and an undecodable body (400 "invalid JSON") — are
+	// ownership-independent: neither consults the row, identically for foreign
+	// and owned ids, so neither leaks existence (#303 scoping, as in the
+	// store header). The row doubles as the current state for the
+	// effective-value fast-pass checks below.
 	cur, err := store.ModelOwnedBy(s.DB, id, c.UserID)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
