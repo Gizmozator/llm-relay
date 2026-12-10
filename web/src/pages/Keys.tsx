@@ -50,7 +50,7 @@ export default function KeysPage() {
   // whose first myPeers() failed, the panel's error Banner was unreachable
   // (#258). While the error stands the gate stays true, so the poll keeps
   // retrying and the panel recovers on its own.
-  const showServers = isHub || (peers.data?.length ?? 0) > 0 || peers.error != null;
+  const showServers = isHub || (peers.data?.length ?? 0) > 0 || peers.error !== null;
 
   // Both tables here carry a live clock and neither had one: a key's "Last
   // used" is the whole answer to "did the app take the key I just pasted?",

@@ -377,7 +377,7 @@ export default function BackendsPage() {
                             {ownerCellLabel(
                               b,
                               fed,
-                              b.owner_user_id != null ? userNames.get(b.owner_user_id) : undefined,
+                              b.owner_user_id !== null ? userNames.get(b.owner_user_id) : undefined,
                             )}
                           </td>
                           <td className="col-metrics">
@@ -558,10 +558,10 @@ function BackendDrawer({
     setDraftFor(b.id);
     setKeyDraft('');
   }
-  const ownerValue = b.owner_user_id != null ? String(b.owner_user_id) : '';
+  const ownerValue = b.owner_user_id !== null ? String(b.owner_user_id) : '';
   // Resolved owner name for the read-only (federation) state — the same
   // label the Owner column prints, from the same feed.
-  const ownerUser = b.owner_user_id != null ? users.find((u) => u.id === b.owner_user_id) : undefined;
+  const ownerUser = b.owner_user_id !== null ? users.find((u) => u.id === b.owner_user_id) : undefined;
   const ownerName = ownerUser ? ownerUser.display_name || ownerUser.username : undefined;
 
   return (
