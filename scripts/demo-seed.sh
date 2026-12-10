@@ -189,6 +189,12 @@ add_backend() { # name url out_var -> id into $out_var via printf -v (#287)
   local name=$1 url=$2 out=$3 body id
   api GET /api/admin/backends body
   id=$(printf '%s' "$body" | jq -r --arg n "$name" '.backends[] | select(.name==$n) | .id')
+  # Strict null-refusal guard (#297, the != null half of the :134/:204 idiom;
+  # the -n leg OMITTED ON PURPOSE — empty legitimately means "row absent,
+  # create below"). A present-but-null .id rides through jq -r as the LITERAL
+  # "null", passes the bare [ -n ] test below, and PATCHes /backends/null
+  # saying "exists (#null)" — the B.101/#287 class #296 closed for models.
+  [ "$id" != null ] || { say "backend ${name}: existing row carries no id — refusing to patch a null-shaped URL"; exit 1; }
   if [ -n "$id" ]; then
     # Re-point the existing row at THIS run's engine (#137): a re-run with
     # different MOCK_PORT_* (or a backend left behind by an earlier run)
@@ -297,6 +303,12 @@ model_id demo-box-b qwen3-coder-32b QWEN_B
 # printf -v into an array name fails rc=1 — a silent set -e death (#287 dry run).
 api GET /api/admin/groups GROUP_LIST
 GID=$(printf '%s' "$GROUP_LIST" | jq -r --arg g "$GROUP_NAME" '.groups[] | select(.name==$g) | .id')
+# Same strict null-refusal guard as add_backend's existing-row branch (#297):
+# the literal "null" from a present-but-null .id passes the bare [ -z ] test
+# below, prints "exists (#null)" and PATCHes /api/admin/groups/${GID} twice.
+# Empty stays legal — it means "group absent, create below" (whose answer is
+# re-validated strictly right under it).
+[ "$GID" != null ] || { say "group ${GROUP_NAME}: existing row carries no id — refusing to patch a null-shaped URL"; exit 1; }
 if [ -z "$GID" ]; then
   api POST /api/admin/groups GROUP_LIST "$(jq -nc --arg g "$GROUP_NAME" '{name:$g}')"
   GID=$(printf '%s' "$GROUP_LIST" | jq -r '.id')
