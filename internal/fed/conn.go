@@ -106,9 +106,12 @@ type Options struct {
 	// Called from the read pump at most once per TouchThrottle.
 	Touch func()
 	// RTT, when set, receives the round-trip time of every ping→pong pair
-	// measured on this channel (ticket #54 link latency: the pong rides the
-	// same control lane as the ping, so this is true tunnel latency at zero
-	// extra traffic). Called from the read pump once per pong; keep it cheap.
+	// measured on this channel (ticket #54 link latency: the pong normally
+	// rides the same control lane as the ping, so this is true tunnel
+	// latency at zero extra traffic). A window disturbed by a data-lane
+	// ping fallback records nothing — its samples are dropped, not
+	// mispaired (#242). Called from the read pump once per pong; keep it
+	// cheap.
 	RTT func(d time.Duration)
 	// Log receives protocol-level notices; nil = log.Default().
 	Log *log.Logger
@@ -208,11 +211,22 @@ type Conn struct {
 	pongWatch atomic.Pointer[time.Timer]
 
 	// pingQ holds the write timestamps of pings still awaiting their pong,
-	// oldest first (ticket #54). WS rides TCP, so pongs answer pings in
-	// order and a FIFO matches them without a frame id; a single slot would
-	// misattribute a late pong to the newest ping. Guarded by mu, bounded
+	// oldest first (ticket #54). A FIFO matches them without a frame id
+	// because stamps are taken at WRITE time inside the single writer:
+	// queue order is wire order. That correspondence breaks when a ping
+	// falls back to the data lane (#242) — a later ctrl ping overtakes it
+	// on the wire and the peer's pongs may then answer out of queue order —
+	// so a fallback voids the window (rttPoisoned). Guarded by mu, bounded
 	// by rttQueueCap (a peer that never pongs is dying, not queueing).
 	pingQ []time.Time
+	// rttPoisoned marks the RTT window unordered (#242): a ping rode the
+	// data-lane fallback, so its wire position relative to ctrl-jumping
+	// pings is not vouchable and pending stamps cannot be FIFO-paired.
+	// While set, armPongWatch stops stamping and recordPongRTT drops the
+	// next pong instead of pairing it; that drop lifts the mark. Liveness
+	// never reads this flag — pongWatch arms for every ping that hits the
+	// wire. Guarded by mu, like pingQ.
+	rttPoisoned bool
 
 	closeOnce sync.Once
 	closed    chan struct{}
@@ -287,7 +301,9 @@ func (c *Conn) Send(f Frame) error {
 		}
 		// Ping: the pinger may wait on the data lane — it is not the read
 		// pump, and its wait ends the moment the wedged write kills the
-		// Conn and frees the queue.
+		// Conn and frees the queue. Mark the frame: a later ctrl ping can
+		// overtake it on the wire, and the RTT window must know (#242).
+		rf.fellBack = true
 	}
 	select {
 	case c.out <- rf:
@@ -330,7 +346,9 @@ func (c *Conn) SendTimeout(f Frame, d time.Duration) error {
 		}
 		// Ping: fall through to the bounded data-lane wait — the pinger is
 		// not the read pump, and its wait ends when the wedged write kills
-		// the Conn.
+		// the Conn. Marked for the RTT window: a later ctrl ping can
+		// overtake it on the wire (#242).
+		rf.fellBack = true
 	}
 	timer := time.NewTimer(d)
 	defer timer.Stop()
@@ -348,6 +366,11 @@ func (c *Conn) SendTimeout(f Frame, d time.Duration) error {
 type rawFrame struct {
 	data         []byte
 	pongDeadline bool // this frame is a ping: arm the pong watch once written
+	// fellBack marks a PING that had to queue on the data lane because the
+	// control lane was full (#242): a later ctrl ping can cross the wire
+	// ahead of it, so pongs may not answer in queue order and the RTT
+	// window they land in is void.
+	fellBack bool
 }
 
 func (c *Conn) writeLoop() {
@@ -389,7 +412,7 @@ func (c *Conn) writeFrame(rf rawFrame) bool {
 		return false
 	}
 	if rf.pongDeadline {
-		c.armPongWatch()
+		c.armPongWatch(rf.fellBack)
 	}
 	return true
 }
@@ -401,7 +424,13 @@ func (c *Conn) writeFrame(rf rawFrame) bool {
 // behind a full out-queue of large frames can sit there far longer than
 // PongTimeout, and a deadline measured from the enqueue would close a
 // perfectly healthy channel before the peer ever saw the ping.
-func (c *Conn) armPongWatch() {
+//
+// fellBack says the ping rode the data-lane fallback (#242): the liveness
+// watch arms exactly the same — every ping that hits the wire gets one —
+// but the RTT window is voided instead of stamped, because a later ctrl
+// ping can overtake it and the peer's pongs may then answer out of queue
+// order.
+func (c *Conn) armPongWatch(fellBack bool) {
 	sent := time.Now()
 	old := c.pongWatch.Swap(time.AfterFunc(c.opts.PongTimeout, func() {
 		if c.lastInbound.Load() <= sent.UnixNano() {
@@ -411,33 +440,65 @@ func (c *Conn) armPongWatch() {
 	if old != nil {
 		old.Stop()
 	}
-	if c.opts.RTT != nil {
-		// Ticket #54: remember when this ping hit the wire so the pong can
-		// be matched to it. Bounded: a peer that never pongs is torn down by
-		// the watch above long before the queue fills, but the cap keeps a
-		// pathological peer from growing it.
-		c.mu.Lock()
+	if c.opts.RTT == nil {
+		return
+	}
+	// Ticket #54: remember when this ping hit the wire so the pong can be
+	// matched to it. Bounded: a peer that never pongs is torn down by the
+	// watch above long before the queue fills, but the cap keeps a
+	// pathological peer from growing it.
+	c.mu.Lock()
+	switch {
+	case fellBack:
+		// #242: this ping queued behind bulk data while a later ctrl ping
+		// could jump it — every pending stamp is now unpairable (their
+		// pongs may arrive out of order). Drop the window: stamps out, no
+		// stamp for this one, and the next pong is dropped by
+		// recordPongRTT instead of FIFO-paired.
+		c.rttPoisoned = true
+		c.pingQ = c.pingQ[:0]
+	case !c.rttPoisoned:
 		c.pingQ = append(c.pingQ, sent)
 		if len(c.pingQ) > rttQueueCap {
 			c.pingQ = c.pingQ[len(c.pingQ)-rttQueueCap:]
 		}
-		c.mu.Unlock()
 	}
+	// While poisoned, clean pings stay unstamped on purpose: the window's
+	// pongs are not vouched for until recordPongRTT drops one and lifts the
+	// mark, and a stamp written before that could be eaten by a pong
+	// answering an older, already-voided ping.
+	c.mu.Unlock()
 }
 
 // rttQueueCap bounds the unanswered-ping FIFO (ticket #54).
 const rttQueueCap = 8
 
 // recordPongRTT matches the pong that just landed to the OLDEST unanswered
-// ping (TCP ordering ⇒ pongs answer pings in order) and reports the round
-// trip through opts.RTT. A pong with no outstanding ping (stray) and a
-// non-positive duration (clock oddity) are dropped — the chart must never
-// see a fabricated zero.
+// ping and reports the round trip through opts.RTT. The FIFO is sound only
+// while the window is vouched for: queue order is wire order (stamps ride
+// the single writer) and pongs answer in receive order — but a ping that
+// fell back to the data lane lets a later ctrl ping overtake it, after
+// which the peer's pongs may arrive out of queue order (#242). A poisoned
+// window drops the sample instead of pairing it, and the drop lifts the
+// mark. A pong with no outstanding ping (stray) and a non-positive duration
+// (clock oddity) were always dropped — the chart must never see a
+// fabricated zero, let alone a fabricated inflation.
 func (c *Conn) recordPongRTT() {
 	if c.opts.RTT == nil {
 		return
 	}
 	c.mu.Lock()
+	if c.rttPoisoned {
+		// #242: unordered window — this pong cannot be vouched for against
+		// any stamp. Drop it, lift the mark, and clear defensively: the
+		// production writer keeps the queue empty while poisoned, but a
+		// stamp that slipped in (test seam, future path) must never be
+		// paired either.
+		c.rttPoisoned = false
+		c.pingQ = c.pingQ[:0]
+		c.mu.Unlock()
+		return
+	}
 	var sent time.Time
 	if len(c.pingQ) > 0 {
 		sent = c.pingQ[0]
