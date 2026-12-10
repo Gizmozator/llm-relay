@@ -17,6 +17,7 @@ import type { FormEvent } from 'react';
 import { errMsg } from '../api';
 import type { AdminUser, Backend, CatalogModel, ModelPatch, ProbeModel, ProbeResult } from '../api';
 import { toModelRows } from '../modelRows';
+import { foldAddResult } from '../addResult';
 import { Banner, Empty, Field, Loading, Modal } from './ui';
 
 /** The owner help paragraph (#47), SHARED by both modals so the two copies
@@ -428,6 +429,15 @@ export function BackendSyncModal({
       setAdding(false);
       return;
     }
+    // #291: fold the add-result lists HERE, at consumption — request<T> is an
+    // assertion on parsed JSON, not a guard, and everything below sits OUTSIDE
+    // the try (above): a drifted `created`/`skipped` (or a drifted result
+    // object) threw in the handler phase and skipped setAdding(false)/setChecked(...)
+    // — the modal froze on "Adding…" with dismissable={!adding} locking every
+    // exit (the #50 freeze class the comment below names). Same drift law and
+    // projection as #289's list seams: real arrays pass through BY REFERENCE,
+    // drift projects to ZERO rows — never invented, never padded.
+    const { created, skipped } = foldAddResult(res);
     // Engine proposals (#37): the admin just chose to add these rows, so
     // adopt what the engine advertised FOR THE NEW ROWS ONLY. Rows already
     // in the catalog are never touched — admin-set values always win over
@@ -441,7 +451,7 @@ export function BackendSyncModal({
     if (patchModel) {
       const byId = new Map(discovered.map((m) => [m.id, m]));
       const jobs: Promise<unknown>[] = [];
-      for (const c of res.created) {
+      for (const c of created) {
         const p = byId.get(c.upstream_model);
         if (!p) continue;
         const body: ModelPatch = {};
@@ -462,7 +472,7 @@ export function BackendSyncModal({
     // OUTSIDE the try: the add succeeded, so a throw from the parent's
     // handler must not surface as an add-failure banner (and re-arm the
     // button for a duplicate submit).
-    onAdded(res.created.length, res.skipped ?? [], metaFailed, metaError);
+    onAdded(created.length, skipped, metaFailed, metaError);
     // Normal path only (a throw above skips this): both call sites unmount
     // the modal here, but a call site that kept it open must not stay frozen
     // on "Adding…" with dismissable={!adding} locking every other exit (#50).
