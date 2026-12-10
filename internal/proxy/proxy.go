@@ -198,7 +198,16 @@ func (h *Handler) readBodyBounded(w http.ResponseWriter, r *http.Request, limit 
 	buf := make([]byte, 32<<10)
 	body = make([]byte, 0, 16<<10)
 	for len(body) <= int(limit) {
-		n, rerr := r.Body.Read(buf)
+		// Cap each read so the accumulated body never crosses limit+1 —
+		// the documented sentinel bound (#295): an uncapped full-chunk
+		// read at len(body) == limit could overshoot by up to len(buf)-1
+		// bytes. room >= 1 every iteration (loop entry guarantees
+		// len(body) <= limit), so no zero-width read can spin; the cap
+		// only ever bites on the chunk that crosses the bound, leaving
+		// the per-chunk re-arm above and the deadline semantics of #275
+		// untouched.
+		room := int(limit) + 1 - len(body)
+		n, rerr := r.Body.Read(buf[:min(room, len(buf))])
 		if n > 0 {
 			body = append(body, buf[:n]...)
 			// Re-arm: the idle bound RESETS per received chunk. A mid-stream
