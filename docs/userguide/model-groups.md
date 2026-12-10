@@ -29,7 +29,14 @@ above 1e12 or subnormal — is dropped at materialization rather than stored
 is pinned to one member so each engine's prompt cache stays warm. Send a
 stable `X-Session-Id` header to keep that affinity; different sessions spread
 across members roughly proportional to their weights. Only *hard exclusions*
-reroute — a disabled, draining, or unhealthy member is skipped. A **saturated
+reroute — a disabled, draining, or unhealthy member is skipped. "Unhealthy"
+follows the shape of the failure: an engine that **refused** the probe (or
+answered with a server error) is out at once, excluded on the first probe,
+while an engine whose `/health` merely **timed out** — the saturated-engine
+shape, busy but alive — keeps its last known good online verdict (while that
+reading is still recent) through the first two consecutive timeouts and is
+dropped only on the third (#312), so one slow probe under load no longer
+pulls a serving engine out of rotation for a full minute. A **saturated
 member does not reroute**: queueing at the engine beats cold caches for
 everyone. If a member dies before its first byte, the request retries on the
 next-ranked member; a stream that already started is never retried.

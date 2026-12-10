@@ -5,6 +5,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -66,4 +67,20 @@ func Reachable(ctx context.Context, baseURL string) error {
 		return fmt.Errorf("backend reports error (%d)", resp.StatusCode)
 	}
 	return nil
+}
+
+// probeTimedOut classifies a Reachable failure for the #312 verdict: it is
+// true ONLY when the probe's OWN budget (healthTimeout) fired — the engine
+// was reachable but too busy to answer /health in time, the "slow, not
+// dead" shape. Everything else (dial refused, DNS, a 5xx, a reset) is a
+// HARD failure and stays instant-exclusion territory. errors.Is sees through
+// the *url.Error that Do wraps the context error in, and through the
+// client's own deadline layering, so a genuinely-down engine (whose dial is
+// refused in microseconds, never reaching the deadline) classifies HARD.
+//
+// This is the seam the ticket's symmetry problem lives at: a connection-
+// refused and a context-deadline are NOT the same fact about the engine,
+// and the health cache must not treat them identically.
+func probeTimedOut(err error) bool {
+	return err != nil && errors.Is(err, context.DeadlineExceeded)
 }

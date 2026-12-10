@@ -18,6 +18,18 @@ import (
 // even though the dashboard polls every few seconds (owner decision).
 var HealthTTL = 60 * time.Second
 
+// healthSoftStrikes bounds how many CONSECUTIVE timed-out probes (#312) a
+// recently-online backend absorbs before its verdict flips offline: each
+// absorbed strike keeps the last-known-good verdict (the engine was serving
+// moments ago — a saturated KV queue can outlast the probe budget on /health
+// itself), and the healthSoftStrikes-th consecutive timeout stamps the
+// offline the timeouts have been pointing at all along. The bound applies
+// ONLY to the soft (deadline) class — a HARD failure (dial refused, DNS,
+// reset, 5xx: probeTimedOut) never rides the tolerance, so a powered-off
+// engine stays excluded on its first probe. At the normal TTL cadence the
+// bound ≈ three minutes of sustained /health timeout before exclusion.
+const healthSoftStrikes = 3
+
 // probeConcurrency bounds how many backends one Status call probes at
 // once (#40). Dead backends each cost the full 2 s timeout, so the bound
 // only shapes the worst-case fan-out of a mass TTL expiry — 8 parallel
@@ -34,6 +46,14 @@ type HealthEntry struct {
 	Online bool
 	Err    string
 	At     time.Time
+	// softStrikes counts the CONSECUTIVE timed-out probes (#312) whose
+	// arrival kept this entry's last-known-good online verdict instead of
+	// flipping it offline. Unexported on purpose: it is cache-internal
+	// bookkeeping, not part of any consumer's view (the dashboard reads
+	// Online/Err only when offline). Success and hard failures both replace
+	// the entry wholesale, so the streak resets to zero with no cleanup
+	// path to forget.
+	softStrikes int
 }
 
 // HealthCache probes backends at most once per TTL and shares the result
@@ -285,12 +305,35 @@ func (hc *HealthCache) probe(ctx context.Context, b store.Backend) HealthEntry {
 	// disconnecting mid-probe would poison the cache with a false
 	// "offline" for every caller. Reachable bounds itself at 2 s.
 	err := Reachable(context.WithoutCancel(ctx), b.BaseURL)
+	now := time.Now()
 
 	hc.mu.Lock()
 	prev := hc.entries[b.ID]
-	e := HealthEntry{Online: err == nil, At: time.Now()}
+	e := HealthEntry{Online: err == nil, At: now}
 	if err != nil {
 		e.Err = err.Error()
+	}
+	// #312 symmetry split: a HARD failure (dial refused, DNS, reset, 5xx)
+	// stamped the offline verdict above immediately — a powered-off engine
+	// stays excluded on its first probe, as before. A SOFT failure (our own
+	// budget firing — probeTimedOut) only earns suspicion: a saturated
+	// engine behind full KV slots can outlast the budget on /health itself
+	// exactly when it is most worth keeping in rotation. While the
+	// last-known-good ONLINE verdict is still recent (stamped within
+	// 2×HealthTTL — at most one missed probe cycle of staleness, since a
+	// probe only runs on entries already past the TTL; the zero-At
+	// optimistic stamp fails this check by construction — a guess never
+	// rides a timeout) and the streak is under healthSoftStrikes, the
+	// verdict RIDES: the entry is restamped fresh so the shared cache is
+	// not poisoned for the next caller either, and the streak advances.
+	// One transient timeout no longer blacks a busy group out for a full
+	// TTL; the healthSoftStrikes-th consecutive timeout drops the pretense
+	// and stamps the offline the timeouts have been saying all along.
+	// Success and hard failures land in the arms above and reset the
+	// streak to zero (fresh entry, field omitted).
+	if err != nil && probeTimedOut(err) && prev.Online &&
+		prev.At.After(now.Add(-2*HealthTTL)) && prev.softStrikes+1 < healthSoftStrikes {
+		e = HealthEntry{Online: true, At: now, softStrikes: prev.softStrikes + 1}
 	}
 	hc.entries[b.ID] = e
 	done = true // the real answer landed: the defer must not overwrite it (#76)
