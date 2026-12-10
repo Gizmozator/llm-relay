@@ -15,7 +15,12 @@ const PAGE_SIZE = 50;
 const FILTER_DEBOUNCE_MS = 300;
 
 // Category filters mirror the action prefixes the server writes
-// (plan 2026-11-25-audit-log-v1): "<category>.<verb>".
+// (plan 2026-11-25-audit-log-v1): "<category>.<verb>". The list must stay
+// EQUAL to the server's emit-site family census (#262): every family gets
+// its FULL token — "peer" cannot stand in for "peering", because the
+// server's category filter matches exact-or-"<category>." boundary and
+// never a truncated prefix. auditCatalog262.test.ts re-derives the census
+// from the Go writers and reddens on drift.
 const CATEGORIES = [
   { value: '', label: 'Everything' },
   { value: 'user', label: 'User accounts' },
@@ -25,9 +30,13 @@ const CATEGORIES = [
   { value: 'model', label: 'Models' },
   { value: 'group', label: 'Model groups' },
   { value: 'peer', label: 'Peer servers' },
+  { value: 'peering', label: 'Peering links' },
   { value: 'tls', label: 'TLS certificate' },
   { value: 'fed', label: 'Federation channels' },
+  { value: 'hubconn', label: 'Hub connections' },
   { value: 'remote', label: 'Remote backends' },
+  { value: 'invite', label: 'Invites' },
+  { value: 'notice', label: 'Notices' },
 ];
 
 /**

@@ -82,10 +82,11 @@ func (s *Server) auditAs(actor, action, target, detail string) {
 }
 
 // AdminGetAudit serves GET /api/admin/audit (admin only): the newest-first
-// page of the trail. Filters: category (action prefix, e.g. "backend"),
-// actor (exact username), q (substring of actor/action/target/detail),
-// page (1-based), page_size (default 50, max 500). Read-only by design —
-// there is no write, modify or delete endpoint for audit entries.
+// page of the trail. Filters: category (action family — the action exactly
+// or its "<category>." prefix, e.g. "backend"; #262), actor (exact
+// username), q (substring of actor/action/target/detail), page (1-based),
+// page_size (default 50, max 500). Read-only by design — there is no
+// write, modify or delete endpoint for audit entries.
 func (s *Server) AdminGetAudit(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	q := r.URL.Query()
 	page := 1

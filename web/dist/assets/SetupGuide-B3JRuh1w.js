@@ -1,11 +1,14 @@
-import{n as e}from"./chunk-YDNE64FV-CVzhCgfw.js";import{a as t,s as n}from"./index-iHpgn5sC.js";import{V as r,X as i,d as a,i as o,o as s,t as c}from"./ui-fLmLGwM7.js";import{a as l}from"./relayurl-Ckqmk_T6.js";import{n as u}from"./auth-LcFSIu67.js";var d=`# llm-relay — remote-backend connector: expose one local engine to a relay
+import{n as e}from"./chunk-YDNE64FV-CVzhCgfw.js";import{a as t,s as n}from"./index-DHgButK-.js";import{V as r,X as i,d as a,i as o,o as s,t as c}from"./ui-fLmLGwM7.js";import{a as l}from"./relayurl-Ckqmk_T6.js";import{n as u}from"./auth-LcFSIu67.js";var d=`# llm-relay — remote-backend connector: expose one local engine to a relay
 # over an outbound WebSocket. No published ports, no volumes, no state.
 # Copy this file and .env.example (as .env) onto the machine that runs your
 # engine, fill in .env, then:  docker compose up -d
 # Docs: docs/workflows/remote-backend.md
 services:
   llm-relay:
-    image: ghcr.io/gizmozator/llm-relay:latest
+    # IMAGE from .env (or the shell) pins the connector version, matching
+    # the root and Dockge stacks; unset resolves to the published multi-arch
+    # image exactly as before (version-lock = set IMAGE, don't edit here).
+    image: \${IMAGE:-ghcr.io/gizmozator/llm-relay:latest}
     restart: unless-stopped
     env_file: .env
     # The connector dials out only — it binds no ports (unless PROXY_LISTEN
@@ -64,6 +67,12 @@ ENGINE_URL=http://localhost:8080
 # headers then freezes before the first body byte forever, and a slow-drip
 # stream that keeps resetting the idle timer (#79).
 # PROXY_MAX_RESPONSE_SECONDS=3600
+
+# Optional: version-lock the connector image. Unset (default) resolves the
+# published multi-arch image (amd64 + arm64), matching the root and Dockge
+# stacks; set IMAGE only to hold one version — set it here, never edit the
+# compose line.
+# IMAGE=ghcr.io/gizmozator/llm-relay:latest
 `,p=`# llm-relay — full relay server: dashboard + admin API, several models, users.
 # Copy this file and .env.example (as .env) onto your server, fill in .env,
 # then:  docker compose up -d   — open the dashboard at http://<host>:8081.
