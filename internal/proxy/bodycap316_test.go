@@ -24,12 +24,22 @@ import (
 // live tunnel: a candidate whose host matches capHost gets the error the
 // fed tunnel returns for an over-cap body (wrapping proxy.ErrBodyOverCap),
 // every other candidate gets a plain connection-refused dial error.
-type capRefuseTransport struct{ capHost string }
+// capBytes is the cap the refusal carries — production wrap sites carry
+// fed.MaxBody through the typed proxy.BodyOverCapError, and the client-
+// facing 413 text is derived from it; capBytes <= 0 wraps the bare
+// sentinel (no cap carried) to pin the honest no-number fallback.
+type capRefuseTransport struct {
+	capHost  string
+	capBytes int64
+}
 
 func (t capRefuseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if strings.Contains(req.URL.Host, t.capHost) {
-		return nil, fmt.Errorf("federation tunnel: request body %d bytes over the %d cap: %w",
-			33<<20, 32<<20-4<<10, proxy.ErrBodyOverCap)
+		if t.capBytes <= 0 {
+			return nil, fmt.Errorf("federation tunnel: request body over the cap: %w", proxy.ErrBodyOverCap)
+		}
+		return nil, fmt.Errorf("federation tunnel: request body over the %d cap: %w",
+			t.capBytes, &proxy.BodyOverCapError{Cap: t.capBytes})
 	}
 	return nil, errors.New("dial tcp 127.0.0.1:1: connect: connection refused")
 }
@@ -60,7 +70,7 @@ func TestBodyOverCapChatAnswers413(t *testing.T) {
 	if _, err := store.CreateModel(gh.db, b.ID, "up-m", "fed-m"); err != nil {
 		t.Fatal(err)
 	}
-	gh.ph.Client = &http.Client{Transport: capRefuseTransport{capHost: "127.0.0.1"}}
+	gh.ph.Client = &http.Client{Transport: capRefuseTransport{capHost: "127.0.0.1", capBytes: 32<<20 - 4<<10}}
 	rec := chatDispatch(t, gh, "fed-m")
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status = %d, want 413 (%s)", rec.Code, rec.Body.String())
@@ -101,7 +111,7 @@ func TestBodyOverCapOrdinaryAnswers413(t *testing.T) {
 	if _, err := store.CreateModel(gh.db, b.ID, "up-m", "fed-m"); err != nil {
 		t.Fatal(err)
 	}
-	gh.ph.Client = &http.Client{Transport: capRefuseTransport{capHost: "127.0.0.1"}}
+	gh.ph.Client = &http.Client{Transport: capRefuseTransport{capHost: "127.0.0.1", capBytes: 32<<20 - 4<<10}}
 	st, body := gh.chat(t, "fed-m", "s-1")
 	if st != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status = %d, want 413 (%s)", st, body)
@@ -121,7 +131,7 @@ func TestBodyOverCapMixedWalkKeeps502Class(t *testing.T) {
 	mA, upA := gh.addMember(t, "fed-a", "m-a")
 	mB, _ := gh.addMember(t, "fed-b", "m-b")
 	gh.makeGroup(t, "pool", []store.GroupMemberInput{{ModelID: mA.ID}, {ModelID: mB.ID}})
-	gh.ph.Client = &http.Client{Transport: capRefuseTransport{capHost: strings.TrimPrefix(upA.URL, "http://")}}
+	gh.ph.Client = &http.Client{Transport: capRefuseTransport{capHost: strings.TrimPrefix(upA.URL, "http://"), capBytes: 32<<20 - 4<<10}}
 	rec := chatDispatch(t, gh, "pool")
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("status = %d, want 502 (%s)", rec.Code, rec.Body.String())
@@ -135,5 +145,48 @@ func TestBodyOverCapMixedWalkKeeps502Class(t *testing.T) {
 	}
 	if strings.Contains(msg, "connection failed") {
 		t.Errorf("cap refusal classed as a connection failure: %q", msg)
+	}
+}
+
+// The MiB figure in the 413 message is DERIVED from the cap the refusing
+// route carried (#316 review F1): a hardcoded "(32 MiB)" would silently
+// lie the day the cap moves — the same comment-coupling class the ticket
+// set out to remove. Legs: a refusal carrying a different cap must print
+// THAT cap, and a refusal carrying no cap must print no number rather
+// than invent one.
+func TestBodyOverCapMessageTracksErrorCap(t *testing.T) {
+	// (i) a 5 MiB-carrying refusal prints 5 MiB, not the current default.
+	gh := newGroupHarness(t)
+	b := deadBackend(t, gh, "fedpeer")
+	if _, err := store.CreateModel(gh.db, b.ID, "up-m", "fed-m"); err != nil {
+		t.Fatal(err)
+	}
+	gh.ph.Client = &http.Client{Transport: capRefuseTransport{capHost: "127.0.0.1", capBytes: 5 << 20}}
+	rec := chatDispatch(t, gh, "fed-m")
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413 (%s)", rec.Code, rec.Body.String())
+	}
+	msg, _ := errEnvelope(t, rec.Body.String())
+	if !strings.Contains(msg, "5 MiB") || strings.Contains(msg, "32 MiB") {
+		t.Errorf("413 message = %q, want the 5 MiB cap the refusal carried, not a hardcoded 32", msg)
+	}
+
+	// (ii) a refusal carrying no cap prints no number (honest fallback).
+	gh2 := newGroupHarness(t)
+	b2 := deadBackend(t, gh2, "fedpeer")
+	if _, err := store.CreateModel(gh2.db, b2.ID, "up-m", "fed-m"); err != nil {
+		t.Fatal(err)
+	}
+	gh2.ph.Client = &http.Client{Transport: capRefuseTransport{capHost: "127.0.0.1", capBytes: 0}}
+	rec2 := chatDispatch(t, gh2, "fed-m")
+	if rec2.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413 (%s)", rec2.Code, rec2.Body.String())
+	}
+	msg2, _ := errEnvelope(t, rec2.Body.String())
+	if strings.Contains(msg2, "MiB") {
+		t.Errorf("capless refusal invented a size: %q", msg2)
+	}
+	if !strings.Contains(msg2, "federation body limit") {
+		t.Errorf("capless 413 lost the honest phrasing: %q", msg2)
 	}
 }

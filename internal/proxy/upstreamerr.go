@@ -44,22 +44,55 @@ var ErrBodyOverCap = errors.New("request body exceeds the federation body limit"
 // failed".
 const classBodyOverCap = "request too large for this route"
 
+// BodyOverCapError carries the per-frame cap that refused the request, so
+// the client-facing 413 can NAME the real limit DERIVED from the refusing
+// route's own constant (fed.MaxBody at both wrap sites) instead of a
+// second hardcoded spelling in proxy — the message cannot drift from the
+// cap that produced it (#316 review F1). It Unwraps to ErrBodyOverCap, so
+// classification stays on the sentinel.
+type BodyOverCapError struct{ Cap int64 }
+
+func (e *BodyOverCapError) Error() string {
+	return fmt.Sprintf("request body exceeds the federation body limit (%d bytes)", e.Cap)
+}
+
+func (e *BodyOverCapError) Unwrap() error { return ErrBodyOverCap }
+
 // bodyOverCapMessage is the client-facing 413 body for an all-cap-refused
-// walk. Naming the cap keeps #31 disclosure discipline (no addresses, no
-// peer names — the limit is a client-facing contract) and the advice tells
-// the caller how to shrink. "32 MiB" mirrors fed.MaxBody (32 MiB − 4 KiB,
-// rounded to the MiB the client can act on): the proxy cannot import
-// internal/fed, so the spelling lives here — change both together.
-const bodyOverCapMessage = "request exceeds the federation body limit (32 MiB) — compact the session or drop attachments"
+// walk. The MiB figure is derived from the cap the refusal carried,
+// rounded to the nearest MiB (32 MiB − 4 KiB reads as "32 MiB"); a
+// refusal that carried no cap names no number rather than inventing one.
+// Naming the cap keeps #31 disclosure discipline (no addresses, no peer
+// names — the limit is a client-facing contract) and the advice tells the
+// caller how to shrink.
+func bodyOverCapMessage(capBytes int64) string {
+	const advice = " — compact the session or drop attachments"
+	if capBytes <= 0 {
+		return "request exceeds the federation body limit" + advice
+	}
+	return fmt.Sprintf("request exceeds the federation body limit (%d MiB)%s",
+		(capBytes+(1<<19))/(1<<20), advice)
+}
 
 // attemptFailure is one failed candidate of the walk: the backend it tried
 // to dial and the failure class derived from the dial error. overCap marks
 // the body-cap refusal apart from dial failures so the walk can answer 413
-// when every candidate refused on size alone.
+// when every candidate refused on size alone; capBytes is the cap the
+// refusal carried (0 when the error carried none) and feeds the 413 text.
+//
+// Usage-row asymmetry, stated so nobody "fixes" it (#316 review F5): this
+// walk's 413 writes a usage row because the walk attempted an upstream
+// call with a resolved model/backend — every terminal walk outcome is
+// metered, and the row is what makes the incident countable. The LOCAL
+// 64 MiB pre-routing 413 (handle's readBodyBounded check) writes none: it
+// fires before model resolution, so there is no model/backend to
+// attribute a row to — the same rule as every other pre-routing refusal
+// (400/403/404/429), none of which write rows either.
 type attemptFailure struct {
-	backend string
-	class   string
-	overCap bool
+	backend  string
+	class    string
+	overCap  bool
+	capBytes int64
 }
 
 // allBodyOverCap reports whether every failed candidate of the walk

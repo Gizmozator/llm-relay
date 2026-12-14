@@ -6,6 +6,8 @@ Two independent outbound-WS tunnel systems share one frame codec + `fed.Conn` (`
 
 JSON text frames `{"t":type,"id"?:reqid,…}`. `MaxBody=32MiB−4KiB` body/frame (base64 on wire, ≈42.7 MiB); `ReadLimit` is DERIVED from it — `((MaxBody+2)/3)*4 + 2MiB` ≈ 44.7 MiB (base64 body + envelope/header headroom) — so a MaxBody-compliant peer can never produce a frame the read pump refuses (#316). Unknown `t` ignored (forward-compat); bad envelope → close 1008 "bad frame". The limit is applied right after `Accept`, before the first (hello) read, so the handshake frame itself is bounded by the same cap (#71).
 
+**Upgrade pairing (#316):** the cap is NOT negotiated in the handshake, so during a split-version window (one side new, one old) a new build can emit frames the old peer's 6 MiB `ReadLimit` refuses — and a refused frame kills the whole channel, repeatedly, in either direction (request or response chunk). Sub-3 MiB traffic is unaffected. Raise traffic past 3 MiB only after BOTH hub and spoke (and every remote-backend connector) run the new build. The structural fix — advertise the cap in `hello`, honor `min(both)` — is tracked as #317.
+
 | `t` | direction | payload/purpose |
 |---|---|---|
 | `hello` | client→server | `{proto,name,version}` |

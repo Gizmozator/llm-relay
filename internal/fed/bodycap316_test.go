@@ -40,6 +40,22 @@ func TestReadLimitDerivedFromMaxBody(t *testing.T) {
 	}
 }
 
+// Absolute pin (#316 review F1): the boundary test sizes its cases off
+// fed.MaxBody, so it stays green for ANY cap value — including the old
+// 3 MiB one the incident tripped over (reviewer mutant M1 survived the
+// whole suite). This pin makes the raised cap itself a tested contract:
+// reverting MaxBody dies HERE, and a deliberate future change must move
+// this line together with the docs and the client-facing 413 text (whose
+// number is derived from the cap at refusal time — see BodyOverCapError).
+func TestMaxBodyAbsoluteValue(t *testing.T) {
+	const want = 32<<20 - 4<<10 // 33,550,336 raw bytes
+	if fed.MaxBody != want {
+		t.Fatalf("fed.MaxBody = %d, want %d (32 MiB − 4 KiB): the derived ReadLimit, "+
+			"the client-facing 413 text and the docs are all anchored on this "+
+			"value — change them together (#316)", fed.MaxBody, want)
+	}
+}
+
 func TestTunnelBodyCapBoundary(t *testing.T) {
 	seen := make(chan int, 4) // body sizes of Req frames that reached the peer
 	stub := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

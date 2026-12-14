@@ -585,7 +585,8 @@ Federation channel (relay port, `fed-` tokens):
   A second connect with the same token **replaces** the live channel
   (old socket closed `1008 "replaced"`).
 - Frame envelope: JSON text frames `{"t":<type>,"id"?,"...payload"}`,
-  read limit 4 MiB/frame. Types: `hello`, `hello_ack`, `ping`, `pong`,
+  read limit ≈44.7 MiB/frame (derived from the 32 MiB − 4 KiB body cap,
+  see below). Types: `hello`, `hello_ack`, `ping`, `pong`,
   `catalog`, `status`, `req`, `res`, `res_body`, `res_end`, `cancel`
   (unknown types are ignored for forward-compat). Binary payloads
   (`req.body`, `res_body.data`) ride base64 inside the JSON.

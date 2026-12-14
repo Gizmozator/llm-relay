@@ -276,8 +276,10 @@ func (m *Manager) RoundTripFed(req *http.Request) (*http.Response, error) {
 		release()
 		// The sentinel lets the proxy walk answer an honest 413 instead of
 		// the upstream-down 502 (#316): a size refusal is the client's to
-		// act on, not an outage to fail over from.
-		return nil, fmt.Errorf("federation tunnel: request body %d bytes over the %d cap: %w", len(body), MaxBody, proxy.ErrBodyOverCap)
+		// act on, not an outage to fail over from. The typed error carries
+		// the cap so the client-facing text is derived from this constant,
+		// never a second hardcoded spelling (#316 review F1).
+		return nil, fmt.Errorf("federation tunnel: request body %d bytes over the %d cap: %w", len(body), MaxBody, &proxy.BodyOverCapError{Cap: MaxBody})
 	}
 	fedUser := m.attributionFor(req.Context())
 	if tun.peering {
