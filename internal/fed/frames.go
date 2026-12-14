@@ -57,11 +57,15 @@ const (
 
 // MaxBody caps the raw bytes of one tunneled body frame: a request body
 // (Req) or one response chunk (ResBody). The wire form is base64 (~4/3 of
-// raw), so base64(MaxBody) lands just under 4 MiB; ReadLimit (see conn.go)
-// leaves room on top for the JSON envelope and a full head of forwarded
-// headers — a peer that honors MaxBody can never produce a frame the read
-// pump refuses.
-const MaxBody = 3<<20 - 4<<10
+// raw), so base64(MaxBody) lands just under 43 MiB (≈42.7 MiB); ReadLimit
+// (see conn.go) is DERIVED from this constant and leaves room on top for
+// the JSON envelope and a full head of forwarded headers — a peer that
+// honors MaxBody can never produce a frame the read pump refuses. The cap
+// is sized for real agent traffic: a session with screenshots serializes
+// well past the old 3 MiB value, and a deterministic per-retry refusal
+// served as a bogus "upstream down" is worse than the bytes are expensive
+// (#316).
+const MaxBody = 32<<20 - 4<<10
 
 // Frame is a decoded protocol frame. Every type carries its tag so a
 // re-encoded frame keeps its identity.

@@ -29,10 +29,10 @@ import (
 // MaxBody-compliant body — 4*ceil(MaxBody/3) — plus 2 MiB of envelope and
 // forwarded-header headroom. If ReadLimit is ever re-hardcoded below that
 // floor the array length goes negative and this package stops compiling.
-type _ [fed.ReadLimit - (((fed.MaxBody + 2) / 3) * 4 + (2 << 20))]struct{}
+type _ [fed.ReadLimit - (((fed.MaxBody+2)/3)*4 + (2 << 20))]struct{}
 
 func TestReadLimitDerivedFromMaxBody(t *testing.T) {
-	const need = ((fed.MaxBody + 2) / 3) * 4 + (2 << 20)
+	const need = ((fed.MaxBody+2)/3)*4 + (2 << 20)
 	if fed.ReadLimit < need {
 		t.Fatalf("ReadLimit = %d, want >= %d: a MaxBody-compliant peer could "+
 			"produce a frame the read pump refuses, killing the whole channel",
@@ -49,7 +49,7 @@ func TestTunnelBodyCapBoundary(t *testing.T) {
 		}
 		defer c.CloseNow()
 		ctx := context.Background()
-		c.SetReadLimit(fed.ReadLimit) // the full-size Req frame must fit
+		c.SetReadLimit(fed.ReadLimit)             // the full-size Req frame must fit
 		if _, _, err := c.Read(ctx); err != nil { // hello
 			return
 		}

@@ -30,11 +30,52 @@ import (
 	"llm-relay/internal/store"
 )
 
+// ErrBodyOverCap marks a candidate that refused the request because its
+// body is larger than the federation tunnel's per-frame cap. The fed
+// tunnel wraps this sentinel when it refuses an over-cap body at the
+// sender (internal/fed/tunnel.go); the sentinel lives HERE because the
+// proxy must not import internal/fed (fed imports proxy — keep that
+// direction). A cap refusal is a request-size problem, not an upstream
+// outage: the walk answers 413 when every candidate refused this way (#316).
+var ErrBodyOverCap = errors.New("request body exceeds the federation body limit")
+
+// classBodyOverCap is the failure class a cap refusal gets: the route is
+// healthy, the request is simply too large for it — never "connection
+// failed".
+const classBodyOverCap = "request too large for this route"
+
+// bodyOverCapMessage is the client-facing 413 body for an all-cap-refused
+// walk. Naming the cap keeps #31 disclosure discipline (no addresses, no
+// peer names — the limit is a client-facing contract) and the advice tells
+// the caller how to shrink. "32 MiB" mirrors fed.MaxBody (32 MiB − 4 KiB,
+// rounded to the MiB the client can act on): the proxy cannot import
+// internal/fed, so the spelling lives here — change both together.
+const bodyOverCapMessage = "request exceeds the federation body limit (32 MiB) — compact the session or drop attachments"
+
 // attemptFailure is one failed candidate of the walk: the backend it tried
-// to dial and the failure class derived from the dial error.
+// to dial and the failure class derived from the dial error. overCap marks
+// the body-cap refusal apart from dial failures so the walk can answer 413
+// when every candidate refused on size alone.
 type attemptFailure struct {
 	backend string
 	class   string
+	overCap bool
+}
+
+// allBodyOverCap reports whether every failed candidate of the walk
+// refused the request body at the federation cap. With no dial failure in
+// the set, "upstream unavailable" would be a lie — the honest answer is
+// 413 (#316).
+func allBodyOverCap(attempts []attemptFailure) bool {
+	if len(attempts) == 0 {
+		return false
+	}
+	for _, a := range attempts {
+		if !a.overCap {
+			return false
+		}
+	}
+	return true
 }
 
 // classConnRefused is the failure class a refused dial gets. Single-sourced
@@ -48,6 +89,9 @@ const classConnRefused = "connection refused"
 // server log). Typed checks come first; the string fallbacks catch what the
 // stdlib only spells out in messages (DNS wording, TLS alerts).
 func dialFailureClass(err error) string {
+	if errors.Is(err, ErrBodyOverCap) {
+		return classBodyOverCap
+	}
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) {
 		return "DNS lookup failed"

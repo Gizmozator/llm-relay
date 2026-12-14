@@ -85,7 +85,9 @@ billable number.
 On all three endpoints an engine that reports a `usage` block wins over these rules (same
 precedence as every other dialect), and such rows are not flagged `usage_estimated`.
 Caps: the shared **64 MiB** body cap bounds an upload (`413` above it) and a binary reply
-over 64 MiB answers `502` like any oversized response. The two STT endpoints claim
+over 64 MiB answers `502` like any oversized response. Federated routes carry bodies up to
+**32 MiB** per frame: an over-cap request gets an honest `413` naming the limit (compact the
+session or drop attachments), never a misleading upstream-down `502` (#316). The two STT endpoints claim
 **audio input at the endpoint level** in the modality gate: a model row that does not
 declare `audio` input answers `400 unsupported_modality` before any dial — discovery
 auto-detects whisper-style rows as audio-capable ([models → modalities](models.md)).

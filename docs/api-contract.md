@@ -755,9 +755,11 @@ a role transition just purged.
   served usage row.
   `res {id,status,headers}` / `res_body {id,data}`
   / `res_end {id,error?}` stream the answer; `cancel {id}` aborts it.
-  Bodies are capped at **3 MiB − 4 KiB** raw per frame (base64 stays
-  under the 4 MiB read limit); an oversized request fails as a dial
-  error. At most **16** concurrent tunneled requests per peer channel —
+  Bodies are capped at **32 MiB − 4 KiB** raw per frame (base64 stays
+  under the derived read limit, ≈44.7 MiB); an oversized request fails as
+  a dial error — and when every candidate of a walk refuses this way the
+  client gets `413` naming the cap, not the upstream-down `502` (#316).
+  At most **16** concurrent tunneled requests per peer channel —
   the cap surfaces as a dial failure, which the group retry loop already
   treats as failover.
 - Outbound: a `peer://`/`hub://` backend is dialed through the channel by

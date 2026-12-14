@@ -1057,7 +1057,11 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 		log.Printf("relay: upstream %s failed: %v", url, derr)
 		// The caller-facing answer gets at most the failure CLASS (#101);
 		// the disclosure rules live in upstreamerr.go.
-		attempts = append(attempts, attemptFailure{backend: cand.Backend.Name, class: dialFailureClass(derr)})
+		attempts = append(attempts, attemptFailure{
+			backend: cand.Backend.Name,
+			class:   dialFailureClass(derr),
+			overCap: errors.Is(derr, ErrBodyOverCap),
+		})
 		if r.Context().Err() != nil {
 			// The failure was the client hanging up: same rule as the
 			// loop-top guard — no completed call, nothing spent, no row.
@@ -1073,6 +1077,18 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 			// attribution) would name a backend that was never contacted
 			// (#137).
 			model, backend = cand.Model, cand.Backend
+			if allBodyOverCap(attempts) {
+				// Every candidate refused the body at the federation cap:
+				// that is a request-size problem, not an upstream outage —
+				// answering the upstream-down 502 here would send the client
+				// retrying forever against a deterministic refusal (#316).
+				// The cap is a client-facing contract, so naming it keeps #31
+				// discipline; the row records the honest status.
+				h.record(meter, start, user, key, r, endpoint, session, model, backend, peek.Model,
+					pricing.Tokens{}, pricing.Costs{}, false, false, http.StatusRequestEntityTooLarge, "request body over cap", fedOf())
+				writeError(w, http.StatusRequestEntityTooLarge, bodyOverCapMessage)
+				return
+			}
 			h.record(meter, start, user, key, r, endpoint, session, model, backend, peek.Model,
 				pricing.Tokens{}, pricing.Costs{}, false, false, http.StatusBadGateway, "upstream request failed", fedOf())
 			// Chat gets the per-attempt failure classes (#101); ordinary

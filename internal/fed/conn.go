@@ -20,15 +20,18 @@ import (
 	"github.com/coder/websocket"
 )
 
-// ReadLimit caps one inbound frame. The tunnel's biggest honest frame is
-// a Req/ResBody at MaxBody raw bytes: base64 inflates that to ~4 MiB, and
-// the JSON envelope plus a full head of forwarded request headers (the
-// Go server default allows 1 MiB of inbound headers) ride on top — so the
-// limit sits 2 MiB above the base64 body to keep a MaxBody-compliant peer
-// structurally unable to produce a frame this pump refuses (a refused
-// frame kills the whole channel, not just the request). Still small
-// enough that a hostile peer cannot OOM the relay with one frame.
-const ReadLimit = 6 << 20
+// ReadLimit caps one inbound frame. It is DERIVED from MaxBody (frames.go),
+// not a hand-picked number: the tunnel's biggest honest frame is a
+// Req/ResBody at MaxBody raw bytes — base64 inflates that to
+// ((MaxBody+2)/3)*4 ≈ 42.7 MiB — and the JSON envelope plus a full head of
+// forwarded request headers (the Go server default allows 1 MiB of inbound
+// headers) ride on top, so the limit sits 2 MiB above the base64 body. A
+// peer that honors MaxBody is thus structurally unable to produce a frame
+// this pump refuses (a refused frame kills the whole channel, not just the
+// request). Worst-case inbound memory: MaxInflight (16) streams × ~45 MiB
+// ≈ 720 MiB per peer — acceptable on both federation hosts — and still
+// small enough that a hostile peer cannot OOM the relay with one frame.
+const ReadLimit = ((MaxBody+2)/3)*4 + (2 << 20)
 
 // MaxInflight is the per-peer cap on concurrent tunneled requests (task 3
 // multiplexes req/res streams over the one channel).
