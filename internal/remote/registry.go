@@ -30,6 +30,7 @@ import (
 
 	"github.com/coder/websocket"
 	"llm-relay/internal/fed"
+	"llm-relay/internal/proxy"
 	"llm-relay/internal/ratelimit"
 	"llm-relay/internal/store"
 	// Aliased: NewRegistry takes a `version string` parameter that would
@@ -425,7 +426,12 @@ func (r *Registry) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	if len(body) > fed.MaxBody {
 		release()
-		return nil, fmt.Errorf("remote: request body %d bytes over the %d cap", len(body), fed.MaxBody)
+		// Same sentinel as the fed tunnel's refusal (#316): the proxy walk
+		// answers an honest 413 on it instead of the upstream-down 502 —
+		// a size refusal is the client's to act on, not an outage. The
+		// typed error carries the cap so the client-facing text derives
+		// from it, never a second hardcoded spelling (#316 review F1).
+		return nil, fmt.Errorf("remote: request body %d bytes over the %d cap: %w", len(body), fed.MaxBody, &proxy.BodyOverCapError{Cap: fed.MaxBody})
 	}
 	frame := &fed.Req{T: fed.TReq, ID: id, Method: req.Method, Path: req.URL.Path,
 		Query: req.URL.RawQuery, Headers: fed.StripRequestHeaders(req.Header), Body: body}

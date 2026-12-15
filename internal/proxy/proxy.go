@@ -1057,7 +1057,13 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 		log.Printf("relay: upstream %s failed: %v", url, derr)
 		// The caller-facing answer gets at most the failure CLASS (#101);
 		// the disclosure rules live in upstreamerr.go.
-		attempts = append(attempts, attemptFailure{backend: cand.Backend.Name, class: dialFailureClass(derr)})
+		fail := attemptFailure{backend: cand.Backend.Name, class: dialFailureClass(derr)}
+		fail.overCap = errors.Is(derr, ErrBodyOverCap)
+		var boc *BodyOverCapError
+		if errors.As(derr, &boc) {
+			fail.capBytes = boc.Cap
+		}
+		attempts = append(attempts, fail)
 		if r.Context().Err() != nil {
 			// The failure was the client hanging up: same rule as the
 			// loop-top guard — no completed call, nothing spent, no row.
@@ -1073,6 +1079,37 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 			// attribution) would name a backend that was never contacted
 			// (#137).
 			model, backend = cand.Model, cand.Backend
+			// The 413 claims EVERY route refused on size — honest only if
+			// every candidate was actually attempted. An admission-gate
+			// skip (queue full/timeout on a non-last candidate, continue
+			// above) never dialed and appended no attempt, and the skipped
+			// backend might well serve this body after a short wait: the
+			// honest answer then stays the existing 429/502 semantics
+			// (round-4 O4).
+			if len(attempts) == len(candidates) && allBodyOverCap(attempts) {
+				// Every candidate refused the body at the federation cap:
+				// that is a request-size problem, not an upstream outage —
+				// answering the upstream-down 502 here would send the client
+				// retrying forever against a deterministic refusal (#316).
+				// The cap is a client-facing contract, so naming it keeps #31
+				// discipline; the row records the honest status.
+				// The SMALLEST carried cap is the only number every refusing
+				// route still honors — name a bigger one and the client
+				// shrinks under a limit another candidate refuses, turning
+				// this honest 413 into a 502 on retry (round-4 O2; latent
+				// while all wrap sites share fed.MaxBody, live the day #317
+				// makes caps per-peer).
+				var capBytes int64
+				for _, a := range attempts {
+					if a.capBytes > 0 && (capBytes == 0 || a.capBytes < capBytes) {
+						capBytes = a.capBytes
+					}
+				}
+				h.record(meter, start, user, key, r, endpoint, session, model, backend, peek.Model,
+					pricing.Tokens{}, pricing.Costs{}, false, false, http.StatusRequestEntityTooLarge, "request body over cap", fedOf())
+				writeError(w, http.StatusRequestEntityTooLarge, bodyOverCapMessage(capBytes))
+				return
+			}
 			h.record(meter, start, user, key, r, endpoint, session, model, backend, peek.Model,
 				pricing.Tokens{}, pricing.Costs{}, false, false, http.StatusBadGateway, "upstream request failed", fedOf())
 			// Chat gets the per-attempt failure classes (#101); ordinary

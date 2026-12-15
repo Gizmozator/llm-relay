@@ -20,15 +20,18 @@ import (
 	"github.com/coder/websocket"
 )
 
-// ReadLimit caps one inbound frame. The tunnel's biggest honest frame is
-// a Req/ResBody at MaxBody raw bytes: base64 inflates that to ~4 MiB, and
-// the JSON envelope plus a full head of forwarded request headers (the
-// Go server default allows 1 MiB of inbound headers) ride on top — so the
-// limit sits 2 MiB above the base64 body to keep a MaxBody-compliant peer
-// structurally unable to produce a frame this pump refuses (a refused
-// frame kills the whole channel, not just the request). Still small
-// enough that a hostile peer cannot OOM the relay with one frame.
-const ReadLimit = 6 << 20
+// ReadLimit caps one inbound frame. It is DERIVED from MaxBody (frames.go),
+// not a hand-picked number: the tunnel's biggest honest frame is a
+// Req/ResBody at MaxBody raw bytes — base64 inflates that to
+// ((MaxBody+2)/3)*4 ≈ 42.7 MiB — and the JSON envelope plus a full head of
+// forwarded request headers (the Go server default allows 1 MiB of inbound
+// headers) ride on top, so the limit sits 2 MiB above the base64 body. A
+// peer that honors MaxBody is thus structurally unable to produce a frame
+// this pump refuses (a refused frame kills the whole channel, not just the
+// request). Worst-case inbound memory: MaxInflight (16) streams × ~45 MiB
+// ≈ 720 MiB per peer — acceptable on both federation hosts — and still
+// small enough that a hostile peer cannot OOM the relay with one frame.
+const ReadLimit = ((MaxBody+2)/3)*4 + (2 << 20)
 
 // MaxInflight is the per-peer cap on concurrent tunneled requests (task 3
 // multiplexes req/res streams over the one channel).
@@ -74,6 +77,22 @@ var ErrTooManyInflight = errors.New("fed too many in-flight requests")
 // Options carries the timing knobs. Zero fields get production defaults;
 // tests shorten them freely (every timer in this package reads Options).
 type Options struct {
+	// Liveness envelope (#316 review O6): every frame must FLUSH within
+	// WriteTimeout and ARRIVE within the peer's pong watch — both bound
+	// the frame size a link can carry. coder/websocket implements the
+	// write ctx deadline by closing the WHOLE connection (setupWrite-
+	// Timeout → context.AfterFunc → c.close()), and a receiver mid-
+	// assembly of one data frame cannot pong (control frames cannot
+	// overtake a data frame on the wire, and our own writer is single-
+	// threaded), so a frame slower than ~PongTimeout kills the channel
+	// from either side. Consequence: the streaming lanes are safe because
+	// every res_body producer chunks at ResBodyChunk (3 MiB → ≈4 MiB
+	// base64 → needs a sustained ~400 KiB/s, the rate the pre-#316 3 MiB
+	// cap implied);
+	// the REQUEST lane still sends the whole body as one req frame, so a
+	// max-size request (≈42.7 MiB base64) needs ~4.3 MB/s sustained or
+	// the channel dies mid-transfer — request-lane chunking is the
+	// structural fix (follow-up to #316, see tunnels.md).
 	PingInterval  time.Duration // send ping every (default 20s)
 	PongTimeout   time.Duration // close if no inbound frame within this after a ping (10s)
 	WriteTimeout  time.Duration // per-frame write deadline (10s)

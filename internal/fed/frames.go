@@ -57,11 +57,15 @@ const (
 
 // MaxBody caps the raw bytes of one tunneled body frame: a request body
 // (Req) or one response chunk (ResBody). The wire form is base64 (~4/3 of
-// raw), so base64(MaxBody) lands just under 4 MiB; ReadLimit (see conn.go)
-// leaves room on top for the JSON envelope and a full head of forwarded
-// headers — a peer that honors MaxBody can never produce a frame the read
-// pump refuses.
-const MaxBody = 3<<20 - 4<<10
+// raw), so base64(MaxBody) lands just under 43 MiB (≈42.7 MiB); ReadLimit
+// (see conn.go) is DERIVED from this constant and leaves room on top for
+// the JSON envelope and a full head of forwarded headers — a peer that
+// honors MaxBody can never produce a frame the read pump refuses. The cap
+// is sized for real agent traffic: a session with screenshots serializes
+// well past the old 3 MiB value, and a deterministic per-retry refusal
+// served as a bogus "upstream down" is worse than the bytes are expensive
+// (#316).
+const MaxBody = 32<<20 - 4<<10
 
 // Frame is a decoded protocol frame. Every type carries its tag so a
 // re-encoded frame keeps its identity.
@@ -499,7 +503,20 @@ func Encode(f Frame) ([]byte, error) {
 	if t := frameTField(f); t != f.FrameType() {
 		return nil, fmt.Errorf("fed: refusing to encode %T with t=%q (want %q)", f, t, f.FrameType())
 	}
-	return json.Marshal(f)
+	// SetEscapeHTML(false) (#316 review O5): json.Marshal escapes &<> to
+	// 6-byte \u00XX sequences, and forwarded header values ride through a
+	// denylist — a spoke's client can stuff ~1 MiB of raw header bytes
+	// that inflate ~6× right here, pushing a MaxBody-compliant frame past
+	// the peer's derived ReadLimit headroom and killing the channel. The
+	// frame is never embedded in HTML; unescaped output is still valid
+	// JSON, so old peers decode it identically (wire-compatible).
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(f); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
 // frameTField reads the wire t field off a decoded frame (the structs all
@@ -566,7 +583,7 @@ type envelope struct {
 //
 // Hot path first (ticket #39): our own Encode emits {"t":"…","id":"…",…}
 // with t (and id, when present) as the leading fields, so a canonical
-// prefix scan reads both without touching the (up to ~4 MiB base64) body
+// prefix scan reads both without touching the (up to ~43 MiB base64) body
 // — the read pump then does exactly ONE full parse (decodeWith) per
 // streamed chunk instead of two. Any deviation — different field order,
 // escapes, spacing, or a duplicate "t"/"id" key riding later (fastPeek
@@ -665,7 +682,7 @@ func fastPeek(data []byte) (typ, id string, ok bool) {
 // commas (base64 body chunks contain none, so an honest streamed chunk is
 // one pass over the body) and keys are compared in place. A
 // map[string]json.RawMessage top-level parse was considered and rejected:
-// RawMessage COPIES every value — a 4 MiB body copy per streamed chunk —
+// RawMessage COPIES every value — a ~43 MiB body copy per streamed chunk —
 // and the check must run inside the fast path (it is what decides whether
 // the fast path may be trusted), so it cannot be deferred to a mismatch
 // only the check itself could reveal.

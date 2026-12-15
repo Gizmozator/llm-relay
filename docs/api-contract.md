@@ -585,7 +585,8 @@ Federation channel (relay port, `fed-` tokens):
   A second connect with the same token **replaces** the live channel
   (old socket closed `1008 "replaced"`).
 - Frame envelope: JSON text frames `{"t":<type>,"id"?,"...payload"}`,
-  read limit 4 MiB/frame. Types: `hello`, `hello_ack`, `ping`, `pong`,
+  read limit ≈44.7 MiB/frame (derived from the 32 MiB − 4 KiB body cap,
+  see below). Types: `hello`, `hello_ack`, `ping`, `pong`,
   `catalog`, `status`, `req`, `res`, `res_body`, `res_end`, `cancel`
   (unknown types are ignored for forward-compat). Binary payloads
   (`req.body`, `res_body.data`) ride base64 inside the JSON.
@@ -755,9 +756,13 @@ a role transition just purged.
   served usage row.
   `res {id,status,headers}` / `res_body {id,data}`
   / `res_end {id,error?}` stream the answer; `cancel {id}` aborts it.
-  Bodies are capped at **3 MiB − 4 KiB** raw per frame (base64 stays
-  under the 4 MiB read limit); an oversized request fails as a dial
-  error. At most **16** concurrent tunneled requests per peer channel —
+  Bodies are capped at **32 MiB − 4 KiB** raw per frame (base64 stays
+  under the derived read limit, ≈44.7 MiB); an oversized request fails as
+  a dial error — and when every candidate of a walk refuses this way the
+  client gets `413` naming the cap FLOORED to whole MiB (`31 MiB`; the
+  client-facing number never exceeds the enforced limit), not the
+  upstream-down `502` (#316).
+  At most **16** concurrent tunneled requests per peer channel —
   the cap surfaces as a dial failure, which the group retry loop already
   treats as failover.
 - Outbound: a `peer://`/`hub://` backend is dialed through the channel by
