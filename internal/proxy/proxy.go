@@ -1079,18 +1079,30 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request, endpoint string
 			// attribution) would name a backend that was never contacted
 			// (#137).
 			model, backend = cand.Model, cand.Backend
-			if allBodyOverCap(attempts) {
+			// The 413 claims EVERY route refused on size — honest only if
+			// every candidate was actually attempted. An admission-gate
+			// skip (queue full/timeout on a non-last candidate, continue
+			// above) never dialed and appended no attempt, and the skipped
+			// backend might well serve this body after a short wait: the
+			// honest answer then stays the existing 429/502 semantics
+			// (round-4 O4).
+			if len(attempts) == len(candidates) && allBodyOverCap(attempts) {
 				// Every candidate refused the body at the federation cap:
 				// that is a request-size problem, not an upstream outage —
 				// answering the upstream-down 502 here would send the client
 				// retrying forever against a deterministic refusal (#316).
 				// The cap is a client-facing contract, so naming it keeps #31
 				// discipline; the row records the honest status.
+				// The SMALLEST carried cap is the only number every refusing
+				// route still honors — name a bigger one and the client
+				// shrinks under a limit another candidate refuses, turning
+				// this honest 413 into a 502 on retry (round-4 O2; latent
+				// while all wrap sites share fed.MaxBody, live the day #317
+				// makes caps per-peer).
 				var capBytes int64
 				for _, a := range attempts {
-					if a.capBytes > 0 {
+					if a.capBytes > 0 && (capBytes == 0 || a.capBytes < capBytes) {
 						capBytes = a.capBytes
-						break
 					}
 				}
 				h.record(meter, start, user, key, r, endpoint, session, model, backend, peek.Model,

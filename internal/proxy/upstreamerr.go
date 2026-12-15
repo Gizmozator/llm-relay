@@ -37,7 +37,10 @@ import (
 // proxy must not import internal/fed (fed imports proxy — keep that
 // direction). A cap refusal is a request-size problem, not an upstream
 // outage: the walk answers 413 when every candidate refused this way (#316).
-var ErrBodyOverCap = errors.New("request body exceeds the federation body limit")
+// The phrase names no route type — the same sentinel wraps fed-tunnel and
+// remote-backend refusals, and neither transport's name belongs in a
+// caller-visible string (round-4 O8, #31 discipline).
+var ErrBodyOverCap = errors.New("request body exceeds the tunnel body limit")
 
 // classBodyOverCap is the failure class a cap refusal gets: the route is
 // healthy, the request is simply too large for it — never "connection
@@ -53,25 +56,31 @@ const classBodyOverCap = "request too large for this route"
 type BodyOverCapError struct{ Cap int64 }
 
 func (e *BodyOverCapError) Error() string {
-	return fmt.Sprintf("request body exceeds the federation body limit (%d bytes)", e.Cap)
+	return fmt.Sprintf("request body exceeds the tunnel body limit (%d bytes)", e.Cap)
 }
 
 func (e *BodyOverCapError) Unwrap() error { return ErrBodyOverCap }
 
 // bodyOverCapMessage is the client-facing 413 body for an all-cap-refused
-// walk. The MiB figure is derived from the cap the refusal carried,
-// rounded to the nearest MiB (32 MiB − 4 KiB reads as "32 MiB"); a
-// refusal that carried no cap names no number rather than inventing one.
-// Naming the cap keeps #31 disclosure discipline (no addresses, no peer
-// names — the limit is a client-facing contract) and the advice tells the
-// caller how to shrink.
+// walk. Two honesty rules bind the number (round-4 O1): it is FLOORED,
+// never rounded — the enforced cap is 32 MiB − 4 KiB, and "32 MiB" would
+// sit 4 KiB ABOVE the cap, so a client trimming to the advertised limit
+// would be refused again, the exact deterministic-retry trap this ticket
+// kills; and a cap that floors below 1 MiB names no number at all rather
+// than inventing a "(0 MiB)" (or, as nearest-rounding did, a "1 MiB"
+// above a 512 KiB cap). The phrasing is route-neutral (round-4 O8): the
+// same 413 answers fed-tunnel and remote-backend refusals, and a caller
+// has no business learning which transport its request took (#31
+// discipline — no addresses, no peer names, no route types). Naming the
+// cap itself stays: docs/api-contract.md promises it as a client-facing
+// contract, and the advice tells the caller how to shrink.
 func bodyOverCapMessage(capBytes int64) string {
 	const advice = " — compact the session or drop attachments"
-	if capBytes <= 0 {
-		return "request exceeds the federation body limit" + advice
+	mib := capBytes >> 20
+	if mib <= 0 {
+		return "request exceeds the body limit" + advice
 	}
-	return fmt.Sprintf("request exceeds the federation body limit (%d MiB)%s",
-		(capBytes+(1<<19))/(1<<20), advice)
+	return fmt.Sprintf("request exceeds the %d MiB body limit%s", mib, advice)
 }
 
 // attemptFailure is one failed candidate of the walk: the backend it tried
