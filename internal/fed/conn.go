@@ -85,9 +85,10 @@ type Options struct {
 	// assembly of one data frame cannot pong (control frames cannot
 	// overtake a data frame on the wire, and our own writer is single-
 	// threaded), so a frame slower than ~PongTimeout kills the channel
-	// from either side. Consequence: the streaming lane is safe because
-	// res_body chunks at resBodyChunk (3 MiB → ≈4 MiB base64 → needs a
-	// sustained ~400 KiB/s, the rate the pre-#316 3 MiB cap implied);
+	// from either side. Consequence: the streaming lanes are safe because
+	// every res_body producer chunks at ResBodyChunk (3 MiB → ≈4 MiB
+	// base64 → needs a sustained ~400 KiB/s, the rate the pre-#316 3 MiB
+	// cap implied);
 	// the REQUEST lane still sends the whole body as one req frame, so a
 	// max-size request (≈42.7 MiB base64) needs ~4.3 MB/s sustained or
 	// the channel dies mid-transfer — request-lane chunking is the

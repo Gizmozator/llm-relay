@@ -301,7 +301,11 @@ func (w *edgeWriter) Write(p []byte) (int, error) {
 	}
 	n := len(p)
 	for len(p) > 0 {
-		c := min(len(p), fed.MaxBody)
+		// Shared res_body policy (#316 F7): the relay's non-streaming
+		// path buffers the whole reply and writes it in ONE call here,
+		// so a MaxBody-granular chunk would ride the connector link as a
+		// single ~42.7 MiB frame — the slow-link death O6 targets.
+		c := min(len(p), fed.ResBodyChunk)
 		if err := w.send(&fed.ResBody{T: fed.TResBody, ID: w.id, Data: p[:c]}); err != nil {
 			w.bad = true
 			return 0, err

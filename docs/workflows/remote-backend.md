@@ -92,8 +92,9 @@ them as to any other traffic.
   box. Keep the listener on the LAN.
 - **Fail fast, never queue**: local concurrency cap (64, then `503` +
   `Retry-After`), channel slots full → immediate `503`, body capped at
-  the tunnel limit (32 MiB — an over-cap request gets an honest `413`
-  naming the cap, never the misleading upstream-down `502`, #316),
+  the tunnel limit (32 MiB − 4 KiB — an over-cap request gets an honest
+  `413` naming the cap floored to whole MiB (31 MiB), never the
+  misleading upstream-down `502`, #316),
   read/header timeouts against slow-loris.
 - **Cancel both ways**: the local client hanging up sends a `Cancel`
   frame and the relay aborts the upstream call; a dead channel ends all

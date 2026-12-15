@@ -424,7 +424,10 @@ func (w *frameWriter) head(status int, hdr http.Header) {
 func (w *frameWriter) body(p []byte) error {
 	w.head(http.StatusOK, nil)
 	for len(p) > 0 {
-		c := min(len(p), fed.MaxBody)
+		// Shared res_body policy (#316 F7): today this is fed by 128 KiB
+		// reads so the ceiling is latent, but the cap must not sit on
+		// MaxBody waiting for a larger read to make it live.
+		c := min(len(p), fed.ResBodyChunk)
 		if err := w.conn.Send(&fed.ResBody{T: fed.TResBody, ID: w.id, Data: p[:c]}); err != nil {
 			return err
 		}
