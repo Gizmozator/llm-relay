@@ -503,7 +503,20 @@ func Encode(f Frame) ([]byte, error) {
 	if t := frameTField(f); t != f.FrameType() {
 		return nil, fmt.Errorf("fed: refusing to encode %T with t=%q (want %q)", f, t, f.FrameType())
 	}
-	return json.Marshal(f)
+	// SetEscapeHTML(false) (#316 review O5): json.Marshal escapes &<> to
+	// 6-byte \u00XX sequences, and forwarded header values ride through a
+	// denylist — a spoke's client can stuff ~1 MiB of raw header bytes
+	// that inflate ~6× right here, pushing a MaxBody-compliant frame past
+	// the peer's derived ReadLimit headroom and killing the channel. The
+	// frame is never embedded in HTML; unescaped output is still valid
+	// JSON, so old peers decode it identically (wire-compatible).
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(f); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
 // frameTField reads the wire t field off a decoded frame (the structs all

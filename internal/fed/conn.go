@@ -77,6 +77,21 @@ var ErrTooManyInflight = errors.New("fed too many in-flight requests")
 // Options carries the timing knobs. Zero fields get production defaults;
 // tests shorten them freely (every timer in this package reads Options).
 type Options struct {
+	// Liveness envelope (#316 review O6): every frame must FLUSH within
+	// WriteTimeout and ARRIVE within the peer's pong watch — both bound
+	// the frame size a link can carry. coder/websocket implements the
+	// write ctx deadline by closing the WHOLE connection (setupWrite-
+	// Timeout → context.AfterFunc → c.close()), and a receiver mid-
+	// assembly of one data frame cannot pong (control frames cannot
+	// overtake a data frame on the wire, and our own writer is single-
+	// threaded), so a frame slower than ~PongTimeout kills the channel
+	// from either side. Consequence: the streaming lane is safe because
+	// res_body chunks at resBodyChunk (3 MiB → ≈4 MiB base64 → needs a
+	// sustained ~400 KiB/s, the rate the pre-#316 3 MiB cap implied);
+	// the REQUEST lane still sends the whole body as one req frame, so a
+	// max-size request (≈42.7 MiB base64) needs ~4.3 MB/s sustained or
+	// the channel dies mid-transfer — request-lane chunking is the
+	// structural fix (follow-up to #316, see tunnels.md).
 	PingInterval  time.Duration // send ping every (default 20s)
 	PongTimeout   time.Duration // close if no inbound frame within this after a ping (10s)
 	WriteTimeout  time.Duration // per-frame write deadline (10s)

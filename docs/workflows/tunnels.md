@@ -8,6 +8,8 @@ JSON text frames `{"t":type,"id"?:reqid,…}`. `MaxBody=32MiB−4KiB` body/frame
 
 **Upgrade pairing (#316):** the cap is NOT negotiated in the handshake, so during a split-version window (one side new, one old) a new build can emit frames the old peer's 6 MiB `ReadLimit` refuses — and a refused frame kills the whole channel, repeatedly, in either direction (request or response chunk). Sub-3 MiB traffic is unaffected. Raise traffic past 3 MiB only after BOTH hub and spoke (and every remote-backend connector) run the new build. The structural fix — advertise the cap in `hello`, honor `min(both)` — is tracked as #317.
 
+**Minimum sustained link rate (#316):** every frame must flush AND arrive inside the 10 s `WriteTimeout`/`PongTimeout` envelope — coder/websocket kills the whole connection when a write deadline expires mid-flush, and a receiver mid-assembly of one data frame cannot pong, so a slower-than-that link dies no matter how healthy it is. Response streaming stays inside the envelope: `res_body` chunks at 3 MiB (≈4 MiB base64), so the streaming lanes need only **~400 KiB/s sustained** — the rate the pre-#316 cap implied. The REQUEST lane is the known gap: a `req` frame carries the whole body as one frame, so a max-size request (≈42.7 MiB base64) needs **~4.3 MB/s sustained** or the channel dies mid-transfer (the request fails; the channel reconnects). Plan traffic accordingly on slow WAN links; request-lane chunking (a `req_body` lane mirroring `res_body`) is the structural fix and is deferred as protocol work alongside #317.
+
 | `t` | direction | payload/purpose |
 |---|---|---|
 | `hello` | client→server | `{proto,name,version}` |

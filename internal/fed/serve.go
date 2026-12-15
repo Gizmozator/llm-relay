@@ -225,8 +225,8 @@ func (m *Manager) onStatus(c *Conn, connID int64, f Frame) {
 
 // servedWriter is an http.ResponseWriter that emits res/res_body/res_end
 // frames: WriteHeader becomes the Res head, every Write becomes one (or
-// more) ResBody chunk(s) at MaxBody granularity, and the handler returning
-// is the ResEnd. Flush is a no-op — each Write already ships.
+// more) ResBody chunk(s) at resBodyChunk granularity, and the handler
+// returning is the ResEnd. Flush is a no-op — each Write already ships.
 type servedWriter struct {
 	id     string
 	send   func(Frame) error
@@ -251,6 +251,20 @@ func (w *servedWriter) WriteHeader(code int) {
 	})
 }
 
+// resBodyChunk bounds one res_body frame's payload (#316 review O6).
+// MaxBody-sized streaming frames are survivable only on fast links:
+// coder/websocket implements the write ctx deadline by closing the WHOLE
+// connection (setupWriteTimeout → context.AfterFunc → c.close()), and WS
+// control frames cannot interleave inside one data frame, so a receiver
+// mid-assembly cannot pong and the sender's pong watch closes a
+// live-but-slow peer. A 42.7 MiB base64 frame therefore needs ~4.3 MB/s
+// sustained to survive the 10s WriteTimeout/PongTimeout defaults; 3 MiB
+// chunks (≈4 MiB base64) put the streaming lane back inside the envelope
+// at ~400 KiB/s — the rate the pre-#316 3 MiB cap implied. The chunk size
+// is policy, not protocol: res_body is chunked by design and the receiver
+// concatenates, so old peers see nothing new.
+const resBodyChunk = 3 << 20
+
 func (w *servedWriter) Write(p []byte) (int, error) {
 	w.WriteHeader(http.StatusOK)
 	if w.bad {
@@ -258,7 +272,7 @@ func (w *servedWriter) Write(p []byte) (int, error) {
 	}
 	n := len(p)
 	for len(p) > 0 {
-		c := min(len(p), MaxBody)
+		c := min(len(p), resBodyChunk)
 		if err := w.send(&ResBody{T: TResBody, ID: w.id, Data: p[:c]}); err != nil {
 			w.bad = true
 			return 0, err
